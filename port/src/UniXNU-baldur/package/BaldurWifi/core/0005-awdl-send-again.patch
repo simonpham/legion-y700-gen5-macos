@@ -1,0 +1,180 @@
+nw_awdl_bridge.c: AirDrop packets the radio lost are sent again, chosen by the board driver
+
+One radio serves the network and AirDrop in turns. A data packet still waiting when a visit to AirDrop's channel ends is
+handed back unsent, and one the other device does not answer is lost as well. Nothing sent either again but macOS's TCP,
+hundreds of milliseconds later and more slowly each time. m3-log7: of 624 packets 198 arrived, 287 came back unsent, 139
+had no answer. With nw_wifi_awdl_resend(1) (debug.baldur_awdl_resend) they return to the front of the queue in their order,
+4 tries and 700 ms at most, and not when macOS has queued the same segment itself. The same for a packet that the
+driver took from the queue just as the visit ran out. Without the call only the log line is new.
+
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -69,6 +69,10 @@
+ static uint32_t awdl_xfer_dwell_ms(void) { return g_awdl_xfer >= 2u ? 64u : g_awdl_xfer ? 48u : 0u; }
+ static uint32_t awdl_tx_inflight_cap(void) { return g_awdl_xfer >= 2u ? 8u : g_awdl_xfer ? 6u : NW_AWDL_TX_INFLIGHT_CAP; }
+ #define NW_AWDL_TX_INFLIGHT_STALE_US  80000ULL
++/* nw_wifi_awdl_resend: a unicast data packet goes to the radio at most this often, and not later than NW_AWDL_UC_HOLD_MAX_MS after macOS queued it. */
++#define NW_AWDL_RESEND_TRIES          4u
++#define NW_AWDL_SENT_SLOTS            32u
++static int g_awdl_resend;
+ 
+ struct nw_awdl_rx_dedup {
+   uint8_t sa[6];
+@@ -80,7 +84,15 @@
+ struct nw_awdl_eth_slot {
+   uint64_t queued_ms;
+   uint16_t len;
++  uint8_t tries;   /* times the radio had it already */
+   uint8_t frame[NW_AWDL_MAX_ETH_FRAME];
++};
++
++/* A unicast data packet the radio has, by the sequence number in Apple's data header (mac80211 may write the 802.11 one again). */
++struct nw_awdl_sent {
++  uint64_t queued_ms;
++  uint16_t seq;
++  uint8_t tries;   /* 0: nothing here */
+ };
+ 
+ struct nw_awdl_action_tx_slot {
+@@ -147,6 +159,8 @@
+   /* Submit times (us) of frames awaiting their WMI completion, oldest first; the oldest is dropped when full. */
+   uint64_t txq_us[16];
+   uint8_t txq_head, txq_count;
++  struct nw_awdl_sent sent[NW_AWDL_SENT_SLOTS];
++  uint32_t tx_refused, tx_again, tx_given_up;   /* not taken by the radio; queued again; lost for good */
+   /* Monitor-path diagnostics (nw_awdl_mon_dbg): [0..19] and [32..39] counters, [20..31] last values. */
+   uint32_t mon_dbg[40];
+   /* RXDMA ring selection variant under test (kern.unixnu_awdl_rxcfg); reverts to 0 at expiry. */
+@@ -179,6 +193,7 @@
+   uint8_t action_scratch[NW_AWDL_MAX_FRAME_LEN];
+   uint8_t dot11_scratch[NW_AWDL_MAX_DOT11_DATA_FRAME];
+   uint8_t decap_scratch[NW_AWDL_MAX_ETH_FRAME];
++  uint8_t again_scratch[NW_AWDL_MAX_ETH_FRAME];   /* under g_awdl_lock */
+ };
+ 
+ struct nw_awdl_config_req {
+@@ -809,6 +824,8 @@
+   }
+   lx_shared_spin_unlock(&g_awdl_lock);
+ }
++
++static void awdl_send_again_locked(struct nw_awdl_runtime *rt, const uint8_t *dot11, size_t len);
+ 
+ void nw_awdl_mgmt_tx_compl_hook(uint32_t status, const uint8_t *frame, uint32_t len) {
+   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+@@ -830,6 +847,7 @@
+                  : status == 1u ? NW_AWDL_TXC_DISCARD
+                  : status == 3u ? NW_AWDL_TXC_NOACK : NW_AWDL_TXC_OTHER;
+       rt->ua.txc[cls][b]++;
++      if (cls == NW_AWDL_TXC_UC_DATA && (b == NW_AWDL_TXC_DISCARD || b == NW_AWDL_TXC_NOACK)) awdl_send_again_locked(rt, frame, len);
+     }
+     if (rt->txq_count > 0u) {
+       uint64_t now_us = lx_now_ns() / 1000ULL;
+@@ -1342,7 +1360,61 @@
+     rt->tx_tail = (rt->tx_tail + NW_AWDL_TX_RING_SLOTS - 1u) % NW_AWDL_TX_RING_SLOTS;
+   }
+   rt->tx_count--;
++}
++
++static size_t awdl_data_seq_at(void) { return NW_IEEE80211_HDR_LEN + NW_AWDL_LLC_LEN + 2u; }
++
++static void awdl_note_sent_locked(struct nw_awdl_runtime *rt, const uint8_t *dot11, uint64_t queued_ms, uint8_t tries) {
++  uint16_t seq = (uint16_t)(dot11[awdl_data_seq_at()] | (dot11[awdl_data_seq_at() + 1u] << 8));
++  struct nw_awdl_sent *sent = &rt->sent[seq % NW_AWDL_SENT_SLOTS];
++  sent->queued_ms = queued_ms;
++  sent->seq = seq;
++  sent->tries = (uint8_t)(tries + 1u);
++}
++
++/* A unicast data packet came back: the radio's visit to the channel ended before its turn, or the other device did not answer. Nobody else
++ * sends it again before TCP's own timeout, so it goes back to the front of the queue, behind those that came back before it. */
++static void awdl_send_again_locked(struct nw_awdl_runtime *rt, const uint8_t *dot11, size_t len) {
++  if (len < awdl_data_seq_at() + 2u) return;
++  uint16_t seq = (uint16_t)(dot11[awdl_data_seq_at()] | (dot11[awdl_data_seq_at() + 1u] << 8));
++  struct nw_awdl_sent *sent = &rt->sent[seq % NW_AWDL_SENT_SLOTS];
++  if (sent->tries == 0u || sent->seq != seq) return;
++  const uint8_t tries = sent->tries;
++  const uint64_t queued_ms = sent->queued_ms, now_ms = lx_now_ms();
++  size_t eth_len = 0u;
++  sent->tries = 0u;
++  if (!READ_ONCE(g_awdl_resend) || tries >= NW_AWDL_RESEND_TRIES || rt->tx_count >= NW_AWDL_TX_RING_SLOTS ||
++      (now_ms > queued_ms && now_ms - queued_ms >= NW_AWDL_UC_HOLD_MAX_MS) ||
++      nw_awdl_data_decap(dot11, len, rt->again_scratch, sizeof(rt->again_scratch), &eth_len) != 0) {
++    rt->tx_given_up++;
++    return;
++  }
++  /* macOS was faster and has queued the same TCP segment again. */
++  struct nw_awdl_tcp_key key, other;
++  const bool tcp = awdl_extract_uc_tcp_key(rt->again_scratch, eth_len, &key);
++  uint32_t at = 0u;
++  bool front = true;
++  for (uint32_t i = 0u; i < rt->tx_count; i++) {
++    const struct nw_awdl_eth_slot *slot = &rt->tx_slots[(rt->tx_head + i) % NW_AWDL_TX_RING_SLOTS];
++    front = front && slot->tries != 0u;
++    if (front) at = i + 1u;
++    if (tcp && awdl_extract_uc_tcp_key(slot->frame, slot->len, &other) && awdl_tcp_keys_equal(&key, &other)) return;
++  }
++  rt->tx_head = (rt->tx_head + NW_AWDL_TX_RING_SLOTS - 1u) % NW_AWDL_TX_RING_SLOTS;
++  rt->tx_count++;
++  for (uint32_t i = 0u; i < at; i++) {
++    rt->tx_slots[(rt->tx_head + i) % NW_AWDL_TX_RING_SLOTS] = rt->tx_slots[(rt->tx_head + i + 1u) % NW_AWDL_TX_RING_SLOTS];
++  }
++  struct nw_awdl_eth_slot *slot = &rt->tx_slots[(rt->tx_head + at) % NW_AWDL_TX_RING_SLOTS];
++  slot->queued_ms = queued_ms;
++  slot->len = (uint16_t)eth_len;
++  slot->tries = tries;
++  memcpy(slot->frame, rt->again_scratch, eth_len);
++  rt->tx_again++;
+ }
++
++/* Lost AirDrop packets are sent again, off until the board driver asks. Any thread, at any time. */
++void nw_wifi_awdl_resend(int on) { WRITE_ONCE(g_awdl_resend, on != 0); }
+ 
+ static void awdl_drop_stale_tx_locked(struct nw_awdl_runtime *rt, uint32_t target_freq,
+                                       uint64_t now_ms, uint64_t now_us) {
+@@ -1645,6 +1717,8 @@
+      * rc = 0x10 | last AWDL ROC scan variant (bit 0 no promiscuous filter, bit 1 active scan). */
+     lx_log(6, "awdl: ub sf=%u/%u oc=%u/%u/%u/%u sv=%x rc=%x",
+            d_ua.rxd_self_retry, d_ua.rxd_self_dup, m[36], m[37], m[38], m[39], m[31], m[30]);
++    lx_log(6, "awdl: lost packets are %s; so far refused=%u again=%u given up=%u", READ_ONCE(g_awdl_resend) ? "sent again" : "left to macOS",
++           rt->tx_refused, rt->tx_again, rt->tx_given_up);
+     /* RX slot alignment: frames counted, matches at our slot -2..+2, AW-in-slot quarters;
+      * parent drift last/max/>8ms; sync phy_tx-target_tx delay last/max/clamped. */
+     lx_log(6, "awdl: al n=%u k=%u/%u/%u/%u/%u q=%u/%u/%u/%u dr=%d/%u/%u dl=%u/%u/%u",
+@@ -1970,17 +2044,26 @@
+             elen = slot->len;
+             erc = nw_awdl_data_encap(&rt->proto, slot->frame, elen,
+                                      rt->dot11_scratch, sizeof(rt->dot11_scratch), &dlen);
++            const uint64_t queued_ms = slot->queued_ms;
++            const uint8_t tries = slot->tries;
+             awdl_tx_remove_at_locked(rt, pick);
+             if (erc == 0 && dlen >= NW_IEEE80211_HDR_LEN) {
+               d_uc = (rt->dot11_scratch[4] & 0x01u) == 0u;
++              if (d_uc) awdl_note_sent_locked(rt, rt->dot11_scratch, queued_ms, tries);
+               d_on = d_uc && nw_awdl_proto_peer_chan_at(&rt->proto, rt->dot11_scratch + 4u, step_us) ==
+                                  nw_awdl_freq_to_chan(target_freq);
+             }
+           }
+           lx_shared_spin_unlock(&g_awdl_lock);
+           if (erc == -ENOENT) break;
+-          if (erc == 0 && dlen > 0 &&
+-              awdl_hw_tx_raw_dot11(rt, target_freq, rt->dot11_scratch, dlen) == 0) {
++          if (erc != 0 || dlen == 0u) continue;
++          if (awdl_hw_tx_raw_dot11(rt, target_freq, rt->dot11_scratch, dlen) != 0) {
++            /* The visit ran out while we waited for the driver's lock: it never reached the radio. */
++            lx_shared_spin_lock(&g_awdl_lock);
++            rt->tx_refused++;
++            if (d_uc) awdl_send_again_locked(rt, rt->dot11_scratch, dlen);
++            lx_shared_spin_unlock(&g_awdl_lock);
++          } else {
+             transmitted_any = true;
+             lx_shared_spin_lock(&g_awdl_lock);
+             if (d_uc) rt->ua.txd_uc++;
+@@ -2177,6 +2260,7 @@
+   struct nw_awdl_eth_slot *slot = &rt->tx_slots[rt->tx_tail];
+   slot->queued_ms = tx_enq_ms;
+   slot->len = (uint16_t)len;
++  slot->tries = 0u;
+   memcpy(slot->frame, eth, len);
+   rt->tx_tail = (rt->tx_tail + 1u) % NW_AWDL_TX_RING_SLOTS;
+   rt->tx_count++;

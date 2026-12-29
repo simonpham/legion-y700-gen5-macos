@@ -1,0 +1,140 @@
+The rate of AirDrop's data follows the distance.
+
+One fixed rate is either slow for the device beside us or too fast for the one across the room, which then hears nothing at all. nw_wifi_awdl_rate is the
+highest now. A device's data begins at 24 Mbit/s; 64 answers with an eighth lost at most make it a step faster, more than a quarter lost or a visit that begins
+without any answer a step slower. A faster step that fails is tried again after twice as many good answers each time.
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -101,8 +101,13 @@
+ static int g_awdl_search;
+ /* nw_wifi_awdl_priority: visits asked of the firmware with high priority, as Qualcomm's own driver does (ath12k/0017). */
+ static int g_awdl_priority;
+-/* nw_wifi_awdl_rate, nw_wifi_awdl_tries: AirDrop's data at so many Mbit/s, sent at most so many times; 0: left to the firmware, which takes 6 Mbit/s (ath12k/0019). */
+-static int g_awdl_rate, g_awdl_tries;
++/* nw_wifi_awdl_rate, nw_wifi_awdl_tries: AirDrop's data at so many Mbit/s at most, sent at most so many times; 0: left to the firmware, which takes 6 Mbit/s
++ * (ath12k/0019). g_awdl_rate_now follows the distance, see awdl_rate_answer_locked. */
++static int g_awdl_rate, g_awdl_tries, g_awdl_rate_now = 24;
++static const uint8_t nw_awdl_mbps[] = {6u, 12u, 24u, 36u, 48u, 54u};
++#define NW_AWDL_RATE_FIRST     2u
++#define NW_AWDL_RATE_LOOK      64u
++#define NW_AWDL_RATE_WAIT      32u
+ /* nw_wifi_awdl_trace: one line for every visit to a channel, frame, packet and answer, for the board driver's own ring (level 7: not for the kernel log). Off, a
+  * read of this word. Times are ms of lx_now_ms, slots "number+ms into it". */
+ static int g_awdl_trace;
+@@ -122,6 +127,16 @@
+   uint8_t frame[NW_AWDL_MAX_ETH_FRAME];
+ };
+ 
++/* The rate of the data for one device: its step in nw_awdl_mbps, the answers since the last look, and how many good looks the next faster step takes. */
++struct nw_awdl_rate {
++  uint8_t peer[6];
++  uint8_t step, answers, lost;
++  uint8_t good, wait;     /* good looks in a row, and as many as it takes */
++  uint8_t silent;         /* packets without an answer since the last change or the visit's beginning, while there was none at all */
++  bool heard, fell, tried;/* an answer since then; slower already in this visit; this step is new and has not proven itself */
++  uint32_t visit;
++};
++
+ /* A unicast data packet the radio has, by the sequence number in Apple's data header (mac80211 may write the 802.11 one again). */
+ struct nw_awdl_sent {
+   uint64_t queued_ms;
+@@ -204,6 +219,7 @@
+   uint8_t txq_head, txq_count;
+   struct nw_awdl_sent sent[NW_AWDL_SENT_SLOTS];
+   uint32_t tx_refused, tx_again, tx_given_up;   /* not taken by the radio; queued again; lost for good */
++  struct nw_awdl_rate rate;
+   /* Monitor-path diagnostics (nw_awdl_mon_dbg): [0..19] and [32..39] counters, [20..31] last values. */
+   uint32_t mon_dbg[40];
+   /* RXDMA ring selection variant under test (kern.unixnu_awdl_rxcfg); reverts to 0 at expiry. */
+@@ -908,6 +924,63 @@
+ }
+ 
+ static void awdl_send_again_locked(struct nw_awdl_runtime *rt, const uint8_t *dot11, size_t len);
++
++static void awdl_rate_step_locked(struct nw_awdl_runtime *rt, unsigned step) {
++  struct nw_awdl_rate *r = &rt->rate;
++  r->answers = r->lost = r->good = r->silent = 0u;
++  r->heard = false;
++  r->step = (uint8_t)step;
++  WRITE_ONCE(g_awdl_rate_now, nw_awdl_mbps[step]);
++  AWDL_T("%llu data at %u Mbit/s at most", (unsigned long long)lx_now_ms(), nw_awdl_mbps[step]);
++}
++
++/* Data for another device than before: 24 Mbit/s, which reach far and take the firmware hardly longer than 54. */
++static void awdl_rate_peer_locked(struct nw_awdl_runtime *rt, const uint8_t *peer) {
++  if (!memcmp(rt->rate.peer, peer, 6)) return;
++  memset(&rt->rate, 0, sizeof(rt->rate));
++  memcpy(rt->rate.peer, peer, 6);
++  rt->rate.wait = 1u;
++  rt->rate.visit = rt->roc_ready;
++  awdl_rate_step_locked(rt, NW_AWDL_RATE_FIRST);
++}
++
++/* One packet's answer, or none. A look is 64 of them. One look with an eighth lost at most: a faster step. If that one fails, the next attempt takes twice as many
++ * good looks, 32 at most. Slower: when more than a quarter is lost, and when a visit or a new step begins without any answer. The few packets that get lost when the
++ * other device leaves the channel first change nothing. */
++static void awdl_rate_answer_locked(struct nw_awdl_runtime *rt, bool answered) {
++  struct nw_awdl_rate *r = &rt->rate;
++  if (r->visit != rt->roc_ready) {
++    r->visit = rt->roc_ready;
++    r->heard = r->fell = false;
++    r->silent = 0u;
++  }
++  r->heard = r->heard || answered;
++  r->answers++;
++  if (!answered) r->lost++;
++  if (!r->heard) r->silent++;
++  const bool look = r->answers >= NW_AWDL_RATE_LOOK;
++  if (r->silent >= (r->fell ? 8u : 1u) || (look && r->lost * 4u > r->answers)) {
++    if (r->tried) r->wait = r->wait * 2u < NW_AWDL_RATE_WAIT ? r->wait * 2u : NW_AWDL_RATE_WAIT;
++    r->tried = false;
++    r->fell = true;
++    awdl_rate_step_locked(rt, r->step > 0u ? r->step - 1u : 0u);
++  } else if (look) {
++    const bool good = r->lost * 8u <= r->answers;
++    if (good && r->tried) {
++      r->tried = false;
++      r->wait = 1u;
++    }
++    r->good = good ? r->good + 1u : 0u;
++    r->answers = r->lost = 0u;
++    if (r->good >= r->wait && r->step + 1u < sizeof(nw_awdl_mbps) && nw_awdl_mbps[r->step] < READ_ONCE(g_awdl_rate)) {
++      r->tried = true;
++      r->fell = false;
++      awdl_rate_step_locked(rt, r->step + 1u);
++    } else if (r->good > NW_AWDL_RATE_WAIT) {
++      r->good = NW_AWDL_RATE_WAIT;
++    }
++  }
++}
+ 
+ void nw_awdl_mgmt_tx_compl_hook(uint32_t status, const uint8_t *frame, uint32_t len) {
+   struct nw_awdl_runtime *rt = READ_ONCE(g_awdl_rt);
+@@ -931,6 +1004,7 @@
+       rt->ua.txc[cls][b]++;
+       if (cls == NW_AWDL_TXC_UC_DATA) AWDL_T("%llu data out %u: %s", (unsigned long long)lx_now_ms(), (unsigned)(frame[22] | (frame[23] << 8)) >> 4,
+                                              b == NW_AWDL_TXC_OK ? "answered" : b == NW_AWDL_TXC_NOACK ? "no answer" : b == NW_AWDL_TXC_DISCARD ? "not sent" : "failed");
++      if (cls == NW_AWDL_TXC_UC_DATA && (b == NW_AWDL_TXC_OK || b == NW_AWDL_TXC_NOACK)) awdl_rate_answer_locked(rt, b == NW_AWDL_TXC_OK);
+       if (cls == NW_AWDL_TXC_UC_DATA && (b == NW_AWDL_TXC_DISCARD || b == NW_AWDL_TXC_NOACK)) awdl_send_again_locked(rt, frame, len);
+     }
+     if (rt->txq_count > 0u) {
+@@ -1513,7 +1587,10 @@
+ /* The rate and the tries of AirDrop's data, 0 until the board driver asks. Any thread; the last two are ath12k's questions. */
+ void nw_wifi_awdl_rate(int mbps) { WRITE_ONCE(g_awdl_rate, mbps); }
+ void nw_wifi_awdl_tries(int most) { WRITE_ONCE(g_awdl_tries, most); }
+-unsigned nw_awdl_data_rate(void) { return (unsigned)READ_ONCE(g_awdl_rate); }
++unsigned nw_awdl_data_rate(void) {
++  const unsigned most = (unsigned)READ_ONCE(g_awdl_rate), now = (unsigned)READ_ONCE(g_awdl_rate_now);
++  return now < most ? now : most;
++}
+ unsigned nw_awdl_data_tries(void) { return (unsigned)READ_ONCE(g_awdl_tries); }
+ 
+ /* Kept slots from their beginning, and long visits while nobody is heard, both only with nw_wifi_awdl_keep_slots(1). Off until the board driver asks. Any thread. */
+@@ -2238,6 +2315,7 @@
+             awdl_tx_remove_at_locked(rt, pick);
+             if (erc == 0 && dlen >= NW_IEEE80211_HDR_LEN) {
+               d_uc = (rt->dot11_scratch[4] & 0x01u) == 0u;
++              if (d_uc) awdl_rate_peer_locked(rt, rt->dot11_scratch + 4u);
+               if (d_uc) awdl_note_sent_locked(rt, rt->dot11_scratch, queued_ms, tries);
+               d_on = d_uc && nw_awdl_proto_peer_chan_at(&rt->proto, rt->dot11_scratch + 4u, step_us) ==
+                                  nw_awdl_freq_to_chan(target_freq);

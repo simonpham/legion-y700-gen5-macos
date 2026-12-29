@@ -1,0 +1,212 @@
+AirDrop's announced slots from their beginning, and a search that finds a device.
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -81,6 +81,22 @@
+  * half of it (NW_AWDL_STA_QUIET_ROC_GAP_MS, NW_AWDL_MIN_ROC_DWELL), so most of what a device sent was lost. While AirDrop offers or looks for something (it has
+  * services on the air) every announced slot is kept, whole, as a Mac does beside its network: 3 of 16. Channel 6 stays as it was: a change of band for one slot. */
+ static int g_awdl_keep_slots;
++/* nw_wifi_awdl_early: a kept slot is kept from its beginning. From asking for the channel to being there takes the radio 24 ms in the middle and up to 81 (m3-log56,
++ * m3-log57), out of a slot's 65. So it is asked for that much earlier, by the time the last visits took, and slots of one channel that follow each other are one visit.
++ * So are two with a single empty slot between them, as 0 and 2 of our own plan: the way home and back takes that slot anyway, and half of the next one (live61). */
++#define NW_AWDL_WAY_FIRST_MS   24u
++#define NW_AWDL_WAY_LEAST_MS   8u
++#define NW_AWDL_WAY_MOST_MS    48u
++#define NW_AWDL_RUN_SLOTS      4u
++static int g_awdl_early;
++/* nw_wifi_awdl_search: while AirDrop is in use and no device is heard, listen long enough to hear one. A device announces itself about every 110 ms, in its own slots
++ * only: in a second of 1048 ms some of them, at worst two of 65 ms half a second apart. Our three visits of the same kind, in a rhythm that is not its own yet, meet
++ * them by chance: the tablet heard nothing for 30 s beside a Mac that was looking for it (m3-log57). Four long visits with the network in between cover that second. */
++#define NW_AWDL_SEARCH_VISIT_MS 262u
++#define NW_AWDL_SEARCH_HOME_MS  56u
++#define NW_AWDL_SEARCH_VISITS   4u
++#define NW_AWDL_SEARCH_REST_MS  3000u
++static int g_awdl_search;
+ /* nw_wifi_awdl_trace: one line for every visit to a channel, frame, packet and answer, for the board driver's own ring (level 7: not for the kernel log). Off, a
+  * read of this word. Times are ms of lx_now_ms, slots "number+ms into it". */
+ static int g_awdl_trace;
+@@ -133,7 +149,12 @@
+   uint32_t hw_roc_req_dwell_ms;
+   uint32_t hw_roc_dwell_ms;
+   uint64_t hw_roc_slot_end_ms;
+-  bool keep_slots;            /* the last step's answer, for the log */
++  bool keep_slots;            /* the last step's answer, for the log and the worker's sleep */
++  uint32_t way_ms;            /* from asking for a channel to being there, over the last visits */
++  uint32_t search_visits;     /* of this round */
++  uint32_t search_rounds;
++  uint64_t search_next_ms;
++  bool hw_roc_search;         /* the visit under way is one of them */
+ 
+   /* Deferred scan event latches set from ath12k WMI interrupt/BH context */
+   bool scan_ev_foreign;
+@@ -581,6 +602,8 @@
+     rt->ua.roc_lat_n++;
+     rt->ua.roc_lat_sum_ms += lat;
+     if (lat > rt->ua.roc_lat_max_ms) rt->ua.roc_lat_max_ms = lat;
++    const uint32_t way = lat > NW_AWDL_WAY_MOST_MS ? NW_AWDL_WAY_MOST_MS : lat < NW_AWDL_WAY_LEAST_MS ? NW_AWDL_WAY_LEAST_MS : lat;
++    rt->way_ms = (rt->way_ms * 7u + way + 4u) / 8u;
+   }
+   if (freq_mhz == NW_AWDL_SOCIAL_CH_6_MHZ) rt->roc_ch6++;
+   else if (freq_mhz == NW_AWDL_SOCIAL_CH_44_MHZ) rt->roc_ch44++;
+@@ -1186,6 +1209,7 @@
+     rt->discovery_boost_until_ms = now_ms + NW_AWDL_DISCOVERY_BOOST_MS;
+     nw_awdl_proto_init(&rt->proto, mac, now_ms);
+     rt->last_mif_slot = 0xffu;
++    rt->way_ms = NW_AWDL_WAY_FIRST_MS;
+     /* Prefer real Apple peers (metric >= 60) as AWDL Master so they anchor TSF
+      * and regional channel sequences while software-ROC stays cleanly synced. */
+     rt->proto.election.self_metric = NW_AWDL_BRIDGE_SELF_METRIC;
+@@ -1474,6 +1498,10 @@
+ /* Lost AirDrop packets are sent again, off until the board driver asks. Any thread, at any time. */
+ void nw_wifi_awdl_resend(int on) { WRITE_ONCE(g_awdl_resend, on != 0); }
+ 
++/* Kept slots from their beginning, and long visits while nobody is heard, both only with nw_wifi_awdl_keep_slots(1). Off until the board driver asks. Any thread. */
++void nw_wifi_awdl_early(int on) { WRITE_ONCE(g_awdl_early, on != 0); }
++void nw_wifi_awdl_search(int on) { WRITE_ONCE(g_awdl_search, on != 0); }
++
+ /* The announced slots are kept while AirDrop has services on the air, off until the board driver asks. Any thread, at any time. */
+ void nw_wifi_awdl_keep_slots(int on) { WRITE_ONCE(g_awdl_keep_slots, on != 0); }
+ 
+@@ -1652,6 +1680,34 @@
+   const bool keep_slots = READ_ONCE(g_awdl_keep_slots) && rt->proto.service_tlv_len > 0u;
+   const bool keep_changed = keep_slots != rt->keep_slots;
+   rt->keep_slots = keep_slots;
++  /* The slots of one channel that follow each other from here, or from the next one if that is AirDrop's and it is time to go. */
++  bool early = false;
++  uint32_t run_freq = 0u, run_ms = 0u;
++  /* Where the plan meets others on 5 GHz; of two such channels one round here, the next one there. */
++  uint32_t search_freq = rt->proto.preferred_5g_freq_mhz;
++  for (uint8_t n = 0u; (rt->search_rounds & 1u) && n < NW_AWDL_CHANSEQ_LEN; n++) {
++    const uint32_t other = nw_awdl_proto_slot_freq_mhz(&rt->proto, n, now_ms);
++    if (other == search_freq || other < 5000u) continue;
++    search_freq = other;
++    break;
++  }
++  if (keep_slots && READ_ONCE(g_awdl_early)) {
++    early = slot_freq != next_slot_freq && next_slot_freq != 0u && next_slot_freq != NW_AWDL_SOCIAL_CH_6_MHZ && slot_rem_ms <= rt->way_ms;
++    run_freq = early ? next_slot_freq : slot_freq;
++    run_ms = slot_rem_ms;
++    uint32_t gap_ms = 0u;
++    for (uint8_t n = 1u; run_freq != 0u && n <= NW_AWDL_RUN_SLOTS; n++) {
++      const uint32_t freq = nw_awdl_proto_slot_freq_mhz(&rt->proto, (uint8_t)((cur_slot + n) % NW_AWDL_CHANSEQ_LEN), now_ms);
++      if (freq == run_freq) {
++        run_ms += gap_ms + NW_AWDL_SLOT_US / 1000u;
++        gap_ms = 0u;
++      } else if (freq == 0u && gap_ms == 0u) {
++        gap_ms = NW_AWDL_SLOT_US / 1000u;
++      } else {
++        break;
++      }
++    }
++  }
+   ch6_active = nw_awdl_proto_ch6_active(&rt->proto, now_ms) ? 1 : 0;
+   if (rt->af_tx_count > 0u) {
+     af_head_freq = rt->af_tx_slots[rt->af_tx_head].freq_mhz;
+@@ -1908,8 +1964,24 @@
+     lx_log(6, awdl_only ? "awdl: roc resumed, awdl-only mode" : "awdl: roc resumed, en0 associated");
+   }
+ 
+-  uint32_t target_freq = slot_freq;
++  /* early: the radio goes now, what is sent waits for the slot. */
++  uint32_t target_freq = early ? run_freq : slot_freq;
+   uint32_t target_dwell = slot_dwell_ms;
++  /* In use, and nobody heard: long visits to AirDrop's channel with the network in between, then the slots again for a while. As soon as somebody is heard, the slots. */
++  const bool searching = keep_slots && READ_ONCE(g_awdl_search) && peer_count == 0u && coex.connected && coex.home_freq_mhz != 0u &&
++                         search_freq != 0u && search_freq != coex.home_freq_mhz;
++  bool search = false;
++  if (!searching) {
++    rt->search_visits = rt->search_rounds = 0u;
++    rt->search_next_ms = 0u;
++  } else if ((rt->hw_roc_search && roc && roc->state != NW_ROC_IDLE) || now_ms >= rt->search_next_ms) {
++    search = true;
++    early = false;
++    target_freq = roc && roc->state != NW_ROC_IDLE ? roc->target_freq_mhz : search_freq;
++  } else if (rt->search_visits != 0u) {
++    early = false;
++    target_freq = 0u;
++  }
+   if (target_freq == 0u && af_head_freq != 0u) {
+     target_freq = af_head_freq;
+     target_dwell = NW_AWDL_MIN_ROC_DWELL;
+@@ -1927,12 +1999,29 @@
+           roc->target_freq_mhz != target_freq) {
+         nw_awdl_bridge_preempt_roc(NW_ROC_END_CANCELLED);
+       }
+-      if (roc->state == NW_ROC_IDLE) {
++      if (roc->state == NW_ROC_IDLE && search) {
++        uint64_t cookie = 0, ask_ms = lx_now_ms();
++        rt->hw_roc_slot_end_ms = 0u;
++        rt->offchan_gap_until_ms = 0u;
++        rt->hw_roc_search = nw_roc_request(roc, nw_mainline_p2p_vdevs(), &coex, rt->p2p_vdev_id, search_freq, NW_AWDL_SEARCH_VISIT_MS, ask_ms, &cookie) == 0;
++        rt->search_next_ms = ask_ms + NW_AWDL_SEARCH_HOME_MS;
++        if (rt->hw_roc_search) {
++          rt->search_next_ms += rt->way_ms + NW_AWDL_SEARCH_VISIT_MS;
++          if (++rt->search_visits >= NW_AWDL_SEARCH_VISITS) {
++            rt->search_visits = 0u;
++            rt->search_rounds++;
++            rt->search_next_ms += NW_AWDL_SEARCH_REST_MS;
++          }
++          nw_awdl_bridge_drain_scan_events();
++        }
++      } else if (roc->state == NW_ROC_IDLE) {
++        rt->hw_roc_search = false;
+         uint64_t req_now_ms = lx_now_ms();
+         bool has_pending_tx = (af_head_freq != 0u || has_tx_data);
+         bool discovery_boost = rt->discovery_boost_until_ms > req_now_ms;
+         bool session = has_tx_data || rt->session_until_ms > req_now_ms;
+-        const bool kept = keep_slots && slot_freq == target_freq && target_freq != NW_AWDL_SOCIAL_CH_6_MHZ;
++        const bool kept = keep_slots && (early || slot_freq == target_freq) && target_freq != NW_AWDL_SOCIAL_CH_6_MHZ;
++        const bool run = kept && run_ms != 0u;
+         uint32_t min_gap = awdl_offchan_roc_gap_ms(&coex, target_freq, escalated,
+                                                    peer_count, has_pending_tx,
+                                                    session, discovery_boost);
+@@ -1962,12 +2051,15 @@
+                            req_now_ms >= rt->last_offchan_roc_end_ms &&
+                            (req_now_ms - rt->last_offchan_roc_end_ms) < (uint64_t)min_gap;
+         bool isolated_slot = (slot_freq != 0u && target_freq == slot_freq && next_slot_freq != target_freq);
+-        bool skip_late_slot = isolated_slot && !idle_discovery && slot_rem_ms < NW_AWDL_MIN_LAUNCH_SLOT_MS;
++        bool skip_late_slot = run ? run_ms < rt->way_ms + NW_AWDL_MIN_LAUNCH_SLOT_MS
++                                  : isolated_slot && !idle_discovery && slot_rem_ms < NW_AWDL_MIN_LAUNCH_SLOT_MS;
+         if (gap_blocked) {
+           rt->offchan_gap_until_ms = rt->last_offchan_roc_end_ms + (uint64_t)min_gap;
+         } else if (!sweep_skip && !skip_redundant_slot0 && !skip_ch6_throttle && !skip_late_slot) {
+           uint32_t req_dwell = target_dwell;
+-          if (idle_discovery && !sta_busy &&
++          if (run) {
++            req_dwell = run_ms;
++          } else if (idle_discovery && !sta_busy &&
+               req_dwell < NW_AWDL_IDLE_DISCOVERY_DWELL) {
+             req_dwell = NW_AWDL_IDLE_DISCOVERY_DWELL;
+           } else if (offchan_sta && !session && !kept && sta_busy) {
+@@ -1982,9 +2074,9 @@
+           } else if (req_dwell < NW_AWDL_MIN_ROC_DWELL) {
+             req_dwell = NW_AWDL_MIN_ROC_DWELL;
+           }
+-          if (session && !isolated_slot && req_dwell < awdl_xfer_dwell_ms()) req_dwell = awdl_xfer_dwell_ms();
++          if (session && !run && !isolated_slot && req_dwell < awdl_xfer_dwell_ms()) req_dwell = awdl_xfer_dwell_ms();
+           if (req_dwell < NW_ROC_MIN_DWELL_MS) req_dwell = NW_ROC_MIN_DWELL_MS;
+-          rt->hw_roc_slot_end_ms = (isolated_slot && !idle_discovery) ? (req_now_ms + (uint64_t)slot_rem_ms) : 0u;
++          rt->hw_roc_slot_end_ms = run ? req_now_ms + run_ms : (isolated_slot && !idle_discovery) ? (req_now_ms + (uint64_t)slot_rem_ms) : 0u;
+           rt->offchan_gap_until_ms = 0u;
+           uint64_t cookie = 0;
+           if (nw_roc_request(roc, nw_mainline_p2p_vdevs(), &coex,
+@@ -2201,12 +2293,20 @@
+   bool tx_kick = rt->tx_kick;
+   uint64_t gap_until = rt->offchan_gap_until_ms;
+   bool enabled = rt->proto.enabled;
++  /* Early visits: the worker is there when it is time to go, and when the slot begins or ends. */
++  uint32_t mark_ms = NW_AWDL_SLOT_MS;
++  if (enabled && rt->keep_slots && READ_ONCE(g_awdl_early)) {
++    mark_ms = nw_awdl_proto_slot_remaining_ms(&rt->proto, now_ms * 1000ULL);
++    if (mark_ms > rt->way_ms) mark_ms -= rt->way_ms;
++    if (mark_ms == 0u) mark_ms = 1u;
++  }
+   lx_shared_spin_unlock(&g_awdl_lock);
+   if (rx_or_ctrl) return 0u;
+   if (tx_kick && (gap_until == 0u || now_ms >= gap_until)) return 0u;
+   /* Held for en0 (nw_awdl_bridge_step), nothing happens in any slot. What ends that wakes the worker by itself. */
+   if (!enabled || rt->sta_hold) return maximum;
+   unsigned wait = NW_AWDL_SLOT_MS < maximum ? NW_AWDL_SLOT_MS : maximum;
++  if (mark_ms < wait) wait = mark_ms;
+   if (gap_until > now_ms) {
+     uint64_t rem = gap_until - now_ms;
+     if (rem < wait) wait = (unsigned)rem;

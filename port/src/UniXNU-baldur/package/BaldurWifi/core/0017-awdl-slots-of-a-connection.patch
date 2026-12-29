@@ -1,0 +1,47 @@
+A running connection keeps its slots, neighbours in one visit, and leaves channel 6 out.
+
+nw_wifi_awdl_keep_slots counted AirDrop as in use while it had services on the air. During the transfer itself there may be none: then every visit was one
+slot of 64 ms, with 34 ms at home and 8 to 40 ms of way after it, though the next slot was AirDrop's as well (live65). A Mac stays. The visit to channel 6
+in between cost the slot after it and a quarter of the next one: the firmware is not off again before 78 ms have passed (live61).
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -79,7 +79,9 @@
+ static int g_awdl_resend;
+ /* nw_wifi_awdl_keep_slots: whoever hears our announcement sends to us in the slots it names. Beside a network in use only about one of them a second was kept, and
+  * half of it (NW_AWDL_STA_QUIET_ROC_GAP_MS, NW_AWDL_MIN_ROC_DWELL), so most of what a device sent was lost. While AirDrop offers or looks for something (it has
+- * services on the air) every announced slot is kept, whole, as a Mac does beside its network: 3 of 16. Channel 6 stays as it was: a change of band for one slot. */
++ * services on the air) every announced slot is kept, whole, as a Mac does beside its network: 3 of 16. Channel 6 stays as it was: a change of band for one slot.
++ * The same while a connection runs, with more slots: nothing need be offered any more then, and the radio was home for 34 ms after every 64 (live65). Channel 6 is
++ * left out then: it is for finding each other, and the way home from it takes the slot that follows and a part of the next one. */
+ static int g_awdl_keep_slots;
+ /* nw_wifi_awdl_early: a kept slot is kept from its beginning. From asking for the channel to being there takes the radio 24 ms in the middle and up to 81 (m3-log56,
+  * m3-log57), out of a slot's 65. So it is asked for that much earlier, by the time the last visits took, and slots of one channel that follow each other are one visit.
+@@ -87,7 +89,7 @@
+ #define NW_AWDL_WAY_FIRST_MS   24u
+ #define NW_AWDL_WAY_LEAST_MS   8u
+ #define NW_AWDL_WAY_MOST_MS    48u
+-#define NW_AWDL_RUN_SLOTS      4u
++#define NW_AWDL_RUN_SLOTS      5u /* that may follow the first one: a Mac's plan during a transfer has six in a row */
+ static int g_awdl_early;
+ /* nw_wifi_awdl_search: while AirDrop is in use and no device is heard, listen long enough to hear one. A device announces itself about every 110 ms, in its own slots
+  * only: in a second of 1048 ms some of them, at worst two of 65 ms half a second apart. Our three visits of the same kind, in a rhythm that is not its own yet, meet
+@@ -1693,7 +1695,9 @@
+   slot_dwell_ms = nw_awdl_proto_consecutive_slot_dwell_ms(&rt->proto, now_ms);
+   idle_ch2 = rt->proto.idle_chanseq[2];
+   rt->proto.current_slot_freq_mhz = slot_freq;
+-  const bool keep_slots = READ_ONCE(g_awdl_keep_slots) && rt->proto.service_tlv_len > 0u;
++  const bool connection = READ_ONCE(g_awdl_keep_slots) && rt->session_until_ms > now_ms;
++  const bool keep_slots = connection || (READ_ONCE(g_awdl_keep_slots) && rt->proto.service_tlv_len > 0u);
++  if (connection && slot_freq == NW_AWDL_SOCIAL_CH_6_MHZ) slot_freq = 0u;
+   const bool keep_changed = keep_slots != rt->keep_slots;
+   rt->keep_slots = keep_slots;
+   /* The slots of one channel that follow each other from here, or from the next one if that is AirDrop's and it is time to go. */
+@@ -1712,7 +1716,7 @@
+     run_freq = early ? next_slot_freq : slot_freq;
+     run_ms = slot_rem_ms;
+     uint32_t gap_ms = 0u;
+-    for (uint8_t n = 1u; run_freq != 0u && n <= NW_AWDL_RUN_SLOTS; n++) {
++    for (uint8_t n = 1u; run_freq != 0u && n <= NW_AWDL_RUN_SLOTS + (early ? 1u : 0u); n++) {
+       const uint32_t freq = nw_awdl_proto_slot_freq_mhz(&rt->proto, (uint8_t)((cur_slot + n) % NW_AWDL_CHANSEQ_LEN), now_ms);
+       if (freq == run_freq) {
+         run_ms += gap_ms + NW_AWDL_SLOT_US / 1000u;

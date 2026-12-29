@@ -1,0 +1,23 @@
+AirDrop's visits to its channel with high priority, behind a switch.
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -96,6 +96,8 @@
+ #define NW_AWDL_SEARCH_VISITS   4u
+ #define NW_AWDL_SEARCH_REST_MS  3000u
+ static int g_awdl_search;
++/* nw_wifi_awdl_priority: visits asked of the firmware with high priority, as Qualcomm's own driver does (ath12k/0017). */
++static int g_awdl_priority;
+ /* nw_wifi_awdl_trace: one line for every visit to a channel, frame, packet and answer, for the board driver's own ring (level 7: not for the kernel log). Off, a
+  * read of this word. Times are ms of lx_now_ms, slots "number+ms into it". */
+ static int g_awdl_trace;
+@@ -1498,6 +1500,10 @@
+ 
+ /* Lost AirDrop packets are sent again, off until the board driver asks. Any thread, at any time. */
+ void nw_wifi_awdl_resend(int on) { WRITE_ONCE(g_awdl_resend, on != 0); }
++
++/* Visits with high priority, off until the board driver asks. Any thread; nw_awdl_visit_first is ath12k's question. */
++void nw_wifi_awdl_priority(int on) { WRITE_ONCE(g_awdl_priority, on != 0); }
++int nw_awdl_visit_first(void) { return READ_ONCE(g_awdl_priority); }
+ 
+ /* Kept slots from their beginning, and long visits while nobody is heard, both only with nw_wifi_awdl_keep_slots(1). Off until the board driver asks. Any thread. */
+ void nw_wifi_awdl_early(int on) { WRITE_ONCE(g_awdl_early, on != 0); }

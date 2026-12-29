@@ -1,0 +1,17 @@
+BaldurWifi 0014: ath12k: say when the station's power save changes
+
+A log line only: whether the chip was told is what a report of lost packets needs first.
+
+--- a/mac.c
++++ b/mac.c
+@@ -4520,8 +4520,8 @@
+ 		psmode = WMI_STA_PS_MODE_DISABLED;
+ 	}
+ 
+-	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "mac vdev %d psmode %s\n",
+-		   arvif->vdev_id, psmode ? "enable" : "disable");
++	ath12k_info(ar->ab, "vdev %d power save %s\n",
++		    arvif->vdev_id, psmode ? "on" : "off");
+ 
+ 	ret = ath12k_wmi_pdev_set_ps_mode(ar, arvif->vdev_id, psmode);
+ 	if (ret)

@@ -1,0 +1,18 @@
+ath12k: MCS 15 is named to the firmware only if this chip has it, too
+
+After Linux 83d689bbe8 ("wifi: ath12k: don't advertise EHT-MCS15 to firmware unless we support it", 29 October 2026). The firmware picks that rate because the router
+has it, whether or not this chip can send it. Then nothing leaves the antenna for minutes while the connection seems to stand. Routers with Wi-Fi 7 only.
+
+--- a/mac.c
++++ b/mac.c
+@@ -3397,6 +3397,10 @@
+ 	       sizeof(eht_cap->eht_cap_elem.mac_cap_info));
+ 	memcpy(arg->peer_eht_cap_phy, eht_cap->eht_cap_elem.phy_cap_info,
+ 	       sizeof(eht_cap->eht_cap_elem.phy_cap_info));
++
++	/* Firmware rate control goes by the peer's MCS15 bits alone: keep only those we have ourselves. */
++	((u8 *)arg->peer_eht_cap_phy)[6] &= own_eht_cap->eht_cap_elem.phy_cap_info[6] |
++					    (u8)~IEEE80211_EHT_PHY_CAP6_MCS15_SUPP_MASK;
+ 
+ 	rx_mcs = arg->peer_eht_rx_mcs_set;
+ 	tx_mcs = arg->peer_eht_tx_mcs_set;

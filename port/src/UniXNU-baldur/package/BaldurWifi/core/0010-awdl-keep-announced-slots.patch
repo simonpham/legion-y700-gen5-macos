@@ -1,0 +1,88 @@
+nw_awdl_bridge.c: while AirDrop is in use, the radio is there in every slot it announces
+
+Our announcements name the slots in which we listen on AirDrop's channel, and a device sends to us in those. With an own country's
+sequence these are slots 0, 2 and 10 of 16, 65.5 ms each. Beside a network in use the core kept about one of them a second and 36 ms
+of it: 16 to 19 % of the time it had promised (core_runtime.py, "announced time"). So most of what a device sent was lost, devices came
+late and went again, and a transfer's first packets had to be sent many times. A Mac keeps what it announces; so do we now, while
+AirDrop has services on the air. The network has the other 13 slots. Channel 6 (slot 8) stays rare: a change of band for one slot.
+The author of the baldur port compared the core with owl and OpenDrop and named this difference (docs/baldur-wifi.md, 28 December).
+Off until nw_wifi_awdl_keep_slots(1).
+
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -77,6 +77,10 @@ static uint32_t awdl_tx_inflight_cap(void) { return g_awdl_xfer >= 2u ? 8u : g_a
+ #define NW_AWDL_RESEND_TRIES          4u
+ #define NW_AWDL_SENT_SLOTS            32u
+ static int g_awdl_resend;
++/* nw_wifi_awdl_keep_slots: whoever hears our announcement sends to us in the slots it names. Beside a network in use only about one of them a second was kept, and
++ * half of it (NW_AWDL_STA_QUIET_ROC_GAP_MS, NW_AWDL_MIN_ROC_DWELL), so most of what a device sent was lost. While AirDrop offers or looks for something (it has
++ * services on the air) every announced slot is kept, whole, as a Mac does beside its network: 3 of 16. Channel 6 stays as it was: a change of band for one slot. */
++static int g_awdl_keep_slots;
+ 
+ struct nw_awdl_rx_dedup {
+   uint8_t sa[6];
+@@ -125,6 +129,7 @@ struct nw_awdl_runtime {
+   uint32_t hw_roc_req_dwell_ms;
+   uint32_t hw_roc_dwell_ms;
+   uint64_t hw_roc_slot_end_ms;
++  bool keep_slots;            /* the last step's answer, for the log */
+ 
+   /* Deferred scan event latches set from ath12k WMI interrupt/BH context */
+   bool scan_ev_foreign;
+@@ -1453,6 +1458,9 @@ static void awdl_send_again_locked(struct nw_awdl_runtime *rt, const uint8_t *do
+ /* Lost AirDrop packets are sent again, off until the board driver asks. Any thread, at any time. */
+ void nw_wifi_awdl_resend(int on) { WRITE_ONCE(g_awdl_resend, on != 0); }
+ 
++/* The announced slots are kept while AirDrop has services on the air, off until the board driver asks. Any thread, at any time. */
++void nw_wifi_awdl_keep_slots(int on) { WRITE_ONCE(g_awdl_keep_slots, on != 0); }
++
+ static void awdl_drop_stale_tx_locked(struct nw_awdl_runtime *rt, uint32_t target_freq,
+                                       uint64_t now_ms, uint64_t now_us) {
+   uint32_t i = 0u;
+@@ -1615,6 +1623,9 @@ void nw_awdl_bridge_step(void) {
+   slot_dwell_ms = nw_awdl_proto_consecutive_slot_dwell_ms(&rt->proto, now_ms);
+   idle_ch2 = rt->proto.idle_chanseq[2];
+   rt->proto.current_slot_freq_mhz = slot_freq;
++  const bool keep_slots = READ_ONCE(g_awdl_keep_slots) && rt->proto.service_tlv_len > 0u;
++  const bool keep_changed = keep_slots != rt->keep_slots;
++  rt->keep_slots = keep_slots;
+   ch6_active = nw_awdl_proto_ch6_active(&rt->proto, now_ms) ? 1 : 0;
+   if (rt->af_tx_count > 0u) {
+     af_head_freq = rt->af_tx_slots[rt->af_tx_head].freq_mhz;
+@@ -1714,6 +1725,7 @@ void nw_awdl_bridge_step(void) {
+     rt->proto.stats.max_sync_delay_us = 0u;
+   }
+   lx_shared_spin_unlock(&g_awdl_lock);
++  if (keep_changed) lx_log(6, "awdl: AirDrop %s, %u bytes of services", keep_slots ? "is in use: every announced slot is kept" : "is no longer in use: the network first", (unsigned)rt->proto.service_tlv_len);
+ 
+   if (country_updated) {
+     lx_log(6, "awdl: country synced to %c%c (master_ch=%u)",
+@@ -1894,15 +1906,17 @@ void nw_awdl_bridge_step(void) {
+         bool has_pending_tx = (af_head_freq != 0u || has_tx_data);
+         bool discovery_boost = rt->discovery_boost_until_ms > req_now_ms;
+         bool session = has_tx_data || rt->session_until_ms > req_now_ms;
++        const bool kept = keep_slots && slot_freq == target_freq && target_freq != NW_AWDL_SOCIAL_CH_6_MHZ;
+         uint32_t min_gap = awdl_offchan_roc_gap_ms(&coex, target_freq, escalated,
+                                                    peer_count, has_pending_tx,
+                                                    session, discovery_boost);
++        if (kept) min_gap = 0u;
+         bool sta_busy = coex.sta_active || coex.high_throughput || coex.bulk_throughput;
+-        bool idle_discovery = (peer_count == 0u && !escalated && !has_pending_tx &&
++        bool idle_discovery = (!kept && peer_count == 0u && !escalated && !has_pending_tx &&
+                                coex.connected && coex.home_freq_mhz != 0u &&
+                                target_freq != coex.home_freq_mhz);
+         bool offchan_sta = coex.connected && coex.home_freq_mhz != 0u && target_freq != coex.home_freq_mhz;
+-        bool sta_protect = offchan_sta && sta_busy && !session && peer_count > 0u;
++        bool sta_protect = offchan_sta && sta_busy && !session && !kept && peer_count > 0u;
+         bool skip_redundant_slot0 = sta_protect && slot_freq == target_freq && cur_slot == 0u &&
+                                     idle_ch2 == nw_awdl_freq_to_chan(target_freq);
+         bool ch6_throttled_now = offchan_sta && !session && !discovery_boost &&
+@@ -1930,7 +1944,7 @@ void nw_awdl_bridge_step(void) {
+           if (idle_discovery && !sta_busy &&
+               req_dwell < NW_AWDL_IDLE_DISCOVERY_DWELL) {
+             req_dwell = NW_AWDL_IDLE_DISCOVERY_DWELL;
+-          } else if (offchan_sta && !session && sta_busy) {
++          } else if (offchan_sta && !session && !kept && sta_busy) {
+             if (isolated_slot && slot_rem_ms < req_dwell) req_dwell = slot_rem_ms;
+             if (req_dwell > NW_AWDL_MIN_ROC_DWELL) req_dwell = NW_AWDL_MIN_ROC_DWELL;
+           } else if (isolated_slot) {

@@ -1,0 +1,18 @@
+ath12k: a restarted interface is not counted as another one
+
+From Linux 07bef03ac1 ("wifi: ath12k: don't count a vdev restart as a started vdev", 20 October 2026), unchanged. When the router changes the width of its channel,
+the interface is started again. It was counted once more, and never taken off: from then on every question for statistics waited its full 3 s for an answer from an
+interface that does not exist, with the driver's lock held. Seen there: packets in bursts only, channel changes that take minutes, and a lost connection when the keys change.
+
+--- a/mac.c
++++ b/mac.c
+@@ -11319,7 +11319,8 @@
+ 						   &arvif->reg_tpc_info);
+ 	}
+ 
+-	ar->num_started_vdevs++;
++	if (!restart)
++		ar->num_started_vdevs++;
+ 	ath12k_dbg(ab, ATH12K_DBG_MAC,  "vdev %pM started, vdev_id %d\n",
+ 		   ahvif->vif->addr, arvif->vdev_id);
+ 

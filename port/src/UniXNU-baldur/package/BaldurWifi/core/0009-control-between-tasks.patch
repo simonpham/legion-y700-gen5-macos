@@ -1,0 +1,72 @@
+nw_control.c: the supplicant's requests, and its leaving, run between the driver's tasks and never inside one
+
+On Linux they run in the supplicant's own process. Closing the interface there cancels the driver's tasks and waits for the one that runs. This core has one
+thread; the requests were a task of their own, and a task that waits for the chip runs others meanwhile. ath12k_mac_stop() cancels four tasks (the
+list of channels and the country's rules after a disconnect among them). When the supplicant's leaving closed the interface inside the wait of one of them, that
+task cancelled itself and the core stopped: "bug at lx_rt.c:249", at four restarts of macOS (logs 23, 24, 31, 44), some 100 ms after the disconnect.
+Switching the radio off was never in danger: nw_mainline_run() does that in the loop.
+Now nw_wifi_control_poll(), called by the radio's loop, carries the requests out itself. The board's poll (nw_wifi_poll), which runs inside every wait too,
+only sends what goes to the supplicant (nw_wifi_control_send).
+
+--- a/src/nw_control.c
++++ b/src/nw_control.c
+@@ -113,8 +113,11 @@
+   lx_shared_spin_lock(&control_lock); stats.dispatched++; stats.replies++; lx_shared_spin_unlock(&control_lock);
+   enqueue_send(reply);
+ }
+-static void control_run(struct work_struct *work) {
+-  (void)work; uint64_t start = lx_now_ns();
++/* baldur: what the supplicant asks for, and its leaving. On Linux that runs in the supplicant's own process, beside the driver's tasks: closing the
++ * interface cancels them and waits for the one that runs. There is one thread here. As a task of its own this could run inside another one that
++ * waits for the chip, and cancel what it stood in. So only nw_wifi_control_poll, called by the radio's loop between the tasks, comes here. */
++static void run_requests(void) {
++  uint64_t start = lx_now_ns();
+   for (unsigned budget = 0; budget < 16; budget++) {
+     lx_shared_spin_lock(&control_lock); struct control_item *item = pop(&rx_head, &rx_tail);
+     if (item) { stats.rx_items--; stats.rx_bytes -= item->capacity; }
+@@ -127,10 +130,15 @@
+     } else { run_request(item); release_message(item); }
+     if (lx_now_ns() - start >= 2000000ULL) break;
+   }
+-  flush_send(); nw_wifi_control_poll();
+ }
++/* baldur: the part that is allowed inside a task's wait too (nw_wifi_poll): what goes to the supplicant. */
++void nw_wifi_control_send(void) {
++  lx_shared_spin_lock(&control_lock); bool any = tx_head && (tx_ready || !client || tx_head->session != client->session); lx_shared_spin_unlock(&control_lock);
++  if (any) queue_work(system_wq, &control_work);
++}
++static void control_run(struct work_struct *work) { (void)work; flush_send(); nw_wifi_control_send(); }
+ static void control_retry(struct work_struct *work) {
+-  (void)work; lx_shared_spin_lock(&control_lock); tx_ready = true; lx_shared_spin_unlock(&control_lock); nw_wifi_control_poll();
++  (void)work; lx_shared_spin_lock(&control_lock); tx_ready = true; lx_shared_spin_unlock(&control_lock); nw_wifi_control_send();
+ }
+ int nw_wifi_control_transport_set(const struct nw_control_transport *ops) {
+   if (!ops || !ops->send || !ops->wake) return NW_CONTROL_INVALID;
+@@ -198,13 +206,13 @@
+   lx_shared_spin_lock(&control_lock); int pending = rx_head != NULL || (tx_head && (tx_ready || !client || tx_head->session != client->session));
+   lx_shared_spin_unlock(&control_lock); return pending;
+ }
+-void nw_wifi_control_poll(void) { if (nw_wifi_control_pending()) queue_work(system_wq, &control_work); }
++void nw_wifi_control_poll(void) { run_requests(); nw_wifi_control_send(); }
+ void nw_wifi_control_stats_get(struct nw_control_stats *out) {
+   lx_shared_spin_lock(&control_lock); *out = stats; out->active_session = client ? client->session : 0; lx_shared_spin_unlock(&control_lock);
+ }
+ void nw_wifi_control_shutdown(void) {
+   lx_shared_spin_lock(&control_lock); bound = false; if (client) detach_locked(client->session); lx_shared_spin_unlock(&control_lock);
+   cancel_delayed_work_sync(&retry_work); cancel_work_sync(&control_work);
+-  while (nw_wifi_control_pending()) { control_run(&control_work); cancel_work_sync(&control_work); }
++  while (nw_wifi_control_pending()) { run_requests(); control_run(&control_work); cancel_work_sync(&control_work); }
+   memset(&dispatch, 0, sizeof(dispatch));
+ }
+--- a/src/nw_wifi.c
++++ b/src/nw_wifi.c
+@@ -224,7 +224,8 @@
+   memcpy(a, made, 6); }
+ 
+ void nw_wifi_irq_mode(int delivered) { lx_irq_polling(!delivered); }
+-void nw_wifi_poll(void) { nw_mainline_poll(); nw_wifi_control_poll(); }
++void nw_wifi_control_send(void);
++void nw_wifi_poll(void) { nw_mainline_poll(); nw_wifi_control_send(); }
+ void nw_wifi_irq_pending(uint32_t vectors) {
+   if (!nw_board) return;
+   while (vectors) {

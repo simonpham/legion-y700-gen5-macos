@@ -21,8 +21,10 @@
 
 extern "C" {
 #include "QcomRpmh.h"
+#include "RpmhTurn.h"
 }
 #include "BaldurWcnPower.h"
+#include "PmicBus.h"
 
 namespace {
 
@@ -139,10 +141,23 @@ public:
         return 0;
     }
 
+    bool send(uint32_t address, uint32_t value)
+    {
+        if (const uint32_t other = baldur_turn_take(BALDUR_TURN_RADIO, [] {IOSleep(1);})) {
+            ++failed;
+            plog("rpmh: %08x=%x not sent, the request slot stays taken by %08x", address, value, other);
+            return false;
+        }
+        const bool ok = sendAlone(address, value);
+        baldur_turn_give(BALDUR_TURN_RADIO);
+        return ok;
+    }
+
+private:
     // One command, acknowledged by the resource (a VRM answers when the rail has settled). Completion is polled from the slot itself
     // (its status 1 = idle, the command's status = issued and completed; the same on the other SM8850P/SM8750 ports) with the slot's
     // interrupt masked: the RSC has one interrupt line, and a handler another driver may put there does not know this slot.
-    bool send(uint32_t address, uint32_t value)
+    bool sendAlone(uint32_t address, uint32_t value)
     {
         constexpr uint32_t issuedAndDone = 1u << 8 | 1u << 16;
         const uint32_t bit = 1u << kTcs;
@@ -228,7 +243,7 @@ const Rail kChipRails[] = {
 constexpr unsigned kChipRailCount = sizeof kChipRails / sizeof kChipRails[0];
 const Rail kBluetoothRail = {"L6K_E1", 1800, 1800, 7};   // wcn786x qcom,bt-ant-ldo, 1800..1860 mV
 
-bool gChipUp, gBluetoothRailUp, gPhyUp, gUsbUp, gVideoUp;
+bool gChipUp, gBluetoothRailUp, gPhyUp, gUsbUp;
 bool gBluetoothOwnsPin, gBluetoothPinHigh, gPinLoweredForWifi;
 
 int voteChip()
@@ -271,31 +286,26 @@ constexpr uint64_t kSpmiOwner1 = 0x0c43b000ull, kSpmiOwner1Size = 0x8000;       
 constexpr uint32_t kBtEnablePpid = 0x98c;                                       // SID 9 pmh0104, 0x8800 + 0x400: gpio5
 constexpr uint32_t kChannelStride = 0x200, kObserverStride = 0x20;
 
-int spmiWait(volatile uint32_t *channel)
-{
-    for (unsigned i = 0; i < 20000; ++i) {                              // about 20 ms at most
-        const uint32_t status = channel[2];
-        if (status & 1u) return status & 0xeu ? -5 : 0;                 // 1 done, 2 failure, 4 denied, 8 dropped
-        IODelay(1);
+struct SpmiChannel {
+    volatile uint32_t *va;
+    uint32_t get(uint32_t at) const {return va[at / 4];}
+    void put(uint32_t at, uint32_t value) const
+    {
+        va[at / 4] = value;
+        barrier();
     }
-    return -110;
-}
+    static void microsecond() {IODelay(1);}
+};
+int spmiResult(const baldur_pmic::Answer &answer) {return answer.ok() ? 0 : answer.status & baldur_pmic::Done ? -5 : -110;}
 int spmiWrite(const Window &channels, unsigned apid, uint8_t offset, uint8_t value)
 {
-    volatile uint32_t *channel = channels.va + apid * kChannelStride / 4;
-    channel[4] = value;
-    channel[0] = static_cast<uint32_t>(offset) << 4;                    // extended long write, one byte
-    barrier();
-    return spmiWait(channel);
+    return spmiResult(baldur_pmic::exchange(SpmiChannel{channels.va + apid * kChannelStride / 4}, baldur_pmic::write(offset), value));
 }
 int spmiRead(const Window &window, uint32_t stride, unsigned apid, uint8_t offset, uint8_t *value)
 {
-    volatile uint32_t *channel = window.va + apid * stride / 4;
-    channel[0] = 1u << 27 | static_cast<uint32_t>(offset) << 4;         // extended long read, one byte
-    barrier();
-    const int result = spmiWait(channel);
-    if (!result) *value = static_cast<uint8_t>(channel[6]);
-    return result;
+    const baldur_pmic::Answer answer = baldur_pmic::exchange(SpmiChannel{window.va + apid * stride / 4}, baldur_pmic::read(offset));
+    if (answer.ok()) *value = static_cast<uint8_t>(answer.data);
+    return spmiResult(answer);
 }
 
 struct Arbiter {
@@ -467,6 +477,17 @@ extern "C" int iceland_wcn_power_get(unsigned radio)
     return pin;
 }
 
+extern "C" int baldur_rpmh_send(const char *name, uint32_t offset, uint32_t value)
+{
+    Locked locked;
+    if (!locked) return -12;
+    Rpmh rpmh;
+    if (const int result = rpmh.open()) return result;
+    QcomRpmhResource resource;
+    if (!findResource(name, &resource)) return -2;
+    return rpmh.send(resource.address + offset, value) ? 0 : -5;
+}
+
 // PCIe 0 PHY: vdda-phy and vdda-pll as in the Linux port of this tablet (Android's tree does not name them). Both also feed blocks that
 // are already running from the firmware (L1D: UFS and display PLLs), so the values are the firmware's own.
 extern "C" int iceland_pcie0_phy_power_get(void)
@@ -521,49 +542,4 @@ extern "C" int iceland_eusb2_repeater_mode(bool host)
     const int result = iceland_usb_power_get();
     plog("USB repeater %s mode: external PTN3222 at i2c 0x4f, PMIC repeater left alone (rails %d)", host ? "host" : "device", result);
     return result;
-}
-
-extern "C" int iceland_video_rpmh_vote(uint32_t *foundMask)
-{
-    Locked locked;
-    if (!locked) return -12;
-    if (gVideoUp) {
-        if (foundMask) *foundMask = 7;
-        return 0;
-    }
-    Rpmh rpmh;
-    const int result = rpmh.open();
-    if (result) return result;
-    constexpr uint32_t nominal = 256, enable = 1u << 30 | 1u << 29;     // commit and valid of a bus vote
-    QcomRpmhResource mmcx, mxc, bus;
-    uint32_t mmcxLevel = 0, mxcLevel = 0, mask = 0;
-    if (findResource("mmcx.lvl", &mmcx) && !qcom_rpmh_level_index(&mmcx, nominal, &mmcxLevel)) mask |= 1;
-    if (findResource("mxc.lvl", &mxc) && !qcom_rpmh_level_index(&mxc, nominal, &mxcLevel)) mask |= 2;
-    if (mask & 2) rpmh.send(mxc.address, mxcLevel);
-    if (mask & 1) rpmh.send(mmcx.address, mmcxLevel);
-    if (findResource("CN0", &bus)) {mask |= 16; rpmh.send(bus.address, enable | 1);}
-    if (findResource("SH1", &bus)) {mask |= 8; rpmh.send(bus.address, enable | 1);}
-    if (findResource("MM1", &bus)) {mask |= 4; rpmh.send(bus.address, enable | 1);}
-    if (findResource("MM0", &bus)) {mask |= 32; rpmh.send(bus.address, enable | 0x400u << 14 | 0x400);}
-    IOSleep(5);
-    plog("video votes %02x, mmcx index %u, mxc index %u; %u ok, %u failed", mask, mmcxLevel, mxcLevel, rpmh.acknowledged, rpmh.failed);
-    if (foundMask) *foundMask = mask;
-    gVideoUp = (mask & 7) == 7 && !rpmh.failed;
-    return gVideoUp ? 0 : -5;
-}
-
-// Only MM1 is video's own. mmcx, mxc, MM0, SH1 and CN0 carry the picture that the firmware's display setup scans out: releasing them turns
-// the screen black.
-extern "C" int iceland_video_rpmh_unvote(void)
-{
-    Locked locked;
-    if (!locked) return -12;
-    if (!gVideoUp) return 0;
-    Rpmh rpmh;
-    const int result = rpmh.open();
-    if (result) return result;
-    QcomRpmhResource bus;
-    if (findResource("MM1", &bus)) rpmh.send(bus.address, 1u << 30);
-    gVideoUp = false;
-    return rpmh.failed ? -5 : 0;
 }

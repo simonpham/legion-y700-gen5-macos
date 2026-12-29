@@ -1,0 +1,14 @@
+baldur: a session that the kernel has given up is a failed one; the supplicant then ends and launchd starts it anew.
+
+--- a/userspace/nw_control_client.c
++++ b/userspace/nw_control_client.c
+@@ -133,6 +133,9 @@ int nw_control_client_exchange(struct nw_control_client *client, struct nw_contr
+   nw_control_clear(request->bytes, request->capacity); request->length = 0;
+   if (length != (ssize_t)expected.length) {
+     if (length >= 0) { errno = EPROTO; client->failed = true; }
++    /* BALDUR: refused for what it is or for want of room: this message only. Anything else (ENXIO, ESTALE: the kernel has given the session up)
++     * holds for all that follow. Not marked, this program went on asking a dead session until the next start, and Wi-Fi with it. */
++    else if (errno != EAGAIN && errno != ENOBUFS && errno != ENOMEM && errno != EINVAL && errno != EMSGSIZE) client->failed = true;
+     client->exchanging = false; return -1;
+   }
+   uint64_t deadline = now_ms() + timeout_ms;

@@ -1,0 +1,19 @@
+AirDrop's leader may get 5 dB weaker before we leave it.
+
+A device is followed from -65 dBm on, and was dropped at -66. Its strength is that of its last frame, so a device at that distance came and went with every
+frame, and with it our clock and plan of channels: both are reset each time. The open implementation of AWDL (OWL, seemoo-lab) keeps a device it knows
+5 dB longer, RSSI_GRACE_DEFAULT. The same here.
+
+--- a/src/nw_awdl_proto.c
++++ b/src/nw_awdl_proto.c
+@@ -879,7 +879,9 @@
+   for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
+     const struct nw_awdl_peer *p = &proto->peers[i];
+     if (!p->in_use || !p->has_election) continue;
+-    if (p->rssi_dbm < NW_AWDL_SYNC_MIN_RSSI_DBM) continue;
++    /* The one followed so far may be a little weaker (OWL does the same, RSSI_GRACE_DEFAULT): at the border it would come and go with every frame. */
++    const bool followed = memcmp(p->mac, proto->election.sync_addr, 6u) == 0;
++    if (p->rssi_dbm < NW_AWDL_SYNC_MIN_RSSI_DBM - (followed ? 5 : 0)) continue;
+     if (!nw_p2p_mac_is_valid_unicast(p->election.master_addr)) continue;
+ 
+     struct nw_awdl_election_state cand = p->election;

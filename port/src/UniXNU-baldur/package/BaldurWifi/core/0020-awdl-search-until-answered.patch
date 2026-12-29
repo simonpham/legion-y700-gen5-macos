@@ -1,0 +1,44 @@
+A packet that nobody answers does not end the search.
+
+A connection ended it as soon as a neighbour's weak device was in the air, too, and any TCP packet of ours counted as one for 6 s. The last packet of the transfer
+before was enough: sent twice, 4 s apart, to a Mac that no longer shared a slot with us, it kept the tablet out of the search for 10 s, and the Mac beside it was not
+found. Seen on 29 December (live69): 1 of 4 transfers. Now it takes a packet that the other side sent or answered.
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -202,6 +202,7 @@
+   uint64_t last_ch6_roc_ms;
+   uint64_t discovery_boost_until_ms;
+   uint64_t session_until_ms;
++  uint64_t answered_until_ms; /* the same, by packets the other side sent or answered; the search needs that much */
+   uint32_t last_home_freq_mhz;
+   uint32_t idle_sweep_freqs[4];
+   uint8_t idle_sweep_count;
+@@ -1005,6 +1006,7 @@
+       if (cls == NW_AWDL_TXC_UC_DATA) AWDL_T("%llu data out %u: %s", (unsigned long long)lx_now_ms(), (unsigned)(frame[22] | (frame[23] << 8)) >> 4,
+                                              b == NW_AWDL_TXC_OK ? "answered" : b == NW_AWDL_TXC_NOACK ? "no answer" : b == NW_AWDL_TXC_DISCARD ? "not sent" : "failed");
+       if (cls == NW_AWDL_TXC_UC_DATA && (b == NW_AWDL_TXC_OK || b == NW_AWDL_TXC_NOACK)) awdl_rate_answer_locked(rt, b == NW_AWDL_TXC_OK);
++      if (cls == NW_AWDL_TXC_UC_DATA && b == NW_AWDL_TXC_OK && rt->session_until_ms > lx_now_ms()) rt->answered_until_ms = lx_now_ms() + NW_AWDL_SESSION_HOLD_MS;
+       if (cls == NW_AWDL_TXC_UC_DATA && (b == NW_AWDL_TXC_DISCARD || b == NW_AWDL_TXC_NOACK)) awdl_send_again_locked(rt, frame, len);
+     }
+     if (rt->txq_count > 0u) {
+@@ -1189,7 +1191,7 @@
+    * or large (> 512 B) data frames; ignore tiny inbound keepalives. */
+   (void)nw_awdl_proto_note_rx_eth(&rt->proto, rt->decap_scratch, eth_len, lx_now_ms());
+   if (awdl_is_session_packet(rt->decap_scratch, eth_len))
+-    rt->session_until_ms = lx_now_ms() + NW_AWDL_SESSION_HOLD_MS;
++    rt->session_until_ms = rt->answered_until_ms = lx_now_ms() + NW_AWDL_SESSION_HOLD_MS;
+   struct nw_awdl_eth_slot *slot = &rt->rx_slots[rt->rx_tail];
+   slot->len = (uint16_t)eth_len;
+   memcpy(slot->frame, rt->decap_scratch, eth_len);
+@@ -2076,8 +2078,9 @@
+   uint32_t target_freq = early ? run_freq : slot_freq;
+   uint32_t target_dwell = slot_dwell_ms;
+   /* In use, and nobody in step with us: long visits to AirDrop's channel with the network in between, then the slots again for a while. As soon as somebody is, the
+-   * slots. Hearing somebody is not enough: a neighbour's device too weak to follow has a clock of its own, and the one we look for may never share a slot with us. */
+-  const bool searching = keep_slots && READ_ONCE(g_awdl_search) && !in_step && (peer_count == 0u || !connection) && coex.connected && coex.home_freq_mhz != 0u &&
++   * slots. Hearing somebody is not enough: a neighbour's device too weak to follow has a clock of its own, and the one we look for may never share a slot with us.
++   * Nor is a packet that nobody answers: the last one of a connection that is gone. */
++  const bool searching = keep_slots && READ_ONCE(g_awdl_search) && !in_step && (peer_count == 0u || rt->answered_until_ms <= now_ms) && coex.connected && coex.home_freq_mhz != 0u &&
+                          search_freq != 0u && search_freq != coex.home_freq_mhz;
+   bool search = false;
+   if (!searching) {

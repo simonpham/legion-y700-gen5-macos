@@ -1,0 +1,108 @@
+AirDrop's channels by the country macOS goes by, not by the chip's own table (US on this board).
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -265,6 +265,8 @@
+   }
+ }
+ 
++/* The country decides on which channels AirDrop meets. It is the one macOS goes by, from the access points around, and the board driver says it: the chip's own
++ * regulatory table says US on this board wherever it is, and the devices around it follow their access points. Any thread. */
+ void nw_awdl_bridge_notify_country(const char cc[2]) {
+   if (!cc) return;
+   if (cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z') return;
+--- a/src/nw_awdl_proto.c
++++ b/src/nw_awdl_proto.c
+@@ -87,8 +87,9 @@
+   out_ipv6[15] = mac[5];
+ }
+ 
+-static bool is_country_cn(const char cc[2]) {
+-  return cc[0] == 'C' && cc[1] == 'N';
++/* Where a Mac meets others on 6 and 149 alone. VN: a Mac there announced 149 149 149 0 0 0 0 0 6 149 149 0 0 0 0 0 (29 December 2026). */
++static bool is_country_ch149_only(const char cc[2]) {
++  return (cc[0] == 'C' && cc[1] == 'N') || (cc[0] == 'V' && cc[1] == 'N');
+ }
+ 
+ static bool is_country_ch44_primary_only(const char cc[2]) {
+@@ -112,7 +113,7 @@
+ 
+ static uint8_t country_primary_5g_channel(const struct nw_awdl_proto *proto) {
+   if (!proto) return 149u;
+-  if (is_country_cn(proto->country_code)) return 149u;
++  if (is_country_ch149_only(proto->country_code)) return 149u;
+   if (is_country_ch44_primary_only(proto->country_code)) return 44u;
+   if (is_country_us_ca(proto->country_code)) return 44u;
+   return 149u;
+@@ -120,7 +121,7 @@
+ 
+ static bool is_country_social_channel(const struct nw_awdl_proto *proto, uint8_t ch) {
+   if (ch == 6u) return true;
+-  if (proto && is_country_cn(proto->country_code)) return ch == 149u;
++  if (proto && is_country_ch149_only(proto->country_code)) return ch == 149u;
+   if (proto && is_country_ch44_primary_only(proto->country_code)) return ch == 44u;
+   return ch == 44u || ch == 149u;
+ }
+@@ -135,7 +136,7 @@
+    *   slots 0, 2, 10 (idle) / 0..3, 9..11 (active) = 5 GHz social channels.
+    * This guarantees non-zero overlap slots with Apple peers in Low Power and
+    * Discovery schedules even before the first peer frame triggers Master sync. */
+-  if (is_country_cn(proto->country_code)) {
++  if (is_country_ch149_only(proto->country_code)) {
+     /* China (CN): ch 6 (slot 8) + ch 149 (slots 0, 2, 10 idle; 0..3, 9..11 active). */
+     proto->idle_chanseq[0] = 149u;
+     proto->idle_chanseq[2] = 149u;
+@@ -286,12 +287,12 @@
+   if (!proto) return 149u;
+   uint8_t ch = nw_awdl_freq_to_chan(proto->preferred_5g_freq_mhz);
+   if (ch != 0u) return ch;
+-  return is_country_cn(proto->country_code) ? 149u : 44u;
++  return is_country_ch149_only(proto->country_code) ? 149u : 44u;
+ }
+ 
+ uint8_t nw_awdl_proto_secondary_channel(const struct nw_awdl_proto *proto) {
+   if (!proto) return 6u;
+-  if (is_country_cn(proto->country_code) || is_country_ch44_primary_only(proto->country_code)) {
++  if (is_country_ch149_only(proto->country_code) || is_country_ch44_primary_only(proto->country_code)) {
+     return 6u;
+   }
+   uint8_t master = nw_awdl_proto_master_channel(proto);
+@@ -1391,7 +1392,7 @@
+   dp[2] = (uint8_t)proto->country_code[0];
+   dp[3] = (uint8_t)proto->country_code[1];
+   dp[4] = 0u;
+-  uint16_t social_map = is_country_cn(proto->country_code) ? 0x0005u
++  uint16_t social_map = is_country_ch149_only(proto->country_code) ? 0x0005u
+                       : (is_country_ch44_primary_only(proto->country_code) ? 0x0003u : 0x0007u);
+   put_le16(dp + 5u, social_map); /* bit0=ch6, bit1=ch44, bit2=ch149 */
+   memcpy(dp + 7u, proto->self_mac, 6u);
+--- a/src/nw_wifi.c
++++ b/src/nw_wifi.c
+@@ -239,20 +239,6 @@
+   return bounded == 0 ? 0 : lx_next_wait_ms(bounded);
+ }
+ void nw_wifi_set_platform(const struct lx_platform *p) { lx_plat = p; }
+-static void sync_awdl_country(void) {
+-  if (!g_hw) return;
+-  struct ath12k *ar = ath12k_ah_to_ar(g_hw->priv, 0);
+-  struct wiphy *wiphy = g_hw->wiphy;
+-  if (!ar || !wiphy) return;
+-  const struct ieee80211_regdomain *rd = rcu_dereference_rtnl(wiphy->regd);
+-  const char *src = (rd && rd->alpha2[0] >= 'A' && rd->alpha2[0] <= 'Z' && rd->alpha2[1] >= 'A' && rd->alpha2[1] <= 'Z')
+-                        ? rd->alpha2
+-                        : ((ar->alpha2[0] >= 'A' && ar->alpha2[0] <= 'Z' && ar->alpha2[1] >= 'A' && ar->alpha2[1] <= 'Z')
+-                               ? (const char *)ar->alpha2
+-                               : NULL);
+-  if (src) nw_awdl_bridge_notify_country(src);
+-}
+-
+ int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) {
+   lx_plat = p; nw_board = b; ath12k_debug_mask = 0; /* Keep info/warnings and counters; skip HTT/WMI debug formatting in normal traffic. */
+   nw_wifi_buffer_pool_configure(12 * 1024 * 1024);
+@@ -308,7 +294,6 @@
+   if (g_hw && lx_now_ms() >= next_signal) {
+     next_signal = lx_now_ms() + 1000;
+     char link[128]; nw_wifi_link_state(link, sizeof(link));
+-    sync_awdl_country();
+     receive_report();
+   }
+   const unsigned f = nw_wifi_stats.frames; const int moved = f != last_frames; last_frames = f;

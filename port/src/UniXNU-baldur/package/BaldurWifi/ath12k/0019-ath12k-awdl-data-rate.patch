@@ -1,0 +1,84 @@
+ath12k: AirDrop's data at a named rate
+
+Written here for the TB323FU. A data frame of AWDL goes out with WMI_OFFCHAN_DATA_TX_SEND_CMDID, which may carry wmi_tx_send_params (rate, streams, tries).
+Without them the firmware sends at 6 Mbit/s: 1540 bytes take 2 ms on the air, once more for every try. Of pings from the tablet 45 of 48 came back
+with 100 to 700 bytes and 17 of 48 with 1400. The layout is Qualcomm's (fw-api, wmi_unified.h), the use as in its own driver (wmi_unified_tlv.c,
+send_offchan_data_tx_cmd_tlv; wma_data.c, wma_update_tx_send_params: "only for rates other than 1Mbps and 6 Mbps"). core/0016 names the rate; 0: as before.
+
+--- a/wmi.c
++++ b/wmi.c
+@@ -716,6 +716,27 @@
+ 	memset(skb->data, 0, round_len);
+ 
+ 	return skb;
++}
++
++/* How AirDrop's data is to be sent: OFDM at `rate` Mbit/s with one stream on 20 MHz, at most `tries` times (0: the firmware's own number). Without these words
++ * the firmware sends at 6 Mbit/s. The power stays 0, as Qualcomm's driver leaves it (wma_update_tx_send_params). False: no such rate, send without them.
++ */
++static bool ath12k_wmi_offchan_data_params(u32 rate, u32 tries, __le32 *dword0, __le32 *dword1)
++{
++	static const u8 mbps[] = { 6, 9, 12, 18, 24, 36, 48, 54 };	/* bits 4 to 11 of the mask */
++	u32 i;
++
++	for (i = 0; i < ARRAY_SIZE(mbps) && mbps[i] != rate; i++)
++		;
++	if (i == ARRAY_SIZE(mbps))
++		return false;
++	*dword0 = cpu_to_le32(u32_encode_bits(BIT(4 + i), WMI_TX_PARAMS_DWORD0_MCS_MASK) |
++			      u32_encode_bits(BIT(0), WMI_TX_PARAMS_DWORD0_NSS_MASK) |
++			      u32_encode_bits(min_t(u32, tries, 15), WMI_TX_PARAMS_DWORD0_RETRY_LIMIT));
++	*dword1 = cpu_to_le32(u32_encode_bits(BIT(2), WMI_TX_PARAMS_DWORD1_BW_MASK) |
++			      u32_encode_bits(BIT(0), WMI_TX_PARAMS_DWORD1_PREAMBLE_TYPE) |
++			      WMI_TX_PARAMS_DWORD1_FRAME_TYPE);
++	return true;
+ }
+ 
+ int ath12k_wmi_mgmt_send(struct ath12k_link_vif *arvif, u32 buf_id,
+@@ -737,6 +758,8 @@
+ 	u32 vdev_id = arvif->vdev_id;
+ 	bool link_agnostic = false;
+ 	bool offchan_data = false;
++	bool with_rate = false;
++	__le32 rate_dword0 = 0, rate_dword1 = 0;
+ 	struct sk_buff *skb;
+ 	int ret, len;
+ 	void *ptr;
+@@ -753,6 +776,10 @@
+ 		nw_awdl_mon_dbg(31, 0x100u | svc);
+ 		offchan_data = svc != 0;
+ 		nw_awdl_mon_dbg(offchan_data ? 38 : 39, 1);
++		extern unsigned nw_awdl_data_rate(void), nw_awdl_data_tries(void);
++		if (offchan_data)
++			with_rate = ath12k_wmi_offchan_data_params(nw_awdl_data_rate(), nw_awdl_data_tries(),
++								   &rate_dword0, &rate_dword1);
+ 	}
+ 
+ 	buf_len = min_t(int, frame->len, WMI_MGMT_SEND_DOWNLD_LEN);
+@@ -760,6 +787,8 @@
+ 	buf_len_aligned = roundup(buf_len, sizeof(u32));
+ 
+ 	len = sizeof(*cmd) + sizeof(*frame_tlv) + buf_len_aligned;
++	if (with_rate)
++		len += cmd_len;
+ 
+ 	if (ieee80211_vif_is_mld(vif)) {
+ 		skb_cb = ATH12K_SKB_CB(frame);
+@@ -796,6 +825,17 @@
+ 
+ 	memcpy(frame_tlv->value, frame->data, buf_len);
+ 
++	if (with_rate) {
++		struct ath12k_wmi_mgmt_send_tx_params *params =
++			(void *)(skb->data + sizeof(*cmd) + sizeof(*frame_tlv) + buf_len_aligned);
++
++		params->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_TX_SEND_PARAMS, cmd_len);
++		params->tx_param_dword0 = rate_dword0;
++		params->tx_param_dword1 = rate_dword1;
++		cmd->tx_params_valid = cpu_to_le32(1);
++		goto send;
++	}
++
+ 	if (!link_agnostic)
+ 		goto send;
+ 

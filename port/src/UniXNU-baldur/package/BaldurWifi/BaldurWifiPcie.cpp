@@ -9,6 +9,8 @@
 #include "BaldurWifiInternal.h"
 #include "BaldurPciePhyTable.h"
 #include "BaldurWcnPower.h"
+#include "LinkRest.h"
+#include "Trail.h"
 #include <string.h>
 
 extern "C" {
@@ -129,7 +131,7 @@ bool domainOn(uint32_t at, const char *name)
 uint32_t linkStatus() { return gRootPcie ? rd32(gDbi.va, gRootPcie + 0x10) >> 16 : 0; }
 bool linkUp()
 {
-    if (gRootPcie) return linkStatus() & 1u << 13;                                      // data link layer active
+    if (gRootPcie) return baldur_link::standing(linkStatus());                          // data link layer active, and the port itself there
     const uint32_t debug0 = rd32(gDbi.va, 0x728), debug1 = rd32(gDbi.va, 0x72c);
     return (debug1 & 1u << 4) && !(debug1 & 1u << 29) && (debug0 & 0x3fu) == 0x11u;
 }
@@ -475,6 +477,28 @@ void pcieBusMaster()
     wr32(gConfig.va, 4, (rd32(gConfig.va, 4) & 0xffffu) | 6u);
 }
 
+namespace {
+struct LinkRegisters {
+    uint32_t read(baldur_link::End end, uint32_t at) const { return rd32(end == baldur_link::Root ? gDbi.va : gConfig.va, at); }
+    void write(baldur_link::End end, uint32_t at, uint32_t value) const { wr32(end == baldur_link::Root ? gDbi.va : gConfig.va, at, value); }
+};
+}  // namespace
+
+// On the worker's thread, once the chip's firmware runs: its loader does not stand a sleeping link.
+uint32_t pcieRest(uint32_t level)
+{
+    if (!gMaster || gStopped || gLost || !linkUp()) return 0;
+    LinkRegisters registers;
+    const baldur_link::Places root = {gRootPcie, findExtended(gDbi.va, 0x1e), 0};
+    const baldur_link::Places point = {gEndpointPcie, findExtended(gConfig.va, 0x1e), findExtended(gConfig.va, 0x18)};
+    baldur_link::LinkRest<LinkRegisters> rest(registers, root, point);
+    if (level) clearBits(gParf, kParfPmCtrl, 1u << 5);                                   // the port may agree to L1
+    const uint32_t now = rest.allow(level);
+    if (!now) setBits(gParf, kParfPmCtrl, 1u << 5);
+    WLOG("link may sleep: asked %u, now %u (substates at %#x and %#x, latency at %#x), %#x", level, now, root.substates, point.substates, point.latency, linkStatus());
+    return now;
+}
+
 // The controller's registers are read here, not the endpoint's: reading over a dead link can stop the machine.
 bool pcieAlive()
 {
@@ -635,7 +659,8 @@ uint32_t msiTake()
 {
     uint32_t bits = __atomic_exchange_n(&gPending, 0u, __ATOMIC_ACQ_REL);
     if (gMsiReady && !gStopped && !msiTrusted()) {
-        if (const uint32_t status = rd32(gDbi.va, kMsiStatus)) {
+        const uint32_t status = rd32(gDbi.va, kMsiStatus);
+        if (status && (!baldur_link::gone(status) || linkUp())) {   // 32 messages at once are possible, from a port that is there
             wr32(gDbi.va, kMsiStatus, status);
             __atomic_fetch_or(&gMsiVectors, status, __ATOMIC_RELAXED);
             bits |= status;
@@ -655,7 +680,8 @@ void msiCheck(uint64_t nowMs)
         }
         // The same vector latched at two looks 50 ms apart and no interrupt in between: the line has gone quiet, poll again.
         const uint32_t count = gMsiInterrupts;
-        const bool latched = rd32(gDbi.va, kMsiStatus) != 0;
+        const uint32_t status = rd32(gDbi.va, kMsiStatus);
+        const bool latched = status != 0;
         if (!latched || !gLatched || count != gLatchedAt) {
             gLatched = latched;
             gLatchedAt = count;
@@ -664,7 +690,8 @@ void msiCheck(uint64_t nowMs)
             __atomic_store_n(&gByInterrupt, 0u, __ATOMIC_RELEASE);
             gLatched = false;
             static unsigned told;
-            if (told++ < 5) WLOG("message interrupts stopped after %u: polling again", count);
+            baldur_trail("wifi: interrupts silent, status and link", status, linkStatus());
+            if (told++ < 5) WLOG("message interrupts stopped after %u: polling again; status %08x, link %04x", count, status, linkStatus());
         }
     } else if (!gToldMissing && !gToldConfirmed && nowMs - gMsiSince >= 10000) {
         gToldMissing = true;

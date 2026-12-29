@@ -1,0 +1,104 @@
+BaldurWifi 0015: ath12k: new channel rules do not wait inside a running scan, they follow it
+
+ath12k_regd_update_chan_list_work waited up to 20 s for the end of a running scan. On Linux other work goes
+on beside it, and cancel_work_sync() in ath12k_mac_stop() waits for it. The core has one thread: what comes
+meanwhile runs inside that wait, and "radio off" then cancels the job it is in (see 0009). The job now
+leaves its queue as it is while the scan engine is busy, and the end of the scan queues it again.
+
+--- a/mac.c
++++ b/mac.c
+@@ -5186,6 +5186,16 @@ ath12k_mac_select_scan_device(struct ieee80211_hw *hw,
+ 	return NULL;
+ }
+ 
++/* The one way to an idle scan engine: new channel rules may have waited for it. */
++static void ath12k_mac_scan_idle(struct ath12k *ar)
++{
++	lockdep_assert_held(&ar->data_lock);
++
++	ar->scan.state = ATH12K_SCAN_IDLE;
++	if (!list_empty(&ar->regd_channel_update_queue))
++		queue_work(ar->ab->workqueue, &ar->regd_channel_update_work);
++}
++
+ void __ath12k_mac_scan_finish(struct ath12k *ar)
+ {
+ 	struct ieee80211_hw *hw = ath12k_ar_to_hw(ar);
+@@ -5367,7 +5377,7 @@ work_complete:
+ 		ath12k_mac_scan_send_complete(ar, &info);
+ 	}
+ 
+-	ar->scan.state = ATH12K_SCAN_IDLE;
++	ath12k_mac_scan_idle(ar);
+ 	ar->scan_channel = NULL;
+ 	ar->scan.roc_freq = 0;
+ 	spin_unlock_bh(&ar->data_lock);
+@@ -5720,7 +5730,7 @@ static int ath12k_mac_initiate_hw_scan(struct ieee80211_hw *hw,
+ 			ath12k_warn(ar->ab, "failed to start hw scan: %d\n", ret);
+ 
+ 		spin_lock_bh(&ar->data_lock);
+-		ar->scan.state = ATH12K_SCAN_IDLE;
++		ath12k_mac_scan_idle(ar);
+ 		spin_unlock_bh(&ar->data_lock);
+ 		goto exit;
+ 	}
+@@ -5813,7 +5823,7 @@ abort:
+ 				wiphy_work_cancel(hw->wiphy, &ar->scan.vdev_clean_wk);
+ 				spin_lock_bh(&ar->data_lock);
+ 				ar->scan.arvif = NULL;
+-				ar->scan.state = ATH12K_SCAN_IDLE;
++				ath12k_mac_scan_idle(ar);
+ 				ar->scan_channel = NULL;
+ 				ar->scan.roc_freq = 0;
+ 				spin_unlock_bh(&ar->data_lock);
+@@ -10874,7 +10884,7 @@ void ath12k_mac_op_remove_interface(struct ieee80211_hw *hw,
+ 				ath12k_mac_scan_send_complete(ar, &info);
+ 			}
+ 
+-			ar->scan.state = ATH12K_SCAN_IDLE;
++			ath12k_mac_scan_idle(ar);
+ 			ar->scan_channel = NULL;
+ 			ar->scan.roc_freq = 0;
+ 			spin_unlock_bh(&ar->data_lock);
+@@ -13836,7 +13846,7 @@ int ath12k_mac_op_remain_on_channel(struct ieee80211_hw *hw,
+ 		ath12k_warn(ar->ab, "failed to start roc scan: %d\n", ret);
+ 
+ 		spin_lock_bh(&ar->data_lock);
+-		ar->scan.state = ATH12K_SCAN_IDLE;
++		ath12k_mac_scan_idle(ar);
+ 		spin_unlock_bh(&ar->data_lock);
+ 		return ret;
+ 	}
+--- a/reg.c
++++ b/reg.c
+@@ -814,6 +814,11 @@ void ath12k_regd_update_chan_list_work(struct work_struct *work)
+ 	INIT_LIST_HEAD(&local_update_list);
+ 
+ 	spin_lock_bh(&ar->data_lock);
++	/* Not under a scan: ath12k_mac_scan_idle() queues this again. */
++	if (ar->scan.state != ATH12K_SCAN_IDLE) {
++		spin_unlock_bh(&ar->data_lock);
++		return;
++	}
+ 	list_splice_tail_init(&ar->regd_channel_update_queue, &local_update_list);
+ 	spin_unlock_bh(&ar->data_lock);
+ 
+@@ -833,18 +838,6 @@ void ath12k_regd_update_chan_list_work(struct work_struct *work)
+ 				   "reg 11d scan wait left time %d\n", left);
+ 		}
+ 
+-		if ((ar->scan.state == ATH12K_SCAN_STARTING ||
+-		     ar->scan.state == ATH12K_SCAN_RUNNING)) {
+-			left = wait_for_completion_timeout(&ar->scan.completed,
+-							   ATH12K_SCAN_TIMEOUT_HZ);
+-			if (!left)
+-				ath12k_dbg(ar->ab, ATH12K_DBG_REG,
+-					   "failed to receive hw scan complete: timed out\n");
+-
+-			ath12k_dbg(ar->ab, ATH12K_DBG_REG,
+-				   "reg hw scan wait left time %d\n", left);
+-		}
+-
+ 		ath12k_wmi_send_scan_chan_list_cmd(ar, arg);
+ 		list_del(&arg->list);
+ 		kfree(arg);

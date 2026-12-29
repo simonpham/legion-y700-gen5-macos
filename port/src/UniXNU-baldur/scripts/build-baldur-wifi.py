@@ -61,7 +61,7 @@ KEEP = {f"_nw_wifi_{n}" for n in (
     "where power tx_packet tx_packet_ex link_state tx_reasons rx_state ring_state buffer_stats_get buffer_pool_configure "
     "buffer_pool_trim irq_mode irq_pending wait_ms poll set_platform control_transport_set control_attach control_detach "
     "control_receive control_writable control_stats_get awdl_set_events awdl_configure awdl_tx awdl_status_get awdl_set_chanseq "
-    "awdl_sleep_quiesce awdl_tx_action awdl_set_service_tlvs").split()} | {"_nw_awdl_diag_rxcfg"}
+    "awdl_sleep_quiesce awdl_tx_action awdl_set_service_tlvs awdl_resend awdl_keep_slots awdl_early awdl_search awdl_priority awdl_rate awdl_tries awdl_trace power_save").split()} | {"_nw_awdl_diag_rxcfg", "_nw_awdl_bridge_notify_country"}
 
 
 def digest(path: Path) -> str:
@@ -120,10 +120,11 @@ def prepare_core(module: Path, patches: Path) -> list[dict]:
     return record
 
 
-def patch_module_sources(module: Path, patches: Path, copies: Path) -> tuple[dict[str, Path], list[dict]]:
-    """Copies of the module's own sources with package/BaldurWifi/core applied; the checkout itself stays as it was fetched."""
+def patch_module_sources(module: Path, patches: Path, copies: Path, folder: str) -> tuple[dict[str, Path], list[dict]]:
+    """Copies of the module's own sources with the patches of package/BaldurWifi/core (for its src/) or .../userspace applied; the checkout itself
+    stays as it was fetched."""
     names = [l.strip() for l in (patches / "series").read_text().splitlines() if l.strip() and not l.startswith("#")]
-    need(sorted(names) == sorted(p.name for p in patches.glob("*.patch")), "core/series does not list exactly the *.patch files")
+    need(sorted(names) == sorted(p.name for p in patches.glob("*.patch")), f"{patches.name}/series does not list exactly the *.patch files")
     fresh = copies.with_name(copies.name + ".new")
     shutil.rmtree(fresh, ignore_errors=True)
     fresh.mkdir(parents=True)
@@ -132,7 +133,7 @@ def patch_module_sources(module: Path, patches: Path, copies: Path) -> tuple[dic
         targets = re.findall(r"^\+\+\+ b/(\S+)", (patches / name).read_text(), re.M)
         need(targets, f"{name}: no target files")
         for target in targets:
-            need(re.fullmatch(r"src/[\w-]+\.c", target) and (module / target).is_file(), f"{name}: {target} is not one of the module's sources")
+            need(re.fullmatch(folder + r"/[\w-]+\.c", target) and (module / target).is_file(), f"{name}: {target} is not one of the module's sources")
             if target not in replaced:
                 (fresh / target).parent.mkdir(exist_ok=True)
                 shutil.copyfile(module / target, fresh / target)
@@ -178,7 +179,7 @@ def core_jobs(module: Path, raw: Path, replaced: dict[str, Path]) -> list[tuple[
 
 def build_core(module: Path, package: Path, output: Path, triple: str) -> tuple[list[Path], list[dict]]:
     record = prepare_core(module, package / "ath12k")
-    replaced, more = patch_module_sources(module, package / "core", output / "core-src")
+    replaced, more = patch_module_sources(module, package / "core", output / "core-src", "src")
     record += more
     raw, final = output / "core-raw", output / "core"
     raw.mkdir(parents=True, exist_ok=True)
@@ -234,7 +235,7 @@ def build_core(module: Path, package: Path, output: Path, triple: str) -> tuple[
     return objects, record
 
 
-# ---- en0 and awdl0: the classes of the kernelcache's own IONetworkingFamily -------------------------------------------------------------------
+# ---- en0, awdl0 and the network over USB: the classes of the kernelcache's own IONetworkingFamily -------------------------------------------------------------------
 
 def macho_sections(data: bytes) -> tuple[tuple, list[dict]]:
     need(struct.unpack_from("<I", data)[0] == 0xFEEDFACF, "not a 64-bit Mach-O object")
@@ -319,7 +320,7 @@ def bind_ethernet(output: Path, objects: dict[Path, tuple[tuple[str, str, str], 
             code += f".globl {name}\n{name}:\n bti c\n b {name}.original\n"
     (output / "eth-bindings.S").write_text(code)
     (output / "eth-addresses.S").write_text(addresses)
-    print(f"baldur-wifi: en0 and awdl0 bound to the kernelcache: {len(used)} names, {', '.join(c[1] for c in classes)} vtables match")
+    print(f"baldur-wifi: en0, awdl0 and the USB network bound to the kernelcache: {len(used)} names, {', '.join(c[1] for c in classes)} vtables match")
     return [assemble(output / "eth-bindings.S"), assemble(output / "eth-addresses.S")]
 
 
@@ -342,16 +343,33 @@ def firmware_source(directory: Path) -> tuple[str, list[str]]:
 
 # ---- user space --------------------------------------------------------------------------------------------------------------------
 
+def patched_view(module: Path, patches: Path) -> Path:
+    """The module as its own tools see it, with our copy of userspace/: they take every path from where they lie themselves."""
+    view = module / "out/baldur-module"
+    replaced, _ = patch_module_sources(module, patches, module / "out/baldur-userspace", "userspace")
+    (view / "out").mkdir(parents=True, exist_ok=True)
+    for name in ("deps", "include", "shim", "src", "tests"):
+        if not (view / name).is_symlink():
+            (view / name).symlink_to(module / name)
+    for name in ("tools", "userspace"):
+        shutil.rmtree(view / name, ignore_errors=True)
+        shutil.copytree(module / name, view / name)
+    for name, copy in replaced.items():
+        shutil.copyfile(copy, view / name)
+    return view
+
+
 def build_userspace(module: Path, out: Path, target: str) -> None:
     """As UniXNU-sheng scripts/build-wifi-userspace.py for macos27, without its WCN7850 firmware and its test join file."""
     need(target == "macos27", f"no user space for {target}")
     prepare_core(module, Path(__file__).resolve().parents[1] / "package/BaldurWifi/ath12k")
-    subprocess.run([sys.executable, str(module / "tools/build-supplicant.py"), "--target", "macos"], check=True)
+    view = patched_view(module, Path(__file__).resolve().parents[1] / "package/BaldurWifi/userspace")
+    subprocess.run([sys.executable, str(view / "tools/build-supplicant.py"), "--target", "macos"], check=True)
     shutil.rmtree(out, ignore_errors=True)
     for name in ("bin", "etc/wifi", "daemons"):
         (out / name).mkdir(parents=True)
     binary, label = out / "bin/unixnu-wpa_supplicant", "org.unixnu.wifi.supplicant"
-    shutil.copy2(module / "out/wpa-macos/bin/wpa_supplicant", binary)
+    shutil.copy2(view / "out/wpa-macos/bin/wpa_supplicant", binary)
     binary.chmod(0o755)
     subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", os.environ.get("UNIXNU_PAGE_SIZE", "4096"), "--identifier", label,
                     str(binary)], check=True)
@@ -424,7 +442,9 @@ def main() -> None:
     ethernet = {"BaldurWifiEther.cpp": (("BaldurWifiController", "IOEthernetController", "slots"),
                                         ("BaldurWifiInterface", "IOEthernetInterface", "interface_slots")),
                 "BaldurWifiAwdlEther.cpp": (("BaldurAwdlController", "IOEthernetController", "slots"),
-                                            ("BaldurAwdlInterface", "IOEthernetInterface", "interface_slots"))}
+                                            ("BaldurAwdlInterface", "IOEthernetInterface", "interface_slots")),
+                # The network over the USB cable (package/BaldurUsb). It is here because the family is bound once for the whole kernel.
+                "../BaldurUsb/BaldurUsbEther.cpp": (("BaldurUsbEtherController", "IOEthernetController", "slots"),)}
     bound = {}
     for name in ("BaldurWcnPower.cpp", "BaldurWifi.cpp", "BaldurWifiPcie.cpp", "BaldurWifiDma.cpp", "BaldurWifiNet.cpp", "BaldurWifiAwdl.cpp",
                  *ethernet):
@@ -434,13 +454,18 @@ def main() -> None:
         if name in ethernet:
             bound[obj] = ethernet[name]
             late = output / (Path(name).stem + ".late.o")
-            defer_constructor(obj, late, f"__GLOBAL__sub_I_{name}")
+            defer_constructor(obj, late, f"__GLOBAL__sub_I_{Path(name).name}")
             obj = late
         objects.append(obj)
     objects += bind_ethernet(output, bound, abi, assemble)
     text, report = firmware_source(firmware)
     (output / "BaldurWifiFirmware.S").write_text(text)
     objects.append(assemble(output / "BaldurWifiFirmware.S"))
+
+    # A core function our side calls but KEEP does not name got the core's prefix: the kernel's link would say so only at its end.
+    symbols = [s for obj in objects for s in object_symbols(obj.read_bytes())]
+    lost = {n for n, _, kind in symbols if kind == 1 and n.startswith("_nw_")} - {n for n, _, kind in symbols if kind & 0x0E}
+    need(not lost, f"not in the core, or not in KEEP: {sorted(lost)}")
 
     coalesce_weak_for_fixup_chains(tree, output, objects, "baldur-wifi")
     pack_archive_and_invalidate(tree, output / "libBaldurWifi.a", objects, "wifi")

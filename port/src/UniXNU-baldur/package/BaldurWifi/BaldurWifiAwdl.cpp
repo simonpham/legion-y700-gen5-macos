@@ -44,6 +44,7 @@ int baldur_awdl_kev_post(struct kev_msg *) __asm__("_kev_post_msg");    // the h
 // KERNEL_PRIVATE in <net/kpi_interface.h>; as in bsd/net/kpi_interface.c.
 errno_t ifnet_notice_node_presence(ifnet_t, struct sockaddr *, int32_t rssi, int linkQuality, int proximity, u_int8_t services[48]);
 errno_t ifnet_notice_node_absence(ifnet_t, struct sockaddr *);
+void nw_awdl_bridge_notify_country(const char code[2]);                 // core/0013: any thread
 }
 
 #define ALOG(format, ...) baldur_wifi_logf(6, "wifi-awdl: " format, ##__VA_ARGS__)
@@ -179,8 +180,17 @@ static uint32_t transferLevel()
     }
     return level;
 }
+// On which channels AirDrop meets others depends on the country. The radio code goes by the one macOS is told: the chip's own table says US wherever the tablet is.
+void tellCountry()
+{
+    if (!coreThere()) return;
+    char code[3];
+    baldur_wifi_net_country(code);
+    nw_awdl_bridge_notify_country(code);
+}
 int configure(void *, int enable, uint32_t mode, const uint8_t *mac)
 {
+    if (enable) tellCountry();
     ALOG("AWDL %s%s", enable ? "on" : "off", radioOn() ? "" : " (the radio is not)");
     mode = (mode & 0xffu) | transferLevel() << 8;
     return enable ? (radioOn() ? nw_wifi_awdl_configure(1, mode, mac) : 0) : coreThere() ? nw_wifi_awdl_configure(0, mode, mac) : 0;
@@ -368,6 +378,11 @@ extern "C" void baldur_wifi_awdl_opened(void)
     char who[24] = "";
     proc_selfname(who, sizeof who);
     ALOG("%s opened awdl0's request channel", who);
+}
+
+extern "C" void baldur_wifi_awdl_country(void)
+{
+    if (now(gThere)) tellCountry();
 }
 
 extern "C" void baldur_wifi_awdl_enabled(bool on)

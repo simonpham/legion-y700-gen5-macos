@@ -8,7 +8,9 @@
 //
 // A failure is logged, the radio is switched off and the thread ends or sleeps for good: nothing here stops macOS on purpose.
 #include "BaldurWifiInternal.h"
+#include "AwdlTrace.h"
 #include "BaldurWcnPower.h"
+#include "../BaldurPlatform/BaldurSwitch.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IORegistryEntry.h>
@@ -29,6 +31,8 @@
 extern "C" {
 void baldur_wifi_start(void);
 void boot_log_flush_now(void) __attribute__((weak_import));     // the log so far, to flash
+bool baldur_screen_lit(void);                                   // package/BaldurPlatform; one load
+bool baldur_dp_live(void);                                      // package/BaldurDp: a picture on a monitor
 void _disable_preemption(void);
 void _enable_preemption(void);
 int get_preemption_level(void);
@@ -111,12 +115,27 @@ bool contains(const char *text, const char *word)
     return false;
 }
 
+// AirDrop's radio, visit by visit and frame by frame, while debug.baldur_awdl_trace is 1 (core/0011). Lines come from the worker and from the threads that send.
+constexpr uint32_t kTraceBytes = 256u << 10;
+AwdlTrace gTrace;
+IOSimpleLock *gTraceLock;
+uint32_t gTraceOn;
+
 void coreLog(int level, const char *line)
 {
-    if (!line || !*line || (level > 6 && !gVerbose)) return;
+    if (!line || !*line) return;
+    const bool traced = __atomic_load_n(&gTraceOn, __ATOMIC_ACQUIRE) && contains(line, "awdl:");
+    const bool told = level <= 6 || (gVerbose && !contains(line, "awdl: t "));
+    if (!traced && !told) return;
     char text[240];
     strlcpy(text, line, sizeof text);
     hideAddresses(text);
+    if (traced) {
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(gTraceLock);
+        gTrace.put(text);
+        IOSimpleLockUnlockEnableInterrupt(gTraceLock, state);
+    }
+    if (!told) return;
     uint32_t hash = 2166136261u ^ static_cast<uint32_t>(level);
     for (const char *c = text; *c; ++c) hash = (hash ^ static_cast<uint8_t>(*c)) * 16777619u;
     static uint32_t recent[8];
@@ -143,6 +162,25 @@ void coreLog(int level, const char *line)
     ++count;
     IOLog("BALDUR Wifi: [%d] %s\n", level, text);
 }
+
+int traceLogSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
+{
+    if (request->newptr) return EPERM;
+    if (!request->oldptr) return SYSCTL_OUT(request, nullptr, kTraceBytes);     // how much room it takes at most
+    char *const copy = static_cast<char *>(IOMallocData(kTraceBytes));
+    if (!copy) return ENOMEM;
+    uint32_t length = 0;
+    copy[0] = 0;
+    if (gTraceLock) {
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(gTraceLock);
+        length = gTrace.copy(copy, kTraceBytes);
+        IOSimpleLockUnlockEnableInterrupt(gTraceLock, state);
+    }
+    const int error = SYSCTL_OUT(request, copy, length + 1);
+    IOFreeData(copy, kTraceBytes);
+    return error;
+}
+struct sysctl_oid gTraceLogOid;
 
 // ---- waiting: an interrupt, a frame to send or a request ends it ----
 volatile uint32_t gWake;
@@ -284,6 +322,7 @@ nw_board gBoard;
 struct Client {
     uint64_t session;
     uint32_t unit;
+    bool ended;                                                 // told that its session is over
 };
 kern_ctl_ref gControl;
 IOLock *gControlLock;
@@ -365,11 +404,40 @@ int controlSend(void *, uint64_t session, const void *bytes, size_t length)
     const uint32_t unit = ours ? gClient->unit : 0;
     IOLockUnlock(gControlLock);
     if (!ours) return NW_CONTROL_SEND_CLOSED;
-    const errno_t result = ctl_enqueuedata(gControl, unit, const_cast<void *>(bytes), length, CTL_DATA_EOR);
+    // ctl_enqueuedata does not wait for memory: a moment without any looked like a closed socket, the session was given up on this side only, and the
+    // Wi-Fi service went on asking a core that no longer answered it until the next start. Now the core sends it again (core/0008). Waiting for memory
+    // here would stop the worker, and with it the acknowledgements that free memory.
+    mbuf_t packet = nullptr;
+    errno_t result = mbuf_allocpacket(MBUF_DONTWAIT, length, nullptr, &packet);
+    if (!result) result = mbuf_copyback(packet, 0, length, bytes, MBUF_DONTWAIT);
+    if (!result) result = ctl_enqueuembuf(gControl, unit, packet, CTL_DATA_EOR);
     if (!result) return NW_CONTROL_SEND_OK;
-    return result == ENOBUFS || result == EWOULDBLOCK ? NW_CONTROL_SEND_AGAIN : NW_CONTROL_SEND_CLOSED;
+    if (packet) mbuf_freem(packet);
+    return result == EINVAL ? NW_CONTROL_SEND_CLOSED : NW_CONTROL_SEND_AGAIN;    // EINVAL: nobody has this unit any more
 }
 void controlWake(void *) { baldur_wifi_wake(); }
+
+// The core gives a session up by itself when its queue is full or an answer finds no memory. The connection is gone with it, but the supplicant's socket stays
+// open: it waited for news that never came, and Wi-Fi was gone until the next start (m3-log62). A message that is none ends it (nw_control_client.c),
+// launchd starts it anew, and macOS joins again. Asked once a second by the worker; true: a session was ended.
+bool endLostSession()
+{
+    IOLockLock(gControlLock);
+    const Client client = gClient ? *gClient : Client{};
+    IOLockUnlock(gControlLock);
+    nw_control_stats core = {};
+    nw_wifi_control_stats_get(&core);                           // after the client: it was attached to the core before gClient named it
+    if (!client.session || client.ended || core.active_session == client.session) return false;
+    uint8_t none = 0;
+    const errno_t error = ctl_enqueuedata(gControl, client.unit, &none, sizeof none, CTL_DATA_EOR);
+    if (error == ENOBUFS || error == ENOMEM) return false;      // no room yet: at the next look
+    IOLockLock(gControlLock);
+    if (gClient && gClient->session == client.session) gClient->ended = true;
+    IOLockUnlock(gControlLock);
+    WLOG("the core gave the supplicant's session up (queue full %llu times, %llu notices, %llu answers, %llu sent again); it starts anew: %d", core.tx_full,
+         core.events, core.replies, core.send_retries, error);
+    return true;
+}
 
 errno_t controlStart()
 {
@@ -507,6 +575,36 @@ void report(const nw_wifi_status &status, const nw_control_stats &control)
     if (link[0]) WLOG("%llu s: %s", since(gBegan) / 1000, link);
 }
 
+// baldur-wifi-link, debug.baldur_wifi_link: how deep the PCIe link may sleep between two packets (pcieRest). Awake all the time it took a quarter of a watt
+// with the display off (2026-12-28).
+uint32_t gLinkRest = 2, gLinkNow;
+bool gLinkAsked;
+struct sysctl_oid gLinkRestOid;
+// debug.baldur_wifi_lose: 1 gives the supplicant's session up as the core would, to see that Wi-Fi comes back. Reads 0.
+struct sysctl_oid gLoseOid;
+int loseSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    uint32_t wanted;
+    int changed;
+    const int error = baldur_switch::number(oid, request, 0, 0, 1, &wanted, &changed);
+    if (error || !changed) return error;
+    IOLockLock(gControlLock);
+    const uint64_t session = gClient ? gClient->session : 0;
+    IOLockUnlock(gControlLock);
+    if (session) nw_wifi_control_detach(session);
+    return 0;
+}
+int linkRestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    uint32_t wanted;
+    int changed;
+    const int error = baldur_switch::number(oid, request, __atomic_load_n(&gLinkRest, __ATOMIC_ACQUIRE), 0, 2, &wanted, &changed);
+    if (error || !changed) return error;
+    __atomic_store_n(&gLinkRest, wanted, __ATOMIC_RELEASE);
+    baldur_wifi_wake();                                         // the worker alone touches the link
+    return 0;
+}
+
 void housekeeping(uint64_t now)
 {
     static uint64_t nextCheck, nextLook, nextReport;
@@ -515,6 +613,17 @@ void housekeeping(uint64_t now)
         msiCheck(now);
     }
     if (!gReadyAt && nw_wifi_stats.stage >= 4) radioReady();
+    if (const uint32_t rest = __atomic_load_n(&gLinkRest, __ATOMIC_ACQUIRE); gReadyAt && (!gLinkAsked || rest != gLinkNow)) {
+        if (!gLinkAsked) {
+            gLinkAsked = true;
+            baldur_switch::publish(gLinkRestOid, "baldur_wifi_link", linkRestSysctl, "the Wi-Fi chip's link may sleep: 0 never, 1 lightly, 2 deeply",
+                                   baldur_switch::Who::Screen);
+            baldur_switch::publish(gLoseOid, "baldur_wifi_lose", loseSysctl, "1: lose the supplicant's session, to test that Wi-Fi comes back",
+                                   baldur_switch::Who::Screen);
+        }
+        gLinkNow = rest;
+        (void)pcieRest(rest);
+    }
     if (now < nextLook) return;
     nextLook = now + 1000;
     if (!gReadyAt && !gGaveUp && since(gBegan) > 90000) {
@@ -524,9 +633,11 @@ void housekeeping(uint64_t now)
     }
     nw_wifi_status status = {};
     nw_wifi_status_get(&status);
+    (void)endLostSession();
     nw_control_stats control = {};
     nw_wifi_control_stats_get(&control);
     if (gReadyAt) {
+        baldur_wifi_dark(!baldur_screen_lit() && !baldur_dp_live());
         firstScan(now, control);
         watchReceive(now, status.state);
     }
@@ -628,6 +739,7 @@ void worker(void *, wait_result_t)
     gBegan = nowMs();
     unsigned verbose = 0;
     (void)PE_parse_boot_argn("log-wifi", &verbose, sizeof verbose);
+    if (PE_parse_boot_argn("baldur-wifi-link", &gLinkRest, sizeof gLinkRest) && gLinkRest > 2) gLinkRest = 2;
     (void)PE_parse_boot_argn("baldur-wifi-debug", &gDebugMask, sizeof gDebugMask);
     gVerbose = verbose != 0 || gDebugMask != 0;
     WLOG("start, level %u; firmware %u bytes (%08x), board file %u (%08x), regdb %u (%08x), phy %u, aux %u", gLevel, baldur_wifi_fw_amss_len[0],
@@ -663,6 +775,26 @@ extern "C" void baldur_wifi_logf(int level, const char *format, ...)
 }
 
 extern "C" bool baldur_wifi_dead(void) { return dead(); }
+
+extern "C" void nw_wifi_awdl_trace(int on);                     // core/0011: any thread, at any time
+extern "C" void baldur_wifi_trace_attach(void)
+{
+    gTraceLock = IOSimpleLockAlloc();
+    baldur_switch::publishText(gTraceLogOid, "baldur_awdl_log", traceLogSysctl, "the last lines about AirDrop's radio while debug.baldur_awdl_trace was 1");
+}
+
+extern "C" void baldur_wifi_trace(int on)
+{
+    if (on) {                                                   // begins empty. One thread at a time: the sysctl's
+        char *const bytes = gTrace.bytes ? gTrace.bytes : static_cast<char *>(IOMallocData(kTraceBytes));
+        if (!bytes || !gTraceLock) return;
+        const IOInterruptState state = IOSimpleLockLockDisableInterrupt(gTraceLock);
+        gTrace = {bytes, kTraceBytes, 0, 0};
+        IOSimpleLockUnlockEnableInterrupt(gTraceLock, state);
+    }
+    __atomic_store_n(&gTraceOn, uint32_t(on != 0), __ATOMIC_RELEASE);
+    nw_wifi_awdl_trace(on);
+}
 
 extern "C" void baldur_wifi_wake(void)
 {

@@ -1,0 +1,25 @@
+The rate and the number of tries of AirDrop's data, behind two switches (ath12k/0019 puts them into the command).
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -99,6 +99,8 @@
+ static int g_awdl_search;
+ /* nw_wifi_awdl_priority: visits asked of the firmware with high priority, as Qualcomm's own driver does (ath12k/0017). */
+ static int g_awdl_priority;
++/* nw_wifi_awdl_rate, nw_wifi_awdl_tries: AirDrop's data at so many Mbit/s, sent at most so many times; 0: left to the firmware, which takes 6 Mbit/s (ath12k/0019). */
++static int g_awdl_rate, g_awdl_tries;
+ /* nw_wifi_awdl_trace: one line for every visit to a channel, frame, packet and answer, for the board driver's own ring (level 7: not for the kernel log). Off, a
+  * read of this word. Times are ms of lx_now_ms, slots "number+ms into it". */
+ static int g_awdl_trace;
+@@ -1505,6 +1507,12 @@
+ /* Visits with high priority, off until the board driver asks. Any thread; nw_awdl_visit_first is ath12k's question. */
+ void nw_wifi_awdl_priority(int on) { WRITE_ONCE(g_awdl_priority, on != 0); }
+ int nw_awdl_visit_first(void) { return READ_ONCE(g_awdl_priority); }
++
++/* The rate and the tries of AirDrop's data, 0 until the board driver asks. Any thread; the last two are ath12k's questions. */
++void nw_wifi_awdl_rate(int mbps) { WRITE_ONCE(g_awdl_rate, mbps); }
++void nw_wifi_awdl_tries(int most) { WRITE_ONCE(g_awdl_tries, most); }
++unsigned nw_awdl_data_rate(void) { return (unsigned)READ_ONCE(g_awdl_rate); }
++unsigned nw_awdl_data_tries(void) { return (unsigned)READ_ONCE(g_awdl_tries); }
+ 
+ /* Kept slots from their beginning, and long visits while nobody is heard, both only with nw_wifi_awdl_keep_slots(1). Off until the board driver asks. Any thread. */
+ void nw_wifi_awdl_early(int on) { WRITE_ONCE(g_awdl_early, on != 0); }

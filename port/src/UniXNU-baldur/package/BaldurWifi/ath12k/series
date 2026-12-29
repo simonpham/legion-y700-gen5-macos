@@ -12,3 +12,17 @@
 0011-ath12k-awdl-reinject-amsdu-subframes.patch
 0012-ath12k-station-txpower-per-vdev.patch
 0013-ath12k-no-asynchronous-sbs.patch
+0014-ath12k-power-save-log.patch
+0015-ath12k-channels-after-the-scan.patch
+0016-ath12k-who-waits-for-the-chip.patch
+0017-ath12k-scan-priority.patch
+0018-ath12k-monitor-reports-32-bit.patch
+0019-ath12k-awdl-data-rate.patch
+0020-ath12k-packet-over-several-buffers.patch
+0021-ath12k-a-restart-is-not-a-start.patch
+0022-ath12k-mcs15-only-if-we-have-it.patch
+0023-ath12k-monitor-path-gives-buffers-back.patch
+0024-ath12k-report-over-several-buffers.patch
+0025-ath12k-sender-of-later-subframes.patch
+0026-ath12k-numbers-from-the-firmware.patch
+0027-ath12k-strength-of-the-packet-itself.patch

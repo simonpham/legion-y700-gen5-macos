@@ -1,0 +1,52 @@
+The search goes on until somebody keeps the same clock.
+
+It ended as soon as any device was heard. A neighbour's device at -89 dBm, too weak to be followed, was enough: the tablet went back to the slots of its own clock,
+which the Mac beside it never shared, and nothing was found for as long as the neighbour was in the air. Seen on 29 December: 7 of 18 transfers in a row.
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -1593,7 +1593,16 @@
+ }
+ unsigned nw_awdl_data_tries(void) { return (unsigned)READ_ONCE(g_awdl_tries); }
+ 
+-/* Kept slots from their beginning, and long visits while nobody is heard, both only with nw_wifi_awdl_keep_slots(1). Off until the board driver asks. Any thread. */
++/* Whether another device keeps the same clock as we do: it follows us, we follow it, or both follow a third one. Under g_awdl_lock. */
++static bool awdl_somebody_in_step(const struct nw_awdl_proto *proto) {
++  for (size_t i = 0; i < NW_AWDL_MAX_PEERS; ++i) {
++    const struct nw_awdl_peer *p = &proto->peers[i];
++    if (p->in_use && p->has_election && !memcmp(p->election.master_addr, proto->election.master_addr, 6u)) return true;
++  }
++  return false;
++}
++
++/* Kept slots from their beginning, and long visits while nobody is in step with us, both only with nw_wifi_awdl_keep_slots(1). Off until the board driver asks. Any thread. */
+ void nw_wifi_awdl_early(int on) { WRITE_ONCE(g_awdl_early, on != 0); }
+ void nw_wifi_awdl_search(int on) { WRITE_ONCE(g_awdl_search, on != 0); }
+ 
+@@ -1726,6 +1735,7 @@
+   bool escalated = false;
+   bool has_tx_data = false;
+   uint8_t peer_count = 0u;
++  bool in_step = false;
+   uint8_t idle_unique_offchans = 0u;
+   bool send_psf = false, send_mif = false;
+   bool country_updated = false;
+@@ -1762,6 +1772,7 @@
+   }
+   (void)nw_awdl_proto_expire_peers(&rt->proto, awdl_silence_now_ms(rt, active_home_freq, now_ms));
+   peer_count = rt->proto.peer_count;
++  in_step = awdl_somebody_in_step(&rt->proto);
+   idle_unique_offchans = awdl_idle_unique_offchan_count(rt->proto.idle_chanseq, active_home_freq);
+   escalated = nw_awdl_proto_is_escalated(&rt->proto, now_ms);
+   uint64_t step_slot_us = now_ms * 1000ULL;
+@@ -2064,8 +2075,9 @@
+   /* early: the radio goes now, what is sent waits for the slot. */
+   uint32_t target_freq = early ? run_freq : slot_freq;
+   uint32_t target_dwell = slot_dwell_ms;
+-  /* In use, and nobody heard: long visits to AirDrop's channel with the network in between, then the slots again for a while. As soon as somebody is heard, the slots. */
+-  const bool searching = keep_slots && READ_ONCE(g_awdl_search) && peer_count == 0u && coex.connected && coex.home_freq_mhz != 0u &&
++  /* In use, and nobody in step with us: long visits to AirDrop's channel with the network in between, then the slots again for a while. As soon as somebody is, the
++   * slots. Hearing somebody is not enough: a neighbour's device too weak to follow has a clock of its own, and the one we look for may never share a slot with us. */
++  const bool searching = keep_slots && READ_ONCE(g_awdl_search) && !in_step && (peer_count == 0u || !connection) && coex.connected && coex.home_freq_mhz != 0u &&
+                          search_freq != 0u && search_freq != coex.home_freq_mhz;
+   bool search = false;
+   if (!searching) {

@@ -21,4 +21,42 @@ for kind in memory threads; do
   echo "awdl_host, $kind:"
   "$out/awdl_host_$kind"
 done
+c++ -std=c++17 $flags $memory "$here/awdl_trace.cpp" -o "$out/awdl_trace"
+"$out/awdl_trace"
+# When macOS is told of a new list of networks: the driver's own lines.
+mkdir -p "$out/scan"
+sed -n '/^void onScanDone()/,/^void onJoinDone/p' "$here/../BaldurWifiNet.cpp" | sed '$d' > "$out/scan/reports.inc"
+sed -n '/const bool merged = /,/baldur_wifi_wake();/p' "$here/../BaldurWifiNet.cpp" > "$out/scan/start.inc"
+sed -n '/^    case kScanResult: {/,/^    }/p' "$here/../BaldurWifiNet.cpp" > "$out/scan/read.inc"
+c++ -std=c++20 $flags $memory -I"$out/scan" "$here/scan_list.cpp" -o "$out/scan/scan_list"
+"$out/scan/scan_list"
+# A session the core has given up is over for the supplicant as well.
+sed -n '/^bool endLostSession()/,/^}/p' "$here/../BaldurWifi.cpp" > "$out/scan/ended.inc"
+c++ -std=c++20 $flags $memory -I"$out/scan" "$here/lost_session.cpp" -o "$out/scan/lost_session"
+"$out/scan/lost_session"
+# The supplicant's side of the control channel with our patches (userspace/), in a copy.
+mkdir -p "$out/user" && cp -R "$module/userspace" "$out/user/"
+grep -v '^#' "$here/../userspace/series" | while read -r name; do patch -s -p1 -d "$out/user" < "$here/../userspace/$name"; done
+cc -std=gnu11 -O1 -g $memory -I"$module/include" -I"$out/user/userspace" -Dsend=refuse -c "$out/user/userspace/nw_control_client.c" -o "$out/user/client.o"
+cc -std=gnu11 -O1 -g $memory -I"$module/include" -I"$out/user/userspace" "$here/dead_session.c" "$out/user/client.o" "$module/src/nw_control_wire.c" \
+  -o "$out/user/dead_session"
+"$out/user/dead_session"
+# The core's side of it: nw_control.c with our patches (core/0008, 0009) on the module's own runtime.
+mkdir -p "$out/control" && cp -R "$module/src" "$out/control/"
+grep -v '^#' "$here/../core/series" | while read -r name; do
+  grep -q '^+++ b/src/nw_control.c' "$here/../core/$name" && patch -s -p1 -d "$out/control" < "$here/../core/$name" || true; done
+if [ -d "$module/out/pinned" ]; then
+  grep -B1 '^void nw_wifi_poll(void)' "$out/control/src/nw_wifi.c" > "$out/control/nw_wifi_poll.inc"
+  for name in control_retry control_between; do
+    cc -std=gnu11 -O1 -g -w $memory -I"$out/control" -I"$module/shim/include" -I"$module/include" -I"$module/out/pinned" "$here/$name.c" "$out/control/src/nw_control.c" \
+      "$module/src/nw_control_wire.c" "$module/shim/src/lx_rt.c" -o "$out/control/$name"
+    "$out/control/$name"
+  done
+else echo "left out: control_retry.c and control_between.c need a build's $module/out"; fi
+# The core with our patches (core/): Linux's cfg80211 and mac80211 on a simulated radio. They are staged by the first build.
+if [ -d "$module/out/mac80211" ]; then mkdir -p "$out/core"; python3 -I "$here/core_runtime.py" "$module" "$out/core"
+else echo "left out: core_runtime.py needs a build's $module/out"; fi
+# ath12k with our patches (ath12k/), its real mac.c, reg.c and wmi.c, prepared in a copy.
+if [ -d "$module/deps/linux" ]; then mkdir -p "$out/radio"; python3 -I "$here/radio_off.py" "$module" "$out/radio"
+else echo "left out: radio_off.py needs $module/deps"; fi
 echo "all host tests passed"

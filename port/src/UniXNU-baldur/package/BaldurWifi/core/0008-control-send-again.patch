@@ -1,0 +1,61 @@
+nw_control.c: a message to the supplicant that found no memory is sent again by the clock
+
+SEND_AGAIN waited for the reader to make room (nw_wifi_control_writable). With no memory for the packet the reader has nothing to read and never says so,
+and the message, with all after it, stayed for good. Now it is tried again after 20 ms, then ever more seldom, once a second at last. So the socket's side
+(BaldurWifi.cpp) need not wait for memory on this thread, which does all the radio's work, the answers that free memory included.
+
+--- a/src/nw_control.c
++++ b/src/nw_control.c
+@@ -16,6 +16,11 @@ static struct nw_control_transport transport;
+ static struct nw_control_dispatch dispatch;
+ static struct nw_control_stats stats;
+ static struct work_struct control_work;
++/* baldur: a message that did not go for want of memory. No reader makes room then, so nobody calls nw_wifi_control_writable: ask again by the clock. */
++static struct delayed_work retry_work;
++static unsigned retry_ms;
++#define RETRY_FIRST_MS 20u
++#define RETRY_MOST_MS 1000u
+ static uint64_t next_session, writable_epoch;
+ static bool bound, tx_ready = true;
+ #define RX_LIMIT (256u * 1024u)
+@@ -73,8 +78,11 @@ static void flush_send(void) {
+     lx_shared_spin_lock(&control_lock);
+     if (result == NW_CONTROL_SEND_AGAIN) {
+       stats.send_retries++; if (epoch == writable_epoch) tx_ready = false;
+-      lx_shared_spin_unlock(&control_lock); return;
++      lx_shared_spin_unlock(&control_lock);
++      retry_ms = !retry_ms ? RETRY_FIRST_MS : retry_ms < RETRY_MOST_MS / 2 ? retry_ms * 2 : RETRY_MOST_MS;
++      mod_delayed_work(system_wq, &retry_work, msecs_to_jiffies(retry_ms)); return;
+     }
++    if (result == NW_CONTROL_SEND_OK) retry_ms = 0;
+     BUG_ON(pop(&tx_head, &tx_tail) != item); stats.tx_items--; stats.tx_bytes -= item->capacity;
+     if (send && result != NW_CONTROL_SEND_OK) detach_locked(item->session);
+     lx_shared_spin_unlock(&control_lock); release_message(item);
+@@ -121,6 +129,9 @@ static void control_run(struct work_struct *work) {
+   }
+   flush_send(); nw_wifi_control_poll();
+ }
++static void control_retry(struct work_struct *work) {
++  (void)work; lx_shared_spin_lock(&control_lock); tx_ready = true; lx_shared_spin_unlock(&control_lock); nw_wifi_control_poll();
++}
+ int nw_wifi_control_transport_set(const struct nw_control_transport *ops) {
+   if (!ops || !ops->send || !ops->wake) return NW_CONTROL_INVALID;
+   lx_shared_spin_lock(&control_lock);
+@@ -132,7 +143,7 @@ int nw_wifi_control_bind(const struct nw_control_dispatch *ops) {
+   lx_shared_spin_lock(&control_lock);
+   if (bound) { lx_shared_spin_unlock(&control_lock); return NW_CONTROL_BUSY; }
+   if (!transport.send) { lx_shared_spin_unlock(&control_lock); return NW_CONTROL_NOT_READY; }
+-  BUG_ON(rx_head || tx_head); dispatch = *ops; tx_ready = true; INIT_WORK(&control_work, control_run); bound = true;
++  BUG_ON(rx_head || tx_head); dispatch = *ops; tx_ready = true; INIT_WORK(&control_work, control_run); INIT_DELAYED_WORK(&retry_work, control_retry); retry_ms = 0; bound = true;
+   lx_shared_spin_unlock(&control_lock); return NW_CONTROL_OK;
+ }
+ int nw_wifi_control_attach(uint64_t *session) {
+@@ -193,7 +204,7 @@ void nw_wifi_control_stats_get(struct nw_control_stats *out) {
+ }
+ void nw_wifi_control_shutdown(void) {
+   lx_shared_spin_lock(&control_lock); bound = false; if (client) detach_locked(client->session); lx_shared_spin_unlock(&control_lock);
+-  cancel_work_sync(&control_work);
++  cancel_delayed_work_sync(&retry_work); cancel_work_sync(&control_work);
+   while (nw_wifi_control_pending()) { control_run(&control_work); cancel_work_sync(&control_work); }
+   memset(&dispatch, 0, sizeof(dispatch));
+ }

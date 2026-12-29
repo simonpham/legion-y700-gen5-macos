@@ -20,6 +20,7 @@ ath12k/0001 to 0006: the WCN7860 patches of the wuji port (K1ym/UniXNU-wuji and 
 ath12k/0012: denialwm/linux-perpetua fbe54f7eb454 (Evgenii / smwbev) and bdd5ad4afa25, a log line added; ath12k/0013: yzddmr6/linux-sm8750-erhai
     658c139dd9f3 as in denialwm/linux-perpetua 08756f3a003e, without the part for boards without DBS (both BSD-3-Clause-Clear, as ath12k)
 core/0001: after UniXNU/Ath12kWifi 40fce605bbf0 (rpone), rewritten for our commit; core/0002 written here
+yzddmr6/onepluspad-2pro-macos c2646ec: awdl0 has HiddenInterface (one property)
 joonhoekim/tb323fu-linux 26d6c9172850: facts about this tablet (rails, order, firmware names); no code copied
 
 Different here
@@ -36,4 +37,9 @@ Different here
     Left out: the file with a network name and key for unattended tests (wifi-aj, join.txt), and every line that logged addresses.
 
 Licence of the files in this folder: BSD-2-Clause-Patent, see LICENSE; the patches in ath12k/ have the licence of the file they change.
+core/0005 written here (2026-12-27): AirDrop packets the radio lost are sent again, off without debug.baldur_awdl_resend.
+core/0004, ath12k/0014, tests/core_runtime.py written here (2026-12-27): the station's power save, off without baldur-wifi-ps. The test runs the
+    core's own tests/mainline_runtime_test.c on the patched sources.
 core/0003 written here (2026-12-24): a faster AirDrop transfer with baldur-awdl-xfer; without the argument nothing changes.
+The message that the list of networks is new (BaldurWifiNet.cpp, scanListRead), and a refused or remembered scan that no longer ends the one under way:
+    juniorWee/y700-gen5-macos dc0cc62 (28 December 2026), after Ath12kWifi 73de387 and UniXNU-sheng pull request 328. The test (tests/scan_list.cpp) is ours.

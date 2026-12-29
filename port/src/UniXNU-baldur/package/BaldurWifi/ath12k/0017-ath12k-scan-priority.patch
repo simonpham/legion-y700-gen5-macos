@@ -1,0 +1,36 @@
+ath12k: a scan's priority reaches the firmware, and AirDrop's visits are high
+
+Written here for the TB323FU. ath12k_wmi_send_scan_start_cmd() sets arg->scan_priority and never copies it into the command, in Linux's newest
+version too (ath11k is the same): every scan and every visit to another channel ran as VERY_LOW, 0. Scans are now LOW, as Linux means it. A visit
+for AirDrop is HIGH if core/0014 says so, as in Qualcomm's driver (qcacld-3.0, wlan_p2p_roc.c, p2p_scan_start).
+
+--- a/wmi.c
++++ b/wmi.c
+@@ -2648,10 +2648,10 @@
+ 	cmd->scan_id = cpu_to_le32(arg->scan_id);
+ 	cmd->scan_req_id = cpu_to_le32(arg->scan_req_id);
+ 	cmd->vdev_id = cpu_to_le32(arg->vdev_id);
++	/* Linux sets the priority here and never puts it into the command, so the firmware takes every scan as VERY_LOW (0). */
+ 	if (ar->state_11d == ATH12K_11D_PREPARING)
+ 		arg->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;
+-	else
+-		arg->scan_priority = WMI_SCAN_PRIORITY_LOW;
++	cmd->scan_priority = cpu_to_le32(arg->scan_priority);
+ 	cmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);
+ 
+ 	ath12k_wmi_copy_scan_event_cntrl_flags(cmd, arg);
+--- a/mac.c
++++ b/mac.c
+@@ -13832,6 +13832,12 @@
+ 			nw_awdl_mon_dbg(30, 0x10u | (u32)roc_cfg);
+ 			arg->scan_f_offchan_mgmt_tx = 1;
+ 			arg->scan_f_offchan_data_tx = 1;
++			/* As Qualcomm's driver asks for a visit (wlan_p2p_roc.c, p2p_scan_start); at VERY_LOW the
++			 * firmware stays on the network's channel for 113 ms after a visit (m3-log58, m3-log59).
++			 */
++			extern int nw_awdl_visit_first(void);
++			if (nw_awdl_visit_first())
++				arg->scan_priority = WMI_SCAN_PRIORITY_HIGH;
+ 			arg->dwell_time_active = fw_dwell;
+ 			arg->dwell_time_active_2g = fw_dwell;
+ 			arg->dwell_time_passive = fw_dwell;

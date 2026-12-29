@@ -1,0 +1,44 @@
+ath12k: a report over several buffers is one report
+
+After Linux 69b2d06daf ("wifi: ath12k: preserve PPDU state across monitor status buffers", 28 August 2026). The chip's report about a long transmission needs more than one buffer
+of 2 KB. Before each buffer the driver forgot everything, so channel, signal strength and time from the first one were gone when the report ended. For AirDrop the bridge then took
+-55 dBm, which counts as "near", and the channel the radio was on by then.
+
+--- a/mac.c
++++ b/mac.c
+@@ -1495,6 +1495,13 @@
+ 		return ret;
+ 	}
+ 
++	/*
++	 * A previous monitor session may have stopped mid-PPDU, leaving
++	 * ppdu_continuation set. Clear it so the first status buffer of
++	 * this session is not merged with stale state from before.
++	 */
++	ar->dp.mon_data.mon_ppdu_info.ppdu_continuation = false;
++
+ 	ar->monitor_started = true;
+ 	ar->num_started_vdevs++;
+ 
+--- a/wifi7/dp_mon.c
++++ b/wifi7/dp_mon.c
+@@ -3525,12 +3525,15 @@
+ 
+ 	while ((skb = __skb_dequeue(&skb_list))) {
+ 		{ extern void nw_awdl_mon_dbg(u32 idx, u32 val); nw_awdl_mon_dbg(16, 1); }
+-		memset(ppdu_info, 0, sizeof(*ppdu_info));
+-		ppdu_info->peer_id = HAL_INVALID_PEERID;
+-		pmon->decap_format = DP_RX_DECAP_TYPE_RAW;
+-		pmon->err_bitmap = 0;
++		/* A long report needs several buffers: what the earlier ones said about it still holds. */
++		if (!ppdu_info->ppdu_continuation) {
++			ath12k_wifi7_dp_mon_rx_memset_ppdu_info(ppdu_info);
++			pmon->decap_format = DP_RX_DECAP_TYPE_RAW;
++			pmon->err_bitmap = 0;
++		}
+ 
+ 		hal_status = ath12k_wifi7_dp_mon_parse_rx_dest(&ar->dp, pmon, skb);
++		ppdu_info->ppdu_continuation = hal_status != HAL_TLV_STATUS_PPDU_DONE;
+ 
+ 		{
+ 			extern int nw_awdl_bridge_is_active(void);

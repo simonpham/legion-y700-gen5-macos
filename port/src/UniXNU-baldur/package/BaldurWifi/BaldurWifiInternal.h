@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/kernel_types.h>
+#include "../BaldurQcom/Trail.h"
 
 #define WLOG(format, ...) IOLog("BALDUR Wifi: " format "\n", ##__VA_ARGS__)
 
@@ -30,6 +31,7 @@ void baldur_wifi_mac(uint8_t mac[6]);
 void baldur_wifi_net_attach(void);
 void baldur_wifi_net_ready(const uint8_t mac[6]);
 void baldur_wifi_net_failed(void);
+void baldur_wifi_dark(bool dark);                               // worker thread: no display is lit; the radio may doze then
 void baldur_wifi_net_leave(void);
 void baldur_wifi_net_opened(void);
 uint32_t baldur_wifi_net_sent(void);
@@ -45,10 +47,15 @@ void baldur_wifi_ethernet_link(bool up);
 void baldur_wifi_ethernet_speed(uint64_t bitsPerSecond);
 ifnet_t baldur_wifi_ethernet_ifnet(void);
 
+// AirDrop's radio line by line (BaldurWifi.cpp), read with sysctl -n debug.baldur_awdl_log
+void baldur_wifi_trace_attach(void);
+void baldur_wifi_trace(int on);
+
 // AirDrop (BaldurWifiAwdl.cpp). start: after en0; does nothing without baldur-awdl=1, and then neither does any of the others.
 void baldur_wifi_awdl_start(void);
 bool baldur_wifi_awdl(void);                                    // awdl0 exists
 void baldur_wifi_awdl_radio(void);                              // the radio came up, or macOS switched it
+void baldur_wifi_awdl_country(void);                            // the networks around are known anew: AirDrop's channels follow their country
 void baldur_wifi_awdl_failed(void);                             // any thread, as baldur_wifi_net_failed
 // from awdl0 (BaldurWifiAwdlEther.cpp)
 void baldur_wifi_awdl_opened(void);
@@ -70,11 +77,20 @@ struct Region {
     uintptr_t va;
 };
 bool mapRegion(uint64_t physical, uint64_t bytes, Region &region, IOOptionBits cache = kIOMapInhibitCache);
-inline uint32_t rd32(uintptr_t base, uint32_t at) { return *reinterpret_cast<volatile uint32_t *>(base + at); }
+// Marked for the panic's log (Trail.h): behind a link that does not wake up a core waits for good.
+inline uint32_t rd32(uintptr_t base, uint32_t at)
+{
+    baldur_register *const mark = baldur_register_in("wifi", base + at);
+    const uint32_t value = *reinterpret_cast<volatile uint32_t *>(base + at);
+    baldur_register_out(mark, base + at);
+    return value;
+}
 inline void wr32(uintptr_t base, uint32_t at, uint32_t value)
 {
+    baldur_register *const mark = baldur_register_in("wifi", base + at);
     *reinterpret_cast<volatile uint32_t *>(base + at) = value;
     __asm__ volatile("dsb sy" ::: "memory");
+    baldur_register_out(mark, base + at);
 }
 
 // One line before anything that can stop the machine, written to storage at once: the last such line names the step.
@@ -90,6 +106,7 @@ void pcieLook();                             // level 1: their values
 bool pciePowerUp();                          // rails, chip enable, power domains, clocks
 bool pcieLinkUp(Endpoint &endpoint);         // PHY, link, identification, BAR 0
 void pcieBusMaster();                        // the endpoint may reach memory from now on
+uint32_t pcieRest(uint32_t level);           // may the link sleep between packets (LinkRest.h): 0 never, 1 L1, 2 L1.2 as well. What is in force now
 bool pcieAlive();                            // the link is up; false for good once it was lost
 bool pcieRestoreAfterReset();                // the chip's own reset may have cleared BAR 0 and the command register: put back
 void pcieLinkText(char *text, size_t size);

@@ -271,6 +271,9 @@ public:
         interface->setProperty("IOClassNameOverride", "IO80211P2PInterface");
         interface->setProperty("IO80211VirtualInterfaceRole", "AirLink");
         interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd,wifip2pd,rapportd");
+        // configd makes no network port of it, as on a Mac. Without this awdl0 was a second "Wi-Fi", listed before the real one, for which macOS may set up
+        // a network service (yzddmr6/onepluspad-2pro-macos c2646ec: mDNSResponder then answered itself, and devices on the network were not found).
+        interface->setProperty("HiddenInterface", true);
         interface->registerService();
         return true;
     }

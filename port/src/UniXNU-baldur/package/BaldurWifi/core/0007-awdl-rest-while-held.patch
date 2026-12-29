@@ -1,0 +1,18 @@
+nw_awdl_bridge.c: no waking up for each of AirDrop's slots while its radio time is held for the network
+
+Without a network (none in reach, joining, roaming) the driver holds every visit to AirDrop's channels, see 0001. It still woke up for each
+slot of 16 ms to find that out again: 62 times a second, on a train or in a bag as long as the tablet is on. Joining a network runs on the
+same worker, so the hold ends as before.
+
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -2161,7 +2161,8 @@ unsigned nw_awdl_bridge_next_wait_ms(unsigned maximum) {
+   lx_shared_spin_unlock(&g_awdl_lock);
+   if (rx_or_ctrl) return 0u;
+   if (tx_kick && (gap_until == 0u || now_ms >= gap_until)) return 0u;
+-  if (!enabled) return maximum;
++  /* Held for en0 (nw_awdl_bridge_step), nothing happens in any slot. What ends that wakes the worker by itself. */
++  if (!enabled || rt->sta_hold) return maximum;
+   unsigned wait = NW_AWDL_SLOT_MS < maximum ? NW_AWDL_SLOT_MS : maximum;
+   if (gap_until > now_ms) {
+     uint64_t rem = gap_until - now_ms;

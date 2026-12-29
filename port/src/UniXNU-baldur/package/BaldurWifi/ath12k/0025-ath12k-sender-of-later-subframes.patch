@@ -1,0 +1,28 @@
+ath12k: later packets of a bundle have a sender, too
+
+Linux 0e1308803d ("wifi: ath12k: fix peer_id usage in normal RX path", 27 April 2026), unchanged. The router may put several packets into one (A-MSDU). The chip names the sender only
+in the first one's buffer; for the others the driver read old memory. Usually the same number is still there. If it is not, mac80211 gets a packet without a sender and drops it.
+The ring's own entry (rxcb->peer_id) is right for all of them; for AirDrop ath12k/0011 sets it.
+
+--- a/dp_rx.c
++++ b/dp_rx.c
+@@ -1345,7 +1345,7 @@
+ 	bool is_mcbc = rxcb->is_mcbc;
+ 	bool is_eapol = rxcb->is_eapol;
+ 
+-	peer = ath12k_dp_peer_find_by_peerid(dp_pdev, rx_info->peer_id);
++	peer = ath12k_dp_peer_find_by_peerid(dp_pdev, rxcb->peer_id);
+ 
+ 	pubsta = peer ? peer->sta : NULL;
+ 
+--- a/wifi7/dp_rx.c
++++ b/wifi7/dp_rx.c
+@@ -610,8 +610,6 @@
+ 		rx_status.flag &= ~RX_FLAG_DUP_VALIDATED;
+ 		if (more)
+ 			rx_status.flag |= RX_FLAG_AMSDU_MORE;
+-		rx_info.peer_id = peer_id;
+-		rx_info.tid = tid;
+ 		ath12k_dp_rx_deliver_msdu(dp_pdev, napi, msdu, &rx_info);
+ 	}
+ 	rcu_read_unlock();

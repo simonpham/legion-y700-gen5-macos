@@ -1,0 +1,50 @@
+BaldurWifi 0016: ath12k: which core waits for the chip
+
+Behind a link that does not wake up a read never comes back, and the core with it stands still. The mark costs two reads of the clock and lets the log of the
+panic that follows name this chip rather than whoever was next on the bus (package/BaldurQcom/Trail.h).
+
+--- a/pci.c
++++ b/pci.c
+@@ -1146,10 +1146,16 @@
+ 
+ 	return 0;
+ }
++
++/* baldur: which core waits for this chip, for a panic's log (package/BaldurQcom/Trail.h) */
++extern void *baldur_register_in(const char *who, u64 where);
++extern void baldur_register_out(void *mark, u64 where);
+ 
+ u32 ath12k_pci_read32(struct ath12k_base *ab, u32 offset)
+ {
+ 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
++	const u32 asked = offset;
++	void *mark = baldur_register_in("wifi chip read", asked);
+ 	u32 val, window_start;
+ 	int ret = 0;
+ 
+@@ -1191,6 +1197,7 @@
+ 	    offset >= ACCESS_ALWAYS_OFF && ab_pci->pci_ops->release &&
+ 	    !ret)
+ 		ab_pci->pci_ops->release(ab);
++	baldur_register_out(mark, asked);
+ 	return val;
+ }
+ EXPORT_SYMBOL(ath12k_pci_read32);
+@@ -1198,6 +1205,8 @@
+ void ath12k_pci_write32(struct ath12k_base *ab, u32 offset, u32 value)
+ {
+ 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
++	const u32 asked = offset;
++	void *mark = baldur_register_in("wifi chip write", asked);
+ 	u32 window_start;
+ 	int ret = 0;
+ 
+@@ -1239,6 +1248,8 @@
+ 	    offset >= ACCESS_ALWAYS_OFF && ab_pci->pci_ops->release &&
+ 	    !ret)
+ 		ab_pci->pci_ops->release(ab);
++
++	baldur_register_out(mark, asked);
+ }
+ 
+ #ifdef CONFIG_ATH12K_COREDUMP

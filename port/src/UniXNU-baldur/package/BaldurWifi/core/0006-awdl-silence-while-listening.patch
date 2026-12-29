@@ -1,0 +1,79 @@
+nw_awdl_bridge.c: a device nearby is gone when it was silent while we listened, not when we were elsewhere
+
+The protocol part forgets a device 5 seconds after its last frame. That is right for a radio that listens all the time.
+Beside a network in use it visits AirDrop's channel for 36 ms about once a second, so it hears one announcement in many:
+m3-log6 52 in two minutes, m3-log7 and m3-log9 24 and 25 times "a peer is gone", back after 0.2 to 20 s. Each time macOS
+loses the way to the device, and with the last device gone the visits no longer follow its timing and hear even less.
+Now the silence counts from the beginning of the last 600 ms of listening, 30 s back at most. Where the radio listens all
+the time (no network, or the network on one of AirDrop's channels) nothing changes, and no visit is longer or more often.
+
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -56,6 +56,10 @@
+ #define NW_AWDL_STA_STREAM_XFER_GAP_MS  96u
+ #define NW_AWDL_STA_ESCALATED_GAP_MS    32u
+ #define NW_AWDL_STA_CH6_THROTTLE_MS   4000u
++/* A device that nothing is heard of for NW_AWDL_PEER_EXPIRY_MS is gone only once the radio has also listened for it this long, or after this time. */
++#define NW_AWDL_PEER_LISTEN_MS        600u
++#define NW_AWDL_PEER_GONE_MS          30000u
++#define NW_AWDL_VISITS                32u
+ #define NW_AWDL_SESSION_HOLD_MS       6000u /* a peer connection counts as active this long after its last packet */
+ #define NW_AWDL_DISCOVERY_BOOST_MS    3000u
+ #define NW_AWDL_DIAG_INTERVAL_MS      30000u
+@@ -140,6 +144,9 @@
+   uint8_t last_mif_slot;
+   uint32_t tx_err_logged;
+   uint64_t last_offchan_roc_end_ms;
++  uint64_t visit_end_ms[NW_AWDL_VISITS]; /* the last visits to AWDL's channels, a ring; visit_ms 0: none yet */
++  uint32_t visit_ms[NW_AWDL_VISITS];
++  uint8_t visit_at;
+   uint64_t offchan_gap_until_ms;
+   uint64_t last_ch6_roc_ms;
+   uint64_t discovery_boost_until_ms;
+@@ -402,7 +409,37 @@
+   return 0;
+ }
+ 
++static void awdl_note_visit(struct nw_awdl_runtime *rt) {
++  const uint64_t now_ms = lx_now_ms(), end_ms = rt->hw_roc_start_ms + rt->hw_roc_dwell_ms;
++  if (!rt->hw_roc_ready || now_ms <= rt->hw_roc_start_ms || rt->hw_roc_dwell_ms == 0u) return;
++  const uint64_t until_ms = now_ms < end_ms ? now_ms : end_ms;
++  rt->visit_end_ms[rt->visit_at] = until_ms;
++  rt->visit_ms[rt->visit_at] = (uint32_t)(until_ms - rt->hw_roc_start_ms);
++  rt->visit_at = (uint8_t)((rt->visit_at + 1u) % NW_AWDL_VISITS);
++}
++
++/* The time to measure the devices' silence at. Beside a network the radio listens to them for a few hundredths of the time only, so silence says little: then
++ * NW_AWDL_PEER_EXPIRY_MS after the beginning of the last NW_AWDL_PEER_LISTEN_MS of listening, and never more than NW_AWDL_PEER_GONE_MS back. */
++static uint64_t awdl_silence_now_ms(const struct nw_awdl_runtime *rt, uint32_t home_freq_mhz, uint64_t now_ms) {
++  if (home_freq_mhz == 0u) return now_ms;
++  for (size_t i = 0; i < NW_AWDL_CHANSEQ_LEN; i++)
++    if (rt->proto.idle_chanseq[i] != 0u && nw_awdl_chan_to_freq(rt->proto.idle_chanseq[i]) == home_freq_mhz) return now_ms;
++  uint64_t since_ms = now_ms > NW_AWDL_PEER_GONE_MS ? now_ms - NW_AWDL_PEER_GONE_MS : 0u;
++  uint32_t listened_ms = 0u;
++  for (uint32_t i = 1u; i <= NW_AWDL_VISITS; i++) {
++    const uint32_t at = (rt->visit_at + NW_AWDL_VISITS - i) % NW_AWDL_VISITS;
++    if (rt->visit_ms[at] == 0u || rt->visit_end_ms[at] <= since_ms) break;
++    listened_ms += rt->visit_ms[at];
++    if (listened_ms < NW_AWDL_PEER_LISTEN_MS) continue;
++    since_ms = rt->visit_end_ms[at] - rt->visit_ms[at];
++    break;
++  }
++  const uint64_t at_ms = since_ms + NW_AWDL_PEER_EXPIRY_MS;
++  return at_ms < now_ms ? at_ms : now_ms;
++}
++
+ static void awdl_clear_hw_roc_state(struct nw_awdl_runtime *rt) {
++  awdl_note_visit(rt);
+   rt->hw_roc_active = false;
+   rt->hw_roc_ready = false;
+   rt->hw_roc_cancel_needed = false;
+@@ -1566,7 +1603,7 @@
+     rt->last_home_freq_mhz = active_home_freq;
+     rt->idle_sweep_count = 0u;
+   }
+-  (void)nw_awdl_proto_expire_peers(&rt->proto, now_ms);
++  (void)nw_awdl_proto_expire_peers(&rt->proto, awdl_silence_now_ms(rt, active_home_freq, now_ms));
+   peer_count = rt->proto.peer_count;
+   idle_unique_offchans = awdl_idle_unique_offchan_count(rt->proto.idle_chanseq, active_home_freq);
+   escalated = nw_awdl_proto_is_escalated(&rt->proto, now_ms);

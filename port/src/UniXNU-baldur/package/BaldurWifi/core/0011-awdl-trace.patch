@@ -1,0 +1,108 @@
+nw_awdl_bridge.c: a line for every visit, frame, packet and answer, when asked
+
+The counters of AirDrop's radio come every 30 s and tell totals. Why a packet was lost is in the order of things: when the radio was asked
+for, when it was there, in which slot the other device was heard and in which slot we sent. nw_wifi_awdl_trace(1) logs each at level 7,
+which the board driver keeps in a ring of its own (debug.baldur_awdl_trace, debug.baldur_awdl_log). Off, it costs one read.
+
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -81,6 +81,10 @@
+  * half of it (NW_AWDL_STA_QUIET_ROC_GAP_MS, NW_AWDL_MIN_ROC_DWELL), so most of what a device sent was lost. While AirDrop offers or looks for something (it has
+  * services on the air) every announced slot is kept, whole, as a Mac does beside its network: 3 of 16. Channel 6 stays as it was: a change of band for one slot. */
+ static int g_awdl_keep_slots;
++/* nw_wifi_awdl_trace: one line for every visit to a channel, frame, packet and answer, for the board driver's own ring (level 7: not for the kernel log). Off, a
++ * read of this word. Times are ms of lx_now_ms, slots "number+ms into it". */
++static int g_awdl_trace;
++#define AWDL_T(...) do { if (READ_ONCE(g_awdl_trace)) lx_log(7, "awdl: t " __VA_ARGS__); } while (0)
+ 
+ struct nw_awdl_rx_dedup {
+   uint8_t sa[6];
+@@ -561,6 +565,8 @@
+   rt->hw_roc_cookie = cookie;
+   rt->hw_roc_freq_mhz = desc->freq_mhz;
+   rt->hw_roc_dwell_ms = dwell;
++  AWDL_T("%llu visit %u asked, %u ms, slot %u+%u", rt->hw_roc_start_ms, desc->freq_mhz, dwell, nw_awdl_proto_slot_at(&rt->proto, rt->hw_roc_start_ms * 1000ULL),
++         nw_awdl_proto_slot_offset_us(&rt->proto, rt->hw_roc_start_ms * 1000ULL) / 1000u);
+   return 0;
+ }
+ 
+@@ -594,12 +600,15 @@
+                         ? (uint32_t)(rt->hw_roc_slot_end_ms - ready_ms) : 0u;
+     if (slot_rem < eff_dwell) eff_dwell = slot_rem;
+     if (slot_rem < NW_AWDL_MIN_READY_SLOT_MS) {
++      AWDL_T("%llu there too late", ready_ms);
+       rt->hw_roc_cancel_needed = true;
+       rt->hw_roc_dwell_ms = 0u;
+       return;
+     }
+   }
+   rt->hw_roc_dwell_ms = eff_dwell;
++  AWDL_T("%llu there, %u ms left, slot %u+%u", ready_ms, eff_dwell, nw_awdl_proto_slot_at(&rt->proto, ready_ms * 1000ULL),
++         nw_awdl_proto_slot_offset_us(&rt->proto, ready_ms * 1000ULL) / 1000u);
+ }
+ 
+ static int awdl_hw_stop_roc_cb(void *ctx, uint8_t vdev_id, uint32_t scan_id) {
+@@ -889,6 +898,8 @@
+                  : status == 1u ? NW_AWDL_TXC_DISCARD
+                  : status == 3u ? NW_AWDL_TXC_NOACK : NW_AWDL_TXC_OTHER;
+       rt->ua.txc[cls][b]++;
++      if (cls == NW_AWDL_TXC_UC_DATA) AWDL_T("%llu data out %u: %s", (unsigned long long)lx_now_ms(), (unsigned)(frame[22] | (frame[23] << 8)) >> 4,
++                                             b == NW_AWDL_TXC_OK ? "answered" : b == NW_AWDL_TXC_NOACK ? "no answer" : b == NW_AWDL_TXC_DISCARD ? "not sent" : "failed");
+       if (cls == NW_AWDL_TXC_UC_DATA && (b == NW_AWDL_TXC_DISCARD || b == NW_AWDL_TXC_NOACK)) awdl_send_again_locked(rt, frame, len);
+     }
+     if (rt->txq_count > 0u) {
+@@ -1022,6 +1033,8 @@
+       bool retry = (frame[1] & 0x08u) != 0u;
+       rt->ua.rxd_self++;
+       if (retry) rt->ua.rxd_self_retry++;
++      AWDL_T("%llu data in %u, %u bytes%s, slot %u", (unsigned long long)lx_now_ms(), sc >> 4, (unsigned)len, retry ? ", again" : "",
++             nw_awdl_proto_slot_at(&rt->proto, lx_now_ms() * 1000ULL));
+       int slot_idx = -1;
+       for (unsigned i = 0; i < NW_AWDL_DATA_RX_DEDUP_SLOTS; i++) {
+         if (rt->rx_dedup[i].valid && rt->rx_dedup[i].tid == tid &&
+@@ -1285,7 +1298,10 @@
+       rt->rx_filter_mode = -1;
+     }
+   }
+-  if (ev_complete) nw_roc_on_scan_complete(roc, ev_error);
++  if (ev_complete) {
++    AWDL_T("%llu home%s", (unsigned long long)lx_now_ms(), ev_error ? ", error" : "");
++    nw_roc_on_scan_complete(roc, ev_error);
++  }
+ }
+ 
+ void nw_awdl_bridge_preempt_roc(unsigned reason) {
+@@ -1461,6 +1477,9 @@
+ /* The announced slots are kept while AirDrop has services on the air, off until the board driver asks. Any thread, at any time. */
+ void nw_wifi_awdl_keep_slots(int on) { WRITE_ONCE(g_awdl_keep_slots, on != 0); }
+ 
++/* The trace, off until the board driver asks. Any thread, at any time. */
++void nw_wifi_awdl_trace(int on) { WRITE_ONCE(g_awdl_trace, on != 0); }
++
+ static void awdl_drop_stale_tx_locked(struct nw_awdl_runtime *rt, uint32_t target_freq,
+                                       uint64_t now_ms, uint64_t now_us) {
+   uint32_t i = 0u;
+@@ -1524,6 +1543,13 @@
+       awdl_log_tlv_list("rx", rt->action_scratch, flen, &meta);
+     }
+     (void)nw_awdl_proto_ingest_rx(&rt->proto, &meta, rt->action_scratch, flen, now_ms);
++    if (!is_self) {
++      AWDL_T("%llu heard %s %u: air %lld ms ago, aw %u down %u, our slot then %u+%u, clock off %d us", (unsigned long long)now_ms,
++             meta.awdl_subtype == NW_AWDL_SUBTYPE_PSF ? "psf" : meta.awdl_subtype == NW_AWDL_SUBTYPE_MIF ? "mif" : "other", meta.freq_mhz,
++             (long long)(lx_now_ns() / 1000ULL - meta.rx_ts_us) / 1000, rt->proto.stats.last_rx_aw_seq, rt->proto.stats.last_rx_tx_down,
++             nw_awdl_proto_slot_at(&rt->proto, meta.rx_ts_us), nw_awdl_proto_slot_offset_us(&rt->proto, meta.rx_ts_us) / 1000u,
++             (int)rt->proto.stats.resync_last_diff_us);
++    }
+     action_rx_cb = g_awdl_events.action_rx;
+     lx_shared_spin_unlock(&g_awdl_lock);
+     if (!is_self && action_rx_cb && flen >= NW_AWDL_MIN_ACTION_FRAME_LEN) {
+@@ -2117,6 +2143,9 @@
+           } else {
+             transmitted_any = true;
+             lx_shared_spin_lock(&g_awdl_lock);
++            if (d_uc) AWDL_T("%llu data out %u, %u bytes, slot %u+%u%s", (unsigned long long)step_ms, (unsigned)(rt->dot11_scratch[22] | (rt->dot11_scratch[23] << 8)) >> 4,
++                             (unsigned)dlen, nw_awdl_proto_slot_at(&rt->proto, step_us), nw_awdl_proto_slot_offset_us(&rt->proto, step_us) / 1000u,
++                             d_on ? "" : ", the other is elsewhere");
+             if (d_uc) rt->ua.txd_uc++;
+             else rt->ua.txd_group++;
+             if (d_on) rt->ua.txd_uc_peer_on++;

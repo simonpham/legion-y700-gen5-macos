@@ -1,0 +1,150 @@
+AirDrop: a received frame with several packets is taken apart
+
+Written here for the TB323FU. Every 802.11n device may put several packets for us into one frame (an A-MSDU, IEEE 802.11 9.3.2.2). Such a frame was dropped as a whole.
+Sending them was tried as well (port 554d3c9) and taken out: a Mac takes them apart, but this chip's firmware does not send a frame of ours above some 1700 bytes
+(WMI_OFFCHAN_DATA_TX_SEND_CMDID; 1684 bytes were answered, 1784 never), so two packets of a file never fit into one.
+
+--- a/src/nw_awdl_bridge.c
++++ b/src/nw_awdl_bridge.c
+@@ -104,6 +104,10 @@
+ /* nw_wifi_awdl_rate, nw_wifi_awdl_tries: AirDrop's data at so many Mbit/s at most, sent at most so many times; 0: left to the firmware, which takes 6 Mbit/s
+  * (ath12k/0019). g_awdl_rate_now follows the distance, see awdl_rate_answer_locked. */
+ static int g_awdl_rate, g_awdl_tries, g_awdl_rate_now = 24;
++/* A received frame with several packets, in nw_awdl_proto.c. We send none: the firmware does not send a frame of ours above some 1700 bytes (1684 were answered, 1784
++ * never, 29 December 2026), and one packet has 1540. */
++size_t nw_awdl_data_joined_at(const uint8_t *frame, size_t len);
++int nw_awdl_data_part(const uint8_t *frame, size_t len, unsigned index, uint8_t *out, size_t out_cap, size_t *out_len);
+ static const uint8_t nw_awdl_mbps[] = {6u, 12u, 24u, 36u, 48u, 54u};
+ #define NW_AWDL_RATE_FIRST     2u
+ #define NW_AWDL_RATE_LOOK      64u
+@@ -252,6 +256,7 @@
+   /* Scratch buffers for worker frame synthesis (never on kernel stack) */
+   uint8_t action_scratch[NW_AWDL_MAX_FRAME_LEN];
+   uint8_t dot11_scratch[NW_AWDL_MAX_DOT11_DATA_FRAME];
++  uint8_t part_scratch[NW_AWDL_MAX_DOT11_DATA_FRAME]; /* under g_awdl_lock */
+   uint8_t decap_scratch[NW_AWDL_MAX_ETH_FRAME];
+   uint8_t again_scratch[NW_AWDL_MAX_ETH_FRAME];   /* under g_awdl_lock */
+ };
+@@ -896,7 +901,8 @@
+   size_t hdr_len = NW_IEEE80211_HDR_LEN;
+   if (fc & NW_IEEE80211_STYPE_QOS_DATA) hdr_len += 2u;
+   if (len < hdr_len + NW_AWDL_LLC_LEN) return 0;
+-  const uint8_t *llc = frame + hdr_len;
++  const size_t joined = nw_awdl_data_joined_at(frame, len);
++  const uint8_t *llc = frame + (joined ? joined + 14u : hdr_len);
+   if (llc[0] != 0xaau || llc[1] != 0xaau || llc[2] != 0x03u) return 0;
+   bool is_apple_awdl = (llc[3] == NW_AWDL_OUI_0 && llc[4] == NW_AWDL_OUI_1 &&
+                         llc[5] == NW_AWDL_OUI_2 && llc[6] == NW_AWDL_ACTION_TYPE &&
+@@ -1115,6 +1121,26 @@
+   }
+   lx_shared_spin_unlock(&g_awdl_lock);
+   return cur;
++}
++
++/* One received packet on its way to macOS. */
++static void awdl_data_in_locked(struct nw_awdl_runtime *rt, const uint8_t *frame, size_t len) {
++  size_t eth_len = 0;
++  if (nw_awdl_data_decap(frame, len, rt->decap_scratch, sizeof(rt->decap_scratch), &eth_len) != 0 || rt->rx_count >= NW_AWDL_DATA_RING_SLOTS) {
++    rt->proto.stats.rx_data_dropped++;
++    return;
++  }
++  /* Escalate to 5 GHz data slots only on inbound connection triggers (SYN/8770/mDNS/QUIC Initial/NS/NA)
++   * or large (> 512 B) data frames; ignore tiny inbound keepalives. */
++  (void)nw_awdl_proto_note_rx_eth(&rt->proto, rt->decap_scratch, eth_len, lx_now_ms());
++  if (awdl_is_session_packet(rt->decap_scratch, eth_len))
++    rt->session_until_ms = rt->answered_until_ms = lx_now_ms() + NW_AWDL_SESSION_HOLD_MS;
++  struct nw_awdl_eth_slot *slot = &rt->rx_slots[rt->rx_tail];
++  slot->len = (uint16_t)eth_len;
++  memcpy(slot->frame, rt->decap_scratch, eth_len);
++  rt->rx_tail = (rt->rx_tail + 1u) % NW_AWDL_DATA_RING_SLOTS;
++  rt->rx_count++;
++  rt->proto.stats.rx_data++;
+ }
+ 
+ int nw_awdl_data_rx_hook(const uint8_t *frame, size_t len,
+@@ -1176,28 +1202,12 @@
+     lx_shared_spin_unlock(&g_awdl_lock);
+     return 1;
+   }
+-  size_t eth_len = 0;
+-  if (nw_awdl_data_decap(frame, len, rt->decap_scratch, sizeof(rt->decap_scratch), &eth_len) != 0) {
+-    rt->proto.stats.rx_data_dropped++;
+-    lx_shared_spin_unlock(&g_awdl_lock);
+-    return 1;
+-  }
+-  if (rt->rx_count >= NW_AWDL_DATA_RING_SLOTS) {
+-    rt->proto.stats.rx_data_dropped++;
+-    lx_shared_spin_unlock(&g_awdl_lock);
+-    return 1;
++  size_t part = 0;
++  unsigned parts = 0u;
++  for (; nw_awdl_data_part(frame, len, parts, rt->part_scratch, sizeof(rt->part_scratch), &part) == 0; parts++) {
++    awdl_data_in_locked(rt, rt->part_scratch, part);
+   }
+-  /* Escalate to 5 GHz data slots only on inbound connection triggers (SYN/8770/mDNS/QUIC Initial/NS/NA)
+-   * or large (> 512 B) data frames; ignore tiny inbound keepalives. */
+-  (void)nw_awdl_proto_note_rx_eth(&rt->proto, rt->decap_scratch, eth_len, lx_now_ms());
+-  if (awdl_is_session_packet(rt->decap_scratch, eth_len))
+-    rt->session_until_ms = rt->answered_until_ms = lx_now_ms() + NW_AWDL_SESSION_HOLD_MS;
+-  struct nw_awdl_eth_slot *slot = &rt->rx_slots[rt->rx_tail];
+-  slot->len = (uint16_t)eth_len;
+-  memcpy(slot->frame, rt->decap_scratch, eth_len);
+-  rt->rx_tail = (rt->rx_tail + 1u) % NW_AWDL_DATA_RING_SLOTS;
+-  rt->rx_count++;
+-  rt->proto.stats.rx_data++;
++  if (parts == 0u) rt->proto.stats.rx_data_dropped++;
+   lx_shared_spin_unlock(&g_awdl_lock);
+   return 1;
+ }
+--- a/src/nw_awdl_proto.c
++++ b/src/nw_awdl_proto.c
+@@ -1539,6 +1539,49 @@
+   return build_sync_action(proto, NW_AWDL_SUBTYPE_MIF, now_us, out_frame, out_cap, out_len);
+ }
+ 
++static bool awdl_llc_at(const uint8_t *frame, size_t len, size_t at) {
++  return len >= at + NW_AWDL_LLC_LEN && frame[at] == 0xaau && frame[at + 1u] == 0xaau && frame[at + 2u] == 0x03u;
++}
++
++#define NW_AWDL_PART_HDR_LEN 14u
++/* Several packets in one frame (A-MSDU, IEEE 802.11 9.3.2.2): each has its own addresses and its length, and is filled up to four bytes. Every 802.11n device may
++ * send them; until now such a frame was dropped as a whole.
++ * Where the first packet's own addresses begin, 0 for a frame with one packet. The mark alone does not tell: the chip hands on single packets out of such a
++ * frame that still carry it. */
++size_t nw_awdl_data_joined_at(const uint8_t *frame, size_t len) {
++  const size_t at = NW_IEEE80211_HDR_LEN + 2u;
++  if (!frame || len < at || (frame[0] & 0x8cu) != 0x88u || (frame[NW_IEEE80211_HDR_LEN] & 0x80u) == 0u) return 0u;
++  return !awdl_llc_at(frame, len, at) && awdl_llc_at(frame, len, at + NW_AWDL_PART_HDR_LEN) ? at : 0u;
++}
++
++/* The packet number INDEX of a frame, as a frame of its own. A frame with one packet has itself. -1: no such packet. */
++int nw_awdl_data_part(const uint8_t *frame, size_t len, unsigned index, uint8_t *out, size_t out_cap, size_t *out_len) {
++  if (!frame || !out || !out_len || len < NW_IEEE80211_HDR_LEN) return -1;
++  size_t at = nw_awdl_data_joined_at(frame, len);
++  if (at == 0u) {
++    if (index != 0u || len > out_cap) return -1;
++    memcpy(out, frame, len);
++    *out_len = len;
++    return 0;
++  }
++  for (;; index--) {
++    if (at + NW_AWDL_PART_HDR_LEN > len) return -1;
++    const size_t bytes = get_be16(frame + at + 12u);
++    if (bytes > len - at - NW_AWDL_PART_HDR_LEN) return -1;
++    if (index == 0u) {
++      if (NW_IEEE80211_HDR_LEN + bytes > out_cap) return -1;
++      memcpy(out, frame, NW_IEEE80211_HDR_LEN);
++      out[0] &= (uint8_t)~NW_IEEE80211_STYPE_QOS_DATA;
++      memcpy(out + 4u, frame + at, 12u);
++      memcpy(out + NW_IEEE80211_HDR_LEN, frame + at + NW_AWDL_PART_HDR_LEN, bytes);
++      *out_len = NW_IEEE80211_HDR_LEN + bytes;
++      return 0;
++    }
++    at += NW_AWDL_PART_HDR_LEN + bytes;
++    while ((at - 2u) % 4u != 0u) at++;
++  }
++}
++
+ int nw_awdl_data_encap(struct nw_awdl_proto *proto, const uint8_t *eth_frame, size_t eth_len,
+                        uint8_t *out_dot11, size_t out_cap, size_t *out_len) {
+   if (!proto || !eth_frame || !out_dot11 || !out_len) return -1;

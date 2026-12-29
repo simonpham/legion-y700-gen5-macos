@@ -1,0 +1,2 @@
+# applied in this order to a copy of the module's userspace/ by scripts/build-baldur-wifi.py
+0001-dead-session-is-a-failure.patch

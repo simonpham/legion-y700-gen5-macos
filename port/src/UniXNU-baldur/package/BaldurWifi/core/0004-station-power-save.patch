@@ -1,0 +1,71 @@
+nw_mainline.c, nw_cfg80211_control.c: the station's power save, chosen by the board driver
+
+Linux's own default for it (CONFIG_CFG80211_DEFAULT_PS) is not compiled in and nothing asks for it, so the radio
+never sleeps between beacons. nw_wifi_power_save(on) queues the wish for the worker, which gives it to mac80211 the
+way nl80211 does. Without a call nothing changes. BaldurWifiNet.cpp calls it (baldur-wifi-ps).
+
+--- a/src/nw_cfg80211_control.c	2026-12-27 01:00:13
++++ b/src/nw_cfg80211_control.c	2026-12-27 01:00:13
+@@ -432,6 +432,19 @@
+   if (enabled) radio_enabled = result == 0;
+   rtnl_unlock(); return result;
+ }
++/* As nl80211_set_power_save does it: mac80211 tells the radio once the station is joined, and cfg80211 gives the wish again at every
++ * dev_open, so it outlives a new join and the radio's off and on. */
++int nw_cfg80211_set_power_save(bool on) {
++  if (!primary) return -ENODEV;
++  struct wireless_dev *wdev = primary->ieee80211_ptr;
++  struct cfg80211_registered_device *rdev = wiphy_to_rdev(wdev->wiphy);
++  if (!rdev->ops->set_power_mgmt) return -EOPNOTSUPP;
++  rtnl_lock(); wiphy_lock(&rdev->wiphy);
++  int result = on == wdev->ps ? 0 : rdev_set_power_mgmt(rdev, primary, on, wdev->ps_timeout);
++  if (!result) wdev->ps = on;
++  wiphy_unlock(&rdev->wiphy); rtnl_unlock();
++  return result;
++}
+ static void ready(struct work_struct *work) {
+   (void)work;
+   if (primary && observer.ready) observer.ready(primary);
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -337,11 +337,13 @@
+   sync_p2p_coex_locked();
+   lx_shared_spin_unlock(&boundary_lock);
+ }
++static struct { bool wanted, pending; } power_save;   /* nw_wifi_power_save */
++int nw_cfg80211_set_power_save(bool on);               /* nw_cfg80211_control.c */
+ int nw_mainline_init(void) {
+   spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false; teardown_active = false;
+   memzero_explicit(&ui, sizeof(ui)); memzero_explicit(&queued_scan, sizeof(queued_scan));
+   bss_count = rx_drops = 0; scan_ack_pending = false;
+-  memset(&radio, 0, sizeof(radio)); radio.enabled = true;
++  memset(&radio, 0, sizeof(radio)); radio.enabled = true; memset(&power_save, 0, sizeof(power_save));
+   scan_waiting = false; active_scan_unscoped = false; scan_deadline = 0;
+   join_waiting = false; join_deadline = 0; wake_count = 0; lead_before = clock_lead(lx_now_ms());
+   memset(&p2p_vdevs, 0, sizeof(p2p_vdevs));
+@@ -442,6 +444,12 @@
+   int pending = !stopping && (radio.pending || teardown_active || ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
+   lx_shared_spin_unlock(&boundary_lock);
+   return pending;
++}
++/* The station's power save, off until the board driver asks. Any thread; the worker carries it out. */
++void nw_wifi_power_save(int on) {
++  lx_shared_spin_lock(&boundary_lock);
++  if (power_save.wanted != !!on) { power_save.wanted = !!on; power_save.pending = true; }
++  lx_shared_spin_unlock(&boundary_lock);
+ }
+ void nw_wifi_power(int enabled) {
+   lx_shared_spin_lock(&boundary_lock); memzero_explicit(&ui, sizeof(ui));
+@@ -670,6 +678,12 @@
+       lx_shared_spin_unlock(&boundary_lock); lx_log(4, "wifi: radio request failed: %d", result);
+     }
+   }
++  bool save_pending, save;
++  lx_shared_spin_lock(&boundary_lock); save_pending = power_save.pending; save = power_save.wanted; power_save.pending = false; lx_shared_spin_unlock(&boundary_lock);
++  if (save_pending) {
++    int result = nw_cfg80211_set_power_save(save);
++    lx_log(result ? 4 : 6, "wifi: power save %s: %d", save ? "on" : "off", result);
++  }
+   struct net_device *scan_dev = nw_cfg80211_primary();
+   bool hw_scanning = scan_dev && scan_dev->ieee80211_ptr &&
+                      READ_ONCE(wiphy_to_rdev(scan_dev->ieee80211_ptr->wiphy)->scan_req) != NULL;

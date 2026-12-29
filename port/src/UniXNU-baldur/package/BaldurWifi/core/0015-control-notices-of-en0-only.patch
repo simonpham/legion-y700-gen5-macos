@@ -1,0 +1,40 @@
+nw_cfg80211_encoding.c: the supplicant hears of its own device only
+
+mac80211 has a notice for every packet AirDrop sends: the wait for it is over, or it was never sent, then with a copy of it. They all come at once, when the
+radio's visit to AirDrop's channel ends, and they went to the supplicant, which runs en0 and drops them. Its queue holds 128 messages. A visit with more
+packets than that filled it, and nw_control.c gives a session up whose queue is full: that closes en0's connection ("deauthenticating by local
+choice", reason 3), and as the supplicant did not learn of it either, there was no Wi-Fi until the next start (m3-log62 and 63, 29 December). Notices that
+name another device than the supplicant's go nowhere now.
+
+--- a/src/nw_cfg80211_encoding.c
++++ b/src/nw_cfg80211_encoding.c
+@@ -4,6 +4,7 @@
+ #include <net/genetlink.h>
+ #include <net/cfg80211.h>
+ #include "cfg80211/core.h"
++#include "cfg80211/nl80211.h"
+ #include "nw_cfg80211_control.h"
+ 
+ struct sk_buff *nlmsg_new(size_t payload, gfp_t flags) {
+@@ -69,7 +70,21 @@
+ void genlmsg_cancel(struct sk_buff *message, void *payload) {
+   skb_trim(message, (u8 *)payload - GENL_HDRLEN - NLMSG_HDRLEN - message->data);
+ }
++/* baldur: the supplicant runs en0 and nothing else. A notice that names another device, AirDrop's, is none of its business. */
++static bool for_the_supplicant(const struct sk_buff *message) {
++  const struct net_device *dev = nw_cfg80211_primary();
++  const u8 *at = message->data + NLMSG_HDRLEN + GENL_HDRLEN, *end = message->data + message->len;
++  while (dev && at + NLA_HDRLEN <= end) {
++    const struct nlattr *attribute = (const void *)at;
++    if (attribute->nla_len < NLA_HDRLEN || attribute->nla_len > end - at) break;
++    if (attribute->nla_type == NL80211_ATTR_WDEV && attribute->nla_len == NLA_HDRLEN + sizeof(u64))
++      return get_unaligned((const u64 *)(at + NLA_HDRLEN)) == wdev_id(dev->ieee80211_ptr);
++    at += NLA_ALIGN(attribute->nla_len);
++  }
++  return true;
++}
+ static int deliver(struct sk_buff *message) {
++  if (!for_the_supplicant(message)) { nlmsg_free(message); return 0; }
+   size_t capacity = message->len + NW_CONTROL_HEADER_SIZE + 8;
+   u8 *bytes = kmalloc(capacity, GFP_ATOMIC);
+   if (!bytes) { nlmsg_free(message); return -ENOMEM; }

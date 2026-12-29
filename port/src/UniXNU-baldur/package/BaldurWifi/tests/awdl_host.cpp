@@ -158,7 +158,9 @@ bool baldur_wifi_dead(void) { return gDead; }
 void baldur_wifi_mac(uint8_t mac[6]) { const uint8_t own[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55}; memcpy(mac, own, 6); }
 bool baldur_wifi_net_usable(void) { return gUsable && !gDead; }
 bool baldur_wifi_net_power(void) { return gPower; }
-void baldur_wifi_net_country(char code[3]) { memcpy(code, "CN", 3); }
+const char *gCountry = "CN";
+char gToldCountry[3];                                           // what the radio code goes by
+void baldur_wifi_net_country(char code[3]) { memcpy(code, gCountry, 3); }
 const char *baldur_wifi_awdl_publish(const uint8_t mac[6]) { CHECK(!(mac[0] & 1) && (mac[0] & 2)); ++gPublished; return gPublishAnswer; }
 void baldur_wifi_awdl_link(bool up) { gLink = up; }
 ifnet_t baldur_wifi_awdl_ifnet(void) { return gPublished && gNamed ? &gAwdl0 : nullptr; }
@@ -183,9 +185,11 @@ int nw_wifi_awdl_configure(int on, uint32_t, const uint8_t *)
         gHanging = true;
         for (;;) std::this_thread::sleep_for(std::chrono::hours(1));   // as a thread the core parks for good
     }
+    CHECK(!on || !strcmp(gToldCountry, gCountry));              // it is told where it is before it begins
     ++(on ? gOn : gOff);
     return 0;
 }
+void nw_awdl_bridge_notify_country(const char code[2]) { entered(); memcpy(gToldCountry, code, 2); }
 int nw_wifi_awdl_tx(const uint8_t *frame, size_t n) { entered(); CHECK(n >= 14 && n <= 1514 && frame[0] == 0x33); ++gTx; return gTxAnswer; }
 void nw_wifi_awdl_status_get(nw_wifi_awdl_status *s) { entered(); s->enabled = 1; ++gStatus; }
 int nw_wifi_awdl_set_chanseq(const uint16_t *, size_t n) { entered(); CHECK(n <= 16); ++gChannels; return 0; }
@@ -256,6 +260,11 @@ static void lifetime()
     gUsable = true;
     baldur_wifi_awdl_radio();
     CHECK(gSetEvents == 1 && gOn >= 1 && gLink && gLastAvailable == 1);
+    // the tablet is somewhere else: a scan heard other networks
+    gCountry = "DE";
+    baldur_wifi_awdl_country();
+    CHECK(!strcmp(gToldCountry, "DE"));
+    gCountry = "VN";
     // the user switches Wi-Fi off and on
     int on = gOn;
     gPower = false;
@@ -282,6 +291,7 @@ static void lifetime()
     CHECK(!gLink && gLastAvailable == 0);
     CHECK(sync(false) == 0 && sync(true) == 0 && baldur_wifi_awdl_output(packet(60)) == ENETDOWN);
     baldur_wifi_awdl_radio();
+    baldur_wifi_awdl_country();
     baldur_wifi_awdl_enabled(false);
     CHECK(!gEnteredDead && !gPackets);
 }

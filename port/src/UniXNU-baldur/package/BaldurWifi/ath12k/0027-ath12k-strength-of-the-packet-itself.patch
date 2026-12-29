@@ -1,0 +1,170 @@
+ath12k: a packet for AirDrop has its own strength and channel
+
+Without a monitor nobody compares the number of a packet with that of the report from the status ring (dp_mon.c, "monitor_started"), and the reports are about
+everybody's packets. So a packet got the strength of whatever was reported last: the Mac beside the tablet, -37 dBm, came in with -89 and -91, those of a
+neighbour's network. AirDrop follows a leader only from -65 dBm on. Each such packet took the leadership away from the Mac, with the clock and the plan of
+channels, and the next one gave it back: 30 changes of the leader in 11.5 s on 29 December (live70, to-tablet-2). Both numbers stand in the packet's own descriptor.
+
+--- a/hal.h
++++ b/hal.h
+@@ -751,6 +751,7 @@
+ 	u8 nss;
+ 	u8 sgi;
+ 	u8 tid;
++	u8 user_rssi;
+ };
+ 
+ #define BUFFER_ADDR_INFO0_ADDR         GENMASK(31, 0)
+--- a/wifi7/dp_mon.c
++++ b/wifi7/dp_mon.c
+@@ -2512,8 +2512,47 @@
+ 	ath12k_awdl_reinject_dedup[i].tid = tid;
+ 	ath12k_awdl_reinject_dedup[i].valid = 1;
+ 	return false;
++}
++
++/* Where a packet for AirDrop came in and how strong: by its own descriptor. The reports of the status ring are about everybody's packets and run apart from
++ * these here, which nobody compares by number without a monitor: the last one is often a neighbour's.
++ */
++static u32 ath12k_wifi7_awdl_rx_freq(struct ath12k *ar, u32 phy_meta_data)
++{
++	u8 channel = phy_meta_data;
++	u32 freq = 0;
++
++	if (channel >= 1 && channel <= 14)
++		return ieee80211_channel_to_frequency(channel, NL80211_BAND_2GHZ);
++	if (channel >= 36 && channel <= 177)
++		return ieee80211_channel_to_frequency(channel, NL80211_BAND_5GHZ);
++	if (ar->scan.roc_freq >= 2412 && ar->scan.roc_freq <= 5885)
++		return ar->scan.roc_freq;
++
++	spin_lock_bh(&ar->data_lock);
++	if (ar->rx_channel && ar->rx_channel->center_freq >= 2412 &&
++	    ar->rx_channel->center_freq <= 5885)
++		freq = ar->rx_channel->center_freq;
++	spin_unlock_bh(&ar->data_lock);
++
++	return freq;
+ }
+ 
++static s8 ath12k_wifi7_awdl_rx_rssi(struct ath12k *ar, u8 user_rssi)
++{
++	s32 val = (s8)user_rssi;
++
++	if (user_rssi == 0 || user_rssi == 0x80)
++		return -55;	/* not measured: near enough to be heard */
++	if (!test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT, ar->ab->wmi_ab.svc_map)) {
++		spin_lock_bh(&ar->data_lock);
++		val += ath12k_pdev_get_noise_floor(ar);
++		spin_unlock_bh(&ar->data_lock);
++	}
++
++	return val < -95 ? -95 : val > -10 ? -10 : val;
++}
++
+ static int
+ ath12k_wifi7_dp_mon_rx_deliver(struct ath12k_pdev_dp *dp_pdev,
+ 			       struct dp_mon_mpdu *mon_mpdu,
+@@ -2548,8 +2587,8 @@
+ 			u16 first_peer_id = 0;
+ 			u8 first_tid = 0;
+ 			struct sk_buff *cur, *next_skb, *last_skb = head;
+-			u32 freq = 0;
+-			s8 rssi = -55;
++			u32 freq;
++			s8 rssi;
+ 
+ 			nw_awdl_mon_stat_hook(0, 1);
+ 			if (!head)
+@@ -2557,35 +2596,7 @@
+ 
+ 			while (last_skb->next)
+ 				last_skb = last_skb->next;
+-
+-			if (ppduinfo->freq >= 2412 && ppduinfo->freq <= 5885)
+-				freq = ppduinfo->freq;
+-			else if (ar->scan.roc_freq >= 2412 && ar->scan.roc_freq <= 5885)
+-				freq = ar->scan.roc_freq;
+-			else {
+-				spin_lock_bh(&ar->data_lock);
+-				if (ar->rx_channel &&
+-				    ar->rx_channel->center_freq >= 2412 &&
+-				    ar->rx_channel->center_freq <= 5885)
+-					freq = ar->rx_channel->center_freq;
+-				spin_unlock_bh(&ar->data_lock);
+-			}
+ 
+-			if (ppduinfo->rssi_comb != 0 && ppduinfo->rssi_comb != 0x80) {
+-				s32 nf = 0, val;
+-				if (!test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT,
+-					      ab->wmi_ab.svc_map)) {
+-					spin_lock_bh(&ar->data_lock);
+-					nf = ath12k_pdev_get_noise_floor(ar);
+-					spin_unlock_bh(&ar->data_lock);
+-					val = (s32)(s8)ppduinfo->rssi_comb + nf;
+-				} else {
+-					val = (s32)(s8)ppduinfo->rssi_comb;
+-				}
+-				if (val >= -95 && val <= -10)
+-					rssi = (s8)val;
+-			}
+-
+ 			{
+ 				struct hal_rx_desc *first_desc = (struct hal_rx_desc *)head->data;
+ 				struct hal_rx_desc *tail_desc = (struct hal_rx_desc *)last_skb->data;
+@@ -2596,6 +2607,8 @@
+ 				ath12k_dp_extract_rx_desc_data(dp_pdev->dp->hal, &rx_info,
+ 							       first_desc, tail_desc);
+ 				hdr_off = ab->hal.hal_desc_sz + rx_info.l3_pad_bytes;
++				freq = ath12k_wifi7_awdl_rx_freq(ar, rx_info.phy_meta_data);
++				rssi = ath12k_wifi7_awdl_rx_rssi(ar, rx_info.user_rssi);
+ 
+ 				{ extern void nw_awdl_mon_dbg(u32 idx, u32 val);
+ 				  nw_awdl_mon_dbg(25, rx_info.decap_type); nw_awdl_mon_dbg(27, rx_info.err_bitmap); }
+--- a/wifi7/hal_qcc2072.c
++++ b/wifi7/hal_qcc2072.c
+@@ -269,6 +269,12 @@
+ 			     RX_MSDU_END_INFO12_SGI);
+ }
+ 
++static u8 ath12k_hal_rx_desc_get_msdu_rssi_qcc2072(struct hal_rx_desc *desc)
++{
++	return le32_get_bits(desc->u.qcc2072.msdu_end.info12,
++			     RX_MSDU_END_INFO12_USER_RSSI);
++}
++
+ static u8 ath12k_hal_rx_desc_get_msdu_rate_mcs_qcc2072(struct hal_rx_desc *desc)
+ {
+ 	return le32_get_bits(desc->u.qcc2072.msdu_end.info12,
+@@ -397,6 +403,7 @@
+ 	rx_desc_data->seq_no = ath12k_hal_rx_desc_get_mpdu_start_seq_no_qcc2072(rx_desc);
+ 	rx_desc_data->msdu_len = ath12k_hal_rx_desc_get_msdu_len_qcc2072(ldesc);
+ 	rx_desc_data->sgi = ath12k_hal_rx_desc_get_msdu_sgi_qcc2072(ldesc);
++	rx_desc_data->user_rssi = ath12k_hal_rx_desc_get_msdu_rssi_qcc2072(ldesc);
+ 	rx_desc_data->rate_mcs = ath12k_hal_rx_desc_get_msdu_rate_mcs_qcc2072(ldesc);
+ 	rx_desc_data->bw = ath12k_hal_rx_desc_get_msdu_rx_bw_qcc2072(ldesc);
+ 	rx_desc_data->phy_meta_data = ath12k_hal_rx_desc_get_msdu_freq_qcc2072(ldesc);
+--- a/wifi7/hal_wcn7850.c
++++ b/wifi7/hal_wcn7850.c
+@@ -344,6 +344,13 @@
+ {
+ 	return le32_get_bits(desc->u.wcn7850.msdu_end.info12,
+ 			     RX_MSDU_END_INFO12_SGI);
++}
++
++static inline
++u8 ath12k_hal_rx_desc_get_msdu_rssi_wcn7850(struct hal_rx_desc *desc)
++{
++	return le32_get_bits(desc->u.wcn7850.msdu_end.info12,
++			     RX_MSDU_END_INFO12_USER_RSSI);
+ }
+ 
+ static inline
+@@ -599,6 +606,7 @@
+ 	rx_desc_data->seq_no = ath12k_hal_rx_desc_get_mpdu_start_seq_no_wcn7850(rx_desc);
+ 	rx_desc_data->msdu_len = ath12k_hal_rx_desc_get_msdu_len_wcn7850(ldesc);
+ 	rx_desc_data->sgi = ath12k_hal_rx_desc_get_msdu_sgi_wcn7850(ldesc);
++	rx_desc_data->user_rssi = ath12k_hal_rx_desc_get_msdu_rssi_wcn7850(ldesc);
+ 	rx_desc_data->rate_mcs = ath12k_hal_rx_desc_get_msdu_rate_mcs_wcn7850(ldesc);
+ 	rx_desc_data->bw = ath12k_hal_rx_desc_get_msdu_rx_bw_wcn7850(ldesc);
+ 	rx_desc_data->phy_meta_data = ath12k_hal_rx_desc_get_msdu_freq_wcn7850(ldesc);

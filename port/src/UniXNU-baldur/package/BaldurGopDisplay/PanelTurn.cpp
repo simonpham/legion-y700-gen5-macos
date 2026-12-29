@@ -6,6 +6,8 @@
 // baldur-gpu-turn=1: the GPU turns the picture (BaldurGpuTurn.inc in the GPU driver) while the display's thread sleeps.
 // baldur-gpu-turn=2: the GPU is told to as soon as macOS hands the picture over, behind the work that draws it; nobody waits in between.
 //                    5 and 6: the same, the GPU asks the processors' caches for the picture as well as the memory.
+// A compressed picture (PackedPicture.h) is the GPU's in every mode: the processors cannot read it. What the GPU does not bring to the panel itself it
+// unpacks, and the processors turn that. Callers name such a picture with a null pointer, it is the one they have told of (baldur_panel_turn_ahead).
 // baldur-turn-async=1: a thread of its own turns the picture. Without it the turn, 1.5 to 2.5 ms, happens inside the display's work loop, mostly on
 //                      WindowServer's own thread in the middle of IOMobileFramebufferSwapEnd: a third of the time that thread has for a picture at
 //                      165 Hz, and macOS's frame clock waits for the same work loop. 2: every other 512 pictures, to compare (/dev/baldurpace).
@@ -15,6 +17,7 @@
 #include <pexpert/pexpert.h>
 #include "PanelPace.h"
 #include "PanelTiles.h"
+#include "../adreno840/PackedPicture.h"
 
 extern "C" void flush_dcache64(uint64_t addr, unsigned count, int phys);
 extern "C" void *baldur_scan_begin(void);         // PanelScan.cpp: a buffer that is not being shown; nullptr: only the one
@@ -28,11 +31,14 @@ extern "C" bool baldur_screen_lit(void) __attribute__((weak_import));
 extern "C" void baldur_lab_film(const void *picture, uint64_t stride, uint32_t width, uint32_t height) __attribute__((weak_import));  // BaldurLab.cpp
 extern "C" uint32_t baldur_panel_turn(void);
 extern "C" uint32_t baldur_panel_large(void);
-// BaldurGpuTurn.inc. submit: 0 given to the GPU, > 0 not now, < 0 never again. state and wait: 1 done, 0 not yet, -1 lost.
-extern "C" int baldur_gputurn_submit(void *memory, uint64_t offset, uint64_t stride, uint32_t width, uint32_t height, uint32_t turn, uint64_t panel,
+// BaldurGpuTurn.inc. submit: 0 given to the GPU, > 0 not now, < 0 never again (a compressed picture: not for a while). state and wait: 1 done, 0 not yet,
+// -1 lost. plain: a compressed picture as rows for the processors, good until the next call; waits for the GPU; null: not to be had.
+extern "C" int baldur_gputurn_submit(uint32_t display, void *memory, const baldur_packed::Picture *laid, uint32_t width, uint32_t height, uint32_t turn, uint64_t panel,
                                      uint32_t panelStride, uint32_t flags) __attribute__((weak_import));
-extern "C" int baldur_gputurn_state(uint32_t *drawUs, uint32_t *allUs) __attribute__((weak_import));
-extern "C" int baldur_gputurn_wait(uint32_t us) __attribute__((weak_import));
+extern "C" const void *baldur_gputurn_plain(uint32_t display, void *memory, const baldur_packed::Picture *laid, uint32_t width, uint32_t height,
+                                            uint32_t *stride) __attribute__((weak_import));
+extern "C" int baldur_gputurn_state(uint32_t display, uint32_t *drawUs, uint32_t *allUs) __attribute__((weak_import));
+extern "C" int baldur_gputurn_wait(uint32_t display, uint32_t us) __attribute__((weak_import));
 extern "C" void baldur_panel_turn_request(uint32_t turn, bool fromSensor);
 
 namespace {
@@ -69,14 +75,17 @@ struct Ahead {                              // the picture macOS has handed over
     const void *request;
     uint64_t swapped;
     void *memory;
-    uint64_t offset, stride;
+    baldur_packed::Picture laid;
     uint32_t width, height;
     bool gpuDrawn;
 } gAhead;
 struct {bool pending, late; uint32_t turn, width, height; uint64_t stride; uint8_t *panel;} gByGpu;     // late: it may still write to the buffer
-uint32_t gGpuMode = ~0u, gGpuPictures, gGpuLate;
+uint32_t gGpuMode = ~0u, gGpuPictures, gGpuLate, gGpuLost;
+uint64_t gGpuTrouble[2];                     // when the last two late or lost pictures were
 bool gGpuOff, gGpuOther;                     // gGpuOther: the 2D engine counts its quarter turns the other way round than Mesa's names say
-constexpr uint32_t kGpuWaitUs = 12000, kGpuLateMost = 3;
+constexpr uint32_t kGpuWaitUs = 12000, kGpuTroubleUs = 60000000;
+constexpr uint32_t kGpuOnlyUs = 2000000;     // for a picture that only the GPU can read: until the driver has found a hang and started the GPU again
+uint32_t gUnpacked, gUnread;                 // compressed pictures the processors turned after all, and those nobody could
 
 // baldur-turn-async. gLaterLock.
 struct Later {
@@ -93,6 +102,9 @@ IOLock *gLaterLock;
 bool gLaterGiven, gLaterBusy;
 uint32_t gAsync = ~0u, gAsyncTurns;         // ~0: not read yet
 bool gApart;                                // gFrame: this picture is that thread's
+
+uint64_t gBlack;                            // gFrame: when the last black picture was handed over
+uint32_t gAfterBlack = ~0u;                 // pictures since then, as far as they are told one by one
 
 // What is told now and then.
 struct Spread {
@@ -189,6 +201,8 @@ void share(const baldur_turn::Job &job, const baldur_turn::Spin *spin, bool stal
 
 // ---- by the GPU ---------------------------------------------------------------------------------------------------------------------
 
+bool gpuThere() { return baldur_gputurn_submit && baldur_gputurn_state && baldur_gputurn_wait; }
+
 uint32_t gpuMode()                          // 0: not at all; see the top
 {
     if (gGpuMode == ~0u) {
@@ -197,7 +211,7 @@ uint32_t gpuMode()                          // 0: not at all; see the top
         gGpuMode = value <= 6 && (value & 3) && (value & 3) != 3 ? value : 0;
         if (value && !gGpuMode) IOLog("BALDUR Turn: baldur-gpu-turn=%u is not known, the processors turn the pictures\n", value);
     }
-    return gGpuOff || !baldur_gputurn_submit || !baldur_gputurn_state || !baldur_gputurn_wait ? 0 : gGpuMode;
+    return gGpuOff || !gpuThere() ? 0 : gGpuMode;
 }
 
 void gpuOff(const char *why)
@@ -206,44 +220,57 @@ void gpuOff(const char *why)
     gGpuOff = true;
 }
 
+// A late or lost picture is drawn by the processors, and the GPU gets the next one: a program that hangs the GPU costs one or two, and must not
+// leave all the turning to the processors for the rest of the day (m3-log14). The third within a minute does.
+void gpuTrouble(const char *what)
+{
+    const uint64_t now = mach_absolute_time();
+    const bool often = gGpuTrouble[1] && microseconds(gGpuTrouble[1], now) < kGpuTroubleUs;
+    gGpuTrouble[1] = gGpuTrouble[0];
+    gGpuTrouble[0] = now;
+    IOLog("BALDUR Turn: %s (%u late and %u lost so far)\n", what, gGpuLate, gGpuLost);
+    if (often) gpuOff("the third picture within a minute that the GPU did not turn in time");
+}
+
 // The buffer is kept out of the rotation until the GPU is done with it: a picture that comes late must not come on top of a newer one.
 void gpuWasLate(const char *what)
 {
     ++gGpuLate;
     gByGpu.late = true;
     baldur_scan_hold(true);
-    IOLog("BALDUR Turn: the GPU had not turned a picture in time (%s, %u of %u)\n", what, gGpuLate, kGpuLateMost);
-    if (gGpuLate >= kGpuLateMost) gpuOff("the GPU is too late");
+    gpuTrouble(what);
 }
 
 void gpuIsDone()
 {
-    if (!gByGpu.late || baldur_gputurn_state(nullptr, nullptr) == 0) return;
+    if (!gByGpu.late || baldur_gputurn_state(0, nullptr, nullptr) == 0) return;
     gByGpu.late = false;
     baldur_scan_hold(false);
 }
 
 // Lets the picture gAhead be turned into the free buffer. The first one is always the processors': it tells how the panel's memory is laid out.
-bool gpuStart()
+// only: nobody else can read it, so neither the mode nor what went wrong before keeps it from the GPU.
+bool gpuStart(bool only)
 {
     gpuIsDone();
     const uint32_t mode = gpuMode();
-    if (!mode || !gAhead.gpuDrawn || !gAhead.memory || !gPanelStride || baldur_panel_large() || baldur_gputurn_state(nullptr, nullptr) == 0) return false;
+    if (only ? !gpuThere() : !mode || !gAhead.gpuDrawn) return false;
+    if (!gAhead.memory || !gPanelStride || baldur_panel_large() || baldur_gputurn_state(0, nullptr, nullptr) == 0) return false;
     auto *to = static_cast<uint8_t *>(baldur_scan_begin());
     const uint32_t address = to ? baldur_scan_address() : 0, turn = baldur_panel_turn();
     if (!address || gPanelBytes / gPanelStride != gAhead.width || gPanelStride < uint64_t(gAhead.height) * 4) {
         baldur_scan_end(false);
         return false;
     }
-    const int given = baldur_gputurn_submit(gAhead.memory, gAhead.offset, gAhead.stride, gAhead.width, gAhead.height, gGpuOther ? 360 - turn : turn, address,
-                                              uint32_t(gPanelStride), mode >> 2);
+    const int given = baldur_gputurn_submit(0, gAhead.memory, &gAhead.laid, gAhead.width, gAhead.height, gGpuOther ? 360 - turn : turn, address,
+                                              uint32_t(gPanelStride), gGpuMode >> 2);
     if (given) {
         baldur_scan_end(false);
-        if (given < 0) gpuOff("the GPU does not take the picture");
-        else ++gCount.busy;
+        if (given > 0) ++gCount.busy;
+        else if (!gAhead.laid.compressed) gpuOff("the GPU does not take the picture");
         return false;
     }
-    gByGpu = {true, false, turn, gAhead.width, gAhead.height, gAhead.stride, to};
+    gByGpu = {true, false, turn, gAhead.width, gAhead.height, gAhead.laid.stride, to};
     return true;
 }
 
@@ -253,11 +280,12 @@ void gpuDrop()
     if (!gByGpu.pending) return;
     gByGpu.pending = false;
     gTiles.forget(gByGpu.panel);
-    if (baldur_gputurn_wait(4 * kGpuWaitUs) == 0) gpuWasLate("a picture nobody wanted any more");
+    if (baldur_gputurn_wait(0, 4 * kGpuWaitUs) == 0) gpuWasLate("the GPU had not turned a picture in time that nobody wanted any more");
     else baldur_scan_end(false);
 }
 
 // Whether the picture is on the panel's buffer now, drawn by the GPU. job.panel is set to that buffer. If not, the processors draw it.
+// job.picture is null for a compressed one: it is waited for longer, and nobody can look whether it is right.
 bool gpuFinish(baldur_turn::Job &job)
 {
     const bool same = job.turn == gByGpu.turn && job.width == gByGpu.width && job.height == gByGpu.height && job.pictureStride == gByGpu.stride;
@@ -265,13 +293,16 @@ bool gpuFinish(baldur_turn::Job &job)
     job.panel = gByGpu.panel;
     gTiles.forget(gByGpu.panel);
     uint32_t drawUs = 0, allUs = 0;
-    const int state = baldur_gputurn_wait(kGpuWaitUs);
-    if (state < 0) gpuOff("the GPU lost a picture");
-    if (state == 0) gpuWasLate("waiting for it");
+    const int state = baldur_gputurn_wait(0, job.picture ? kGpuWaitUs : kGpuOnlyUs);
+    if (state < 0) {
+        ++gGpuLost;
+        gpuTrouble("the GPU lost a picture");
+    }
+    if (state == 0) gpuWasLate("the GPU had not turned a picture in time");
     if (state != 1 || !same) return false;
-    (void)baldur_gputurn_state(&drawUs, &allUs);
+    (void)baldur_gputurn_state(0, &drawUs, &allUs);
     // Is it what the processors would have drawn? All of the first pictures' samples, later a few of every 64th picture.
-    const uint32_t samples = gGpuPictures < 16 ? 400 : gGpuPictures % 64 ? 0 : 24;
+    const uint32_t samples = !job.picture ? 0 : gGpuPictures < 16 ? 400 : gGpuPictures % 64 ? 0 : 24;
     baldur_turn::Difference bad = {};
     if (samples && !baldur_turn::shows(job, gGpuPictures, samples, bad, [](const void *at) { flush_dcache64(reinterpret_cast<uint64_t>(at), 4, 0); })) {
         IOLog("BALDUR Turn: GPU picture %u is wrong at %u,%u: %#x instead of %#x\n", gGpuPictures, bad.x, bad.y, bad.panel, bad.picture);
@@ -346,6 +377,9 @@ void tell()
 {
     const uint64_t now = mach_absolute_time();
     ++gCount.pictures;
+    // The first ones after the dark: does the panel get them, and how late?
+    if (gAfterBlack < 4) IOLog("BALDUR Turn: picture %u after the black one: %u ms later, %u us after its swap, GPU pictures %u, late %u, lost %u\n", ++gAfterBlack,
+                               microseconds(gBlack, now) / 1000, gAhead.swapped ? microseconds(gAhead.swapped, now) : 0, gGpuPictures, gGpuLate, gGpuLost);
     if (gAhead.swapped) {
         const uint32_t us = microseconds(gAhead.swapped, now), hz = native_legacy_refresh_hz(), period = 1000000 / (hz ? hz : 120);
         gCount.swap.add(us);
@@ -360,12 +394,24 @@ void tell()
     const auto &c = gCount;
     IOLog("BALDUR Turn: %u pictures; from the swap to the panel %u us, at most %u; %u later than a refresh, %u later than two; changed part named %u times\n", c.pictures,
           c.swap.mean(), c.swap.most, c.late1, c.late2, c.named);
-    IOLog("BALDUR Turn: processors %u of them, %u us, at most %u, %u%% of %llu tiles written; GPU %u, drawing %u us, at most %u, done after %u, at most %u, busy %u, late %u\n",
+    IOLog("BALDUR Turn: processors %u of them, %u us, at most %u, %u%% of %llu tiles written; GPU %u, drawing %u us, at most %u, done after %u, at most %u, busy %u, late %u, lost %u\n",
           c.cpu.count, c.cpu.mean(), c.cpu.most, c.compared ? uint32_t(c.written * 100 / c.compared) : 100, c.compared, c.all.count, c.draw.mean(), c.draw.most,
-          c.all.mean(), c.all.most, c.busy, gGpuLate);
+          c.all.mean(), c.all.most, c.busy, gGpuLate, gGpuLost);
     const uint32_t lines = c.lines, named = c.named;
     gCount = {};
     gCount.lines = lines, gCount.named = named, gCount.told = now;
+}
+
+// Black, 0xff000000, 64 bytes at a time: the panel's memory is slow to write in small pieces, and the processors are already at rest when the display
+// goes dark. Pixel by pixel it took 0.1 s (m3-log14).
+void blacken(uint8_t *to, uint64_t bytes)
+{
+    const uint64_t two = 0xff000000ff000000ull;
+    uint64_t at = 0;
+    for (; at + 64 <= bytes; at += 64)
+        __asm__ volatile("stnp %1, %1, [%0]\n\tstnp %1, %1, [%0, #16]\n\tstnp %1, %1, [%0, #32]\n\tstnp %1, %1, [%0, #48]" :: "r"(to + at), "r"(two) : "memory");
+    for (; at + 4 <= bytes; at += 4) *reinterpret_cast<volatile uint32_t *>(to + at) = 0xff000000u;
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 constexpr uint32_t kSpinMs = 420;
@@ -424,8 +470,8 @@ extern "C" uint32_t baldur_panel_turn(void)
 extern "C" void baldur_panel_turn_request(uint32_t turn, bool fromSensor)
 {
     const uint32_t now = baldur_panel_turn();
-    if (fromSensor) __atomic_store_n(&gSensed, turn, __ATOMIC_RELEASE);
-    if (!now || (fromSensor && !__atomic_load_n(&gBySensor, __ATOMIC_ACQUIRE))) return;
+    if (fromSensor) __atomic_store_n(&gSensed, turn, __ATOMIC_SEQ_CST);     // SEQ_CST: see PanelHold.cpp
+    if (!now || (fromSensor && !__atomic_load_n(&gBySensor, __ATOMIC_SEQ_CST))) return;
     if (!turn) turn = 360 - now;
     if ((turn != 90 && turn != 270) || !gFrame) return;
     IOLockLock(gFrame);
@@ -444,8 +490,8 @@ extern "C" void baldur_panel_turn_request(uint32_t turn, bool fromSensor)
 // Off: the direction is locked. On again: at once as the tablet is held now.
 extern "C" void baldur_panel_turn_by_sensor(bool on)
 {
-    const bool before = __atomic_exchange_n(&gBySensor, on, __ATOMIC_ACQ_REL);
-    const uint32_t sensed = __atomic_load_n(&gSensed, __ATOMIC_ACQUIRE);
+    const bool before = __atomic_exchange_n(&gBySensor, on, __ATOMIC_SEQ_CST);
+    const uint32_t sensed = __atomic_load_n(&gSensed, __ATOMIC_SEQ_CST);
     if (on && !before && sensed) baldur_panel_turn_request(sensed, true);
 }
 
@@ -481,45 +527,34 @@ extern "C" void *baldur_panel_canvas(uint64_t bytes)
 
 namespace {
 
-bool turnCopy(volatile void *panel, uint64_t panelBytes, uint64_t panelStride, const void *picture, uint64_t pictureBytes, uint64_t pictureStride,
-              uint32_t width, uint32_t height, bool stale)
+// The lock and the threads, with the first picture.
+bool helpers(const baldur_turn::Job &job)
 {
-    baldur_turn::Job job = {static_cast<const uint8_t *>(picture), pictureStride, static_cast<uint8_t *>(const_cast<void *>(panel)), panelStride, width, height,
-                            baldur_panel_turn(), baldur_panel_large() != 0};
-    struct Handled {~Handled() { gAhead = {}; }} handled;   // whatever comes of it, the next picture is another one
-    gpuIsDone();
-    if (!stale) gpuDrop(), gAhead = {};     // drawn by the processors first: the GPU cannot have this one
-    if (baldur_turn::valid(job, pictureBytes, panelBytes) && stale && (gByGpu.pending || ((gpuMode() & 3) == 1 && gpuStart()))) {
-        if (gpuFinish(job)) {
-            baldur_scan_end(true);
-            tell();
-            return true;
-        }
-        baldur_scan_end(false);
+    if (gLock) return true;
+    gLock = IOLockAlloc();
+    if (!gLock) return false;
+    for (unsigned i = 0; i < kHelpers; ++i) {
+        thread_t thread = nullptr;
+        if (kernel_thread_start(helper, nullptr, &thread) != KERN_SUCCESS) continue;
+        thread_deallocate(thread);
+        ++gThreads;
     }
+    IOLog("BALDUR GopDisplay: landscape %ux%u, turned by %u%s for the panel, %u helper threads\n", job.width, job.height, job.turn,
+          job.large ? " and enlarged by a third" : "", gThreads);
+    return true;
+}
+
+// job.panel: the boot loader's buffer, for as long as there is only the one.
+bool byProcessors(baldur_turn::Job job, uint64_t panelBytes, uint64_t pictureBytes, bool stale)
+{
     void *spare = baldur_scan_begin();
-    job.panel = static_cast<uint8_t *>(spare ? spare : const_cast<void *>(panel));
+    if (spare) job.panel = static_cast<uint8_t *>(spare);
     if (!baldur_turn::valid(job, pictureBytes, panelBytes)) {
         baldur_scan_end(false);
         return false;
     }
-    if (!gLock) {
-        gLock = IOLockAlloc();
-        if (!gLock) {
-            baldur_scan_end(false);
-            return false;
-        }
-        for (unsigned i = 0; i < kHelpers; ++i) {
-            thread_t thread = nullptr;
-            if (kernel_thread_start(helper, nullptr, &thread) != KERN_SUCCESS) continue;
-            thread_deallocate(thread);
-            ++gThreads;
-        }
-        IOLog("BALDUR GopDisplay: landscape %ux%u, turned by %u%s for the panel, %u helper threads\n", width, height, job.turn,
-              job.large ? " and enlarged by a third" : "", gThreads);
-    }
-    gPanelStride = panelStride;
-    gPanelBytes = panelStride * baldur_turn::onPanel(width, job.large);
+    gPanelStride = job.panelStride;
+    gPanelBytes = job.panelStride * baldur_turn::onPanel(job.width, job.large);
     const uint64_t start = mach_absolute_time();
     uint32_t buffer = baldur_turn::Buffers::kCount;
     bool fresh = false;
@@ -534,9 +569,64 @@ bool turnCopy(volatile void *panel, uint64_t panelBytes, uint64_t panelStride, c
     }
     gCount.cpu.add(microseconds(start, mach_absolute_time()));
     baldur_scan_end(true);
-    if (&baldur_lab_film) baldur_lab_film(picture, pictureStride, width, height);
+    if (&baldur_lab_film) baldur_lab_film(job.picture, job.pictureStride, job.width, job.height);
     tell();
     return true;
+}
+
+// The picture gAhead, compressed. If neither the GPU can turn it nor the processors get to see it, the last picture stays and the swap ends all the same:
+// macOS must not wait for it, and the next one is a whole picture again.
+bool turnPacked(baldur_turn::Job job, uint64_t panelBytes)
+{
+    const uint32_t lines = baldur_turn::onPanel(job.width, job.large);
+    if (!gAhead.memory || !gAhead.laid.compressed || gAhead.width != job.width || gAhead.height != job.height || !job.panelStride || (job.panelStride & 3) ||
+        job.panelStride < uint64_t(baldur_turn::onPanel(job.height, job.large)) * 4 || panelBytes / job.panelStride < lines) return false;
+    gPanelStride = job.panelStride;
+    gPanelBytes = job.panelStride * lines;
+    auto *const boot = job.panel;
+    job.pictureStride = gAhead.laid.stride;
+    if (gByGpu.pending || gpuStart(true)) {
+        if (gpuFinish(job)) {
+            baldur_scan_end(true);
+            tell();
+            return true;
+        }
+        baldur_scan_end(false);
+    }
+    uint32_t stride = 0;
+    const void *rows = &baldur_gputurn_plain && !gByGpu.late ? baldur_gputurn_plain(0, gAhead.memory, &gAhead.laid, job.width, job.height, &stride) : nullptr;
+    if (!rows) {
+        if (++gUnread <= 8) IOLog("BALDUR Turn: a compressed picture that nobody could read, the last one stays (%u so far)\n", gUnread);
+        return true;
+    }
+    if (++gUnpacked <= 4) IOLog("BALDUR Turn: a compressed picture unpacked for the processors (%u so far)\n", gUnpacked);
+    job.picture = static_cast<const uint8_t *>(rows);
+    job.pictureStride = stride;
+    job.panel = boot;
+    return byProcessors(job, panelBytes, uint64_t(stride) * job.height, false);
+}
+
+// picture: null for the compressed one of gAhead.
+bool turnCopy(volatile void *panel, uint64_t panelBytes, uint64_t panelStride, const void *picture, uint64_t pictureBytes, uint64_t pictureStride,
+              uint32_t width, uint32_t height, bool stale)
+{
+    baldur_turn::Job job = {static_cast<const uint8_t *>(picture), pictureStride, static_cast<uint8_t *>(const_cast<void *>(panel)), panelStride, width, height,
+                            baldur_panel_turn(), baldur_panel_large() != 0};
+    struct Handled {~Handled() { gAhead = {}; }} handled;   // whatever comes of it, the next picture is another one
+    gpuIsDone();
+    if (!helpers(job)) return false;
+    if (!picture) return turnPacked(job, panelBytes);
+    if (!stale) gpuDrop(), gAhead = {};     // drawn by the processors first: the GPU cannot have this one
+    if (baldur_turn::valid(job, pictureBytes, panelBytes) && stale && (gByGpu.pending || ((gpuMode() & 3) == 1 && gpuStart(false)))) {
+        baldur_turn::Job turned = job;
+        if (gpuFinish(turned)) {
+            baldur_scan_end(true);
+            tell();
+            return true;
+        }
+        baldur_scan_end(false);
+    }
+    return byProcessors(job, panelBytes, pictureBytes, stale);
 }
 
 }  // namespace
@@ -615,25 +705,56 @@ extern "C" bool baldur_panel_turn_later(baldur_turn_ended ended, OSObject *displ
 }
 
 // macOS has handed a picture over whose pixels go to the panel one to one; the GPU may still be drawing it. Asked again and again until it is not,
-// so only the first time counts. Called on the display's work loop, before it waits for the GPU. swapped: when, 0: not known.
-extern "C" void baldur_panel_turn_ahead(const void *request, uint64_t swapped, void *memory, uint64_t offset, uint64_t stride, uint32_t width, uint32_t height,
+// so only the first time counts. Called on the display's work loop, before it waits for the GPU. swapped: when, 0: not known. laid: how the pixels lie in
+// memory.
+extern "C" void baldur_panel_turn_ahead(const void *request, uint64_t swapped, void *memory, const baldur_packed::Picture *laid, uint32_t width, uint32_t height,
                                         bool gpuDrawn, bool named)
 {
     if (request == gAhead.request && swapped == gAhead.swapped) return;
-    gAhead = {request, swapped, memory, offset, stride, width, height, gpuDrawn && swapped};
+    gAhead = {request, swapped, memory, *laid, width, height, gpuDrawn && swapped};
     if (named && gCount.named++ == 0) IOLog("BALDUR Turn: macOS has named the part that changed: worth using after all\n");
     if ((gpuMode() & 3) != 2 || !gFrame) return;
     IOLockLock(gFrame);
     gpuDrop();                              // of a swap that was given up
-    (void)gpuStart();
+    (void)gpuStart(false);
     IOLockUnlock(gFrame);
 }
 
-// The boot loader's buffer has been drawn into by somebody else.
-extern "C" void baldur_panel_turn_forget(void)
+// A compressed picture that is not turned as it is (scaled, letterboxed, or the display stands upright) as rows for the processors. Null: not to be had.
+// They stay as they are until the next picture. Called on the display's work loop only; may wait for the GPU.
+extern "C" const void *baldur_panel_plain(void *memory, const baldur_packed::Picture *laid, uint32_t width, uint32_t height, uint32_t *stride)
 {
-    if (!gFrame) return;
+    if (!gFrame) gFrame = IOLockAlloc();
+    if (!gFrame || !gpuThere() || !&baldur_gputurn_plain) return nullptr;
     IOLockLock(gFrame);
-    gTiles.forget();
+    gpuIsDone();
+    gpuDrop();                              // of a swap that was given up
+    const void *const rows = gByGpu.late ? nullptr : baldur_gputurn_plain(0, memory, laid, width, height, stride);
+    if (!rows && ++gUnread <= 8) IOLog("BALDUR Turn: a compressed picture that nobody could read, the last one stays (%u so far)\n", gUnread);
     IOLockUnlock(gFrame);
+    return rows;
+}
+
+// macOS shows nothing: the display is about to be switched off. Black takes the way of every picture, into a buffer that is not being shown. Written
+// to the boot loader's buffer it was only seen when that one happened to be shown, one time in three; else the last picture, the desktop, stayed on the
+// panel and was there again when the light came back, locked or not. panel: that buffer, for as long as there is only the one.
+extern "C" bool baldur_panel_black(volatile void *panel, uint64_t bytes)
+{
+    if (!gFrame) gFrame = IOLockAlloc();
+    if (!gFrame || !panel || !bytes || (bytes & 3)) return false;
+    IOLockLock(gFrame);
+    const uint64_t start = mach_absolute_time();
+    gpuIsDone();
+    gpuDrop();                              // of a swap that was given up
+    gAhead = {};
+    void *spare = baldur_scan_begin();
+    auto *to = static_cast<uint8_t *>(spare ? spare : const_cast<void *>(panel));
+    gTiles.forget(to);
+    blacken(to, bytes);
+    baldur_scan_end(true);
+    gBlack = mach_absolute_time();
+    gAfterBlack = 0;
+    IOLog("BALDUR Turn: black after %u us\n", microseconds(start, gBlack));
+    IOLockUnlock(gFrame);
+    return true;
 }

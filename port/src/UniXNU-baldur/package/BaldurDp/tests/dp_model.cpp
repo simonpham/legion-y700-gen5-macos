@@ -3,6 +3,7 @@
 // a monitor behind the AUX channel that trains only with the right levels and patterns, a display controller that counts frames. The model stops
 // the test when a block without clock is touched, as the tablet would. The sound driver is a few lines that say when the DSP sends.
 #define BALDUR_DP_MODEL 1
+#include "../BaldurDpDirect.h"
 #include "../BaldurDpEngine.h"
 #include "../BaldurDpPretend.h"
 #include <assert.h>
@@ -10,6 +11,7 @@
 #include <map>
 #include <set>
 #include <stdarg.h>
+#include <string.h>
 #include <string>
 #include <vector>
 
@@ -44,6 +46,10 @@ struct Sink {
     bool never = false, dead = false, clockNever = false;
 };
 
+constexpr uint64_t bankAt(unsigned b) {return 0x15000000 + (128 + b) * 0x1000;}
+constexpr uint64_t kBank = bankAt(2), kOwnBank = bankAt(77);        // the bank the display's stream is routed to, as found on the tablet; the free one it moves to
+constexpr uint32_t kFormat = 0x400, kControlRead = Translation::kControl & ~0x1000u;   // the fault word's read-only bit, set in every bank; the control word as this SMMU keeps it (log 166)
+
 struct Model {
     std::map<uint64_t, uint32_t> r;
     uint64_t us = 0, steps = 0, frameStart = 0;
@@ -51,6 +57,12 @@ struct Model {
     std::vector<uint8_t> out, in;
     size_t inAt = 0;
     bool reading = false, underrunning = false, frozen = false, translated = false, busyIntf = false;
+    bool direct = false;                                            // the test gave the engine a table: the display stream's bank may be written
+    unsigned tlbInvalidations = 0, tlbSyncs = 0, globalInvalidations = 0, globalSyncs = 0, routeWrites = 0;
+    std::function<void()> beforeRoute;                              // a test's hand on the SMMU while the own bank is set up (at its first TLB wait)
+    uint32_t tlbAsid = 0;
+    uint32_t pending[4] = {}, pendingFrame[4] = {}, showing[4] = {};   // each DMA pipe: the address flushed and when; the one it reads
+    bool pendingSet[4] = {};
     Sink sink;
     std::function<void()> tick;
     std::function<void(uint64_t, uint32_t)> wrote;
@@ -75,10 +87,23 @@ struct Model {
         r[kMdp + 0x1f000 + 0x130] = 0xf;
         r[kMdp + 0x1f000 + 0x12c] = r[kMdp + 0x1f000 + 0xfc] = 0x10000 | 1;
         r[kMdp + 0x2b000 + 0x1078] = 0x1234;
-        r[0x15000020] = 0x02;
-        r[0x15000024] = 0x20000000;
-        r[0x15000800] = 0x80000800;
-        r[0x15000c00] = 0x00000001;
+        // The apps SMMU as log 162 shows it: 122 match entries, 81 banks of 4 KiB from page 128 on; entry 2 covers the display's stream 0x800 (mask 0x2)
+        // and routes it to bank 2, stage 1, translation off. The touch driver routes its streams 0x536 and 0x523 (entries 0 and 1) to that bank too, as
+        // the one that passes addresses unchanged (the Wi-Fi and audio drivers follow it); the USB driver translates on bank 78 (entry 119, ASID 5),
+        // the sensors on bank 40 (entries 90 and 91), the boot loader's stream 0x60 on bank 79 (entry 121)
+        r[0x15000020] = 0xf800067a;
+        r[0x15000024] = 0x60000051;
+        r[0x15000800 + 4 * 2] = 0x80020800;
+        r[0x15000c00 + 4 * 2] = 0x00000002;
+        r[0x15001000 + 4 * 2] = 0x1f000;
+        r[kBank] = 0xe0;
+        r[kBank + 0x58] = r[kOwnBank + 0x58] = r[bankAt(78) + 0x58] = kFormat;
+        r[0x15000800 + 4 * 0] = 0x80000536, r[0x15000c00 + 4 * 0] = 2;
+        r[0x15000800 + 4 * 1] = 0x80000523, r[0x15000c00 + 4 * 1] = 2;
+        r[0x15000800 + 4 * 119] = 0x80000040, r[0x15000c00 + 4 * 119] = 78, r[0x15001000 + 4 * 78] = 0x1f000, r[bankAt(78)] = 0x27, r[bankAt(78) + 0x24] = 5u << 16;
+        r[0x15000800 + 4 * 121] = 0x80000060, r[0x15000c00 + 4 * 121] = 79, r[0x15001000 + 4 * 79] = 0x1f300, r[bankAt(79)] = 0x61;
+        r[0x15000800 + 4 * 90] = 0x80201043, r[0x15000c00 + 4 * 90] = 40;
+        r[0x15000800 + 4 * 91] = 0x80801003, r[0x15000c00 + 4 * 91] = 40, r[0x15001000 + 4 * 40] = 0x1f000, r[bankAt(40)] = 0x27, r[bankAt(40) + 0x24] = 9u << 16;
         foundWords();
     }
     std::map<uint64_t, uint32_t> found;
@@ -241,6 +266,7 @@ struct Model {
 
     uint32_t load(uint64_t at)
     {
+        if (at == kOwnBank + 0x7f4 && beforeRoute) {const auto f = beforeRoute; beforeRoute = nullptr; f();}
         clocked(at);
         if (at == kAhb + kAuxData) {
             const uint32_t v = inAt < in.size() ? uint32_t(in[inAt]) << 8 | uint32_t(inAt ? inAt - 1 : 0) << 16 : 0;
@@ -259,6 +285,11 @@ struct Model {
         }
         if (at == kMdp + Scan::kStatus) return underrunning && engine() ? 1u << 24 : 0;
         if (at >= kMdp + 0x1f000 && at < kMdp + 0x25000 && (at & 0xfff) == 0x18 && engine()) r[at] = 0;
+        if (at >= kMdp + Scan::kDma && at < kMdp + Scan::kDma + 4 * Scan::kDmaStep && (at - kMdp - Scan::kDma) % Scan::kDmaStep == 0x1064) {
+            const unsigned i = unsigned((at - kMdp - Scan::kDma) / Scan::kDmaStep);   // the address a pipe reads: the flushed one from the next frame on
+            if (pendingSet[i] && load(kMdp + Scan::kFrameCount) != pendingFrame[i]) showing[i] = pending[i], pendingSet[i] = false;
+            return showing[i];
+        }
         return r[at];
     }
     void store(uint64_t at, uint32_t v)
@@ -273,7 +304,26 @@ struct Model {
             if (panel) stopped("the panel's register is written", at);
             if (o == Scan::kStatusClear) {CHECK(v == 1u << 24); return;}
         }
-        if (at >= 0x15000000 && at < 0x15100000) stopped("SMMU written", at);
+        if (at >= 0x15000000 && at < 0x15100000) {               // only the stream's own bank (77), its attribute words, the stream's route and the two
+            const uint64_t b = kOwnBank;                         // global TLB words, and only when a table was given; bank 2 and the others are never written
+            const bool inBank = at >= b && at < b + 0x1000;
+            const bool global = at == 0x15001000 + 4 * 77 || at == 0x15001800 + 4 * 77 || at == 0x15000c00 + 4 * 2 || at == 0x15000068 || at == 0x15000070;
+            if (!direct || !(inBank || global)) stopped("SMMU written", at);
+            if (at == b + 0x20) CHECK(r[b + 0x30] == Translation::kTcr && r[b + 0x10] == Translation::kTcr2 && r[0x15001800 + 4 * 77] == 1);   // controls before the table
+            if (at == 0x15000c00 + 4 * 2) {                      // the bank is complete and on before the route moves
+                CHECK(v == 77 && r[kOwnBank] == kControlRead && r[kOwnBank + 0x20] == 0x23456000 && r[kOwnBank + 0x30] == Translation::kTcr && r[kOwnBank + 0x38] == 0x44);
+                ++routeWrites;
+            }
+            if (at == 0x15000068) {CHECK(v == 0xffffffffu); ++globalInvalidations; return;}   // never zero: Qualcomm's hypervisor drops that store
+            if (at == 0x15000070) {CHECK(v == 0xffffffffu); ++globalSyncs; return;}
+            if (at == b) {r[at] = v & ~0x1000u; return;}         // bit 12 is not kept on this SMMU (log 166)
+            if (at == b + 0x58) {r[at] &= ~(v & ~kFormat); return;}   // write to clear, the FORMAT bit stays
+            if (at == b + 0x610) {++tlbInvalidations, tlbAsid = v; return;}
+            if (at == b + 0x7f0) {CHECK(v == 0xffffffffu); ++tlbSyncs; return;}
+        }
+        if (at >= kMdp + 0x1f000 && at < kMdp + 0x25000 && (at & 0xfff) == 0x18)
+            for (unsigned i = 0; i < 4; ++i)
+                if (v & 1u << Scan::kDmaFlush[i]) pending[i] = r[kMdp + Scan::kDma + i * Scan::kDmaStep + 0x104c], pendingFrame[i] = load(kMdp + Scan::kFrameCount), pendingSet[i] = true;
         if (at == kAhb + kAuxData) {
             if (v & 0x80000000u) {if (v & 1) {inAt = 0; return;} out.clear();}
             out.push_back(uint8_t(v >> 8));
@@ -362,8 +412,8 @@ struct Machine {
     Model m;
     PlugLine line = {};
     Engine *e = new Engine();
-    unsigned connects = 0, disconnects = 0, clears = 0, holds = 0, releases = 0;
-    bool drawing = false, refuse = false;
+    unsigned connects = 0, disconnects = 0, clears = 0, holds = 0, releases = 0, rests = 0;
+    bool drawing = false, refuse = false, resting = false;        // resting: macOS draws into memory only
     std::vector<std::pair<unsigned, unsigned>> sizes;
     std::map<uint64_t, uint32_t> before;
 
@@ -382,10 +432,11 @@ struct Machine {
                           s->drawing = true, ++s->connects, s->sizes.push_back({l.mode[i].w, l.mode[i].h});
                           return true;
                       },
-                      [](void *c) {static_cast<Machine *>(c)->drawing = false, ++static_cast<Machine *>(c)->disconnects;},
+                      [](void *c) {static_cast<Machine *>(c)->drawing = static_cast<Machine *>(c)->resting = false, ++static_cast<Machine *>(c)->disconnects;},
                       [](void *c, const Mode &) {CHECK(!static_cast<Machine *>(c)->drawing); ++static_cast<Machine *>(c)->clears; return true;},
-                      [](void *c) {static_cast<Machine *>(c)->drawing = false, ++static_cast<Machine *>(c)->holds;},
-                      [](void *c) {static_cast<Machine *>(c)->drawing = static_cast<Machine *>(c)->e->wantedMode < 0, ++static_cast<Machine *>(c)->releases;}};
+                      [](void *c) {static_cast<Machine *>(c)->drawing = static_cast<Machine *>(c)->resting = false, ++static_cast<Machine *>(c)->holds;},
+                      [](void *c) {static_cast<Machine *>(c)->drawing = static_cast<Machine *>(c)->e->wantedMode < 0, ++static_cast<Machine *>(c)->releases;},
+                      [](void *c) {CHECK(!static_cast<Machine *>(c)->drawing); static_cast<Machine *>(c)->resting = true, ++static_cast<Machine *>(c)->rests;}};
         CHECK(e->link.open() && e->scan.open());
         e->begin(&line, level, mode, narrow, test);
         before = settings();
@@ -401,6 +452,7 @@ struct Machine {
             if (at == kMdp + Scan::kFrameCount || (at >= kMdp + 0x1f000 && at < kMdp + 0x25000 && ((at & 0xfff) == 0x18 || (at & 0xfff) == 0x110 || (at & 0xfff) == 0x100)) ||
                 at == kMdp + Scan::kIntfClear) continue;
             if (at == kGccUsb + kUsbResetA || at == kGccUsb + kUsbResetB) continue;     // asserted afterwards
+            if (m.direct && at >= 0x15000000 && at < 0x15100000) continue;              // translation stays on
             if (at == kPins + kUpsideDown * kPinStride + 4) continue;   // the plug itself
 
             s[at] = v;
@@ -408,6 +460,11 @@ struct Machine {
         return s;
     }
     void same()
+    {
+        givenBack();
+        CHECK(!drawing && !resting && connects == disconnects);
+    }
+    void givenBack()
     {
         auto now = settings();
         for (auto &[at, v] : now) {
@@ -418,7 +475,6 @@ struct Machine {
             }
         }
         CHECK(m.fsa[4] == 0x98 && m.fsa[5] == 0x18);
-        CHECK(!drawing && connects == disconnects);
         CHECK(!m.running(kCcAux) && !m.running(kCcLink) && !m.running(kCcPixel) && !m.phyOn());
     }
     void report(unsigned pins, bool hpd, bool irq = false, unsigned orientation = 0, unsigned vendor = 0xff01, unsigned mux = 2, unsigned port = 0)
@@ -560,6 +616,49 @@ static void plugTests()
     CHECK(!decodePlug(b, 32, r));
 }
 
+// Fast pictures that fit one mixer's width: the clock decides (seen on the same tablet as a red screen, MiaM1ku/Y700-5th-Gen-macOS 73aedc2).
+static void fastModes()
+{
+    const struct {uint16_t w, h, hfp, hsw, hbp, vfp, vsw, vbp; unsigned hz, halves;} kinds[] = {
+        {2560, 1440, 48, 32, 80, 3, 5, 33, 60, 1}, {2560, 1440, 48, 32, 80, 3, 5, 47, 100, 1}, {2560, 1440, 8, 32, 40, 40, 8, 40, 120, 2},
+        {2560, 1440, 48, 32, 80, 3, 5, 77, 144, 2}, {2560, 1440, 48, 32, 80, 3, 5, 93, 165, 2}, {1920, 1080, 48, 32, 80, 3, 5, 56, 144, 1},
+        {1920, 1080, 88, 44, 148, 4, 5, 36, 120, 1}, {1920, 1080, 88, 44, 148, 4, 5, 36, 240, 2}};
+    for (auto &k : kinds) {
+        Mode m = {};
+        m.w = k.w, m.h = k.h, m.hfp = k.hfp, m.hsw = k.hsw, m.hbp = k.hbp, m.vfp = k.vfp, m.vsw = k.vsw, m.vbp = k.vbp;
+        m.khz = uint32_t(uint64_t(m.htot()) * m.vtot() * k.hz / 1000);
+        m.millihertz = k.hz * 1000;
+        CHECK(twoMixers(m) == (k.halves == 2) && (!twoMixers(m) || (wideBus(m) && halves(m))));
+        Machine x;
+        x.m.sink.edid = monitorEdid(vic(16), {16});
+        x.report(3, true);
+        x.run(8000);
+        CHECK(x.drawing && x.e->scan.halves == 1);
+        Scan &s = x.e->scan;
+        s.stop();
+        CHECK(s.start(m, 0xc0000000, m.w * 4u) && s.halves == k.halves);
+        for (unsigned i = 0; i < k.halves; ++i) {                   // each pipe and each mixer has its part, and the right one starts there
+            const uint32_t part = m.w / k.halves;
+            CHECK(x.m.r[kMdp + s.dmaAt(s.dma[i]) + 0x1014] == (uint32_t(m.h) << 16 | part) && x.m.r[kMdp + s.lmAt(s.lm + i) + 4] == (uint32_t(m.h) << 16 | part));
+            CHECK(x.m.r[kMdp + s.dmaAt(s.dma[i]) + 0x1020] == i * part && x.m.r[kMdp + s.dmaAt(s.dma[i]) + 0x104c] == 0xc0000000 + i * part * 4);
+        }
+        s.stop();
+    }
+    // The two borders, on either side: one mixer up to nine tenths of the clock, and nothing beyond what two can draw, which HBR3 on four lanes would carry.
+    Mode m = {};
+    ModeList list = {};
+    m.w = 2560, m.h = 1440, m.hfp = 48, m.hsw = 32, m.hbp = 80, m.vfp = 3, m.vsw = 5, m.vbp = 33, m.millihertz = 60000, m.preferred = 1;
+    m.khz = 478800;
+    CHECK(!twoMixers(m));
+    m.khz = 478801;
+    CHECK(twoMixers(m));
+    m.w = 3840, m.h = 2160;
+    m.khz = 1064000;
+    CHECK(linkCarries(m.khz, 3, 4) && !refusal(list, m, 3, 4, 0, 5120));
+    m.khz = 1064001;
+    CHECK(linkCarries(m.khz, 3, 4) && refusal(list, m, 3, 4, 0, 5120) == kNoWidth);
+}
+
 static void goodDay()
 {
     {   // nothing plugged in, or a level that only listens: no register is written
@@ -582,6 +681,17 @@ static void goodDay()
         CHECK(x.e->scan.halves == (k.w == 3840 ? 2 : 1));
         x.e->scan.show(0xc0000000);
         CHECK(x.e->scan.shown());
+        {                                                           // baldur-dp-wait=2: how far the frame is, from the line counter
+            uint64_t since = 0, left = 0;
+            const uint32_t lines = x.e->scan.lines;
+            CHECK(lines >= (k.w == 3840 ? 2160u : 1080u) && lines < 2400 && x.e->scan.period > 16600000 && x.e->scan.period < 16700000);
+            x.m.r[kMdp + Scan::kLineCount] = 0xabcd0000u | lines / 4;    // only the lower half is the line
+            CHECK(x.e->scan.place(&since, &left) && since + left == x.e->scan.period && since > 4100000 && since < 4200000);
+            x.m.r[kMdp + Scan::kLineCount] = lines;
+            CHECK(!x.e->scan.place(&since, &left));
+            x.m.r[kMdp + Scan::kLineCount] = 0;
+            CHECK(x.e->scan.place(&since, &left) && !since);
+        }
         CHECK(x.m.r[kMdp + x.e->scan.dmaAt(x.e->scan.dma[0]) + 0x104c] == 0xc0000000);
         if (k.w == 3840) {                                          // the right pipe stands right of the left one, and both mixers know both pipes
             const Scan &s = x.e->scan;
@@ -638,6 +748,38 @@ static void badDays()
         x.pull(), x.report(3, true), x.run(9000);
         CHECK(x.drawing);
     }
+    {   // given up, and then the monitor is switched on with the plug in all the time: all it does is a pulse
+        Machine x;
+        x.m.sink.clockNever = true;
+        x.report(3, true), x.run(60000);
+        CHECK(x.e->state == Engine::kGaveUp);
+        const unsigned t = x.m.transfers;
+        x.report(3, true, true), x.run(9000 + 8000);                // still broken: three times again
+        x.report(3, true, true), x.run(1000);                       // and what it says right after that is about our own attempts
+        CHECK(x.m.transfers > t && x.e->state == Engine::kGaveUp && !x.connects);
+        x.run(20000);
+        CHECK(x.e->state == Engine::kGaveUp);
+        x.m.sink.clockNever = false;
+        x.report(3, true, true), x.run(9000);
+        CHECK(x.drawing && x.connects == 1);
+        x.pull(), x.run(1000), x.same();
+    }
+    {   // off and on again four times in a day: each time is a time of its own
+        Machine x;
+        x.report(3, true), x.run(9000);
+        for (unsigned day = 0; day < 4; ++day) {
+            x.run(80000);
+            CHECK(x.drawing);
+            x.m.sink.clockNever = true;
+            x.m.sink.dpcd[0x202] = 0, x.m.sink.dpcd[0x204] = 0;
+            x.report(3, true, true), x.run(2000);
+            CHECK(!x.drawing && x.e->state == Engine::kRetry);
+            x.m.sink.clockNever = false;
+            x.run(9000);
+            CHECK(x.drawing);
+        }
+        x.pull(), x.run(1000), x.same();
+    }
     {   // no answer at all
         Machine x;
         x.m.sink.dead = true;
@@ -672,6 +814,18 @@ static void badDays()
         x.m.sink.edid.clear();
         x.report(3, true), x.run(9000);
         CHECK(x.drawing && x.sizes.back().first == 1280);
+    }
+    {   // 2560x1440 at 144 Hz is not wider than one mixer, but faster: one makes a pixel a clock, and the core runs at 532 MHz (5 % of it are lost). Two mixers.
+        Machine x;
+        const Mode fast = {.w = 2560, .h = 1440, .hfp = 48, .hsw = 32, .hbp = 80, .vfp = 3, .vsw = 5, .vbp = 33, .khz = 580080};
+        detailed(&x.m.sink.edid[54], fast), sum(&x.m.sink.edid[0]);
+        x.m.tick = [&] {x.m.underrunning = x.e->scan.running && x.e->scan.halves == 1 && x.e->scan.width == fast.w && fast.khz / 100 * 105 > 532000;};
+        x.report(3, true), x.run(15000);
+        CHECK(x.drawing && x.sizes.back().first == 2560 && x.sizes.back().second == 1440 && !x.says("does not work"));
+        const Scan &s = x.e->scan;
+        CHECK(s.halves == 2 && x.m.r[kMdp + s.dmaAt(s.dma[1]) + 0x1020] == 1280);
+        x.m.tick = nullptr;
+        x.pull(), x.run(1000), x.same();
     }
     {   // the big mode underruns: the next one
         Machine x;
@@ -715,6 +869,25 @@ static void badDays()
         const unsigned then = x.clears;
         x.e->wantedMode = int(i), x.run(3000);                      // another size: the old picture does not fit
         CHECK(x.drawing && x.clears == then + 1);
+    }
+    {   // plugged in again for macOS's sake: it sees the monitor leave and come back in the mode it had, once, whatever else was asked for before
+        Machine x;
+        x.report(3, true), x.run(8000);
+        unsigned i = 0;
+        while (x.e->list.mode[i].h != 720) ++i;
+        x.e->wantedMode = int(i), x.run(4000);
+        CHECK(x.drawing && x.connects == 1 && x.e->chosen == i);
+        x.e->plugAgain = true, x.run(6000);
+        CHECK(x.drawing && x.connects == 2 && x.disconnects == 1 && x.e->chosen == i && x.sizes.back().second == 720 && !x.e->plugAgain && x.says("shown the monitor again"));
+        x.run(9000);
+        CHECK(x.connects == 2);
+        x.report(0, false), x.run(500);                             // asked for with no monitor there, and again while one comes: it is new to macOS anyway
+        x.e->plugAgain = true, x.run(3000), x.report(3, true), x.run(9000);
+        CHECK(x.drawing && x.connects == 3 && x.disconnects == 2 && !x.e->plugAgain);
+        x.e->plugAgain = true, x.report(0, false), x.run(4000);     // and pulled at that moment
+        CHECK(!x.drawing && x.connects == 3 && x.disconnects == 3);
+        x.report(3, true), x.run(9000);
+        CHECK(x.drawing && x.connects == 4);
     }
     {   // another wish while the first is carried out: one hold after the other, nothing is drawn between them
         Machine x;
@@ -835,6 +1008,118 @@ static void pluggedAgain()
     CHECK(x.drawing && x.e->chosen == i && resets == 2 && parked && roots);
     m.wrote = nullptr;
     x.pull(), x.run(1000), x.same();
+}
+
+// Nobody is there: the monitor sleeps and macOS does not notice.
+static bool gNobody;
+static int gController;
+static void asleep()
+{
+    const auto prepare = [](Machine &x) {
+        gNobody = false, gController = 0;
+        x.e->nobody = [] {return gNobody;};
+        x.e->controller = [](bool on) {gController += on ? 1 : -1;};
+        x.report(3, true), x.run(8000);
+        CHECK(x.drawing && x.connects == 1 && gController == 1 && !x.rests);
+    };
+    const auto reads = [](Machine &x, unsigned i) {return x.m.r[kMdp + x.e->scan.dmaAt(x.e->scan.dma[i]) + 0x104c];};
+    const auto sleeps = [](Machine &x) {
+        return x.resting && !x.drawing && x.e->state == Engine::kAsleep && !x.e->used && !gController && (x.m.sink.dpcd[0x600] & 7) == 2;
+    };
+    {   // there and back, often: nothing is left on, macOS keeps its display, and what it drew last is on the monitor
+        Machine x;
+        prepare(x);
+        const unsigned cleared = x.clears, mode = x.e->chosen;
+        x.m.sink.dpcd[0x600] = 0x21;                                // with a bit of its own
+        for (unsigned i = 1; i <= 6; ++i) {
+            gNobody = true, x.run(1000);
+            CHECK(sleeps(x) && x.rests == i && x.m.sink.dpcd[0x600] == 0x22);
+            x.givenBack();
+            x.run(i == 2 ? 3600000 : 5000);
+            CHECK(sleeps(x));
+            x.e->onScreen = i & 1;                                  // as baldur_dp_show() while it sleeps
+            gNobody = false, x.run(4000);
+            CHECK(x.drawing && !x.resting && x.e->used && gController == 1 && x.m.sink.dpcd[0x600] == 0x21);
+            CHECK(x.connects == 1 && !x.disconnects && x.clears == cleared && x.e->chosen == mode && !x.e->failures);
+            CHECK(reads(x, 0) == kFrame[i & 1] && reads(x, 1) == kFrame[i & 1] + 1920 * 4);
+        }
+        x.pull(), x.run(1000), x.same();
+    }
+    for (const unsigned back : {300u, 2500u, 60000u}) {             // in standby it lets go of its line, and takes it again so long after it was asked to wake
+        Machine x;
+        prepare(x);
+        gNobody = true, x.run(1000), x.report(3, false), x.run(20000);
+        CHECK(sleeps(x) && x.connects == 1 && !x.disconnects);
+        const uint64_t at = x.m.us + back * 1000ull;
+        bool there = false;
+        x.m.tick = [&] {if (!there && x.m.us >= at) there = true, x.report(3, true);};       // in the middle of whatever it is doing
+        gNobody = false, x.run(back + 9000);
+        x.m.tick = nullptr;
+        CHECK(x.drawing && gController == 1 && x.connects == (back < 3000 ? 1 : 2) && x.disconnects == x.connects - 1);
+        x.pull(), x.run(1000), x.same();
+    }
+    {   // pulled while it sleeps, and another one in its place
+        Machine x;
+        prepare(x);
+        gNobody = true, x.run(1000), x.pull(), x.run(500);
+        CHECK(x.disconnects == 1 && x.e->state == Engine::kEmpty && !gController);
+        x.same();
+        gNobody = false, x.report(4, true), x.run(9000);
+        CHECK(x.drawing && x.connects == 2);
+        gNobody = true, x.run(1000);
+        CHECK(sleeps(x));
+        x.report(4, true, false, 1), x.run(9000);                   // turned over in one go: a new monitor, which sleeps as well
+        CHECK(x.connects == 3 && x.disconnects == 2 && sleeps(x));
+        x.pull(), x.run(1000), x.same();
+    }
+    {   // macOS asks for another mode meanwhile: it gets it, then the monitor sleeps again
+        Machine x;
+        prepare(x);
+        gNobody = true, x.run(1000);
+        unsigned i = 0;
+        while (x.e->list.mode[i].h != 720) ++i;
+        x.e->wantedMode = int(i), x.run(6000);
+        CHECK(sleeps(x) && x.e->chosen == i && x.rests == 2 && x.connects == 1 && !x.disconnects);
+        gNobody = false, x.run(4000);
+        CHECK(x.drawing && x.e->chosen == i && x.connects == 1);
+    }
+    {   // it does not answer any more: macOS is told that it has left
+        Machine x;
+        prepare(x);
+        gNobody = true, x.run(1000);
+        x.m.sink.dead = true, gNobody = false, x.run(30000);
+        CHECK(!x.drawing && !x.resting && x.disconnects == 1);
+        x.pull(), x.run(1000), x.same();
+    }
+    uint64_t steps;
+    {
+        Machine x;
+        prepare(x);
+        gNobody = true, x.run(1000), gNobody = false;
+        x.m.steps = 0;
+        while (!x.drawing) dp_pause(x.e->step() * 1000);
+        steps = x.m.steps;
+    }
+    unsigned moments = 0;
+    for (uint64_t at = 1; at < steps; at += at < 2000 ? 23 : steps / 120 + 1, ++moments) {      // pulled while it wakes
+        Machine x;
+        prepare(x);
+        gNobody = true, x.run(1000), gNobody = false;
+        x.m.steps = 0;
+        bool done = false;
+        x.m.tick = [&] {
+            if (done || x.m.steps < at) return;
+            done = true;
+            x.m.sink.dead = true;
+            x.pull();
+        };
+        for (const uint64_t limit = x.m.us + 20000000; !done && x.m.us < limit;) dp_pause(x.e->step() * 1000);
+        CHECK(done);
+        x.run(3000);
+        CHECK(!gController);
+        x.same();
+    }
+    printf("asleep and awake, pulled at %u moments\n", moments);
 }
 
 static void pulledAnywhere()
@@ -1132,15 +1417,159 @@ static void soundTests()
     printf("sound: all passed, pulled at %u moments\n", pulls);
 }
 
+// baldur-dp-direct: the stream moves to a bank of its own at the first mode (bank 2 is the touch driver's too) and keeps it; the address and stride
+// registers; the latch rule on the model's pipe, which names a new address only from the next frame on; a bank nobody shares is set up in place;
+// refusals leave the SMMU alone and say why.
+static void directTests()
+{
+    {                                                               // debug.baldur_dp_direct while the monitor is there: the route moves with the plug it asks for
+        Machine x;
+        x.m.direct = true;
+        x.report(3, true), x.run(8000);
+        CHECK(x.drawing && x.connects == 1 && !x.e->translation.active() && !x.m.routeWrites);
+        x.e->tablePa = 0x123456000ull, x.run(3000);
+        CHECK(x.drawing && !x.e->translation.active() && !x.m.routeWrites);
+        x.e->plugAgain = true, x.run(6000);
+        CHECK(x.drawing && x.connects == 2 && x.e->translation.active() && x.m.routeWrites == 1);
+        x.e->tablePa = 0, x.e->plugAgain = true, x.run(6000);       // off again: pictures are copied, the route stays, the panel reads through it
+        CHECK(x.drawing && x.connects == 3 && x.e->translation.active() && x.m.routeWrites == 1);
+    }
+    {
+        Machine x;
+        x.m.direct = true;
+        x.e->tablePa = 0x123456000ull;
+        x.report(3, true);
+        x.run(8000);
+        CHECK(x.drawing && x.e->translation.active() && x.e->tablePa && x.e->translation.bank == 77 && x.e->translation.home == 2);
+        CHECK(x.says("SMMU: entry 0 shares the display's bank 2: the stream gets bank 77 of its own"));
+        CHECK(x.says("SMMU: the display's stream translates: entry 2 80020800 -> bank 77 (its own; bank 2 is shared with others and stays as found), control 00000127, table 0x123456000, ASID "));
+        const uint64_t kBank = kOwnBank, cba2r = 0x15001800 + 4 * 77;
+        const uint32_t asid = x.m.r[kBank + 0x24] >> 16;
+        CHECK(x.m.r[kBank + 0x20] == 0x23456000 && (x.m.r[kBank + 0x24] & 0xffff) == 1 && asid != 0 && asid != 5 && asid != 9);   // not the USB's or the sensors' number
+        CHECK(x.m.r[kBank + 0x30] == Translation::kTcr && x.m.r[kBank + 0x10] == (2u | 7u << 15) && x.m.r[kBank + 0x38] == 0x44 && x.m.r[kBank + 0x3c] == 0);
+        CHECK(x.m.r[kBank] == kControlRead && x.m.r[cba2r] == 1 && x.m.r[kBank + 0x28] == 0 && x.m.r[kBank + 0x2c] == 0 && x.m.r[kBank + 0x58] == kFormat);
+        CHECK(x.m.r[0x15001000 + 4 * 77] == 0x1f000 && x.m.r[0x15000c08] == 77 && x.m.routeWrites == 1);                 // the bank's attributes as bank 2's; the route moved
+        CHECK(x.m.tlbInvalidations == 1 && x.m.tlbSyncs == 1 && x.m.tlbAsid == asid && x.m.globalInvalidations == 1 && x.m.globalSyncs == 1);
+        CHECK(x.m.r[bankAt(2)] == 0xe0 && x.m.r[0x15000c00] == 2 && x.m.r[0x15000c04] == 2 && x.m.r[0x15000808] == 0x80020800 && x.m.r[0x15001008] == 0x1f000);   // bank 2 and the others as found
+        CHECK(x.m.r[bankAt(78)] == 0x27 && x.m.r[0x15000c00 + 4 * 119] == 78 && x.m.r[bankAt(40)] == 0x27);
+        Scan &s = x.e->scan;
+        const uint64_t rec0 = kMdp + s.dmaAt(s.dma[0]) + 0x1000, rec1 = kMdp + s.dmaAt(s.dma[1]) + 0x1000;
+        CHECK(s.halves == 2 && s.width == 3840 && s.height == 2160 && x.m.r[rec0 + 0x5c] == 3840 * 4 && x.m.r[rec0 + 0x4c] == 0xbe000000);
+        CHECK(s.reading(0) == 0xbe000000 && s.reading(1) == 0xbe000000 + 1920 * 4);
+        const uint32_t f0 = s.frames();                             // a direct picture: window 1, offset 0x4000, the surface's own stride
+        s.show(0x44004000, 15424);
+        CHECK(x.m.r[rec0 + 0x4c] == 0x44004000 && x.m.r[rec0 + 0x5c] == 15424 && x.m.r[rec1 + 0x4c] == 0x44004000 + 1920 * 4 && x.m.r[rec1 + 0x5c] == 15424);
+        baldur_dp_direct::Latch l = {};
+        l.flushed(f0, 0x44004000);
+        CHECK(s.shown() && s.reading(0) == 0xbe000000 && !l.done(s.frames(), s.shown(), s.reading(0)));
+        x.run(20);
+        CHECK(s.frames() > f0 && s.reading(0) == 0x44004000 && l.done(s.frames(), s.shown(), s.reading(0)) && l.named);
+        s.show(0xc0000000, 3840 * 4);                               // the copy path again: its stride is back
+        CHECK(x.m.r[rec0 + 0x5c] == 3840 * 4 && x.m.r[rec0 + 0x4c] == 0xc0000000 && x.m.r[rec1 + 0x4c] == 0xc0000000 + 1920 * 4);
+        uint32_t e2 = 1;
+        CHECK(s.errors(0, &e2) == 0 && e2 == 0);
+        x.m.r[kBank + 0x58] = kFormat | 0x2;                        // a refused access: told, counted, cleared
+        x.m.r[kBank + 0x60] = 0x4c000000;
+        x.m.r[kBank + 0x68] = 0x11;
+        x.run(1500);
+        CHECK(x.e->faults == 1 && x.says("the SMMU refused the display's access to 0x4c000000 (fault 00000402, syndrome 00000011") && x.m.r[kBank + 0x58] == kFormat);
+        x.e->translation.invalidate();
+        CHECK(x.m.tlbInvalidations == 2 && x.m.tlbSyncs == 2);
+        x.pull();
+        x.run(1000);
+        x.same();                                                   // the controller's registers are back; the SMMU keeps translating
+        CHECK((x.m.r[kBank] & 1) && x.e->translation.active());
+        x.report(3, true);
+        x.run(8000);
+        CHECK(x.drawing && x.m.tlbInvalidations == 2 && x.m.globalInvalidations == 1 && x.m.routeWrites == 1 && x.e->tablePa);    // not set up twice
+        x.pull();
+        x.run(1000);
+        x.same();
+    }
+    {                                                               // nobody shares bank 2: the stream still gets a bank of its own, bank 2 untouched
+        Machine x;
+        x.m.direct = true;
+        for (const uint64_t at : {0x15000800ull, 0x15000804ull, 0x15000c00ull, 0x15000c04ull}) x.m.r.erase(at);
+        x.e->tablePa = 0x123456000ull;
+        x.report(3, true);
+        x.run(8000);
+        CHECK(x.drawing && x.e->translation.active() && x.e->translation.bank == 77);
+        CHECK(x.says("SMMU: the display's stream translates: entry 2 80020800 -> bank 77 (its own; bank 2 was the boot loader's and stays as found), control 00000127, table 0x123456000, ASID ") && !x.says("shares"));
+        CHECK(x.m.r[kBank] == 0xe0 && x.m.r[kOwnBank] == kControlRead && x.m.r[kOwnBank + 0x20] == 0x23456000 && x.m.r[0x15001800 + 4 * 77] == 1 && x.m.r[0x15000c08] == 77);
+        CHECK(x.m.tlbInvalidations == 1 && x.m.globalInvalidations == 1 && x.m.globalSyncs == 1 && x.m.routeWrites == 1);
+        x.pull();
+        x.run(1000);
+        x.same();
+    }
+    {                                                               // the SMMU does not finish dropping the old route: the bank stays on and routed, direct is refused
+        Machine x;
+        x.m.direct = true;
+        x.m.r[0x15000074] = 1;
+        x.e->tablePa = 0x123456000ull;
+        x.report(3, true);
+        x.run(8000);
+        CHECK(x.drawing && !x.e->translation.active() && !x.e->tablePa && x.says("the display's stream does not translate (the SMMU did not finish dropping the old route): every picture is copied"));
+        CHECK(x.says("stays on with our table") && x.m.r[kOwnBank] == kControlRead && x.m.r[0x15000c08] == 77 && x.m.r[kBank] == 0xe0 && x.m.routeWrites == 1);
+        x.m.r[0x15000074] = 0;                                      // even with the SMMU answering now, nothing is tried again
+        CHECK(!x.e->translation.enable(0x123456000ull) && !strcmp(x.e->translation.why, "the stream's route is in doubt from an earlier try") && x.m.routeWrites == 1);
+    }
+    {                                                               // the entry changes between look() and the route write: the bank goes off again, nothing routed
+        Machine x;
+        x.m.direct = true;
+        x.m.beforeRoute = [&x] {x.m.r[0x15000c08] = 1u << 16 | 2;};   // a bypass route appears while the bank is set up
+        x.e->tablePa = 0x123456000ull;
+        x.report(3, true);
+        x.run(8000);
+        CHECK(x.drawing && !x.e->translation.active() && !x.e->tablePa && x.says("the display's stream does not translate (the stream's entry changed meanwhile)"));
+        CHECK(x.m.routeWrites == 0 && x.m.globalInvalidations == 0 && !(x.m.r[kOwnBank] & 1) && x.m.r[0x15000c08] == (1u << 16 | 2));
+    }
+    static const char *const kWhy[] = {"the stream's bank is not stage 1 with translation off and no fault", "more than one entry covers the stream", "the stream is not routed to a bank",
+                                       "the stream's bank is not stage 1 with translation off and no fault", "no bank is idle", "the stream's entry covers other streams too"};
+    for (unsigned bad = 0; bad < 6; ++bad) {                        // translating already; two entries; a bypass route; a stage-2 bank; no idle bank; a wide mask: refused, nothing written, the reason said
+        Machine x;
+        x.m.direct = true;
+        x.e->tablePa = 0x123456000ull;
+        if (bad == 0) x.m.r[kBank] |= 1;
+        if (bad == 1) x.m.r[0x15000800 + 4 * 7] = 0x80000800, x.m.r[0x15000c00 + 4 * 7] = 9;
+        if (bad == 2) x.m.r[0x15000c08] = 1u << 16 | 2;
+        if (bad == 3) x.m.r[0x15001008] = 0;
+        if (bad == 4) for (unsigned b = 1; b < 79; ++b) if (b != 2) x.m.r[bankAt(b)] |= 1;     // every bank but the shared one translates for somebody
+        if (bad == 5) x.m.r[0x15000808] = 0x80060800;
+        const auto before = x.m.r;
+        x.report(3, true);
+        x.run(8000);
+        CHECK(x.drawing && !x.e->translation.active() && !x.e->tablePa && x.says("every picture is copied"));
+        CHECK(x.e->translation.why && !strcmp(x.e->translation.why, kWhy[bad]));
+        CHECK(x.says((std::string("the display's stream does not translate (") + kWhy[bad] + "): every picture is copied").c_str()));
+        for (auto &[at, v] : x.m.r)
+            if (at >= 0x15000000 && at < 0x15100000) CHECK((before.count(at) ? before.at(at) : 0) == v);
+        x.pull();
+        x.run(1000);
+        x.same();
+    }
+    {                                                               // no table: nothing about the SMMU (the model stops on a write)
+        Machine x;
+        x.report(3, true);
+        x.run(8000);
+        CHECK(x.drawing && !x.e->translation.active() && !x.says("SMMU"));
+        x.pull();
+        x.run(1000);
+        x.same();
+    }
+}
+
 int main(int count, char **)
 {
     verbose = count > 1;
     edidTests();
+    fastModes();
     numberTests();
     plugTests();
     goodDay();
+    directTests();
     badDays();
     pluggedAgain();
+    asleep();
     pulledAnywhere();
     soundTests();
     printf("all tests passed\n");

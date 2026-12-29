@@ -28,6 +28,11 @@
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
 #include "GopDisplayTraits.h"
+#include "../BaldurPlatform/BaldurSwitch.h"
+#include "../adreno840/PackedPicture.h"
+
+extern "C" const unsigned native_legacy_request_layout[6];     // NativeLegacyDisplay.cpp
+extern "C" const void *baldur_gputurn_plain(uint32_t, void *, const baldur_packed::Picture *, uint32_t, uint32_t, uint32_t *) __attribute__((weak_import));
 
 namespace {
 /* IOMobileFramebufferLegacy instance +0x2380 (26C5035r): the word
@@ -56,7 +61,7 @@ bool gClientLogged;
 bool gClientObservedLogged;
 bool gModeLogged[7];
 bool gAcceptLogged;
-bool gRejectLogged;
+uint32_t gRejected;
 bool gSurfaceLogged;
 bool gTransferOkLogged;
 bool gTransferFailLogged;
@@ -536,7 +541,88 @@ extern "C" uint32_t native_legacy_surface_planes(OSObject *surface)
     return (uint32_t)surfaceField(surface, BALDUR_GOP_SURFACE_PLANES, BALDUR_GOP_SURFACE_PLANES_WIDTH);
 }
 
-extern "C" bool baldur_backlight_power(bool on);     // package/BaldurPlatform/BaldurScreen.cpp
+/* How the pixels of a surface lie in its memory, for both displays: 32-bit BGRA or 64-bit half floats, in rows or, in a surface that macOS made for a
+ * compressed picture, as PackedPicture.h has it. False: not one a display can show. */
+extern "C" bool native_legacy_surface_picture(OSObject *surface, baldur_packed::Picture *picture)
+{
+    const uint32_t format = native_legacy_surface_format(surface), planes = native_legacy_surface_planes(surface);
+    const uint64_t width = native_legacy_surface_width(surface), height = native_legacy_surface_height(surface);
+    const uint64_t stride = native_legacy_surface_stride(surface), base = native_legacy_surface_base_offset(surface);
+    *picture = {};
+    if (!width || !height || width > 16384 || height > 16384) return false;
+    if (baldur_packed::bytesPerPixel(format))
+        return planes <= 1 && !base && baldur_packed::find(format, (uint32_t)width, (uint32_t)height, native_legacy_surface_allocation(surface), *picture);
+    if (planes || (format != 0x42475241u /* 'BGRA' */ && format != 0x52476841u /* 'RGhA' */) || stride > UINT32_MAX) return false;
+    picture->bytesPerPixel = format == 0x42475241u ? 4 : 8;
+    picture->stride = (uint32_t)stride;
+    picture->pixels = base;
+    picture->bytes = base + stride * height;
+    return true;
+}
+
+extern "C" bool baldur_panel_depth(uint32_t *depth, bool tell);
+extern "C" uint32_t baldur_panel_anew(const uint32_t *tell);
+
+/* Whether macOS may draw compressed pictures for the panel (IOMFBCompressionSupport): baldur-fbc on the boot line, bit 0 the panel, bit 1 the monitor
+ * (BaldurDpDisplay.cpp), or debug.baldur_panel_fbc. macOS asks when its window server starts, so a change counts from the next login on. */
+namespace {
+uint32_t gPanelPacks;
+IOService *gPanelDisplay;
+struct sysctl_oid gPanelPacksOid;
+constexpr char kLimits[] = "IOMFBMaxSrcPixels", kPacks[] = "IOMFBCompressionSupport";
+int panelPacksSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    int changed;
+    uint32_t wanted;
+    const int error = baldur_switch::number(oid, request, gPanelPacks, 0, 1, &wanted, &changed);
+    if (error || !changed) return error;
+    OSObject *const now = gPanelDisplay->copyProperty(kLimits);
+    OSDictionary *const limits = OSDynamicCast(OSDictionary, now) ? OSDictionary::withDictionary(static_cast<OSDictionary *>(now)) : nullptr;
+    OSNumber *const number = OSNumber::withNumber(wanted, 32);
+    const bool told = limits && number && limits->setObject(kPacks, number) && gPanelDisplay->setProperty(kLimits, limits);
+    if (told) gPanelPacks = wanted;
+    if (number) number->release();
+    if (limits) limits->release();
+    if (now) now->release();
+    return told ? 0 : EIO;
+}
+
+/* How deep the panel sleeps while it is dark (PanelScan.cpp, PanelSleep.h). */
+struct sysctl_oid gPanelSleepOid;
+int panelSleepSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    int changed;
+    uint32_t now = 0, wanted;
+    (void)baldur_panel_depth(&now, false);
+    const int error = baldur_switch::number(oid, request, now, 0, 6, &wanted, &changed);
+    return error || !changed ? error : baldur_panel_depth(&wanted, true) ? 0 : ENOTSUP;
+}
+struct sysctl_oid gPanelStartOid;
+int panelStartSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    int changed;
+    uint32_t wanted;
+    const int error = baldur_switch::number(oid, request, baldur_panel_anew(nullptr), 0, 1, &wanted, &changed);
+    if (!error && changed) (void)baldur_panel_anew(&wanted);
+    return error;
+}
+}
+extern "C" uint32_t native_legacy_panel_packs(IOService *display)
+{
+    if (gPanelDisplay || !&baldur_gputurn_plain) return gPanelPacks;
+    uint32_t value = 0;
+    if (PE_parse_boot_argn("baldur-fbc", &value, sizeof(value))) gPanelPacks = value & 1;
+    display->retain();
+    gPanelDisplay = display;
+    baldur_switch::publish(gPanelSleepOid, "baldur_panelsleep", panelSleepSysctl, "The panel while it is dark: 0 only without light, 1 the glass sleeps, "
+                           "2 its links' clocks stand still as well, 3 the display controller's too, 4 their transmitters are off, 5 the controller's generators and supplies go down, 6 its way to the memory is given back", baldur_switch::Who::Screen);
+    baldur_switch::publish(gPanelStartOid, "baldur_panel_start", panelStartSysctl, "The panel wakes up: 0 out of its sleep, 1 from its reset, with everything Android's start has",
+                           baldur_switch::Who::Screen);
+    baldur_switch::publish(gPanelPacksOid, "baldur_panel_fbc", panelPacksSysctl, "Pictures for the panel: 0 plain, 1 compressed, from the next login on",
+                           baldur_switch::Who::Screen);
+    return gPanelPacks;
+}
+
 
 namespace {
 volatile uintptr_t gBootScanoutVa = 0;
@@ -570,18 +656,6 @@ extern "C" void baldur_gop_blank_now(void)
         pixels[i] = 0xff000000u;
     }
     __asm__ volatile("dsb sy" ::: "memory");
-}
-
-extern "C" void native_legacy_power_transition(bool on)
-{
-    static int lastState = -1;
-    const int next = on ? 1 : 0;
-    if (lastState == next) {
-        return;
-    }
-    lastState = next;
-    printf("BALDUR GopDisplay: pm transition -> %s\n", on ? "ON" : "OFF");
-    (void)baldur_backlight_power(on);
 }
 
 extern "C" void native_legacy_registration_observed(IOService *display)
@@ -666,7 +740,7 @@ extern "C" void native_legacy_swap_validation_observed(bool accepted, unsigned r
 {
     /* Reasons: 1 gate off or no request, 2 no single surface, 3 layers/rects/
      * options/dimensions refused, 4 surface format/geometry/backing refused,
-     * 5 accepted blank swap, 0 accepted. */
+     * 5 accepted blank swap, 6 accepted and nothing new to show (SwapKind.h), 0 accepted. */
     if (accepted) {
         if (!gAcceptLogged) {
             gAcceptLogged = true;
@@ -681,10 +755,27 @@ extern "C" void native_legacy_swap_validation_observed(bool accepted, unsigned r
                    (unsigned long long)native_legacy_surface_stride(object),
                    (unsigned long long)native_legacy_surface_allocation(object));
         }
-    } else if (!gRejectLogged) {
-        gRejectLogged = true;
-        printf("BALDUR GopDisplay: first swap rejected reason=%u request=%p surface=%p\n",
-               reason, request, surface);
+    } else {
+        /* Every new kind of refusal, eight of them, and else again and again: refused pictures come 165 times a second, and the family's line about each
+         * pushes a single one out of the log. Only every 512th was not enough: macOS sends one that is refused each time it switches the display off. */
+        static uint32_t kinds[8][4], known;
+        uint32_t kind[4] = {reason};
+        if (request) memcpy(kind + 1, (const unsigned char *)request + native_legacy_request_layout[2], 12);
+        bool fresh = known < 8;
+        for (uint32_t i = 0; i < known; ++i) fresh = fresh && memcmp(kinds[i], kind, sizeof kind) != 0;
+        if (fresh) memcpy(kinds[known++], kind, sizeof kind);
+        if (gRejected++ % 512 && !fresh) return;
+        OSObject *object = reason >= 3 ? (OSObject *)const_cast<void *>(surface) : nullptr;     // 3 and up: it is an IOSurface
+        uint32_t f[5][4] = {};
+        const unsigned words[5] = {4, 4, 3, 3, 2};     /* source, destination, layer masks, options, dimensions */
+        for (unsigned i = 0; request && i < 5; ++i)
+            memcpy(f[i], (const unsigned char *)request + native_legacy_request_layout[i], words[i] * 4);
+        printf("BALDUR GopDisplay: swap %u rejected reason=%u surface=%d from %u,%u %ux%u to %u,%u %ux%u masks %x/%x/%x options %x/%x/%x "
+               "dimensions %ux%u, surface %llux%llu fmt=%08x planes=%u stride=%llu alloc=%llu\n", gRejected, reason, surface != nullptr, f[0][0], f[0][1], f[0][2], f[0][3], f[1][0], f[1][1], f[1][2],
+               f[1][3], f[2][0], f[2][1], f[2][2], f[3][0], f[3][1], f[3][2], f[4][0], f[4][1],
+               (unsigned long long)native_legacy_surface_width(object), (unsigned long long)native_legacy_surface_height(object),
+               (unsigned)native_legacy_surface_format(object), (unsigned)native_legacy_surface_planes(object),
+               (unsigned long long)native_legacy_surface_stride(object), (unsigned long long)native_legacy_surface_allocation(object));
     }
 }
 
@@ -1441,11 +1532,6 @@ extern "C" __attribute__((weak)) void sheng_dpu_vblank_arm(bool enable)
 extern "C" __attribute__((weak)) uint64_t sheng_dpu_vblank_last_abs(void)
 {
     return 0;
-}
-
-extern "C" __attribute__((weak)) void sheng_display_standby_notify(bool off)
-{
-    (void)off;
 }
 
 extern "C" __attribute__((weak)) void sheng_display_standby_wait_awake(void)

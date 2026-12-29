@@ -7,6 +7,8 @@
 //
 // Boot arguments: baldur-hz=<rate> (165; 0: as the boot loader left it), baldur-modes=1 (macOS may choose 120, 90 or 60 Hz instead, PanelModes.h;
 // 0 or absent: only the one rate), baldur-flip=0 (one buffer), baldur-idle=0 (always the full rate),
+// baldur-panelsleep=<0..3> (PanelSleep.h: how deep the panel sleeps two seconds after it went dark; 0 or absent: only its light goes out; sysctl
+// debug.baldur_panelsleep changes it), baldur-panel-start=1 (the glass wakes up from its reset, as Lenovo's Android does it: PanelStart.h; sysctl debug.baldur_panel_start),
 // baldur-mdp=0 (do not raise the controller's clock), baldur-white=0 (white as the panel makes it, 7400 K; 1 or absent: D65; a larger number: three
 // bytes of red, green, blue), baldur-night (macOS's Night Shift in the controller's colour matrix; 0 or absent: off, 1: only report what macOS
 // sends, 2: follow it, 3: follow it relative to the first one sent, for a macOS that sends a warm one with Night Shift off). With baldur-hz=0 and baldur-flip=0 no register is touched at all.
@@ -27,16 +29,22 @@
 #include "PanelNight.h"
 #include "PanelPower.h"
 #include "PanelScan.h"
+#include "PanelSleep.h"
+#include "PmicPin.h"
 #include "PanelTiming.h"
+#include "Trail.h"
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size);
+extern "C" void baldur_screen_shows(void) __attribute__((weak_import));     // BaldurScreen.cpp
+extern "C" void baldur_touch_rest(bool on) __attribute__((weak_import));    // BaldurTouch.cpp
+extern "C" bool baldur_dp_passes_low(uint32_t bank) __attribute__((weak_import));     // BaldurDp.cpp
 
 using namespace baldur_panel;
 
 namespace {
 
 constexpr uint64_t kMdp = 0x9801000, kMdpBytes = 0x190000;          // device tree: mdp_phys 0x9800000, sde-off 0x1000
-constexpr uint64_t kDsi[2] = {0x9ac0000, 0x9ac3000}, kDispCc = 0x9ba2000, kSmmu = 0x15000000;
+constexpr uint64_t kDsi[2] = {0x9ac0000, 0x9ac3000}, kDsiPhy[2] = {0x9ac1000, 0x9ac4000}, kDispCc = 0x9ba2000, kSmmu = 0x15000000;
 constexpr uint32_t kEngine[2] = {0x18e000, 0x18f000};               // INTF 1 and 2
 constexpr uint32_t kEngines = 1u << 1 | 1u << 2;
 enum : uint32_t {
@@ -44,10 +52,11 @@ enum : uint32_t {
     kCtl = 0x1f000, kCtlStep = 0x1000, kCtls = 6, kFlush = 0x18, kCtlEngines = 0xf4, kEngineFlush = 0x110,
     kStatus = 0x14, kClear = 0x18,                                  // interrupts, latched whether enabled or not
     kRec0 = 0x1000, kRec1 = 0x3000, kAddress = 0x4c, kStride = 0x5c, kShowing = 0x64,
-    kDsiHold = 0x1e8,
+    kDsiTake = 0x1e4, kDsiHold = 0x1e8,                             // DSI_TIMING_FLUSH, DSI_TIMING_DB_MODE in Qualcomm's dsi_ctrl_reg.h
     kClockCommand = 0x8164, kClockConfig = 0x8168, kPllMode = 0, kPllL = 0x10, kPllAlpha = 0x14,
 };
-constexpr uint32_t kUnderrun = 1u << 26 | 1u << 28;
+constexpr uint32_t kUnderrun = 1u << 26 | 1u << 28;                 // INTF 1, INTF 2
+constexpr uint32_t lateHalves(uint32_t status) { return (status >> 26 & 1) | (status >> 28 & 1) << 1; }
 struct Fetcher {uint32_t at, flush;};                               // SSPP: VIG 0-3, DMA 0-5
 constexpr Fetcher kFetchers[] = {{0x2b000, 0}, {0x34000, 1}, {0x3d000, 2}, {0x46000, 18}, {0x97000, 11}, {0xa0000, 12}, {0xa9000, 24}, {0xb2000, 25}, {0xbb000, 13}, {0xc4000, 14}};
 
@@ -74,11 +83,17 @@ const Rate *gRate = &kRates[4];
 uint32_t gHz, gLines, gLineClocks, gWanted;                         // gLines: of a frame, as it is set now
 uint32_t gLevel;                                                    // 0: full rate, 1: 60 Hz, 2: slowest
 Modes gModes = {1, {120}};                                          // what macOS is offered; one: no choice
-uint32_t gMode;                                                     // the one that is on
+uint32_t gMode;                                                     // the one that is on, or the one a sleeping panel will wake up with
 IOLock *gChoice;                                                    // one request at a time; nullptr: no choice
 uint32_t gFailed[kModes];                                           // how often in a row
 uint32_t gAsked, gAnswered, gRefused;                               // the request's number << 8 | the mode; the last one that has been dealt with
 uint32_t gFlipped, gUnderruns, gLate, gSlowed;
+uint64_t gLitTicks, gSlowTicks;                                     // awake, and of that slowed: a count alone does not say for how long
+
+// The panel's sleep (PanelSleep.h). Who comes here while it sleeps finds a controller that takes everything at once and is always at its first line;
+// what it is given is kept and handed to the real one when it wakes up. Only the thread below touches its registers meanwhile.
+volatile uint32_t gAsleep, gDark, gDepth, gMonitors;                // gAsleep and gDark change under gLock. gDepth: as deep as wished
+uint64_t gDarkSince;
 thread_call_t gTick;
 void (*gCallback)(void *);
 void *gContext;
@@ -103,15 +118,37 @@ void note(const char *format, ...)
 }
 
 inline void barrier() { __asm__ volatile("dsb sy" ::: "memory"); }
-inline uint32_t get(uint32_t at) { return *reinterpret_cast<volatile uint32_t *>(gMdp + at); }
-inline void put(uint32_t at, uint32_t value) { *reinterpret_cast<volatile uint32_t *>(gMdp + at) = value; barrier(); }
-inline uint32_t get(volatile uint8_t *base, uint32_t at) { return *reinterpret_cast<volatile uint32_t *>(base + at); }
-inline void put(volatile uint8_t *base, uint32_t at, uint32_t value) { *reinterpret_cast<volatile uint32_t *>(base + at) = value; barrier(); }
+inline uint32_t get(volatile uint8_t *base, uint32_t at)
+{
+    baldur_register *const mark = baldur_register_in("display", reinterpret_cast<uintptr_t>(base) + at);     // for the panic's log (Trail.h)
+    const uint32_t value = *reinterpret_cast<volatile uint32_t *>(base + at);
+    baldur_register_out(mark, reinterpret_cast<uintptr_t>(base) + at);
+    return value;
+}
+inline void put(volatile uint8_t *base, uint32_t at, uint32_t value)
+{
+    baldur_register *const mark = baldur_register_in("display", reinterpret_cast<uintptr_t>(base) + at);
+    *reinterpret_cast<volatile uint32_t *>(base + at) = value;
+    barrier();
+    baldur_register_out(mark, reinterpret_cast<uintptr_t>(base) + at);
+}
+inline uint32_t get(uint32_t at) { return get(gMdp, at); }
+inline void put(uint32_t at, uint32_t value) { put(gMdp, at, value); }
 inline volatile uint8_t *map(uint64_t at, uint64_t bytes) { return reinterpret_cast<volatile uint8_t *>(ml_io_map(at, bytes)); }
 
-inline uint32_t line() { return get(kEngine[0] + kLine) & 0xffff; }
+inline uint32_t line() { return gAsleep ? 0 : get(kEngine[0] + kLine) & 0xffff; }
 constexpr uint32_t kCtlFlush = 1u << 17;                            // of the path itself: a change of the rate sets it too
-inline bool taken() { return !(get(gFlushAt) & gFlushBits & ~kCtlFlush); }
+// How many lines the second half's engine is ahead of the first one's. Both show one picture and one compressed stream each: they have to run in step.
+inline int32_t apart()
+{
+    if (gAsleep) return 0;
+    const int32_t lines = int32_t(gLines);
+    int32_t by = int32_t(get(kEngine[1] + kLine) & 0xffff) - int32_t(get(kEngine[0] + kLine) & 0xffff);
+    if (by > lines / 2) by -= lines;
+    if (by < -lines / 2) by += lines;
+    return by;
+}
+inline bool taken() { return gAsleep || !(get(gFlushAt) & gFlushBits & ~kCtlFlush); }
 
 uint64_t ticks(uint64_t ns)
 {
@@ -141,6 +178,7 @@ void clearOfRefresh()
 
 void show(uint32_t physical)                                        // under gLock
 {
+    if (gAsleep) return;                                            // the newest one is shown when the panel wakes up
     for (uint32_t i = 0; i < gPipeCount; ++i) put(gPipes[i].address, physical + gPipes[i].offset);
     put(gFlushAt, get(gFlushAt) | gFlushBits);
 }
@@ -148,7 +186,8 @@ void show(uint32_t physical)                                        // under gLo
 // ---- where the picture comes from ---------------------------------------------------------------------------------------------------
 
 // The controller's memory accesses go through the apps SMMU, stream 0x800. They must reach memory untranslated, as the boot loader's buffer does:
-// no entry for the stream, one that bypasses, or a context bank that is switched off.
+// no entry for the stream, one that bypasses, or a context bank that is switched off. Or the monitor's driver has moved the stream to a bank of its own
+// (baldur-dp-direct, a monitor there before the panel starts): its table leaves everything above 2 GiB as it is, and every buffer here is there.
 bool untranslated()
 {
     volatile uint8_t *global = map(kSmmu, 0x1000);
@@ -168,7 +207,8 @@ bool untranslated()
             fault = context ? get(context, 0x58) : 0;
         }
         note("SMMU entry %u: match %#x route %#x bank control %#x fault %#x\n", i, smr, route, control, fault);
-        ok = ok && (kind == 1 || (kind == 0 && !(control & 1)));
+        const bool monitors = kind == 0 && &baldur_dp_passes_low && baldur_dp_passes_low(bank);
+        ok = ok && (kind == 1 || (kind == 0 && !(control & 1)) || (monitors && !(fault & 0xc00001fe)));
         ++seen;
     }
     if (!seen) note("SMMU has no entry for the display (global control %#x)\n", get(global, 0));
@@ -263,26 +303,31 @@ thread_call_t gNightCall;
 
 // The white point's gains (kKeep: as they are) behind macOS's colours (nullptr: as they are).
 constexpr uint32_t kKeep = ~0u;
+void putWhite()                                                     // under gLock
+{
+    if (gAsleep || !gWhiteOk) return;
+    clearOfRefresh();
+    for (unsigned side = 0; side < 2; ++side) {
+        for (unsigned out = 0; out < 3; ++out)
+            for (unsigned in = 0; in < 3; ++in) put(kDspp[side] + kPcc + pccAt(out, in), nightWord(gNightCoded, gWhite, out, in));
+        put(kDspp[side] + kPcc, gWhite != kAsMade || !(gNightCoded == kPlain));
+        put(gFlushAt - kFlush + kDsppFlush + 4 * side, 1u << 4);
+    }
+    put(gFlushAt, get(gFlushAt) | kColourFlush);
+}
 bool setWhite(uint32_t gains, const Colours *night = nullptr)
 {
     if (!gWhiteOk) return false;
     {
         Locked lock;
         if (night) gNightCoded = *night;
-        if (gains == kKeep) gains = gWhite;
-        clearOfRefresh();
-        for (unsigned side = 0; side < 2; ++side) {
-            for (unsigned out = 0; out < 3; ++out)
-                for (unsigned in = 0; in < 3; ++in) put(kDspp[side] + kPcc + pccAt(out, in), nightWord(gNightCoded, gains, out, in));
-            put(kDspp[side] + kPcc, gains != kAsMade || !(gNightCoded == kPlain));
-            put(gFlushAt - kFlush + kDsppFlush + 4 * side, 1u << 4);
-        }
-        put(gFlushAt, get(gFlushAt) | kColourFlush);
-        gWhite = gains;
+        if (gains != kKeep) gWhite = gains;
+        putWhite();
+        if (gAsleep) return true;
     }
     for (uint32_t i = 0; i < 80; ++i) {
         IOSleep(1);
-        if (!(get(gFlushAt) & kColourFlush)) return true;
+        if (gAsleep || !(get(gFlushAt) & kColourFlush)) return true;
     }
     return false;
 }
@@ -368,7 +413,22 @@ void read(Registers &r, unsigned side)
     for (uint32_t i = 0; i < kDsiCount; ++i) r.dsi[i] = get(gDsi[side], kDsiOffset[i]);
 }
 
+// The end of the hold, once both engines have begun a picture with the new values. By the one thread that changes the timing, so nothing else can
+// come in between. Without pictures it ends all the same: then there is nothing left to disturb.
+void letGo(const uint32_t (&from)[2])
+{
+    uint32_t ms = 0;
+    for (; ms < 100 && (get(kEngine[0] + kFrames) - from[0] < 2 || get(kEngine[1] + kFrames) - from[1] < 2); ++ms) IOSleep(1);
+    for (volatile uint8_t *dsi : gDsi) put(dsi, kDsiHold, 0);
+    if (ms == 100) IOLog("BALDUR Panel: no two pictures in %u ms after a change of the timing\n", ms);
+}
+
 // Both links at once, in the upper half of a frame; the controller takes them over together at the next refresh.
+// The engines do that by themselves: their values wait for the flush and the end of the picture. A link's only do so while it is held, and it takes
+// them at the end of the picture when it is told to (kDsiTake); Qualcomm's dsi_ctrl_async_timing_update, dsi_ctrl_timing_db_update. The first version
+// let go at once: for the rest of that picture the link had the new length of a line and its engine still sent the old one. That went well between 120
+// and 60 Hz (424 clocks both) and from 165 (336) to 120; after 120 to 90 (616) every frame came late, at 120 Hz too (28 December 2026). In this order
+// none did, in 23 changes between all four rates on the same day.
 bool setTiming(const Rate &rate, uint32_t lines)
 {
     if (!gFlushAt) return false;
@@ -376,22 +436,27 @@ bool setTiming(const Rate &rate, uint32_t lines)
         // A slowed frame is a long one: its end is as far away as in a short one until much later. A finger must not wait for the next frame.
         const uint32_t late = gLines > 3120 ? gLines - 1320 : 1800;
         for (uint32_t i = 0; i < 6000 && (line() < 200 || line() > late); ++i) IODelay(10);
-        Locked lock;
-        const uint32_t at = line();
-        if (at < 200 || at > late + 200) continue;
-        for (volatile uint8_t *dsi : gDsi) put(dsi, kDsiHold, 1);
-        for (unsigned side = 0; side < 2; ++side) {
-            const Registers r = timing(gFound[side], rate, lines);
-            for (uint32_t i = 0; i < kIntfCount; ++i)
-                if (r.intf[i] != get(kEngine[side] + kIntfOffset[i])) put(kEngine[side] + kIntfOffset[i], r.intf[i]);
-            for (uint32_t i = 0; i < kDsiCount; ++i) put(gDsi[side], kDsiOffset[i], r.dsi[i]);
+        uint32_t frames[2];
+        {
+            Locked lock;
+            const uint32_t at = line();
+            if (at < 200 || at > late + 200) continue;
+            for (volatile uint8_t *dsi : gDsi) put(dsi, kDsiHold, 1);
+            for (unsigned side = 0; side < 2; ++side) {
+                const Registers r = timing(gFound[side], rate, lines);
+                for (uint32_t i = 0; i < kIntfCount; ++i)
+                    if (r.intf[i] != get(kEngine[side] + kIntfOffset[i])) put(kEngine[side] + kIntfOffset[i], r.intf[i]);
+                for (uint32_t i = 0; i < kDsiCount; ++i) put(gDsi[side], kDsiOffset[i], r.dsi[i]);
+            }
+            for (volatile uint8_t *dsi : gDsi) put(dsi, kDsiTake, 1);
+            put(gFlushAt - kFlush + kEngineFlush, kEngines);
+            put(gFlushAt, get(gFlushAt) | 1u << 31 | kCtlFlush);
+            for (unsigned side = 0; side < 2; ++side) frames[side] = get(kEngine[side] + kFrames);
+            gRate = &rate;
+            gLines = lines;
+            gLineClocks = lineClocks(rate);
         }
-        for (volatile uint8_t *dsi : gDsi) put(dsi, kDsiHold, 0);
-        put(gFlushAt - kFlush + kEngineFlush, kEngines);
-        put(gFlushAt, get(gFlushAt) | 1u << 31 | kCtlFlush);
-        gRate = &rate;
-        gLines = lines;
-        gLineClocks = lineClocks(rate);
+        letGo(frames);
         return true;
     }
     return false;
@@ -402,7 +467,7 @@ Measured measure(uint32_t ms)
 {
     // From the first frame that begins to the last one: counting what fits into the time would be a whole frame off, 7 Hz.
     const uint64_t end = mach_absolute_time() + ticks(uint64_t(ms) * 1000000);
-    uint32_t first = 0, seen = get(kEngine[0] + kFrames), bad = 0;
+    uint32_t first = 0, seen = get(kEngine[0] + kFrames), bad = 0, halves = 0;
     uint64_t start = 0, last = 0;
     put(kClear, kUnderrun);
     while (mach_absolute_time() < end) {
@@ -412,12 +477,14 @@ Measured measure(uint32_t ms)
         seen = now;
         last = mach_absolute_time();
         if (!start) start = last, first = now;
-        if (get(kStatus) & kUnderrun) ++bad, put(kClear, kUnderrun);
+        if (const uint32_t late = get(kStatus) & kUnderrun) ++bad, halves |= lateHalves(late), put(kClear, kUnderrun);
     }
     const uint32_t frames = start ? seen - first : 0;
     const uint64_t ns = nanoseconds(last - start);
-    return {ns ? uint32_t(uint64_t(frames) * 1000000000000ull / ns) : 0, frames, bad};
+    return {ns ? uint32_t(uint64_t(frames) * 1000000000000ull / ns) : 0, frames, bad, halves, apart()};
 }
+
+Supplies gSupplies;
 
 // The controller's core clock: the vendor's driver runs it at 600 MHz for 165 Hz and at 532 for 120 (measured on Android). Raised only when it is
 // the PLL and divider that are expected, after the rail has acknowledged more voltage.
@@ -431,7 +498,7 @@ void raiseClock()
     (void)PE_parse_boot_argn("baldur-mdp", &allowed, sizeof allowed);
     if (allowed > 1 && allowed <= 650) wanted = allowed * 1000000;
     if (!allowed || now < 300000000 || now >= wanted || !(mode >> 31)) return;
-    if (!raiseDisplayRail()) {
+    if (!gSupplies.ask(true)) {
         note("no answer to the request for more voltage, clock left as it is\n");
         return;
     }
@@ -483,6 +550,12 @@ void startRate()
     if (gRate->hz != 120) (void)setTiming(kRates[4], frameLines(kRates[4]));
 }
 
+void says(uint32_t mode)                                            // what macOS gets for an answer, and its frame clock with it
+{
+    __atomic_store_n(&gHz, gModes.hz[mode], __ATOMIC_RELEASE);
+    __atomic_store_n(&gMode, mode, __ATOMIC_RELEASE);
+}
+
 // Another rate, because macOS asks for it: only from the thread below, as every change of the timing after the start.
 void choose(uint32_t mode)
 {
@@ -495,17 +568,18 @@ void choose(uint32_t mode)
         }
         static Measured look() { return measure(120); }
     } panel;
-    const Rate &from = *rateOf(gModes.hz[gMode]), &to = *rateOf(gModes.hz[mode]);
+    const Rate &from = *gRate, &to = *rateOf(gModes.hz[mode]);      // gMode may be `to` already: chosen while the panel slept
     const uint64_t begin = mach_absolute_time();
     Measured seen;
     const bool good = change(panel, from, to, seen);
     __atomic_store_n(&gLevel, 0, __ATOMIC_RELEASE);
-    if (good) {
-        __atomic_store_n(&gHz, to.hz, __ATOMIC_RELEASE);
-        __atomic_store_n(&gMode, mode, __ATOMIC_RELEASE);
-        gFailed[mode] = 0;
-    } else ++gRefused, ++gFailed[mode];
-    IOLog("BALDUR Panel: macOS chooses %u Hz: measured %u mHz, %u of %u frames late, %s after %llu ms\n", to.hz, seen.milliHertz, seen.bad, seen.frames,
+    if (good) memset(gFailed, 0, sizeof gFailed);                   // who chooses something else in between may have the other one tried again
+    else ++gRefused, ++gFailed[mode];
+    uint32_t on = mode;
+    for (uint32_t i = 0; !good && i < gModes.count; ++i)
+        if (gModes.hz[i] == from.hz) on = i;
+    says(on);
+    IOLog("BALDUR Panel: macOS chooses %u Hz: measured %u mHz, %u of %u frames late (halves %u, %d lines apart), %s after %llu ms\n", to.hz, seen.milliHertz, seen.bad, seen.frames, seen.late, seen.apart,
           good ? "done" : "NOT taken, the old rate again", nanoseconds(mach_absolute_time() - begin) / 1000000);
 }
 
@@ -540,23 +614,186 @@ void tick(thread_call_param_t, thread_call_param_t)
     if (gCallback) gCallback(gContext);
 }
 
+// ---- is it what was handed over? ----------------------------------------------------------------------------------------------------
+
+// The controller clears a flush bit when it has taken an address. Whether it then reads from there, a register of each pipe tells: looked at while
+// nothing new comes, twice in a row for the same buffer. An old picture on a still screen is either the controller's doing, and is told here, or
+// was handed over like that (m3-log15: the desktop for three seconds after waking up, and no way to tell).
+uint32_t gElsewhere;
+void checkShown()                                                   // the keep thread only
+{
+    static uint32_t before;
+    uint32_t wanted = 0, now = 0;
+    {
+        Locked lock;
+        if (!gFlips) return;
+        gRotation.settle(taken());
+        if (gRotation.next == Rotation::kNone) {
+            wanted = gPhysical[gRotation.shown];
+            for (uint32_t i = 0; i < gPipeCount && (!i || now == wanted); ++i) now = get(gPipes[i].address - kAddress + kShowing) - gPipes[i].offset;
+        }
+    }
+    const bool same = now == wanted;
+    if (!same && before == wanted && ++gElsewhere <= 8)
+        IOLog("BALDUR Panel: the controller shows %#x, not %#x that was handed to it %llu ms ago (flush %#x, %u lines): %u\n", now, wanted,
+              nanoseconds(mach_absolute_time() - gHanded) / 1000000, get(gFlushAt), gLines, gElsewhere);
+    before = same ? 0 : wanted;
+}
+
+// ---- the panel's sleep ---------------------------------------------------------------------------------------------------------------
+
+// The glass's reset line, pin 10 of the power chip with the number 5 (pmh0110_f_e0; panel node in this tablet's device tree, tb323fu-linux baldur-display.dtsi).
+// The boot loader leaves it high. It is only used for a start from the reset (PanelStart.h), and only once it has been seen to be that: an output, high.
+struct ResetLine {
+    static constexpr uint32_t kBlock = 5u << 8 | (0x8800 + 0x100 * (10 - 1)) >> 8;
+    baldur_pmic::OutputPin pin;
+    volatile uint8_t *channel = nullptr;
+    uint32_t get(uint32_t at) const { return *reinterpret_cast<volatile uint32_t *>(channel + at); }
+    void put(uint32_t at, uint32_t value) const { *reinterpret_cast<volatile uint32_t *>(channel + at) = value; barrier(); }
+    static void microsecond() { IODelay(1); }
+    bool find()                                                     // once, from the panel's thread
+    {
+        if (channel) return true;
+        static uint32_t tries;
+        if (tries++) return false;
+        volatile uint32_t *const core = reinterpret_cast<volatile uint32_t *>(map(0x0c400000, 0x1000)), *const blocks = reinterpret_cast<volatile uint32_t *>(map(0x0c403000, 0x8000)),
+                          *const owners = reinterpret_cast<volatile uint32_t *>(map(0x0c42a000, 0x8000));
+        if (!core || !blocks || !owners || core[0] >> 28 != 8) return false;
+        const int n = baldur_pmic::channelOf(kBlock, core[1] & 0x1fff, [=](uint32_t i) { return blocks[i]; }, [=](uint32_t i) { return owners[i]; });
+        const uint64_t at = 0x0c900000 + 0x200 * uint64_t(n < 0 ? 0 : n);
+        volatile uint8_t *const page = n < 0 ? nullptr : map(at & ~0xfffull, 0x1000);
+        channel = page ? page + (at & 0xfff) : nullptr;
+        const bool good = channel && pin.look(*this) && (pin.level & pin.kHigh);
+        IOLog("BALDUR Panel: the glass's reset line: channel %d, type %#x mode %#x level %#x enable %#x: %s\n", n, pin.type, pin.mode, pin.level, pin.enable, good ? "usable" : "NOT used");
+        if (!good) channel = nullptr;
+        return good;
+    }
+} gResetLine;
+uint32_t gAnew;                                                     // baldur-panel-start=1, debug.baldur_panel_start
+
+struct Hardware {                                                   // for PanelSleep.h
+    volatile uint8_t *clocks, *senders[2];
+    volatile uint32_t *word;                                        // behind the second picture, where the controller and the links read as well
+    uint32_t mdp(uint32_t at) { return get(at); }
+    void mdp(uint32_t at, uint32_t value) { put(at, value); }
+    uint32_t dsi(uint32_t side, uint32_t at) { return get(gDsi[side], at); }
+    void dsi(uint32_t side, uint32_t at, uint32_t value) { put(gDsi[side], at, value); }
+    uint32_t cc(uint32_t at) { return get(clocks, at); }
+    void cc(uint32_t at, uint32_t value) { put(clocks, at, value); }
+    uint32_t phy(uint32_t side, uint32_t at) { return get(senders[side], at); }
+    void phy(uint32_t side, uint32_t at, uint32_t value) { put(senders[side], at, value); }
+    bool supply(bool lit) { return gSupplies.ask(lit); }
+    bool supplied() { return gSupplies.own() || gSupplies.ask(true); }
+    bool path(bool lit) { return gSupplies.path(lit); }
+    void us(uint32_t n) { IODelay(n); }
+    void ms(uint32_t n) { IOSleep(n); }
+    uint32_t command(const uint8_t *bytes, uint32_t length)         // whole words, one page at most
+    {
+        for (uint32_t i = 0; i < length / 4; ++i) {
+            uint32_t one;
+            memcpy(&one, bytes + 4 * i, sizeof one);
+            word[i] = one;
+        }
+        barrier();
+        return gPhysical[1] + kSpareBytes - 4096;
+    }
+    bool anew() { return __atomic_load_n(&gAnew, __ATOMIC_ACQUIRE) && gResetLine.find(); }
+    bool line(bool high) { return gResetLine.pin.set(gResetLine, high); }
+    void restart()
+    {
+        Locked lock;
+        gAsleep = 0;
+        gRotation.settle(true);
+        if (gFlips) show(gPhysical[gRotation.shown]);
+        putWhite();
+        put(gFlushAt - kFlush + kEngineFlush, kEngines);
+        put(gFlushAt, get(gFlushAt) | 1u << 31 | kCtlFlush);
+    }
+} gHardware;
+PanelSleep<Hardware> gSleep(gHardware);
+uint32_t gTriesUp, gTriesDown, gNapsTold;
+constexpr uint32_t kQuickTries = 10;                                // to wake up: then only every other second, and one line in thirty
+
+// By the thread below, every time it looks. true: the panel sleeps, and nothing else is to be done with it.
+bool nap()
+{
+    const uint32_t deep = __atomic_load_n(&gDepth, __ATOMIC_ACQUIRE), most = __atomic_load_n(&gMonitors, __ATOMIC_ACQUIRE) ? uint32_t(kLinks) : uint32_t(kDeepest);
+    const uint64_t from = mach_absolute_time();
+    uint32_t wanted;
+    {
+        Locked lock;
+        wanted = !gDark || (!gSleep.depth && from - gDarkSince < ticks(2000000000)) ? 0 : deep < most ? deep : most;
+        if (!gSleep.depth && (!wanted || gTriesDown >= 3)) return false;
+        if (wanted) gAsleep = 1;
+    }
+    if (gSleep.depth && wanted) {
+        if (gSleep.depth != wanted) gSleep.deeper(wanted);
+        return true;
+    }
+    const bool up = !wanted;
+    if (!up && baldur_touch_rest) baldur_touch_rest(true);          // it is told while pictures still come
+    const bool done = up ? gSleep.up() : gSleep.down(wanted);
+    if (!up && !done) {
+        {
+            Locked lock;
+            if (gDark) ++gTriesDown;                                // three tries in one dark spell (baldur_panel_lit)
+        }
+        gHardware.restart();                                        // the engines still run: this is a picture as any other
+        if (baldur_screen_shows) baldur_screen_shows();             // whoever lit it meanwhile was told to wait for this
+    }
+    if (up && !done && gTriesUp >= kQuickTries ? !(gTriesUp % 30) : ++gNapsTold <= 40 || !done)
+        IOLog("BALDUR Panel: %s, depth %u, after %llu ms; %u times asleep, %u steps failed%s%s\n", up ? done ? "awake" : "does NOT wake up" : done ? "asleep" : "does NOT sleep",
+              gSleep.depth, nanoseconds(mach_absolute_time() - from) / 1000000, gSleep.sleeps, gSleep.failures, gSleep.failed ? ", last " : "", gSleep.failed ? gSleep.failed : "");
+    if (up) {
+        gTriesUp = done ? 0 : gTriesUp + 1;
+        __atomic_store_n(&gLastUse, mach_absolute_time(), __ATOMIC_RELEASE);
+        if ((done || gTriesUp == 3) && baldur_screen_shows) baldur_screen_shows();      // the light, also when it does not work out: then it is seen
+    }
+    if (up == done && baldur_touch_rest) baldur_touch_rest(false);  // awake: it wakes up with it, while the light is already on
+    return !up == done;
+}
+
+void startSleep()
+{
+    uint32_t depth = 0;
+    (void)PE_parse_boot_argn("baldur-panelsleep", &depth, sizeof depth);
+    (void)PE_parse_boot_argn("baldur-panel-start", &gAnew, sizeof gAnew);
+    gHardware.clocks = map(kDispCc, 0x9000);
+    for (uint32_t side = 0; side < 2; ++side) gHardware.senders[side] = map(kDsiPhy[side], 0x1000);
+    if (!gFlips || !gCounting || !gHardware.clocks || !gHardware.senders[0] || !gHardware.senders[1] || gBytes > kSpareBytes - 4096) return;        // not recognized, or no room for the commands
+    gHardware.word = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(gBuffer[1]) + kSpareBytes - 4096);
+    gDepth = depth > kDeepest ? uint32_t(kDeepest) : depth;
+}
+
 // ---- fewer refreshes while nothing moves --------------------------------------------------------------------------------------------
 
 void keep(void *, wait_result_t)
 {
     uint32_t idle = 1;
     (void)PE_parse_boot_argn("baldur-idle", &idle, sizeof idle);
-    uint64_t reported = 0;
+    uint64_t reported = 0, looked = 0;
     uint32_t round = 0;
     for (;;) {
-        assert_wait_timeout(&gLastUse, THREAD_UNINT, 250, NSEC_PER_MSEC);
+        const bool asleep = gSleep.depth;                           // then nothing happens by itself: seldom, for the lost and the forgotten
+        const bool tired = gTriesUp >= kQuickTries;
+        assert_wait_timeout(&gLastUse, THREAD_UNINT, tired ? 2000 : asleep ? 10000 : 250, NSEC_PER_MSEC);
+        if (asleep && !gDark && !tired) thread_wakeup(&gLastUse);             // lit since it was looked at: this very wait is over
         (void)thread_block(THREAD_CONTINUE_NULL);
+        if (nap()) {                                                // a rate chosen while it sleeps is its first work when it is awake
+            looked = 0;
+            continue;
+        }
         if (const uint32_t asked = __atomic_load_n(&gAsked, __ATOMIC_ACQUIRE); asked != gAnswered) {
             choose(asked & 0xff);
             __atomic_store_n(&gAnswered, asked, __ATOMIC_RELEASE);
         }
         const uint64_t now = mach_absolute_time(), last = __atomic_load_n(&gLastUse, __ATOMIC_ACQUIRE);
         const uint64_t quiet = now > last ? nanoseconds(now - last) : 0;
+        if (looked) {
+            gLitTicks += now - looked;
+            if (gLevel) gSlowTicks += now - looked;
+        }
+        looked = now;
         const bool busy = __atomic_load_n(&gArmed, __ATOMIC_ACQUIRE);
         const uint32_t level = !idle || !gRateOk || busy || quiet < 2000000000ull ? 0 : quiet < 30000000000ull ? 1 : 2;
         const Rate &rate = *rateOf(gModes.hz[gMode]);
@@ -566,16 +803,18 @@ void keep(void *, wait_result_t)
             if (level && !gLevel && !same) ++gSlowed;
             __atomic_store_n(&gLevel, level, __ATOMIC_RELEASE);
         }
-        if (get(kStatus) & kUnderrun) {
-            if (++gUnderruns <= 20) IOLog("BALDUR Panel: the controller was too slow for a frame, looks with that: %u\n", gUnderruns);
+        checkShown();
+        if (const uint32_t late = get(kStatus) & kUnderrun) {
+            if (++gUnderruns <= 20) IOLog("BALDUR Panel: the controller was too slow for a frame (halves %u, %d lines apart), looks with that: %u\n", lateHalves(late), apart(), gUnderruns);
             put(kClear, kUnderrun);
         }
         if (now - reported > ticks(10000000000ull)) {
             reported = now;
-            char text[260];
-            int length = snprintf(text, sizeof text, "%u Hz, now %u lines, flips %d: %u shown, %u replaced; %u late periods, %u late ticks, slowed %u times", gRate->hz, gLines,
-                                  gFlips, gFlipped, gRotation.replaced, gUnderruns, gLate, gSlowed);
-            if (gModes.count > 1) snprintf(text + length, sizeof text - size_t(length), "; mode %u of %u, chosen %u times, %u not taken", gMode, gModes.count, gAnswered >> 8, gRefused);
+            char text[320];
+            int length = snprintf(text, sizeof text, "%u Hz, now %u lines, flips %d: %u shown, %u replaced, %u times another; %u late periods, %u late ticks, slowed %u times, %u %% of the time", gRate->hz,
+                                  gLines, gFlips, gFlipped, gRotation.replaced, gElsewhere, gUnderruns, gLate, gSlowed,
+                                  unsigned(gLitTicks ? gSlowTicks * 100 / gLitTicks : 0));
+            if (gModes.count > 1) snprintf(text + length, sizeof text - size_t(length), "; mode %u of %u, chosen %u times, %u not taken, halves %d lines apart", gMode, gModes.count, gAnswered >> 8, gRefused, apart());
             if (gReport) gReport->setProperty("BaldurPanel", text);
             if (gNight) nightReport();
             if (++round == 1 && gReport) gReport->setProperty("BaldurPanelStart", gStory);
@@ -628,9 +867,10 @@ extern "C" void baldur_scan_start(uint64_t base, uint32_t pitch, uint32_t height
     uint32_t choice = 0;
     (void)PE_parse_boot_argn("baldur-modes", &choice, sizeof choice);
     gModes = offered(gHz, false);
-    if (choice & 1 && gRateOk && wanted && (gChoice = IOLockAlloc())) gModes = offered(gHz, true);
+    if (choice && gRateOk && wanted && (gChoice = IOLockAlloc())) gModes = offered(gHz, true);
     gFlips = flips && canFlip;
     gStuckAfter = ticks(200000000);
+    startSleep();
     gLastUse = mach_absolute_time();
     if (gCounting) gTick = thread_call_allocate_with_priority(tick, nullptr, THREAD_CALL_PRIORITY_KERNEL_HIGH);
     thread_t thread = nullptr;
@@ -647,6 +887,15 @@ extern "C" uint32_t baldur_scan_modes(uint32_t *hz, uint32_t room)
 
 extern "C" uint32_t baldur_scan_mode(void) { return __atomic_load_n(&gMode, __ATOMIC_ACQUIRE); }
 
+// The panel sleeps: it takes the rate as a Mac's own display does, and wakes up with it. Only then can it be seen whether it runs; if not, the old one
+// is on again and baldur_scan_mode() says so.
+static bool takenAsleep(uint32_t mode)
+{
+    Locked lock;
+    if (gAsleep) says(mode);
+    return gAsleep;
+}
+
 // macOS has chosen (NativeLegacyDisplay.cpp, setDigitalOutMode): returns when the panel runs at that rate, true, or at the old one again, false. A fifth
 // of a second as a rule. The thread above needs a second and a half at most (setTiming gives up after half a second), so nothing comes after the answer.
 extern "C" bool baldur_scan_choose(uint32_t mode)
@@ -657,7 +906,7 @@ extern "C" bool baldur_scan_choose(uint32_t mode)
         const uint32_t ask = ((gAsked >> 8) + 1) << 8 | mode;
         __atomic_store_n(&gLastUse, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&gAsked, ask, __ATOMIC_RELEASE);
-        for (uint32_t i = 0; i < 300 && __atomic_load_n(&gAnswered, __ATOMIC_ACQUIRE) != ask; ++i) {
+        for (uint32_t i = 0; i < 300 && __atomic_load_n(&gAnswered, __ATOMIC_ACQUIRE) != ask && !takenAsleep(mode); ++i) {
             if (i < 10) thread_wakeup(&gLastUse);                   // it may just have been about to wait
             IOSleep(10);
         }
@@ -691,6 +940,54 @@ extern "C" bool baldur_panel_night(const uint64_t (*matrix)[3][3])
     }
     if (good) (void)thread_call_enter(gNightCall);
     return gNight >= 2 && gWhiteOk;
+}
+
+// The panel is to be dark or lit (BaldurScreen.cpp, which has switched the light off by then). true: it shows pictures, the light may go on. false: it wakes
+// up first and says so, baldur_screen_shows().
+extern "C" bool baldur_panel_lit(bool on)
+{
+    if (!gLock) return true;
+    bool asleep;
+    {
+        Locked lock;
+        if (!on && !gDark) gDarkSince = mach_absolute_time();
+        gDark = !on;
+        if (on) gTriesDown = 0;
+        asleep = gAsleep;
+    }
+    if (on && asleep) thread_wakeup(&gLastUse);
+    return !asleep;
+}
+
+// How deep the panel sleeps while it is dark, asked or told (debug.baldur_panelsleep, GopDisplaySupport.cpp). false: it cannot.
+extern "C" bool baldur_panel_depth(uint32_t *depth, bool tell)
+{
+    if (tell && (!gHardware.word || *depth > kDeepest)) return false;
+    if (tell) {
+        __atomic_store_n(&gDepth, *depth, __ATOMIC_RELEASE);
+        gTriesDown = 0;
+        thread_wakeup(&gLastUse);
+    } else *depth = __atomic_load_n(&gDepth, __ATOMIC_ACQUIRE);
+    return true;
+}
+
+// Whether the glass starts from its reset when it wakes up, asked or told (debug.baldur_panel_start, GopDisplaySupport.cpp).
+extern "C" uint32_t baldur_panel_anew(const uint32_t *tell)
+{
+    if (tell) __atomic_store_n(&gAnew, *tell, __ATOMIC_RELEASE);
+    return __atomic_load_n(&gAnew, __ATOMIC_ACQUIRE);
+}
+
+// Somebody else needs the display controller, for a monitor (package/BaldurDp): when this returns, its clock runs, and it does until it is given back.
+extern "C" void baldur_controller_use(bool on)
+{
+    if (on) __atomic_fetch_add(&gMonitors, 1u, __ATOMIC_ACQ_REL);
+    else __atomic_fetch_sub(&gMonitors, 1u, __ATOMIC_ACQ_REL);
+    if (!gLock || !on) return;
+    for (uint32_t i = 0; i < 300 && gAsleep && (!gSleep.depth || gSleep.depth > kLinks); ++i) {
+        thread_wakeup(&gLastUse);
+        IOSleep(5);
+    }
 }
 
 // Something moves or is about to: the full rate again.
@@ -817,7 +1114,7 @@ extern "C" const volatile void *baldur_scan_picture(void)
 // Back to the buffer the text console draws into, for a panic. No lock: whoever holds it may never come back.
 extern "C" void baldur_scan_console(void)
 {
-    if (!gFlips) return;
+    if (!gFlips || gAsleep) return;
     gFlips = false;
     show(gBase);
 }

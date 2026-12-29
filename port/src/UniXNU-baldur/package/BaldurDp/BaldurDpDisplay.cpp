@@ -12,9 +12,16 @@
 #include "OriginalLegacyFramebufferABI.h"
 #include "GopDisplayLayout.h"
 #include "NativeLegacyRequest.h"
+#include "../BaldurGopDisplay/SwapKind.h"
 #include "NativeHalfCodes.h"
+#include "../BaldurPlatform/BaldurSwitch.h"
+#include "../adreno840/PackedPicture.h"
+#include "BaldurDpBoard.h"
+#include "BaldurDpCopy.h"
+#include "BaldurDpDirect.h"
 #include "BaldurDpDisplay.h"
 #include "BaldurDpModes.h"
+#include "BaldurDpWait.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -24,6 +31,7 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMpowerState.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSArray.h>
@@ -40,15 +48,25 @@
 #define say(format, ...) IOLog("BALDUR Dp: display: " format "\n", ##__VA_ARGS__)
 
 extern kmod_info_t g_kernel_kmod_info;
+extern "C" void baldur_screen_monitor_black(bool black) __attribute__((weak_import));  // for the lid: package/BaldurPlatform/BaldurScreen.cpp
 extern "C" uint64_t mach_continuous_time(void);
 extern "C" void flush_dcache64(addr64_t address, unsigned bytes, int physical);
+// The GPU's 2D engine (package/adreno840/BaldurGpuTurn.inc), as the panel uses it: display 1 is the monitor, a turn of 0 a plain copy. plain: a
+// compressed picture as rows, good until the next call.
+extern "C" int baldur_gputurn_submit(uint32_t display, void *memory, const baldur_packed::Picture *laid, uint32_t width, uint32_t height, uint32_t turn,
+                                     uint64_t panel, uint32_t panelStride, uint32_t flags) __attribute__((weak_import));
+extern "C" const void *baldur_gputurn_plain(uint32_t display, void *memory, const baldur_packed::Picture *laid, uint32_t width, uint32_t height,
+                                            uint32_t *stride) __attribute__((weak_import));
+extern "C" int baldur_gputurn_state(uint32_t display, uint32_t *drawUs, uint32_t *allUs) __attribute__((weak_import));
+extern "C" int baldur_gputurn_wait(uint32_t display, uint32_t us) __attribute__((weak_import));
+extern "C" bool baldur_gputurn_forget(uint32_t display) __attribute__((weak_import));
 // What the panel's display already has for this family (package/BaldurGopDisplay)
 extern "C" const OSMetaClass *native_baldur_legacy_parent(void);
 extern "C" __attribute__((noreturn)) void native_legacy_backend_guard(unsigned, void *, void *);
 extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
-extern "C" uint64_t native_legacy_surface_width(OSObject *), native_legacy_surface_height(OSObject *), native_legacy_surface_stride(OSObject *);
-extern "C" uint64_t native_legacy_surface_allocation(OSObject *), native_legacy_surface_base_offset(OSObject *);
-extern "C" uint32_t native_legacy_surface_format(OSObject *), native_legacy_surface_planes(OSObject *);
+extern "C" uint64_t native_legacy_surface_width(OSObject *), native_legacy_surface_height(OSObject *), native_legacy_surface_allocation(OSObject *);
+extern "C" uint32_t native_legacy_surface_format(OSObject *);
+extern "C" bool native_legacy_surface_picture(OSObject *, baldur_packed::Picture *);
 extern "C" void native_legacy_vsync_notify(void *display, uint64_t timestamp, uint64_t continuousTime, uint64_t interval);
 extern "C" bool native_legacy_set_refresh_properties(void *display);
 extern "C" void native_legacy_swap_info_dispatch(void *display, void *blob);
@@ -58,13 +76,14 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t, uint32_t depth, uint32_t
                                               const OSDictionary *, const OSSet *);
 extern "C" __attribute__((visibility("hidden"))) volatile uint32_t baldur_gpu_draws;
 extern "C" bool native_adreno_both_rings_fences(uint32_t *sent0, uint32_t *done0, uint32_t *sent1, uint32_t *done1) __attribute__((weak_import));
+// package/adreno840/IcelandGpuPower.cpp
+extern "C" bool baldur_gpu_interrupt_expect(uint64_t deadline) __attribute__((weak_import));
 IOReturn sendAsync(io_user_reference_t *reference, IOReturn result, io_user_reference_t *values, UInt32 count, IOOptionBits options)
     __asm("__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");
 
 namespace {
 
 constexpr uint64_t kMostSource = 5120 * 2880;                       // the largest picture macOS may draw for the monitor: 2560x1440 with two pixels a point
-constexpr uint32_t kBgra = 0x42475241, kBgraPacked = 0x26424741, kHalf = 0x52476841;       // 'BGRA', '&BGA', 'RGhA'
 constexpr uint64_t kColorId = 100, kTimingId = 2000;
 constexpr unsigned kElementId = 16, kElementScore = 24, kHotPlugGate = 0x2108, kHotPlugState = 0x2380;
 constexpr uintptr_t kHotPlugNotify = 0xfffffe000ac2e954ull;         // IOMobileFramebufferLegacy::hotPlug_notify(unsigned long long), 26C5035r
@@ -124,9 +143,10 @@ class BaldurDpDisplay : public IOMobileFramebufferLegacy {
     struct Job {                                                    // one picture for the copy thread
         const OriginalLegacySwapRequest *request;                   // only compared, never followed
         IOMemoryDescriptor *memory;                                 // retained; none: black
-        uint64_t offset, stride;
+        baldur_packed::Picture laid;                                // how the pixels lie in there
+        uint32_t across, down;                                      // of the surface
         uint32_t source[4], target[4], width, height, sent[2];
-        bool half, fence, dark;
+        bool half, fence, dark, quiet;                              // quiet: what the monitor shows stays (SwapKind.h)
     };
     struct View {IOMemoryDescriptor *memory; IOMemoryMap *map; uint32_t used;};
     struct SwapInfo {uint32_t swap, pad; uint64_t words[5];};
@@ -134,6 +154,7 @@ class BaldurDpDisplay : public IOMobileFramebufferLegacy {
     static constexpr unsigned kViews = 4, kChecked = 8, kInfos = 6;
 
     const OriginalLegacySwapRequest *checked[kChecked], *flying;    // work loop: accepted by validateSwap; with the copy thread
+    bool checkedQuiet[kChecked];                                    // of each checked one: Job::quiet
     bool plugged, power, kicking, again, vsyncOn;
     IOTimerEventSource *vsync;
     uint64_t interval, nextVsync, swapTime;
@@ -202,8 +223,16 @@ class BaldurDpDisplay : public IOMobileFramebufferLegacy {
     uint32_t fitted;
     uint64_t madeTicks, madeMax, copyTicks;                         // copy thread only: the time from a job to the picture shown, since the last line; copyTicks: the copy alone
     uint32_t madeCount, madeOver;                                   // pictures counted, and those that took longer than a refresh
+    uint64_t ranTicks;                                              // copy thread only: how long it had a processor for them, asking for the GPU and the refresh included
     uint32_t stuck, resized, lastW, lastH;                          // for the log
     bool fresh;
+    bool sleeps;                                                    // copy thread only: how it waits for this picture, see baldur_dp_sleeps()
+    baldur_dp_wait::Counts waits;                                   // copy thread only
+    baldur_dp_copy::State byGpu;                                    // copy thread only: BaldurDpCopy.h
+    uint32_t byGpuTold, unpacked;                                   // of byGpu.lates and losts; compressed pictures the processors copied after all
+    static constexpr unsigned kOutcome = baldur_dp_direct::kReasons;   // directCopied: why a picture was copied, then what the glue said
+    uint32_t directShown, directCopied[kOutcome + kDirectOutcomes], latchLate;   // baldur-dp-direct, copy thread only, since the last line
+    uint64_t latchTicks, latchMax;                                  // from the flush to the controller reading the picture
 
     // ---- the family's calls ------------------------------------------------------------------------------------------------------------
 public:
@@ -224,6 +253,8 @@ public:
             ++bandHelpers;
         }
         copyThreadsSysctl();
+        copySwitch();
+        packsSwitch();
         say("the copy is split across %u threads (debug.baldur_dp_copy_threads)", __atomic_load_n(&gCopyThreads, __ATOMIC_RELAXED) < bandHelpers + 1 ?
             __atomic_load_n(&gCopyThreads, __ATOMIC_RELAXED) : bandHelpers + 1);
         return true;
@@ -248,6 +279,9 @@ public:
         OSSafeReleaseNULL(layers);
         setProperty("IOMFBSupportsICC", false);                     // keeps Core Animation at 8 bits each (iceland)
         setProperty("IOMFBUUID", "B41D0D90-0000-5000-8000-0000DB850001");
+        // Every plug changes what this display can do. Without this Core Animation (hotplug_callback) reads IOMFBMaxSrcPixels and IOMFBScalingLimits
+        // only once, when the window server starts, whatever the monitor.
+        setProperty("IOMFBHotplugKeysChangedKey", true);
         Mode small = ofKnown(kKnown[6]);                            // 1280x720 while nothing is plugged in
         small.millihertz = 60000;
         ModeList *list = static_cast<ModeList *>(IOMallocZeroData(sizeof(ModeList)));
@@ -346,6 +380,12 @@ public:
             if (c == r) return true;
         return false;
     }
+    bool isQuiet(const OriginalLegacySwapRequest *r) const
+    {
+        for (unsigned i = 0; i < kChecked; ++i)
+            if (checked[i] == r) return checkedQuiet[i];
+        return false;
+    }
     void forget(const OriginalLegacySwapRequest *r)
     {
         for (auto &c : checked)
@@ -370,22 +410,25 @@ public:
         j.request = r;
         getDisplayDimensions(&j.width, &j.height);
         if (!j.width || !j.height || surface[1] || surface[2] || surface[3]) return false;
-        if (!surface[0]) return j.dark = !submitted || native_legacy_blank_state(m0, m1, m2);
+        if (!surface[0]) {
+            const baldur_swap_kind kind = submitted ? baldur_swap_without_picture(m0, m1, m2) : isQuiet(r) ? kSwapQuiet : kSwapBlack;
+            j.dark = kind == kSwapBlack;
+            j.quiet = kind == kSwapQuiet;
+            return kind != kSwapRefused;
+        }
         if (!surface[0]->metaCast("IOSurface") || (submitted && !native_legacy_single_layer_state(m0, m1, m2))) return false;
         memcpy(j.source, bytes + kRequestRect0, 16);
         memcpy(j.target, bytes + kRequestRect1, 16);
         const uint64_t w = native_legacy_surface_width(surface[0]), h = native_legacy_surface_height(surface[0]);
-        const uint32_t format = native_legacy_surface_format(surface[0]), planes = native_legacy_surface_planes(surface[0]);
-        j.half = format == kHalf && !planes;
-        if (!j.half && !(format == kBgra && !planes) && !(format == kBgraPacked && planes <= 1)) return false;
+        if (!native_legacy_surface_picture(surface[0], &j.laid)) return false;
+        j.across = uint32_t(w), j.down = uint32_t(h);
+        j.half = j.laid.bytesPerPixel == 8;
         j.memory = native_legacy_surface_descriptor(surface[0]);
-        j.stride = native_legacy_surface_stride(surface[0]);
-        j.offset = native_legacy_surface_base_offset(surface[0]);
         if (!j.memory || !j.memory->metaCast("IOMemoryDescriptor") || !native_legacy_rect_in_bounds(j.source, w, h) || !native_legacy_rect_in_bounds(j.target, j.width, j.height))
             return false;
         const uint64_t length = j.memory->getLength();
-        return native_legacy_surface_bounds_bpp(j.source[0] + j.source[2], j.source[1] + j.source[3], j.half ? 8 : 4, j.stride, native_legacy_surface_allocation(surface[0]), length) &&
-               baldur_gop_plane_span(j.offset, j.stride, j.source[1] + j.source[3], length, nullptr, nullptr);
+        return native_legacy_surface_bounds_bpp(j.source[0] + j.source[2], j.source[1] + j.source[3], j.laid.bytesPerPixel, j.laid.stride, native_legacy_surface_allocation(surface[0]), length) &&
+               baldur_gop_plane_span(j.laid.pixels, j.laid.stride, j.source[1] + j.source[3], length, nullptr, nullptr);
     }
     bool validateSwap(const OriginalLegacySwapRequest *r) override
     {
@@ -408,6 +451,7 @@ public:
             at = 0;
         }
         checked[at] = r;
+        checkedQuiet[at] = j.quiet;
         return true;
     }
     void kickSwapQueue() override
@@ -433,6 +477,10 @@ public:
             if (lost++ < 6)
                 say("a queued picture is not shown: %s, masks %x %x %x", isChecked(r) ? "not understood any more" : "never checked", word(r, kRequestMasks), word(r, kRequestMasks + 4),
                     word(r, kRequestMasks + 8));
+            again = retire(r, 0);
+            return;
+        }
+        if (j.quiet) {
             again = retire(r, 0);
             return;
         }
@@ -508,6 +556,91 @@ public:
         sysctl_register_oid(&gCopyOid);
     }
 
+    // ---- the GPU copies (debug.baldur_dp_gpu, or baldur-dp-gpu=1 on the boot line) ------------------------------------------------------
+    static inline volatile uint32_t gByGpu = 0;
+    static inline struct sysctl_oid gByGpuOid = {};
+    static int byGpuSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+    {
+        int changed;
+        uint32_t wanted;
+        const int error = baldur_switch::number(oid, request, gByGpu, 0, 1, &wanted, &changed);
+        if (!error && changed) __atomic_store_n(&gByGpu, wanted, __ATOMIC_RELAXED);
+        return error;
+    }
+    static void copySwitch()
+    {
+        static bool registered;
+        if (registered || !&baldur_gputurn_submit) return;
+        registered = true;
+        uint32_t n = 0;
+        if (PE_parse_boot_argn("baldur-dp-gpu", &n, sizeof n) && n <= 1) gByGpu = n;
+        baldur_switch::publish(gByGpuOid, "baldur_dp_gpu", byGpuSysctl, "Who copies the pictures for the monitor: 0 the processors, 1 the GPU", baldur_switch::Who::Screen);
+    }
+    // Whether macOS may draw compressed pictures for the monitor (IOMFBCompressionSupport): bit 1 of baldur-fbc on the boot line, or
+    // debug.baldur_dp_fbc; never with baldur-dp-direct, whose pipes read plain rows. macOS asks when a monitor is plugged in (IOMFBHotplugKeysChangedKey), so a change plugs it in again.
+    static inline volatile uint32_t gPacks = 0;
+    static inline struct sysctl_oid gPacksOid = {};
+    static int packsSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+    {
+        int changed;
+        uint32_t wanted;
+        const int error = baldur_switch::number(oid, request, gPacks, 0, 1, &wanted, &changed);
+        if (error || !changed) return error;
+        __atomic_store_n(&gPacks, wanted, __ATOMIC_RELAXED);
+        baldur_dp_plug_again();
+        return 0;
+    }
+    static void packsSwitch()
+    {
+        static bool registered;
+        if (registered || !&baldur_gputurn_plain) return;
+        registered = true;
+        uint32_t n = 0;
+        if (PE_parse_boot_argn("baldur-fbc", &n, sizeof n)) gPacks = n >> 1 & 1;
+        baldur_switch::publish(gPacksOid, "baldur_dp_fbc", packsSysctl, "Pictures for the monitor: 0 plain, 1 compressed", baldur_switch::Who::Screen);
+    }
+    // What BaldurDpCopy.h asks for.
+    struct Copying {
+        const Job *job;
+        unsigned into;
+        const uint8_t *frame, *picture;                             // picture: null, or as the processors see it
+        static int state() {return baldur_gputurn_state(1, nullptr, nullptr);}
+        static int wait(uint32_t us) {return baldur_gputurn_wait(1, us);}
+        int give() const {return baldur_gputurn_submit(1, job->memory, &job->laid, job->width, job->height, 0, kFrame[into], job->width * 4, 0);}
+        bool right() const                                          // 64 places all over it
+        {
+            for (uint32_t i = 0; picture && i < 64; ++i) {
+                const uint32_t x = uint32_t((i * 2654435761u >> 8) % job->width), y = job->height * i / 64;
+                const uint8_t *from = picture + y * uint64_t(job->laid.stride) + x * 4ull, *shown = frame + y * (job->width * 4ull) + x * 4ull;
+                flush_dcache64(addr64_t(from), 4, 0);
+                const uint32_t is = *reinterpret_cast<const volatile uint32_t *>(shown), was = *reinterpret_cast<const volatile uint32_t *>(from);
+                if (is == was) continue;
+                say("the GPU copied %#x to %u,%u where macOS drew %#x: the processors copy from now on", is, x, y, was);
+                return false;
+            }
+            return true;
+        }
+    };
+    // Every picture comes by here, also one the GPU cannot copy (may: false): a late copy would come on top of that one just the same.
+    // picture: null for a compressed one.
+    baldur_dp_copy::Did gpuCopies(const Job &j, const uint8_t *frame, const uint8_t *picture, bool may)
+    {
+        if (!&baldur_gputurn_submit) return baldur_dp_copy::kProcessors;
+        Copying io = {&j, drawInto & 1, frame, picture};
+        const bool first = j.laid.compressed ? !byGpu.packed : !byGpu.pictures, was = byGpu.off;
+        const baldur_dp_copy::Did did = baldur_dp_copy::byGpu(io, byGpu, !may ? baldur_dp_copy::kNot : j.laid.compressed ? baldur_dp_copy::kPacked :
+                                                              __atomic_load_n(&gByGpu, __ATOMIC_RELAXED) ? baldur_dp_copy::kRows : baldur_dp_copy::kNot);
+        if (did == baldur_dp_copy::kCopied && first) {
+            uint32_t drawUs = 0, allUs = 0;
+            (void)baldur_gputurn_state(1, &drawUs, &allUs);
+            say("the GPU has copied its first %spicture: %u us, done %u us after it was given to it", j.laid.compressed ? "compressed " : "", drawUs, allUs);
+        }
+        if (byGpu.off && !was) say("the GPU does not copy pictures any more");
+        if (byGpu.lates + byGpu.losts != byGpuTold && byGpuTold < 20) say("the GPU has copied %u pictures late and lost %u", byGpu.lates, byGpu.losts);
+        byGpuTold = byGpu.lates + byGpu.losts;
+        return did;
+    }
+
     // ---- the copy thread -----------------------------------------------------------------------------------------------------------------
 
     static void copyThread(void *context, wait_result_t)
@@ -527,6 +660,7 @@ public:
             if (there && baldur_dp_frame(1)) {
                 if (self->mayDraw(j, why)) shownAt = self->present(j, why);
                 self->drew();
+                if (baldur_dp_rests()) IOSleep(16);                 // no refresh to wait for: at an even pace
             }
             else IOSleep(16);                                       // nothing plugged in: at an even pace, or the window server spins
             if (there && !shownAt && self->plugged && self->failed++ < 6) say("a picture is not shown: %s", why);
@@ -571,6 +705,8 @@ public:
             OSSafeReleaseNULL(v.map);
             OSSafeReleaseNULL(v.memory);
         }
+        if (&baldur_gputurn_forget) (void)baldur_gputurn_forget(1);     // not all of it yet: again with the next request
+        baldur_dp_direct_release();
     }
     const uint8_t *viewOf(IOMemoryDescriptor *memory, uint64_t *bytes)
     {
@@ -595,10 +731,48 @@ public:
         *bytes = map->getLength();
         return reinterpret_cast<const uint8_t *>(map->getVirtualAddress());
     }
+    // What BaldurDpWait.h asks for.
+    struct Waiting {
+        const Job *job;
+        static uint64_t now()
+        {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+            return ns;
+        }
+        bool done() const
+        {
+            uint32_t sent0, done0, sent1, done1;
+            return !native_adreno_both_rings_fences(&sent0, &done0, &sent1, &done1) || (int32_t(done0 - job->sent[0]) >= 0 && int32_t(done1 - job->sent[1]) >= 0);
+        }
+        static bool expect(uint64_t until) {return &baldur_gpu_interrupt_expect && baldur_gpu_interrupt_expect(ticksOf(until));}
+        static void cancel() {(void)clear_wait(current_thread(), THREAD_AWAKENED);}
+        static bool sleep() {return thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED;}
+        static bool shown() {return baldur_dp_shown();}
+        static bool place(uint64_t *since, uint64_t *left) {return baldur_dp_refresh(since, left);}
+        static void nap(uint64_t until)                             // without the leeway the kernel gives its own sleeps, an eighth of them
+        {
+            static int event;
+            if (assert_wait_deadline_with_leeway(event_t(&event), THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL, ticksOf(until), 0) == THREAD_WAITING)
+                (void)thread_block(THREAD_CONTINUE_NULL);
+        }
+    };
+    struct LatchWaiting {                                           // the same, for the controller taking a direct picture up
+        static uint64_t now() {return Waiting::now();}
+        static bool shown() {return baldur_dp_direct_latched();}
+        static bool place(uint64_t *since, uint64_t *left) {return baldur_dp_refresh(since, left);}
+        static void nap(uint64_t until) {Waiting::nap(until);}
+    };
     void waitForGpu(const Job &j)                                   // macOS hands a picture over before the GPU has finished it
     {
         if (!j.fence) return;
-        for (unsigned i = 0; i < 400; ++i) {
+        baldur_dp_wait::Gpu how = baldur_dp_wait::kNoInterrupts;
+        if (sleeps) {
+            Waiting io = {&j};
+            how = baldur_dp_wait::forGpu(io, waits);
+            if (how == baldur_dp_wait::kDone) return;
+        }
+        for (unsigned i = 0; i < 400 && how == baldur_dp_wait::kNoInterrupts; ++i) {
             uint32_t sent0, done0, sent1, done1;
             if (!native_adreno_both_rings_fences(&sent0, &done0, &sent1, &done1)) return;
             if (int32_t(done0 - j.sent[0]) >= 0 && int32_t(done1 - j.sent[1]) >= 0) return;
@@ -608,14 +782,14 @@ public:
         if (late++ < 5) say("the GPU did not finish a picture in time");
     }
     // A picture larger or smaller than the monitor ("looks like 2560x1440"), mixed from its neighbours; false: the plain way is used.
-    bool fits(const Job &j, uint8_t *frame, uint64_t stride, const uint8_t *from)
+    bool fits(const Job &j, uint8_t *frame, uint64_t stride, const uint8_t *from, uint64_t row)
     {
         if (j.source[2] == j.target[2] && j.source[3] == j.target[3]) return false;
         if (!fit) fit = IOMallocZeroData(baldur_dp_fit_bytes());
         if (!fit) return false;
         const uint64_t began = mach_absolute_time();
         native_legacy_clear_margins(reinterpret_cast<uintptr_t>(frame), stride, j.width, j.height, j.target, 0xff000000u);
-        if (!baldur_dp_fit(fit, frame + j.target[1] * stride + j.target[0] * 4ull, stride, j.target[2], j.target[3], from + j.source[1] * j.stride + j.source[0] * 4ull, j.stride,
+        if (!baldur_dp_fit(fit, frame + j.target[1] * stride + j.target[0] * 4ull, stride, j.target[2], j.target[3], from + j.source[1] * row + j.source[0] * 4ull, row,
                         j.source[2], j.source[3], &plugged))
             return false;
         fitTicks += mach_absolute_time() - began;
@@ -629,44 +803,159 @@ public:
     void madeLine()                                                 // copy thread only
     {
         if (!madeCount) return;
-        uint64_t sum = 0, most = 0, refresh = 0, copy = 0;
+        uint64_t sum = 0, most = 0, refresh = 0, copy = 0, ran = 0;
         absolutetime_to_nanoseconds(madeTicks, &sum);
         absolutetime_to_nanoseconds(copyTicks, &copy);
+        absolutetime_to_nanoseconds(ranTicks, &ran);
         absolutetime_to_nanoseconds(madeMax, &most);
         absolutetime_to_nanoseconds(interval, &refresh);
-        say("%u pictures: made in %llu us on average (the copy itself %llu), the longest %llu us, %u longer than a refresh of %llu us", madeCount, sum / 1000 / madeCount,
-            copy / 1000 / madeCount, most / 1000, madeOver, refresh / 1000);
-        madeTicks = madeMax = copyTicks = 0, madeCount = madeOver = 0;
+        say("%u pictures: made in %llu us on average (the copy itself %llu), the longest %llu us, %u longer than a refresh of %llu us; a processor busy for %llu us each", madeCount,
+            sum / 1000 / madeCount, copy / 1000 / madeCount, most / 1000, madeOver, refresh / 1000, ran / 1000 / madeCount);
+        madeTicks = madeMax = copyTicks = ranTicks = 0, madeCount = madeOver = 0;
+        directLine();
+        if (!sleeps) return;
+        say("asleep: %u times for the GPU (%u times the clock found a finished picture, not an interrupt), %u for the refresh; awake %llu us after it on average, %u at most; "
+            "%u of %u pictures not at the first one%s", waits.gpuSleeps, waits.gpuMissed, waits.naps, waits.lateSum / (waits.pictures ? waits.pictures : 1), waits.lateMost,
+            waits.second, waits.pictures, waits.counterStands ? "; the line counter STANDS STILL" : "");
+        const bool stands = waits.counterStands;
+        waits = {};
+        waits.counterStands = stands;
+    }
+    void directLine()                                               // copy thread only
+    {
+        namespace dd = baldur_dp_direct;
+        if (!baldur_dp_direct_level() && !directShown) return;
+        uint32_t mapped = 0, faults = 0;
+        baldur_dp_direct_counts(&mapped, &faults);
+        uint64_t wait = 0, most = 0;
+        absolutetime_to_nanoseconds(latchTicks, &wait);
+        absolutetime_to_nanoseconds(latchMax, &most);
+        const uint32_t *c = directCopied;
+        const char *why = baldur_dp_direct_why();
+        say("scanned directly: %u pictures, taken up %llu us after the flush on average, %llu at most, %u later than one and a half refreshes; copied: %u not whole, %u half float, "
+            "%u stride, %u too large, %u no window, %u pages, %u not translated, %u gone, %u late; %u surfaces mapped, %u SMMU faults%s%s", directShown,
+            wait / 1000 / (directShown ? directShown : 1), most / 1000, latchLate, c[dd::kNotWhole], c[dd::kHalf], c[dd::kStride], c[dd::kTooLarge], c[kOutcome + kDirectNoWindow],
+            c[kOutcome + kDirectNoPages], c[kOutcome + kDirectOff], c[kOutcome + kDirectGone], c[kOutcome + kDirectLate], mapped, faults, why ? "; the stream does not translate: " : "",
+            why ? why : "");
+        directShown = latchLate = 0, latchTicks = latchMax = 0;
+        memset(directCopied, 0, sizeof directCopied);
+    }
+    void told(const Job &j, uint64_t ticks, const char *how)        // the first picture after a plug, a new mode or a new size from macOS
+    {
+        if (!fresh && lastW == j.source[2] && lastH == j.source[3]) return;
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(ticks, &ns);
+        if (fresh || resized++ < 20)
+            say("%spicture from macOS, %ux%u of %ux%u%s, %s in %llu us", frames == 1 ? "first " : fresh ? "first new " : "", j.source[2], j.source[3], j.width, j.height,
+                j.half ? ", half float" : "", how, ns / 1000);
+        fresh = false;
+        lastW = j.source[2], lastH = j.source[3];
+    }
+    // The picture read where it is (baldur-dp-direct): its pages into a window of the SMMU's table, the pipes pointed there, and then the wait until
+    // the controller has taken it up: only then is the picture before free for macOS to draw into, and only then is the swap finished. Nothing is
+    // copied, so the copy's time is 0 in the line above. 0: it is copied after all.
+    uint64_t presentDirect(const Job &j, unsigned level, bool whole, uint64_t began, uint64_t ran)
+    {
+        const baldur_dp_direct::Reason r = baldur_dp_direct::fits(whole, j.half, j.laid.stride, j.width, j.height, j.laid.pixels, j.memory->getLength());
+        if (r != baldur_dp_direct::kFits) {
+            ++directCopied[r];
+            return 0;
+        }
+        waitForGpu(j);
+        const int got = baldur_dp_direct_show(j.memory, j.laid.pixels, j.laid.stride, j.width, j.height, level >= 2);
+        if (got != kDirectShown) {
+            ++directCopied[kOutcome + unsigned(got)];
+            return 0;
+        }
+        const uint64_t drawn = mach_absolute_time();
+        bool latched = false;
+        if (sleeps) {
+            LatchWaiting io;
+            latched = baldur_dp_wait::forRefresh(io, waits);
+        } else
+            for (unsigned i = 0; i < 100 && !(latched = baldur_dp_direct_latched()); ++i) IODelay(i < 20 ? 100 : 500);
+        if (!latched && !baldur_dp_direct_latched()) {
+            baldur_dp_direct_failed("the controller did not take a picture up within a refresh");
+            ++directCopied[kOutcome + kDirectLate];
+            return 0;
+        }
+        const uint64_t now = mach_absolute_time(), made = drawn - began, wait = now - drawn;
+        ++frames, ++directShown;
+        madeTicks += made, ranTicks += thread_get_runtime_self() - ran, latchTicks += wait;
+        if (made > madeMax) madeMax = made;
+        if (wait > latchMax) latchMax = wait;
+        if (made > interval) ++madeOver;
+        if (wait > interval + interval / 2) ++latchLate;
+        if (++madeCount == 300) madeLine();
+        told(j, made, "scanned directly, pointed to");
+        return now;
     }
     uint64_t present(const Job &j, const char *&why)                        // when it was shown; 0: it was not, for this reason
     {
-        const uint64_t began = mach_absolute_time();
+        if (baldur_dp_sleeps() != sleeps) {
+            madeLine();                                             // the numbers so far belong to the other way
+            sleeps = !sleeps;
+            say("the copy thread %s", !sleeps ? "asks for the GPU and the refresh" : &baldur_gpu_interrupt_expect ? "sleeps until the GPU's interrupt and the refresh"
+                                                                                                                 : "sleeps until the refresh; the GPU has no interrupt");
+        }
+        const uint64_t began = mach_absolute_time(), ran = thread_get_runtime_self();
         uint8_t *frame = baldur_dp_frame(drawInto);
         const uint64_t stride = uint64_t(j.width) * 4, bytes = stride * j.height;
         if (bytes > kFrameBytes) {
             why = "larger than the memory for it";
             return 0;
         }
-        if (j.dark) (void)native_legacy_fill_pixels(frame, bytes, stride, j.width, j.height, 0xff000000u);
-        else {
-            waitForGpu(j);
-            uint64_t length = 0;
-            const uint8_t *from = viewOf(j.memory, &length);
-            const uint64_t used = j.stride * (j.source[1] + j.source[3]);
-            if (!from || j.offset > length || used > length - j.offset) {
-                why = from ? "outside its memory" : "its memory cannot be mapped";
+        static constexpr char kStillCopying[] = "the GPU has not finished copying one";
+        if (&baldur_screen_monitor_black) baldur_screen_monitor_black(j.dark);          // macOS turned it off, or shows something again
+        if (j.dark) {
+            if (gpuCopies(j, frame, nullptr, false) == baldur_dp_copy::kNobody) {
+                why = kStillCopying;
                 return 0;
             }
-            from += j.offset;
-            const uint64_t copying = mach_absolute_time();
-            for (uint64_t at = 0; at < used; at += 1u << 30) flush_dcache64(addr64_t(from + at), unsigned(used - at < 1u << 30 ? used - at : 1u << 30), false);
+            (void)native_legacy_fill_pixels(frame, bytes, stride, j.width, j.height, 0xff000000u);
+        } else {
+            const bool packed = j.laid.compressed;                  // then nobody but the GPU can read it: from stays null
             const bool whole = !j.half && !j.source[0] && !j.source[1] && !j.target[0] && !j.target[1] && j.source[2] == j.width && j.source[3] == j.height &&
                                j.target[2] == j.width && j.target[3] == j.height;
-            if (whole) copyRows(frame, from, stride, j.stride, stride, j.height);
-            else if (!j.half && fits(j, frame, stride, from)) {
+            if (const unsigned level = packed ? 0 : baldur_dp_direct_level()) {
+                const uint64_t shownAt = presentDirect(j, level, whole, began, ran);
+                if (shownAt) return shownAt;
+            }
+            const uint8_t *from = nullptr;
+            uint64_t length = 0, row = j.laid.stride, used = row * (j.source[1] + j.source[3]);
+            if (!packed) {
+                from = viewOf(j.memory, &length);
+                if (!from || j.laid.pixels > length || used > length - j.laid.pixels) {
+                    why = from ? "outside its memory" : "its memory cannot be mapped";
+                    return 0;
+                }
+                from += j.laid.pixels;
+            }
+            const baldur_dp_copy::Did did = gpuCopies(j, frame, from, whole);
+            if (did == baldur_dp_copy::kNobody) {
+                why = kStillCopying;
+                return 0;
+            }
+            const bool ours = did == baldur_dp_copy::kProcessors;
+            if (ours && !packed) waitForGpu(j);
+            const uint64_t copying = mach_absolute_time();
+            if (ours && packed) {                                   // unpacked by the GPU, behind the work that draws it
+                uint32_t rows = 0;
+                from = &baldur_gputurn_plain ? static_cast<const uint8_t *>(baldur_gputurn_plain(1, j.memory, &j.laid, j.across, j.down, &rows)) : nullptr;
+                if (!from) {
+                    why = "it is compressed and the GPU cannot unpack it";
+                    return 0;
+                }
+                row = rows, used = row * (j.source[1] + j.source[3]);
+                if (whole && unpacked++ < 6) say("a compressed picture is copied by the processors");
+            }
+            for (uint64_t at = 0; ours && !packed && at < used; at += 1u << 30) flush_dcache64(addr64_t(from + at), unsigned(used - at < 1u << 30 ? used - at : 1u << 30), false);
+            if (!ours) {
+            } else if (whole) copyRows(frame, from, stride, row, stride, j.height);
+            else if (!j.half && fits(j, frame, stride, from, row)) {
             } else {
                 const uint8_t *table = j.half ? halfTable() : nullptr;
-                if ((j.half && !table) || !native_legacy_blit_scaled(frame, bytes, stride, j.width, j.height, from, used, j.stride, j.source, j.target, j.half, table, 0xff000000u)) {
+                if ((j.half && !table) || !native_legacy_blit_scaled(frame, bytes, stride, j.width, j.height, from, used, row, j.source, j.target, j.half, table, 0xff000000u)) {
                     why = "it cannot be scaled";
                     return 0;
                 }
@@ -679,26 +968,23 @@ public:
             return 0;
         }
         const uint64_t drawn = mach_absolute_time();
-        for (unsigned i = 0; i < 100 && !baldur_dp_shown(); ++i) IODelay(i < 20 ? 100 : 500);
+        if (sleeps) {
+            Waiting io = {&j};
+            (void)baldur_dp_wait::forRefresh(io, waits);
+        } else
+            for (unsigned i = 0; i < 100 && !baldur_dp_shown(); ++i) IODelay(i < 20 ? 100 : 500);
         if (!baldur_dp_shown() && stuck++ < 6) say("the display controller does not take a picture up in time");
         drawInto ^= 1;
         ++frames;
         {
             const uint64_t made = drawn - began;
             madeTicks += made;
+            ranTicks += thread_get_runtime_self() - ran;
             if (made > madeMax) madeMax = made;
             if (made > interval) ++madeOver;
             if (++madeCount == 300) madeLine();
         }
-        if (fresh || lastW != j.source[2] || lastH != j.source[3]) {        // the first one after a plug, a new mode or a new size from macOS
-            uint64_t ns = 0;
-            absolutetime_to_nanoseconds(drawn - began, &ns);
-            if (fresh || resized++ < 20)
-                say("%spicture from macOS, %ux%u of %ux%u%s, made in %llu us", frames == 1 ? "first " : fresh ? "first new " : "", j.source[2], j.source[3], j.width, j.height,
-                    j.half ? ", half float" : "", ns / 1000);
-            fresh = false;
-            lastW = j.source[2], lastH = j.source[3];
-        }
+        told(j, drawn - began, "made");
         return mach_absolute_time();
     }
 
@@ -865,7 +1151,7 @@ public:
              put(all, "PreciseAspectRatio", (uint64_t(native->w) << 16) / native->h) && put(all, "MaxHorizontalImageSize", uint64_t((wide + 5) / 10)) &&
              put(all, "MaxVerticalImageSize", uint64_t((high + 5) / 10)) && put(transport, "Upstream", "DisplayPort") && put(transport, "Downstream", "DisplayPort") &&
              put(source, "MaxSrcBufferWidth", 16384ull) && put(source, "MaxSrcBufferHeight", 16384ull) && put(source, "MaxSrcRectWidth", 8192ull) &&
-             put(source, "MaxSrcRectTotal", kMostSource) && put(source, "IOMFBMaxCompressedSizeInBytes", 0ull) && put(source, "IOMFBCompressionSupport", 0ull) &&
+             put(source, "MaxSrcRectTotal", kMostSource) && put(source, "IOMFBMaxCompressedSizeInBytes", 0ull) && put(source, "IOMFBCompressionSupport", uint64_t(gPacks && !baldur_dp_direct_level())) &&
              put(source, "IOMFBAsyncRGBCompressionSupport", 0ull) && put(scaling, "RGBLayer_MinScaleFraction", 2ull) && put(scaling, "RGBLayer_MaxScale", 2ull);      // BaldurDpFit.h
         ok = ok && setProperty("DisplayAttributes", all) && setProperty("Transport", transport) && setProperty("ColorElements", colors) && setProperty("TimingElements", timings) &&
              setProperty("PreferredTimingElements", first) && setProperty("IOMFBMaxSrcPixels", source) && setProperty("IOMFBScalingLimits", scaling);

@@ -26,14 +26,16 @@ extern "C" void baldur_panel_turn_request(uint32_t turn, bool fromSensor);
 namespace {
 
 using baldur_hold::kUnknown;
+// The sensor, baldur-rotated and the menu each write what they know and then read what the others know. SEQ_CST, because with release and acquire that
+// read may come before the write, and two at once would both decide by what was true before (tests/panel_hold_race.cpp).
 uint32_t gPortrait = kUnknown, gSensed = kUnknown, gAs = kUnknown, gDesktop, gTold;
 bool gFollows = true;
 IOService *gService;
 
 uint32_t held()
 {
-    const uint32_t as = __atomic_load_n(&gAs, __ATOMIC_ACQUIRE);
-    return as != kUnknown ? as : __atomic_load_n(&gSensed, __ATOMIC_ACQUIRE);
+    const uint32_t as = __atomic_load_n(&gAs, __ATOMIC_SEQ_CST);
+    return as != kUnknown ? as : __atomic_load_n(&gSensed, __ATOMIC_SEQ_CST);
 }
 
 // The half turn, if that is what is missing. Only when something has changed: a picture turned over by hand stays so until then.
@@ -42,7 +44,7 @@ void settle(const char *why)
     // Turning takes half a second, and the sensor and baldur-rotated can both be here: whoever comes back last has to have seen the newest values.
     for (uint32_t up = held(), desktop = baldur_panel_desktop(), rounds = 0; rounds < 4; ++rounds) {
         const uint32_t turn = baldur_hold::turnFor(up, desktop);
-        if (up == kUnknown || !__atomic_load_n(&gFollows, __ATOMIC_ACQUIRE)) return;
+        if (up == kUnknown || !__atomic_load_n(&gFollows, __ATOMIC_SEQ_CST)) return;
         if (++gTold <= 60) IOLog("BALDUR Hold: %s: edge %u is up, macOS turns by %u, the driver by %u%s\n", why, up, desktop, baldur_panel_turn(),
                                  turn ? turn == baldur_panel_turn() ? ", right" : ", to be turned over" : ", macOS would have to turn");
         if (turn) baldur_panel_turn_request(turn, true);
@@ -66,14 +68,14 @@ extern "C" bool baldur_panel_portrait(void)
     return value == 1;
 }
 
-extern "C" uint32_t baldur_panel_desktop(void) {return __atomic_load_n(&gDesktop, __ATOMIC_ACQUIRE);}
+extern "C" uint32_t baldur_panel_desktop(void) {return __atomic_load_n(&gDesktop, __ATOMIC_SEQ_CST);}
 extern "C" uint32_t baldur_panel_shown(void) {return baldur_hold::shown(baldur_panel_turn(), baldur_panel_desktop());}
 
 extern "C" void baldur_panel_held(uint32_t edge)
 {
     if (!baldur_hold::isAngle(edge)) return;
-    __atomic_store_n(&gSensed, edge, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&gAs, __ATOMIC_ACQUIRE) != kUnknown) return;
+    __atomic_store_n(&gSensed, edge, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gAs, __ATOMIC_SEQ_CST) != kUnknown) return;
     settle("the sensor");
     baldur_panel_hold_publish(nullptr);
 }
@@ -91,7 +93,7 @@ extern "C" void baldur_panel_hold_publish(IOService *service)
     else service->removeProperty("BaldurHeld");                         // after a test, with the tablet lying flat since the start
     service->setProperty("BaldurTurn", baldur_panel_turn(), 32);
     service->setProperty("BaldurDesktop", baldur_panel_desktop(), 32);
-    service->setProperty("BaldurFollows", __atomic_load_n(&gFollows, __ATOMIC_ACQUIRE));
+    service->setProperty("BaldurFollows", __atomic_load_n(&gFollows, __ATOMIC_SEQ_CST));
     (void)service->messageClients(kIOMessageServicePropertyChange);
 }
 
@@ -100,20 +102,20 @@ extern "C" bool baldur_panel_hold_told(OSDictionary *wishes)
 {
     if (!baldur_panel_portrait()) return false;
     if (OSBoolean *follows = OSDynamicCast(OSBoolean, wishes->getObject("BaldurTurnBySensor"))) {
-        const bool now = follows->isTrue(), before = __atomic_exchange_n(&gFollows, now, __ATOMIC_ACQ_REL);
+        const bool now = follows->isTrue(), before = __atomic_exchange_n(&gFollows, now, __ATOMIC_SEQ_CST);
         if (now && !before) settle("unlocked");
         baldur_panel_hold_publish(nullptr);
         return true;
     }
     if (OSNumber *desktop = OSDynamicCast(OSNumber, wishes->getObject("BaldurDesktop"))) {
         const uint32_t angle = desktop->unsigned32BitValue();
-        if (baldur_hold::isAngle(angle) && __atomic_exchange_n(&gDesktop, angle, __ATOMIC_ACQ_REL) != angle) settle("baldur-rotated");
+        if (baldur_hold::isAngle(angle) && __atomic_exchange_n(&gDesktop, angle, __ATOMIC_SEQ_CST) != angle) settle("baldur-rotated");
         baldur_panel_hold_publish(nullptr);
         return true;
     }
     if (OSNumber *as = OSDynamicCast(OSNumber, wishes->getObject("BaldurHeldAs"))) {
         const uint32_t angle = as->unsigned32BitValue();
-        __atomic_store_n(&gAs, baldur_hold::isAngle(angle) ? angle : kUnknown, __ATOMIC_RELEASE);
+        __atomic_store_n(&gAs, baldur_hold::isAngle(angle) ? angle : kUnknown, __ATOMIC_SEQ_CST);
         settle("a test");
         baldur_panel_hold_publish(nullptr);
         return true;

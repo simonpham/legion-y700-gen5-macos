@@ -7,6 +7,7 @@
 #include "BaldurDpLink.h"
 #include "BaldurDpPlug.h"
 #include "BaldurDpScan.h"
+#include "BaldurDpSmmu.h"
 #include "BaldurDpSound.h"
 
 namespace {
@@ -18,25 +19,33 @@ struct Display {                                                    // who draws
     bool (*clear)(void *context, const Mode &mode);                 // both frames black, or the test picture; false: no memory
     void (*hold)(void *context);                                    // still connected, but when it returns nobody draws until release()
     void (*release)(void *context);
+    void (*rest)(void *context);                                    // after hold(): drawing goes on, into memory only, until the next hold()
 };
 
 struct Engine {
-    enum State : uint8_t {kEmpty, kNoMonitor, kShowing, kGaveUp, kRetry};
+    enum State : uint8_t {kEmpty, kNoMonitor, kShowing, kGaveUp, kRetry, kAsleep};
 
     PlugLine *plug;
     Display display;
     Link link;
     Scan scan;
+    Translation translation;                                        // baldur-dp-direct: the controller reads macOS's surfaces through it
+    uint64_t tablePa;                                               // its table (BaldurDpDirect.h, built by BaldurDp.cpp); 0: no direct scan-out
+    uint32_t faults;                                                // accesses the SMMU refused since translation went on
     Sound sound;                                                    // on only between shows() and the next change of anything
     ModeList list;
     PlugReport now;                                                 // the bottom connector's last report
+    void (*controller)(bool on);                                    // the display controller's clock is needed, or no longer: the panel may sleep meanwhile
+    bool (*nobody)();                                               // the monitor is to sleep: nobody has been there for a while. May be missing
     bool pulse, used, connected, plain, narrow;                     // pulse: the monitor wants to be asked; used: the session below runs
+    bool rousing;                                                   // it is being woken: its hot plug line may still be down
     bool usedReversed;
     uint8_t usedLanes;
     State state;
     unsigned level, chosen, failures, testMs, restarts;
     unsigned onScreen;                                              // which of the two pictures in memory is read: baldur_dp_show() notes it
     int wantedMode;                                                 // asked for by the display; -1: none
+    bool plugAgain;                                                 // asked for: macOS is to see the monitor leave and come back
     uint64_t nextAt, tellAt, shownAt, trainedAt;                    // trainedAt: when the link was last trained for another mode; 0: long ago
     unsigned leaves;                                                // how often in a row the monitor left right after that
     uint32_t lastFrames, toldUnderruns, lastBase;
@@ -44,11 +53,12 @@ struct Engine {
     Window plugSide;                                                // GPIO 60: high when the plug is upside down
 
     static bool goneCall(void *context) {return static_cast<Engine *>(context)->gone();}
-    bool present() const {return now.display && now.hpd;}
+    bool present() const {return now.display && (now.hpd || rousing);}
+    bool samePlug() const {return now.display && now.lanes() == usedLanes && (now.orientation == 1) == usedReversed;}
     bool gone()
     {
         listen();
-        return !present() || now.lanes() != usedLanes || (now.orientation == 1) != usedReversed;
+        return !present() || !samePlug();
     }
 
     void listen()
@@ -87,6 +97,7 @@ struct Engine {
         narrow = useNarrow;
         testMs = test;
         wantedMode = -1;
+        plugAgain = false;
         if (!link.rateLimit) link.rateLimit = kRates;
         link.gone = goneCall;
         link.context = this;
@@ -113,6 +124,7 @@ struct Engine {
         if (used) {
             link.down();
             used = false;
+            if (controller) controller(false);
             dp_log("everything is given back");
         }
     }
@@ -127,8 +139,8 @@ struct Engine {
         }
         ++failures;
         state = failures < 3 ? kRetry : kGaveUp;
-        nextAt = dp_ms() + 3000 * failures;
-        dp_log("%s failed (%u of 3)%s", what, failures, state == kGaveUp ? ". Given up until the plug is pulled" : "");
+        nextAt = dp_ms() + (state == kRetry ? 3000 * failures : 10000);     // 10 s: what our own attempt makes the monitor say does not count
+        dp_log("%s failed (%u of 3)%s", what, failures, state == kGaveUp ? ". Given up until the monitor says something or the plug is pulled" : "");
     }
 
     void tellModes()
@@ -166,6 +178,13 @@ struct Engine {
         }
         if (gone()) return false;
         if (!keep && !display.clear(display.context, m)) return false;
+        if (tablePa && !translation.active()) {                     // once: it stays on, the panel's and our frames translate one to one
+            next("translation for the display's stream");
+            if (!translation.enable(tablePa)) {
+                dp_log("the display's stream does not translate (%s): every picture is copied", translation.why ? translation.why : "no reason kept");
+                tablePa = 0;
+            }
+        }
         next("display path");
         if (!scan.start(m, uint32_t(kFrame[onScreen]), m.w * 4)) return false;
         link.handOver();
@@ -246,6 +265,7 @@ struct Engine {
                 if (gone()) return false;
                 chosen = unsigned(index);
                 __atomic_store_n(&wantedMode, -1, __ATOMIC_RELEASE);    // a wish from before this plug
+                __atomic_store_n(&plugAgain, false, __ATOMIC_RELEASE);  // this plug is the one
                 if (!display.connect(display.context, list, chosen, link.edid, link.edidBytes)) {
                     dp_log("the display is not taken by macOS; the first picture stays");
                 } else connected = true;
@@ -265,6 +285,7 @@ struct Engine {
     {
         usedReversed = now.orientation == 1;
         usedLanes = now.lanes();
+        if (!used && controller) controller(true);
         used = true;
         pulse = false;
         restarts = 0;
@@ -308,6 +329,45 @@ struct Engine {
         if (!picture(wish)) return failed("picture");
     }
 
+    // Nobody is there: the monitor sleeps and everything it needs goes off, as if it were pulled. macOS keeps its display, so no window moves; what it
+    // draws meanwhile goes into the two pictures in memory, and the newest one is there again when the monitor wakes.
+    void rest()
+    {
+        display.hold(display.context);
+        sound.stop(link, false);
+        link.idle();
+        scan.stop();
+        link.linkDown();
+        link.sinkSleeps();
+        link.down();
+        used = false;
+        trainedAt = 0;
+        if (controller) controller(false);
+        state = kAsleep;
+        display.rest(display.context);
+        dp_log("nobody is there: the monitor sleeps, macOS keeps it");
+    }
+    void rouse()
+    {
+        const uint64_t from = dp_ms();
+        display.hold(display.context);
+        if (controller) controller(true);
+        used = rousing = true;
+        pulse = false;
+        bool answers = false;
+        if (link.wake(usedReversed, usedLanes))
+            for (unsigned i = 0; i < 10 && !gone() && !(answers = link.capabilities()); ++i) dp_pause(200000);
+        for (unsigned i = 0; answers && !now.hpd && i < 60 && !gone(); ++i) dp_pause(50000);
+        rousing = false;
+        if (!answers || gone()) return failed("waking the monitor");
+        trainedAt = dp_ms();
+        if (!link.train() || !showMode(chosen, true)) return failed("waking the monitor");
+        shows(chosen);
+        display.release(display.context);
+        dp_log("somebody is there: the monitor is awake after %u ms", unsigned(dp_ms() - from));
+        sound.start(link, list);
+    }
+
     void watch()
     {
         if (link.left()) return;
@@ -322,6 +382,15 @@ struct Engine {
                 return;
             }
             if (!link.holds() && !gone()) return again("the monitor lost step");
+        }
+        if (__atomic_exchange_n(&plugAgain, false, __ATOMIC_ACQ_REL) && connected) {
+            const int same = int(chosen);
+            dp_log("macOS is shown the monitor again, in mode %d", same);
+            pictureOff();
+            link.linkDown();
+            if (gone()) return failed("plugging in again");
+            if (!link.train() || !picture(same)) return failed("plugging in again");
+            return;
         }
         const int wish = __atomic_exchange_n(&wantedMode, -1, __ATOMIC_ACQ_REL);
         if (wish >= 0) {
@@ -343,6 +412,7 @@ struct Engine {
             if (!link.train() || !picture(then)) return failed("mode change");
             return;
         }
+        if (connected && nobody && nobody()) return rest();
         const uint64_t t = dp_ms();
         if (t < nextAt) return;
         nextAt = t + 1000;
@@ -352,6 +422,10 @@ struct Engine {
         }
         if (!link.displayAwake()) return failed("the display controller's clock");
         const uint32_t frames = scan.frames(), late = scan.late();
+        uint64_t far = 0;
+        uint32_t fsr = 0, syndrome = 0;
+        if (translation.fault(&far, &fsr, &syndrome) && faults++ < 10)
+            dp_log("the SMMU refused the display's access to %#llx (fault %08x, syndrome %08x; frame %u)", static_cast<unsigned long long>(far), fsr, syndrome, frames);
         if (frames == lastFrames) return again("no frames for a second");
         if (t >= tellAt) {
             const uint64_t shown = (t - shownAt) / 1000;
@@ -361,7 +435,7 @@ struct Engine {
             toldUnderruns = late;
             lastBase = frames;
             tellAt = t + (shown < 10 ? 10000 : shown < 120 ? 60000 : 600000);
-            if (shown > 60) restarts = 0;
+            if (shown > 60) restarts = failures = 0;                // a minute of good picture: what went wrong before is forgiven
         }
         lastFrames = frames;
     }
@@ -394,7 +468,20 @@ struct Engine {
         case kShowing:
             watch();
             break;
-        case kGaveUp:
+        case kAsleep:
+            if (!samePlug()) {
+                dp_log("the monitor has left while it slept");
+                allOff();
+                state = kEmpty;
+            } else if (!nobody || !nobody() || __atomic_load_n(&wantedMode, __ATOMIC_ACQUIRE) >= 0 || __atomic_load_n(&plugAgain, __ATOMIC_ACQUIRE)) rouse();
+            break;
+        case kGaveUp:                                           // switched on again, with the plug in all the time: that is a pulse
+            if (pulse && t >= nextAt) {
+                dp_log("the monitor says something again");
+                failures = 0;
+                state = kEmpty;
+            }
+            pulse = false;
             break;
         }
         return state == kShowing || state == kNoMonitor ? 50 : 100;

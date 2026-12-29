@@ -44,14 +44,19 @@ constexpr uint32_t levelLines(const Rate &rate, uint32_t level)
     return lines < full ? full : lines > kMostLines ? kMostLines : lines;
 }
 
-struct Measured {uint32_t milliHertz, frames, bad;};                // bad: the controller was too slow for them
+struct Measured {
+    uint32_t milliHertz, frames, bad;                               // bad: the controller was too slow for them
+    uint32_t late = 0;                                              // for which half's engine: bit 0 the first, bit 1 the second
+    int32_t apart = 0;                                              // lines the second half's engine is ahead of the first one's
+};
 
 // Does the panel do what it was told? Looser than at the start: now the whole system is working, so the measurement is rougher and a frame may come
-// late, and the way back to the first rate must not fail because of that. The nearest two in a list are 131 and 120.
+// late, and the way back to the first rate must not fail because of that. The nearest two in a list are 131 and 120. One in three at most: with half of
+// them late 90 Hz was taken once, and then no frame came in time any more, at 120 Hz neither (28 December 2026).
 inline bool runs(const Measured &m, const Rate &rate)
 {
     const uint64_t due = milliHertz(lineClocks(rate), frameLines(rate));
-    return m.frames >= 3 && uint64_t(m.milliHertz) * 100 > due * 93 && uint64_t(m.milliHertz) * 100 < due * 107 && m.bad * 2 <= m.frames;
+    return m.frames >= 3 && uint64_t(m.milliHertz) * 100 > due * 93 && uint64_t(m.milliHertz) * 100 < due * 107 && m.bad * 3 <= m.frames;
 }
 
 // One change. Panel::set writes a rate's registers (false: nothing has been written), Panel::look measures the frames that come; a bad moment does

@@ -315,6 +315,13 @@ struct Link {
         if (branch) dp_log("adapter: port type %u, most TMDS clock %u kHz%s", port[0] & 7, tmdsKhz, tmdsKhz ? "" : " (not stated)");
         return dpcd[1] >= 0x06 && (dpcd[2] & 0x1f) != 0;
     }
+    // Its light off, its half of the link asleep (D3); capabilities() wakes it. It may let go of its hot plug line meanwhile.
+    void sinkSleeps()
+    {
+        uint8_t power = 0;
+        if (readDpcd(0x600, &power, 1, 3)) power = 0;
+        (void)writeDpcd(0x600, uint8_t((power & ~7u) | 2));
+    }
     // How many monitors: 0 with an adapter that has none attached. -1: no answer.
     int sinks()
     {

@@ -3,17 +3,24 @@
 // given, takes new ones over at the end of a frame, and is given the values the boot loader leaves on the tablet (docs/baldur-gpu-display.md, test 26).
 // Each case is a process of its own; half a minute in all. With an argument it prints the driver's log lines.
 // A case that fails while the Mac let a thread wait too long is repeated ("disturbed").
-//   xcrun clang++ -std=c++20 -O1 -Wall -Wextra -Wno-bitwise-op-parentheses -Istub_scan -I.. -I../../BaldurQcom panel_scan.cpp -x c++ ../../BaldurQcom/QcomRpmh.c -o /tmp/panel_scan && /tmp/panel_scan
+//   xcrun clang++ -std=c++20 -O1 -Wall -Wextra -Wno-bitwise-op-parentheses -Istub_scan -I.. -I../../BaldurQcom panel_scan.cpp -x c++ ../../BaldurQcom/QcomRpmh.c ../../BaldurQcom/RpmhTurn.c ../../BaldurQcom/PmicBus.c -o /tmp/panel_scan && /tmp/panel_scan
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cstdlib>
 #include "../PanelScan.cpp"
+// The marks for a panic's log (BaldurQcom/Trail.c, tested there).
+static baldur_register gMark;
+extern "C" baldur_register *baldur_register_in(const char *, uint64_t) { return &gMark; }
+extern "C" void baldur_register_out(baldur_register *, uint64_t) {}
 
 static const char *gCase = "";
 static unsigned long checks;
 #define CHECK(ok) do {if (!(ok)) {printf("%s: %s line %d: %s\n", gCase, testDisturbed ? "disturbed" : "FAILED", __LINE__, #ok); fflush(stdout); _exit(testDisturbed ? 2 : 1);} ++checks;} while (0)
 
 uint64_t testSkew;
+void (*testWhileWaiting)();
 static std::map<std::string, uint32_t> arguments;
 extern "C" int PE_parse_boot_argn(const char *name, void *out, int bytes)
 {
@@ -35,17 +42,125 @@ extern "C" void testLog(const char *format, ...)
 
 // ---- the display controller -----------------------------------------------------------------------------------------------------------
 
-static std::map<uint64_t, uint8_t *> regions;
+// Only ever longer, and read without a lock while another thread adds to it.
+static struct {uint64_t at; uint8_t *p;} regions[64];
+static uint32_t regionCount;
 static std::mutex regionLock;
+static uint8_t *region(uint64_t at)
+{
+    for (uint32_t i = __atomic_load_n(&regionCount, __ATOMIC_ACQUIRE); i-- > 0;) if (regions[i].at == at) return regions[i].p;
+    return nullptr;
+}
+static uint8_t *addRegion(uint64_t at, uint8_t *p)
+{
+    CHECK(regionCount < 64);
+    regions[regionCount].at = at, regions[regionCount].p = p;
+    __atomic_store_n(&regionCount, regionCount + 1, __ATOMIC_RELEASE);
+    return p;
+}
 extern "C" vm_offset_t ml_io_map(vm_offset_t at, vm_size_t bytes)
 {
     const std::lock_guard guard(regionLock);
-    uint8_t *&p = regions[at];
-    if (!p) p = static_cast<uint8_t *>(calloc(1, bytes));
-    return reinterpret_cast<vm_offset_t>(p);
+    uint8_t *p = region(at);
+    return reinterpret_cast<vm_offset_t>(p ? p : addRegion(at, static_cast<uint8_t *>(calloc(1, bytes))));
 }
-static volatile uint32_t &reg(uint64_t base, uint32_t at) { return *reinterpret_cast<volatile uint32_t *>(regions[base] + at); }
-static volatile uint32_t &mdp(uint32_t at) { return reg(kMdp, at); }
+static volatile uint32_t &reg(uint64_t base, uint32_t at) { return *reinterpret_cast<volatile uint32_t *>(region(base) + at); }
+// What the hardware changes by itself in a register that the driver writes as well. A write of the driver in between stays, and the hardware looks again.
+static bool turnsInto(uint64_t base, uint32_t at, uint32_t was, uint32_t is)
+{
+    return __atomic_compare_exchange_n(&reg(base, at), &was, is, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+// The controller's registers twice: the driver's view goes away while their clock stands still. On the tablet the bus would hang, here it ends the test.
+static uint8_t *gController, *gDriverView;
+static volatile uint32_t &mdp(uint32_t at) { return *reinterpret_cast<volatile uint32_t *>(gController + at); }
+static void mapController()
+{
+    if (gController) return;
+    char name[32];
+    snprintf(name, sizeof name, "/panel-%d", getpid());
+    const int file = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    shm_unlink(name);
+    CHECK(file >= 0 && !ftruncate(file, kMdpBytes));
+    gController = static_cast<uint8_t *>(mmap(nullptr, kMdpBytes, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0));
+    gDriverView = static_cast<uint8_t *>(mmap(nullptr, kMdpBytes, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0));
+    CHECK(gController != MAP_FAILED && gDriverView != MAP_FAILED);
+    const std::lock_guard guard(regionLock);
+    (void)addRegion(kMdp, gDriverView);
+}
+constexpr uint32_t kLinkClocks[] = {0x8004, 0x8008, 0x8044, 0x8048, 0x804c, 0x8050, 0x8054, 0x8058}, kOwnClocks[] = {0x8010, 0x8020, 0x8040};
+static bool runs(uint32_t clock) { return !(reg(kDispCc, clock) >> 31); }
+
+// What the display lives on: its two clock sources, the generators behind them, and the power controller that gives the supplies. All of it answers while the
+// driver waits, as nothing of it does anything without being asked.
+static void originGoesOn();
+static struct Origin {
+    static constexpr uint64_t kRsc = 0x18920000, kDatabase = 0x81c60000;
+    static constexpr uint32_t kMxc = 0x30010, kMmcx = 0x30020, kSource[2] = {0x8164, 0x8378};
+    uint32_t level[2] = {9, 9}, taken[2] = {0x100105, 0x100605}, asked = 0, wrong = 0;
+    bool silent = false;
+    std::mutex lock;
+
+    static void put16(uint8_t *p, uint32_t v) { p[0] = uint8_t(v), p[1] = uint8_t(v >> 8); }
+    void start()
+    {
+        static constexpr uint32_t found[][2] = {{0x8164, 0}, {0x8168, 0x100105}, {0x8378, 0}, {0x837c, 0x100605}, {0x0000, 0xe0000005}, {0x0004, 1}, {0x0018, 0x101},
+            {0x0010, 0x480053}, {0x0014, 0x2000}, {0x1000, 0xe0000005}, {0x1004, 1}, {0x1018, 0x101}};        // 532 MHz, as the boot loader leaves it
+        for (const auto &f : found) reg(kDispCc, f[0]) = f[1];
+        uint8_t *db = reinterpret_cast<uint8_t *>(ml_io_map(kDatabase, 0x20000));
+        *reinterpret_cast<uint32_t *>(db + 4) = QCOM_CMD_DB_MAGIC;
+        put16(db + 8, 3), put16(db + 10, 0), put16(db + 12, 64), put16(db + 14, 2);
+        uint32_t n = 0;
+        for (const char *name : {"mxc.lvl", "mmcx.lvl"}) {
+            uint8_t *entry = db + 144 + 24 * n, *data = db + 144 + 64 + 32 * n;
+            memcpy(entry, name, strlen(name));
+            put16(entry + 16, n ? kMmcx & 0xffff : kMxc & 0xffff), put16(entry + 18, 3), put16(entry + 20, 24), put16(entry + 22, 32 * n);
+            uint32_t i = 0;
+            for (const uint32_t v : {0, 48, 52, 56, 64, 128, 192, 256, 320, 384, 416}) put16(data + 2 * i++, v);
+            ++n;
+        }
+        ml_io_map(kRsc, 0x10000);
+        reg(kRsc, 0) = 3u << 16;
+        reg(kRsc, 0xd00 + 2 * 672 + qcom_rsc_layout(3u << 16).status) = 1;
+        testWhileWaiting = originGoesOn;
+    }
+    static int behind(uint32_t choice) { const uint32_t from = choice >> 8 & 7; return !from ? 2 : from == 1 ? 0 : 1; }
+    static bool gives(int g) { return g == 2 || ((reg(kDispCc, 0x1000 * g) & 1) && (reg(kDispCc, 0x1000 * g + 4) & 1) && (reg(kDispCc, 0x1000 * g + 0x18) & 7)); }
+    static bool engines() { return (reg(kDispCc, 0x8010) | reg(kDispCc, 0x8020)) & 1; }
+    void goesOn()
+    {
+        const std::lock_guard guard(lock);
+        for (uint32_t i = 0; i < 2; ++i) {
+            const uint32_t command = reg(kDispCc, kSource[i]), choice = reg(kDispCc, kSource[i] + 4);
+            const bool turns = i || (command & 2) || engines(), latches = turns && (command & 1);
+            if (!turnsInto(kDispCc, kSource[i], command, (command & (latches ? 2 : 3)) | (turns ? 0 : 1u << 31)) || !latches) continue;
+            if (!gives(behind(taken[i])) || !gives(behind(choice))) ++wrong;                        // both must run for the change
+            taken[i] = choice;
+        }
+        for (uint32_t g = 0; g < 2; ++g) {
+            const bool runs = reg(kDispCc, 0x1000 * g + 4) & 1;
+            if (runs ? level[0] < 9 || level[1] < 9 : behind(taken[0]) == int(g) || behind(taken[1]) == int(g)) ++wrong;
+            const uint32_t mode = reg(kDispCc, 0x1000 * g);
+            (void)turnsInto(kDispCc, 0x1000 * g, mode, (mode & 0x7fffffff) | uint32_t(runs) << 31);
+        }
+        if (engines() && (behind(taken[0]) || !gives(0) || level[0] < 9 || level[1] < 9)) ++wrong;  // the controller at full speed, or not at all
+        const QcomRscLayout l = qcom_rsc_layout(3u << 16);
+        const uint32_t slot = 0xd00 + 2 * 672;
+        const uint32_t control = reg(kRsc, slot + l.control);
+        if (!(control >> 24 & 1)) return;
+        if (!turnsInto(kRsc, slot + l.control, control, control & ~(1u << 24))) return;             // seen, once
+        reg(kRsc, slot + l.cmd_msgid + 12) = silent ? 0 : 1 | 1u << 8 | 1u << 16;
+        if (!silent) {
+            const uint32_t rail = reg(kRsc, slot + l.cmd_addr) == kMmcx, value = reg(kRsc, slot + l.cmd_data);
+            if (sm8750_rpmh_drv2_owner != BALDUR_TURN_DISPLAY || (!rail && reg(kRsc, slot + l.cmd_addr) != kMxc)) ++wrong;
+            level[rail] = value;
+            if (level[1] > level[0]) ++wrong;                       // the memories' supply is never below the logic's
+            ++asked;
+        }
+    }
+    bool sleeps() { return level[0] == 3 && level[1] == 3 && !(reg(kDispCc, 4) & 1) && !(reg(kDispCc, 0x1004) & 1) && !reg(kDispCc, 0x8168) && !reg(kDispCc, 0x837c); }
+    bool full() { return level[0] == 9 && level[1] == 9 && gives(0) && gives(1) && reg(kDispCc, 0x8168) == 0x100105 && reg(kDispCc, 0x837c) == 0x100605; }
+} origin;
+static void originGoesOn() { origin.goesOn(); }
 
 constexpr uint64_t kBoot = 0xfc800000;
 constexpr uint32_t kPitch = 7616;
@@ -58,13 +173,45 @@ static struct Controller {
     uint32_t lateLine = 0;                                          // or lines of exactly this many
     uint32_t refuses = 0;                                           // takes the registers of lines this long and goes on as before
     bool dead = false;                                              // no frame ends any more
+    bool deaf = false;                                              // says it has taken an address and shows the old one
+    bool stubborn = false;                                          // its engines go on when they are told to stop
     // What it has seen.
     uint32_t line = 424, period = 1441600;
     uint32_t changes = 0, wrong = 0, shown = 0;
+    uint32_t link[2] = {424, 424}, torn = 0;                        // clocks of a line as each link has them, looks at which its engine sent others
     uint32_t first = ~0u, left = ~0u;                               // the lines before and after the moment a change was handed over, the fewest
+
+    void clocks()                                                   // follow their switches; the controller's registers go and come with its own
+    {
+        for (const uint32_t clock : kLinkClocks) follow(clock);
+        for (const uint32_t clock : kOwnClocks) follow(clock);
+        for (uint32_t side = 0; side < 2; ++side) {                 // the transmitters: their reference, and the clock generator in the first one
+            reg(kDsiPhy[side], 0x140) = reg(kDsiPhy[side], 0x1ac) & 1;
+            reg(kDsiPhy[side], 0x6b0) = !side && (reg(kDsiPhy[side], 0x3c) & 1) && (reg(kDsiPhy[side], 0x24) & 0x60) == 0x60 && reg(kDsiPhy[side], 0x528) == 0xc0;
+            if (!sends(side) && runs(side ? 0x804c : 0x8044)) ++wrong;
+        }
+    }
+    static bool sends(uint32_t side) { return reg(kDsiPhy[side], 0x24) == 0x7f && (reg(kDsiPhy[side], 0x14) & 0x20) && (reg(kDsiPhy[0], 0x6b0) & 1); }
+    static void follow(uint32_t clock)
+    {
+        const uint32_t now = reg(kDispCc, clock);
+        if ((now & 1) != now >> 31) return;
+        if (clock == 0x8010) mprotect(gDriverView, kMdpBytes, now & 1 ? PROT_READ | PROT_WRITE : PROT_NONE);
+        (void)turnsInto(kDispCc, clock, now, (now & 1) | (now & 1 ? 0 : 1u << 31));
+    }
 
     void start()
     {
+        ml_io_map(kDispCc, 0x9000);
+        origin.start();
+        for (const uint32_t clock : kLinkClocks) reg(kDispCc, clock) = 1;
+        for (const uint32_t clock : kOwnClocks) reg(kDispCc, clock) = 1;
+        for (const uint64_t dsi : kDsi) reg(dsi, 0x04) = 0x1f7;
+        for (const uint64_t phy : kDsiPhy) {
+            ml_io_map(phy, 0x1000);
+            reg(phy, 0x24) = 0x7f, reg(phy, 0x14) = 0x20, reg(phy, 0x1c) = 1, reg(phy, 0x528) = 0xc0, reg(phy, 0x1ac) = 1, reg(phy, 0x3c) = phy == kDsiPhy[0];
+        }
+        for (const uint32_t engine : kEngine) mdp(engine + 0x26c) = 1;
         for (const uint32_t engine : kEngine) {
             mdp(engine) = 1;
             for (uint32_t i = 0; i < kIntfCount; ++i) mdp(engine + kIntfOffset[i]) = kLoader[i];
@@ -92,6 +239,15 @@ static struct Controller {
         for (;;) {
             testDue(looked);
             looked = testNow();
+            this->clocks();
+            if (!mdp(kEngine[0] + 0x26c)) {                         // the engines stand still; what is handed over waits
+                if (!mdp(kEngine[0])) {                             // switched on again at the very end of the last picture, they start as well
+                    usleep(20);
+                    continue;
+                }
+                began = testNow();
+                for (const uint32_t engine : kEngine) mdp(engine + 0x26c) = 1;
+            }
             const uint64_t clocks = uint64_t((looked - began) * (kClocks / 1e9));
             // Set by the driver with a read and a write, cleared by the controller: nothing that is set may be lost.
             if (const uint32_t more = __atomic_exchange_n(&mdp(kCtl + kFlush), 0u, __ATOMIC_ACQ_REL)) {
@@ -100,10 +256,16 @@ static struct Controller {
                     handed = true;
                     const uint32_t at = uint32_t(clocks / line), rest = at < period / line ? period / line - at : 0;
                     first = at < first ? at : first, left = rest < left ? rest : left;
-                    for (const uint64_t dsi : kDsi) wrong += reg(dsi, kDsiHold) != 0;
+                    for (const uint64_t dsi : kDsi) wrong += reg(dsi, kDsiHold) != 1 || reg(dsi, kDsiTake) != 1;
                     wrong += mdp(kCtl + kEngineFlush) != kEngines;
                 }
                 flush |= more;
+            }
+            // A link that is not held uses what is written at once, in the middle of a picture. Asked twice: the driver may just be taking hold of it.
+            for (uint32_t side = 0; side < 2; ++side) {
+                const uint32_t held = reg(kDsi[side], kDsiHold), total = reg(kDsi[side], kDsiOffset[kDsiTotal]);
+                if (!held && !reg(kDsi[side], kDsiHold)) link[side] = (total & 0xffff) + 1;
+                torn += link[side] != line;
             }
             if (clocks < period || dead) {
                 const uint32_t at = dead ? 77 : uint32_t(clocks / line);
@@ -114,9 +276,13 @@ static struct Controller {
                 continue;
             }
             began += uint64_t(period * (1e9 / kClocks));
+            if (!mdp(kEngine[0]) && !stubborn) for (const uint32_t engine : kEngine) mdp(engine + 0x26c) = 0;       // told to stop: it does after a whole picture
             if (testNow() - began > 50000000) began = testNow();    // the Mac was busy
             if (flush >> 31) take(), handed = false;
-            if (flush & 3) ++shown;
+            if (flush & 3) {
+                ++shown;
+                for (uint32_t half = 0; half < 2 && !deaf; ++half) mdp(kFetchers[half].at + kRec0 + kShowing) = mdp(kFetchers[half].at + kRec0 + kAddress);
+            }
             flush = 0;
             for (const uint32_t engine : kEngine) {
                 mdp(engine + kLine) = 0;
@@ -136,6 +302,8 @@ static struct Controller {
         for (uint32_t i = 0; i < kDsiCount; ++i) wrong += reg(kDsi[0], kDsiOffset[i]) != reg(kDsi[1], kDsiOffset[i]);
         wrong += frame % clocks != 0 || reg(kDsi[0], kDsiOffset[kDsiTotal]) != ((lines - 1) << 16 | (clocks - 1));      // link and engine agree
         wrong += lines > kMostLines || lines < 3098;
+        for (uint32_t side = 0; side < 2; ++side)
+            if (reg(kDsi[side], kDsiHold) && reg(kDsi[side], kDsiTake)) reg(kDsi[side], kDsiTake) = 0, link[side] = (reg(kDsi[side], kDsiOffset[kDsiTotal]) & 0xffff) + 1;
         ++changes;
         if (clocks != refuses) line = clocks, period = frame;
     }
@@ -164,7 +332,7 @@ static void onTick(void *)
 static void begin(const char *name)
 {
     gCase = name;
-    ml_io_map(kMdp, kMdpBytes);
+    mapController();
     for (const uint64_t dsi : kDsi) ml_io_map(dsi, 0x1000);
     ml_io_map(kDispCc, 0x9000);
     controller.start();
@@ -184,6 +352,26 @@ static void choose(uint32_t mode, uint32_t hz)
     CHECK(ms < 900);
     CHECK(baldur_scan_mode() == mode && native_legacy_refresh_hz() == hz && near(controller.milliHertz(), hz * 1000, 1));
 }
+
+// The display's stream in the SMMU translates already when the panel starts, as with a monitor that was there first (baldur-dp-direct): three buffers if the
+// bank is the monitor driver's and has no fault, one if it is anybody else's.
+static uint32_t gMonitorsBank = ~0u;
+extern "C" bool baldur_dp_passes_low(uint32_t bank) { return bank == gMonitorsBank; }
+static void moved(const char *name, uint32_t owner, uint32_t fault, bool flips)
+{
+    ml_io_map(kSmmu, 0x1000);
+    reg(kSmmu, 0x20) = 128, reg(kSmmu, 0x24) = 6u << 28 | 80;       // 128 entries, 80 banks from page 128 on
+    reg(kSmmu, 0x808) = 0x80020800, reg(kSmmu, 0xc08) = 77;
+    const uint64_t bank = kSmmu + (128 + 77) * 0x1000;
+    ml_io_map(bank, 0x1000);
+    reg(bank, 0) = 0x127, reg(bank, 0x58) = fault;
+    gMonitorsBank = owner;
+    begin(name);
+    CHECK(gFlips == flips);
+}
+static void movedByUs() { moved("moved by the monitor's driver", 77, 0x400, true); }      // bit 10 says the format, it is no fault
+static void movedByOthers() { moved("moved by somebody else", 76, 0x400, false); }
+static void movedFaults() { moved("moved, with a fault", 77, 0x402, false); }
 
 static void single()                                                // without the argument: today's driver
 {
@@ -236,6 +424,8 @@ static void choices()
     CHECK(gFlips && drawn > 200 && controller.shown > 100);
     CHECK(!controller.wrong && controller.first >= 190 && controller.left > 900);
     CHECK(!gRefused && gAnswered >> 8 == 9);
+    CHECK(!reg(kDsi[0], kDsiHold) && !reg(kDsi[1], kDsiHold));
+    CHECK(!controller.torn);
 }
 static void slowing()                                               // a chosen rate and the lower ones while nothing moves
 {
@@ -261,6 +451,9 @@ static void slowing()                                               // a chosen 
         CHECK(become(m.hz, 200));
         printf("%s: %u Hz again after %llu ms\n", gCase, m.hz, (testNow() - touched) / 1000000);
     }
+    // Slowed is measured by the time as well: four times 29 s of 31.5 (at 60 Hz the first step changes nothing, and still counts).
+    const auto seconds = [](uint64_t ticks) {return nanoseconds(ticks) / 1000000000;};
+    CHECK(seconds(gSlowTicks) >= 116 && seconds(gSlowTicks) <= 122 && seconds(gLitTicks) >= 126 && seconds(gLitTicks) <= 136);
     // Chosen while it is slowed down: the new rate at once.
     testSkew += 32000000000;
     CHECK(become(30, 700));
@@ -272,6 +465,7 @@ static void slowing()                                               // a chosen 
     testSkew += 40000000000;
     IOSleep(700);
     CHECK(near(controller.milliHertz(), 90000, 1) && gLevel == 0);
+    CHECK(seconds(gSlowTicks) <= 156 && seconds(gLitTicks) >= 198);  // those 40 s were not slow
 }
 static void refused()                                               // the panel goes on as before, or the controller is too slow for the new rate
 {
@@ -303,6 +497,9 @@ static void refused()                                               // the panel
     for (uint32_t i = 0; i < 50; ++i) CHECK(!baldur_scan_choose(2));
     CHECK(testNow() - again < 50000000 && controller.changes == changes && baldur_scan_mode() == 1);
     choose(3, 60);
+    CHECK(!baldur_scan_choose(2) && controller.changes > changes + 2);         // another choice in between: tried once more
+    controller.refuses = 0;
+    choose(2, 90);
     choose(0, 165);
     CHECK(!controller.wrong);
 }
@@ -325,6 +522,36 @@ static void lower()                                                 // baldur-hz
     choose(2, 60);
     choose(0, 120);
 }
+static void elsewhere()                                             // what the controller shows is what was handed to it, or it is told
+{
+    begin("shows another picture");
+    CHECK(gFlips);
+    const auto draw = [](uint32_t pictures) {
+        while (pictures--) {
+            CHECK(baldur_scan_begin());
+            baldur_scan_end(true);
+            IOSleep(9);
+        }
+    };
+    for (uint32_t i = 0; i < 4; ++i) draw(5 + i), IOSleep(600);     // still for two looks and more, with each of the buffers
+    testSkew += 40000000000;                                        // and at the slowest rate
+    IOSleep(600);
+    draw(1);
+    IOSleep(600);
+    CHECK(!gElsewhere);
+    controller.deaf = true;
+    draw(1);
+    IOSleep(100);
+    CHECK(!gElsewhere);                                             // one look is not enough: the picture may just be changing
+    IOSleep(900);
+    CHECK(gElsewhere);
+    controller.deaf = false;
+    draw(1);
+    IOSleep(400);
+    const uint32_t told = gElsewhere;
+    IOSleep(600);
+    CHECK(gElsewhere == told);
+}
 static void asFound()                                               // baldur-hz=0: the timing belongs to the boot loader
 {
     arguments["baldur-modes"] = 1, arguments["baldur-hz"] = 0;
@@ -334,7 +561,7 @@ static void asFound()                                               // baldur-hz
 static void unknown()                                               // another boot loader
 {
     arguments["baldur-modes"] = 1;
-    ml_io_map(kMdp, kMdpBytes);
+    mapController();
     gCase = "unknown timing";
     for (const uint64_t dsi : kDsi) ml_io_map(dsi, 0x1000);
     controller.start();
@@ -356,11 +583,180 @@ static void crowd()                                                 // several p
     const uint32_t hz[] = {165, 120, 90, 60};
     CHECK(native_legacy_refresh_hz() == hz[baldur_scan_mode()] && become(hz[baldur_scan_mode()], 100) && !controller.wrong && !gRefused);
 }
+static volatile uint32_t gShows, gShowsWrong, gTouchRests, gTouchWrong;
+extern "C" void baldur_touch_rest(bool on)                          // it is told while there are pictures, both times
+{
+    if (!mdp(kEngine[0]) || !mdp(kEngine[0] + 0x26c) || on == (gTouchRests & 1)) gTouchWrong = gTouchWrong + 1;
+    gTouchRests = gTouchRests + 1;
+}
+extern "C" void baldur_screen_shows()                               // the light goes on: pictures have to come by then
+{
+    const uint32_t frames = mdp(kEngine[0] + kFrames);
+    IOSleep(80);
+    if (mdp(kEngine[0] + kFrames) == frames || !gFlips) gShowsWrong = gShowsWrong + 1;
+    gShows = gShows + 1;
+}
+static bool within(uint32_t ms, bool (*so)())
+{
+    for (uint32_t i = 0; i < ms && !so(); ++i) IOSleep(1);
+    return so();
+}
+static void sleeping()                                              // the panel's sleep, with macOS drawing on, asking and changing things all the time
+{
+    arguments["baldur-modes"] = 1, arguments["baldur-panelsleep"] = 5, arguments["baldur-night"] = 2;
+    begin("asleep");
+    CHECK(gFlips && gHardware.word && gDepth == 5 && origin.full() && origin.asked == 2);
+    CHECK(!sheng_dpu_vblank_register(onTick, nullptr));
+    sheng_dpu_vblank_arm(true);
+    static volatile bool stop;
+    static volatile uint32_t drawn;
+    pthread_t artist;
+    pthread_create(&artist, nullptr, [](void *) -> void * {
+        while (!stop) {
+            CHECK(baldur_scan_begin());
+            IOSleep(3);
+            baldur_scan_end(true);
+            (void)baldur_scan_picture();
+            baldur_scan_wait();
+            (void)baldur_panel_white(drawn & 1);
+            drawn = drawn + 1;
+        }
+        return nullptr;
+    }, nullptr);
+    IOSleep(300);
+    // Dark for a moment only: nothing happens, and it is lit at once.
+    CHECK(baldur_panel_lit(false));
+    IOSleep(400);
+    CHECK(mdp(kEngine[0]) && baldur_panel_lit(true) && !gShows);
+    for (uint32_t round = 0; round < 6; ++round) {
+        (void)baldur_panel_lit(false);
+        testSkew += 2100000000;
+        CHECK(within(1500, [] { return !runs(0x8010); }));
+        CHECK(!mdp(kEngine[0]) && !mdp(kEngine[1]) && !runs(0x8044) && !runs(0x8020) && gAsleep);
+        CHECK(within(100, [] { return !reg(kDsiPhy[0], 0x24) && !reg(kDsiPhy[1], 0x24) && !reg(kDsiPhy[0], 0x3c); }));
+        CHECK(within(100, [] { return origin.sleeps(); }));
+        const uint32_t before = drawn, ticked = ticksSeen;
+        IOSleep(150 + 40 * round);
+        CHECK(drawn > before + 5 && ticksSeen > ticked + 5);        // macOS notices nothing: neither its pictures nor its frame clock stand still
+        if (round & 1) {                                            // a monitor comes and goes
+            baldur_controller_use(true);
+            CHECK(runs(0x8010) && !runs(0x8044) && !mdp(kEngine[0]) && origin.full());
+            IOSleep(30);
+            baldur_controller_use(false);
+            uint32_t depth = 2;
+            CHECK(baldur_panel_depth(&depth, true) && (depth = 5, baldur_panel_depth(&depth, true)));       // looks again
+            CHECK(within(500, [] { return !runs(0x8010) && origin.sleeps(); }));
+        }
+        const uint32_t shows = gShows;
+        const uint64_t from = testNow();
+        CHECK(!baldur_panel_lit(true));
+        CHECK(within(1500, [] { return !gAsleep && mdp(kEngine[0] + 0x26c) != 0; }));
+        const uint64_t awake = (testNow() - from) / 1000000;
+        for (uint32_t i = 0; i < 500 && gShows == shows; ++i) IOSleep(1);
+        if (verbose) printf("round %u: awake after %llu ms, light %u times, %u times too early\n", round, awake, gShows - shows, gShowsWrong);
+        CHECK(gShows == shows + 1 && !gShowsWrong && awake < 400);
+        if (round == 5) printf("%s: pictures again after %llu ms\n", gCase, awake);
+        CHECK(within(700, [] { return near(controller.milliHertz(), 165000, 1); }));
+    }
+    CHECK(gSleep.sleeps == 6 && !gSleep.failures && !controller.wrong && !origin.wrong && origin.full() && gTouchRests == 12 && !gTouchWrong);
+    choose(1, 120);
+    // Dark and lit in quick turns, also while it is still going down.
+    for (uint32_t i = 0; i < 12; ++i) {
+        (void)baldur_panel_lit(false);
+        testSkew += 2100000000;
+        thread_wakeup(&gLastUse);
+        IOSleep(37 * i % 230);
+        (void)baldur_panel_lit(true);
+        IOSleep(61 * i % 170);
+    }
+    CHECK(within(2000, [] { return !gAsleep && mdp(kEngine[0]) && runs(0x8010); }));
+    const uint32_t before = drawn;
+    IOSleep(400);
+    CHECK(drawn > before + 5 && gFlips && !gSleep.failures && !gShowsWrong && !gElsewhere && !origin.wrong && origin.full());
+    stop = true;
+    pthread_join(artist, nullptr);
+    // One picture and another white while it sleeps: both are there when it wakes up, although nothing comes after them.
+    for (uint32_t i = 0; i < 3; ++i) {
+        (void)baldur_panel_white(!(i & 1));
+        (void)baldur_panel_lit(false);
+        testSkew += 2100000000;
+        CHECK(within(1500, [] { return !runs(0x8010); }));
+        CHECK(baldur_scan_begin());
+        const uint32_t newest = baldur_scan_address();
+        baldur_scan_end(true);
+        (void)baldur_panel_white(i & 1);
+        const uint32_t shows = gShows;
+        CHECK(!baldur_panel_lit(true));
+        for (uint32_t n = 0; n < 1000 && gShows == shows; ++n) IOSleep(1);
+        CHECK(newest && mdp(kFetchers[0].at + kRec0 + kShowing) == newest && mdp(kFetchers[1].at + kRec0 + kShowing) == newest + 952 * 4);
+        if (gWhiteOk) CHECK((get(kDspp[0] + kPcc) & 1) == (i & 1) && !(get(gFlushAt) & kColourFlush));
+        IOSleep(600);                                               // two looks at what the controller shows
+        CHECK(!gElsewhere && !(gTouchRests & 1) && !gTouchWrong);
+    }
+}
+
+static void restless()                                              // it does not fall asleep, and a rate chosen while it does
+{
+    arguments["baldur-modes"] = 1, arguments["baldur-panelsleep"] = 5;
+    begin("restless");
+    const auto dark = [] { (void)baldur_panel_lit(false), testSkew += 2100000000, thread_wakeup(&gLastUse); };
+    // Lit while it is on its way down, which then fails: whoever lit it was told to wait for the light.
+    controller.stubborn = true;
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint32_t shows = gShows, failures = gSleep.failures;
+        dark();
+        CHECK(within(1000, [] { return gAsleep != 0; }) && !baldur_panel_lit(true));
+        for (uint32_t n = 0; n < 2000 && gShows == shows; ++n) IOSleep(1);
+        CHECK(gShows > shows && !gShowsWrong && !gAsleep && gSleep.failures > failures && baldur_panel_lit(true));
+    }
+    // Three times in one dark spell, then it stays on; the next spell is another matter.
+    const uint32_t before = gSleep.failures;
+    dark();
+    CHECK(within(4000, [] { return gTriesDown == 3; }));
+    IOSleep(800);
+    CHECK(gSleep.failures == before + 3 && !gAsleep && baldur_panel_lit(true));
+    controller.stubborn = false;
+    IOSleep(300);
+    dark();
+    CHECK(within(1500, [] { return !runs(0x8010); }));
+    // Another rate, chosen while the panel sleeps (by a window server that has just started): taken at once, and it wakes up with it.
+    const auto awake = [] {
+        const uint32_t shows = gShows;
+        CHECK(!baldur_panel_lit(true));
+        for (uint32_t n = 0; n < 2000 && gShows == shows; ++n) IOSleep(1);
+        CHECK(gShows == shows + 1);
+    };
+    const uint64_t from = testNow();
+    CHECK(baldur_scan_choose(1) && testNow() - from < 500000000 && baldur_scan_mode() == 1 && native_legacy_refresh_hz() == 120);
+    CHECK(baldur_scan_choose(2) && baldur_scan_choose(1) && gAsleep);           // the last word counts
+    awake();
+    CHECK(within(1000, [] { return gAnswered == gAsked; }) && become(120, 500) && baldur_scan_mode() == 1 && !gRefused);
+    // One that turns out not to run when the panel is awake: the old one again, and whoever asks is told that.
+    dark();
+    CHECK(within(1500, [] { return !runs(0x8010); }));
+    controller.refuses = 616;
+    CHECK(baldur_scan_choose(2) && baldur_scan_mode() == 2 && native_legacy_refresh_hz() == 90);
+    awake();
+    CHECK(within(2500, [] { return gAnswered == gAsked; }) && gRefused == 1 && baldur_scan_mode() == 1 && native_legacy_refresh_hz() == 120 && become(120, 500));
+    controller.refuses = 0;
+    // Chosen while it is falling asleep: no matter which of the two is first, it is taken, and at once.
+    for (uint32_t i = 0; i < 8; ++i) {
+        const uint32_t mode = i & 1 ? 1 : 3;
+        dark();
+        IOSleep(7 * i);
+        const uint64_t start = testNow();
+        CHECK(baldur_scan_choose(mode) && baldur_scan_mode() == mode && testNow() - start < 900000000);
+        CHECK(within(3000, [] { return !runs(0x8010); }));
+        awake();
+        CHECK(within(1000, [] { return gAnswered == gAsked; }) && become(mode == 1 ? 120 : 60, 500));
+    }
+    choose(1, 120);
+}
 
 int main(int count, char **)
 {
     verbose = count > 1;
-    void (*const all[])() = {single, choices, slowing, refused, slowStart, lower, asFound, unknown, crowd};
+    void (*const all[])() = {single, choices, slowing, refused, slowStart, lower, elsewhere, asFound, unknown, crowd, sleeping, restless, movedByUs, movedByOthers, movedFaults};
     bool good = true;
     for (void (*one)() : all) {
         int result = 2;

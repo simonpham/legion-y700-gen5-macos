@@ -92,8 +92,8 @@ int main()
     // Does it run? A measurement of 120 ms is a third of a percent off on the quiet tablet.
     for (const Rate &r : kRates) {
         const uint32_t due = milliHertz(lineClocks(r), frameLines(r));
-        CHECK(runs({due, 7, 0}, r) && runs({due * 106 / 100, 20, 1}, r) && runs({due * 94 / 100, 20, 10}, r));
-        CHECK(!runs({due * 108 / 100, 20, 0}, r) && !runs({due * 92 / 100, 20, 0}, r) && !runs({due, 20, 11}, r) && !runs({due, 2, 0}, r) && !runs({0, 0, 0}, r));
+        CHECK(runs({due, 7, 0}, r) && runs({due * 106 / 100, 20, 1}, r) && runs({due * 94 / 100, 20, 6}, r));
+        CHECK(!runs({due * 108 / 100, 20, 0}, r) && !runs({due * 92 / 100, 20, 0}, r) && !runs({due, 20, 7}, r) && !runs({due, 10, 5}, r) && runs({due, 9, 3}, r) && !runs({due, 2, 0}, r) && !runs({0, 0, 0}, r));
         const Modes m = offered(r.hz, true);                        // a rate is never taken for another one of the same list
         for (uint32_t i = 1; i < m.count; ++i) CHECK(!runs({m.hz[i] * 1000, 20, 0}, r) && !runs({r.hz * 1000, 20, 0}, *rateOf(m.hz[i])));
     }

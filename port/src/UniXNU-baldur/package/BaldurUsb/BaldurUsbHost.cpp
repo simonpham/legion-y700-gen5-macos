@@ -45,7 +45,7 @@ class BaldurUsbNub : public IOService {
     static constexpr int kSources = 3;
     Source sources_[kSources];
     static bool known(int source) {return source >= 0 && source < kSources;}
-    bool on(int source) const {return __atomic_load_n(&sources_[source].enabled, __ATOMIC_ACQUIRE);}
+    bool on(int source) const {return __atomic_load_n(&sources_[source].enabled, __ATOMIC_SEQ_CST);}     // after "busy" was said: see line()
     void turn(int source, bool on)
     {
         __atomic_store_n(&sources_[source].enabled, on, __ATOMIC_SEQ_CST);
@@ -69,6 +69,8 @@ namespace {
 inline void fence() {__asm__ volatile("dmb ish" ::: "memory");}
 
 BaldurUsbNub *volatile gActive;     // whom the line and the timer serve
+bool (*volatile gLent)(void);       // whom the line serves while there is no host
+volatile uint32_t gLentOff;         // it came for nothing and was switched off
 BaldurUsbNub *gNub;
 IOService *gHost;
 volatile uint32_t gInterrupts, gStray, gServed, gPolls;
@@ -77,8 +79,9 @@ bool gLineAttached;
 
 // ---------------------------------------------------------------- the interrupters without a line
 
-constexpr uint32_t kBusyMs = 4, kIdleMs = 20, kBusyForMs = 250;
+constexpr uint32_t kBusyMs = 4, kIdleMs = 20, kQuietMs = 500, kBusyForMs = 250;
 thread_call_t gTimer;
+volatile uint32_t gQuiet;           // nothing is connected; the first interrupt of the line, which a plug causes, ends it
 Window gRegs;
 uint32_t gRuntime;                  // RTSOFF
 uint32_t gInterruptsSeen;
@@ -104,14 +107,25 @@ void timer(thread_call_param_t, thread_call_param_t)
     const boolean_t before = ml_set_interrupts_enabled(FALSE);
     nub->serveOthers();
     ml_set_interrupts_enabled(before);
-    armTimer(mach_absolute_time() < gBusyUntil ? kBusyMs : kIdleMs);
+    armTimer(mach_absolute_time() < gBusyUntil ? kBusyMs : __atomic_load_n(&gQuiet, __ATOMIC_ACQUIRE) ? kQuietMs : kIdleMs);
 }
 
+// It says that it is busy and then looks whom to serve; who takes that away does the two the other way round (nobody(), unregisterInterrupt()). Both sides
+// in one order for all processors, or each could miss the other.
 void line(void *)
 {
     __atomic_store_n(&gLineBusy, 1u, __ATOMIC_SEQ_CST);
-    BaldurUsbNub *nub = gActive;
+    if (bool (*const serve)(void) = __atomic_load_n(&gLent, __ATOMIC_SEQ_CST)) {
+        if (!serve()) {
+            (void)armcpu_spi_mask(kIntid, true);
+            __atomic_store_n(&gLentOff, 1u, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&gLineBusy, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    BaldurUsbNub *nub = __atomic_load_n(&gActive, __ATOMIC_SEQ_CST);
     gInterrupts = gInterrupts + 1;
+    if (__atomic_exchange_n(&gQuiet, 0u, __ATOMIC_ACQ_REL)) armTimer(kBusyMs);
     if (!nub || !nub->serveLine()) {
         gStray = gStray + 1;
         (void)armcpu_spi_mask(kIntid, true);
@@ -123,7 +137,30 @@ void line(void *)
 
 void waitWhile(const volatile uint32_t *busy)       // a handler on another CPU finishes first
 {
-    for (uint32_t i = 0; i < 100000 && __atomic_load_n(busy, __ATOMIC_ACQUIRE); ++i) IODelay(1);
+    for (uint32_t i = 0; i < 100000 && __atomic_load_n(busy, __ATOMIC_SEQ_CST); ++i) IODelay(1);
+}
+
+bool attachLine()                   // for good, the interrupt driver has no way back; masked while nobody wants it
+{
+    if (gLineAttached) return true;
+    uint32_t readback = 0;
+    const IOReturn attached = armcpu_spi_attach(kIntid, false, line, nullptr, &readback, nullptr);
+    if (attached != kIOReturnSuccess) {
+        usb_log("interrupt %u is not available (%#x)", kIntid, attached);
+        return false;
+    }
+    gLineAttached = true;
+    usb_log("interrupt %u attached (%#x)", kIntid, readback);
+    return true;
+}
+
+void nobody()                       // the host is gone: its line and its timer stop
+{
+    __atomic_store_n(&gActive, static_cast<BaldurUsbNub *>(nullptr), __ATOMIC_SEQ_CST);
+    __asm__ volatile("dsb sy" ::: "memory");
+    (void)armcpu_spi_mask(kIntid, true);
+    waitWhile(&gLineBusy);
+    (void)thread_call_cancel_wait(gTimer);
 }
 
 // ---------------------------------------------------------------- Apple's class with four methods of ours
@@ -358,16 +395,9 @@ IOReturn BaldurUsbNub::registerInterrupt(int source, OSObject *target, IOInterru
     Source &s = sources_[source];
     if (s.action) return kIOReturnNoResources;
     s = {handler, target, refcon, false};
-    if (source == 0 && !gLineAttached) {
-        uint32_t readback = 0;
-        const IOReturn attached = armcpu_spi_attach(kIntid, false, line, nullptr, &readback, nullptr);
-        if (attached != kIOReturnSuccess) {
-            usb_log("interrupt %u is not available (%#x)", kIntid, attached);
-            s.action = nullptr;
-            return kIOReturnNoResources;
-        }
-        gLineAttached = true;       // for good, the interrupt driver has no way back; masked while nobody wants it
-        usb_log("interrupt %u attached (%#x)", kIntid, readback);
+    if (source == 0 && !attachLine()) {
+        s.action = nullptr;
+        return kIOReturnNoResources;
     }
     if (source == 0) turn(0, false);
     return kIOReturnSuccess;
@@ -458,11 +488,7 @@ extern "C" int baldur_usb_host_enter(void)
     OSSafeReleaseNULL(bus);
     if (!step) return 0;
     if (attached) nub->terminate(kIOServiceSynchronous);
-    gActive = nullptr;
-    __asm__ volatile("dsb sy" ::: "memory");
-    (void)armcpu_spi_mask(kIntid, true);
-    waitWhile(&gLineBusy);
-    (void)thread_call_cancel_wait(gTimer);
+    nobody();
     OSSafeReleaseNULL(nub);
     return step;
 }
@@ -471,14 +497,32 @@ extern "C" void baldur_usb_host_leave(void)
 {
     if (!gNub) return;
     gNub->terminate(kIOServiceSynchronous);         // as if a card with the controller had been pulled out
-    gActive = nullptr;
-    __asm__ volatile("dsb sy" ::: "memory");
-    (void)armcpu_spi_mask(kIntid, true);
-    waitWhile(&gLineBusy);
-    (void)thread_call_cancel_wait(gTimer);
+    nobody();
     gHost = nullptr;
     gNub->release();
     gNub = nullptr;
+}
+
+extern "C" bool baldur_usb_line_lend(bool (*serve)(void))
+{
+    if (gNub || !attachLine()) return false;
+    __atomic_store_n(&gLentOff, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gLent, serve, __ATOMIC_SEQ_CST);
+    return armcpu_spi_mask(kIntid, false) == kIOReturnSuccess;
+}
+
+extern "C" void baldur_usb_line_again(void)
+{
+    if (__atomic_exchange_n(&gLentOff, 0u, __ATOMIC_ACQ_REL)) (void)armcpu_spi_mask(kIntid, false);
+}
+
+extern "C" void baldur_usb_line_back(void)
+{
+    if (!__atomic_load_n(&gLent, __ATOMIC_ACQUIRE)) return;
+    (void)armcpu_spi_mask(kIntid, true);
+    __atomic_store_n(&gLent, static_cast<bool (*)(void)>(nullptr), __ATOMIC_SEQ_CST);
+    waitWhile(&gLineBusy);
+    (void)armcpu_spi_mask(kIntid, true);            // the last call may have come for nothing on its way out
 }
 
 extern "C" void baldur_usb_host_tend(uint32_t ms)
@@ -501,13 +545,55 @@ extern "C" void baldur_usb_host_tend(uint32_t ms)
     IOLockUnlock(gPortLock);
 }
 
+extern "C" void baldur_usb_host_quiet(bool quiet)
+{
+    if (__atomic_exchange_n(&gQuiet, quiet ? 1u : 0u, __ATOMIC_ACQ_REL) && !quiet) armTimer(kBusyMs);
+}
+
+// Whether a service belongs to a device on the switched USB 2 lines: its speed property (IOUSBHostFamilyDefinitions.h: "USBSpeed", on the
+// device and on its interfaces; a driver sits on an interface, so the providers are looked at too, a few levels up) says low, full or high. A
+// SuperSpeed device is on the bottom connector's USB 3 pairs instead, whatever the lines do; a USB 2 device behind a USB 3 hub is on the lines,
+// since the hub's USB 2 half is. Without the property the service counts, as everything did before this distinction.
+bool onUsb2Lines(IOService *service)
+{
+    IORegistryEntry *entry = service;
+    entry->retain();
+    bool result = true;
+    for (int level = 0; entry && level < 4; ++level) {
+        OSObject *value = entry->copyProperty("USBSpeed");
+        if (OSNumber *speed = OSDynamicCast(OSNumber, value)) {
+            const unsigned s = speed->unsigned32BitValue();                         // kIOUSBHostConnectionSpeedFull 1, Low 2, High 3, Super 4...
+            result = s >= 1 && s <= 3;
+            OSSafeReleaseNULL(value);
+            break;
+        }
+        OSSafeReleaseNULL(value);
+        IORegistryEntry *parent = entry->copyParentEntry(gIOServicePlane);
+        entry->release();
+        entry = parent;
+    }
+    OSSafeReleaseNULL(entry);
+    return result;
+}
+
 extern "C" void baldur_usb_host_counts(BaldurUsbCounts *out)
 {
     out->interrupts = gInterrupts;
     out->stray = gStray;
     out->served = gServed;
     out->polls = gPolls;
-    out->devices = forEachService("IOUSBHostDevice", [](IOService *) {});
+    unsigned devices = 0, storage = 0, busy = 0;
+    forEachService("IOUSBHostDevice", [&](IOService *device) {devices += onUsb2Lines(device);});
+    forEachService("IOUSBMassStorageDriver", [&](IOService *driver) {storage += onUsb2Lines(driver);});
+    // An interface a driver or a program has (a client in the registry), other than a hub's: a device in use, which a move of the lines or a
+    // look elsewhere would interrupt. A device nothing drives (a monitor's billboard, say) does not count.
+    forEachService("IOUSBHostInterface", [&](IOService *interface) {
+        if (number(interface, "bInterfaceClass") != 9 && interface->getClient() && onUsb2Lines(interface)) ++busy;
+    });
+    out->devices = devices;
+    out->storage = storage;
+    out->busy = busy;
+    out->hid = forEachService("IOUSBHostHIDDevice", [](IOService *) {});
 }
 
 extern "C" void baldur_usb_host_report(char *text, size_t size)

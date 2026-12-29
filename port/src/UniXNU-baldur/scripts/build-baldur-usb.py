@@ -187,7 +187,8 @@ def main() -> None:
     flags = ["-Os", "-Dconstinit=", "-Wno-sign-conversion", "-Wno-shorten-64-to-32", "-Wno-missing-field-initializers", "-Wno-unused-function",
              "-Wno-unused-const-variable"]
     objects = []
-    for name in ("BaldurUsb.cpp", "BaldurUsbHost.cpp", "BaldurUsbHid.cpp"):
+    # BaldurUsbEther.cpp, the network of the device role, is built with the Wi-Fi driver: build-baldur-wifi.py binds classes of Apple's network family.
+    for name in ("BaldurUsb.cpp", "BaldurUsbDevice.cpp", "BaldurUsbHost.cpp", "BaldurUsbHid.cpp"):
         obj = output / (Path(name).stem + ".o")
         result = subprocess.run(build_compile_cmd(record, source / name, obj, includes, flags), cwd=record["directory"], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

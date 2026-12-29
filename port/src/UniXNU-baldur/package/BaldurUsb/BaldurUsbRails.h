@@ -10,7 +10,9 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include "BaldurUsbIo.h"
+#include "PmicBus.h"
 #include "QcomRpmh.h"
+#include "RpmhTurn.h"
 
 namespace {
 
@@ -28,6 +30,14 @@ class PmicLook {
     uint32_t channels_ = 0;
     bool usable_ = false;
 
+    struct Channel {
+        const Window &channels;
+        uint32_t block;
+        uint32_t get(uint32_t at) const {return channels.get(block + at);}
+        void put(uint32_t at, uint32_t value) const {channels.put(block + at, value);}
+        static void microsecond() {usb_pause(1);}
+    };
+
     int channel(uint32_t peripheral) const
     {
         for (uint32_t i = 0; i < channels_; ++i) {
@@ -39,22 +49,18 @@ class PmicLook {
 
     bool read(int channel, uint8_t reg, uint8_t *value) const
     {
-        const uint32_t at = 0x20 * uint32_t(channel);
-        observer_.put(at, 1u << 27 | uint32_t(reg) << 4);
-        if (!observer_.wait(at + 8, 1, 1, 20000, 5) || (observer_.get(at + 8) & 0x1e)) return false;
-        *value = uint8_t(observer_.get(at + 0x18));
-        return true;
+        const baldur_pmic::Answer answer = baldur_pmic::exchange(Channel{observer_, 0x20 * uint32_t(channel)}, baldur_pmic::read(reg));
+        if (answer.ok()) *value = uint8_t(answer.data);
+        return answer.ok();
     }
 
     // Through the application processor's own channel, the only one that can write.
     bool own(int channel, bool read, uint8_t reg, uint8_t *value) const
     {
-        const uint32_t at = 0x200 * uint32_t(channel);
-        if (!read) own_.put(at + 0x10, *value);
-        own_.put(at, (read ? 1u << 27 : 0u) | uint32_t(reg) << 4);
-        if (!own_.wait(at + 8, 1, 1, 20000, 5) || (own_.get(at + 8) & 0x1e)) return false;
-        if (read) *value = uint8_t(own_.get(at + 0x18));
-        return true;
+        const baldur_pmic::Answer answer = baldur_pmic::exchange(Channel{own_, 0x200 * uint32_t(channel)},
+                                                                 read ? baldur_pmic::read(reg) : baldur_pmic::write(reg), *value);
+        if (answer.ok() && read) *value = uint8_t(answer.data);
+        return answer.ok();
     }
 
     struct Pin {
@@ -136,8 +142,19 @@ class SupplyVotes {
         for (unsigned i = 0; i < count; ++i) rsc_.put(kBlock + writes[i].offset, writes[i].value);
     }
 
-    // One command; the slot's status and the command's own say when it is through. Its interrupt stays masked, others share the line.
     bool send(uint32_t address, uint32_t value) const
+    {
+        if (const uint32_t other = baldur_turn_take(BALDUR_TURN_USB, [] {usb_pause(1000);})) {
+            usb_log("supply vote %08x=%x not sent: the request slot stays taken by %08x", address, value, other);
+            return false;
+        }
+        const bool ok = sendAlone(address, value);
+        baldur_turn_give(BALDUR_TURN_USB);
+        return ok;
+    }
+
+    // One command; the slot's status and the command's own say when it is through. Its interrupt stays masked, others share the line.
+    bool sendAlone(uint32_t address, uint32_t value) const
     {
         constexpr uint32_t issuedAndDone = 1u << 8 | 1u << 16;
         for (unsigned i = 0; !(slot(layout_.status) & 1u); ++i) {

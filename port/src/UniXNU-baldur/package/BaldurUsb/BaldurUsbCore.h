@@ -276,6 +276,14 @@ public:
         core_.put(GEVNTSIZ, kRunStop);                          // the device side's interrupt is masked, no event buffer
     }
 
+    // The device role, still silent, high speed only. That a computer supplies 5 V is said here: the controller has no line that tells it.
+    void enterDevice() const
+    {
+        core_.change(GCTL, 3u << 12, kRoleDevice << 12);        // as initialise() left it
+        wrap_.set(WrapHsPhy, 1u << 20 | 1u << 28);
+        wrap_.set(WrapSsPhy, 1u << 24);
+    }
+
     // The host role, up to a stopped and reset xHCI without DMA. superSpeed asks for the USB 3 PHY as well.
     bool enterHost(bool superSpeed)
     {
@@ -321,22 +329,25 @@ public:
     }
 
     // Back to where it was found: stopped, as a device, and without power if it had none.
-    void shutDown()
+    // everything: nothing of it stays on, for a rest. Else it is left as it was found, which on this tablet is without power but with its clocks switched on.
+    void shutDown(bool everything = false)
     {
         if (!taken_) return;
         if (powered()) {
             if (operational_) (void)stopHost();
             core_.change(GCTL, 3u << 12, kRoleDevice << 12);
             stopDevice();
+            wrap_.clear(WrapHsPhy, 1u << 20 | 1u << 28);        // enterDevice()'s
+            wrap_.clear(WrapSsPhy, 1u << 24);
             pipeFromUsb2(true);
             if (superSpeed_) ssPhyDown();
         }
         operational_ = false;
-        if (!(foundRefClkHs_ & 1u)) tcsr_.clear(RefClkHs, 1);
+        if (everything || !(foundRefClkHs_ & 1u)) tcsr_.clear(RefClkHs, 1);
         for (unsigned i = kBranchCount; i-- > 0;) {
-            if (!(foundBranch_[i] & 1u)) gcc_.clear(kBranches[i], 1);
+            if (everything || !(foundBranch_[i] & 1u)) gcc_.clear(kBranches[i], 1);
         }
-        if (foundDomain_ & 1u) gcc_.set(UsbDomain, 1);
+        if (everything || (foundDomain_ & 1u)) gcc_.set(UsbDomain, 1);
         taken_ = false;
         usb_log("the controller is off again (domain %08x, master clock %08x)", gcc_.get(UsbDomain), gcc_.get(ClkMaster));
     }

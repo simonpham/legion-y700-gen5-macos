@@ -6,8 +6,20 @@
 //   baldur-usb=1        look only: clocks, supplies, SMMU, data line switch; nothing is written except the PMIC's read command
 //   baldur-usb=2        host, USB 2 (480 Mbit/s and slower)
 //   baldur-usb=3        host, and USB 3 on the bottom connector
-//   baldur-usb-port=N   where the USB 2 lines go: 0 bottom, 1 side, 2 to both in turn until a device answers (default: 1 at level 2, 0 at 3)
+//   baldur-usb-port=N   where the USB 2 lines go: 0 bottom, 1 side, 2 to the newest plug (default: 1 at level 2, 0 at 3). With 2 the lines
+//                       follow what the power firmware reports about the connectors (BaldurUsbPorts.h, Connector; BaldurUsbPlugs.h, the
+//                       reports): a plug at the other connector gets them for 3 s and keeps them when a device answers; a recognised
+//                       DisplayPort monitor's hub never takes them from a plug at the other connector, and is left for a look at a
+//                       connector nobody reports on now and then (0.8 s, 3 s after the lines came, then at growing intervals up to 10 s)
+//                       unless something macOS drives hangs on it; a storage device is never left. The reports come from the DisplayPort
+//                       driver (the bottom connector, with baldur-dp=1 or 2) and from the battery driver's UCSI reader (both, with
+//                       baldur-typec=1); a connector no source reports on is looked at in turn with the other every 2 s until a device
+//                       answers, as the first versions did.
 //   baldur-usb-rails=0  no supply votes
+//   baldur-usb-role=1   not a host but a device of the computer at the bottom connector: a network to it, and the kernel's log on a serial port
+//                       (BaldurUsbDevice.cpp; live: debug.baldur_usb_role; default 0). Nothing plugged into the tablet works meanwhile.
+//   baldur-usb-role=2   a host, until 5 V come in and nothing answers: then it looks for a computer, at both connectors (BaldurUsbRole.h)
+//   baldur-usb-rest=1   the host, its PHYs and clocks go off after a dark minute with nothing plugged in (live: debug.baldur_usb_rest; default 0)
 //
 // 5 V for a device comes from the tablet's Type-C firmware or from a powered hub, never from here: this driver knows no charger and no VBUS
 // register, so it cannot switch 5 V onto a connector that a charger feeds.
@@ -19,12 +31,16 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 
+#include "BaldurUsbRole.h"
 #include "BaldurUsbBoard.h"
 #include "BaldurUsbCore.h"
+#include "BaldurUsbDeviceRun.h"
 #include "BaldurUsbHost.h"
+#include "BaldurUsbPlugs.h"
 #include "BaldurUsbPorts.h"
 #include "BaldurUsbRails.h"
 #include "BaldurUsbSmmu.h"
+#include "../BaldurPlatform/BaldurSwitch.h"
 
 // osfmk/arm64/arm_vm_init.c: the memory this kernel manages, and the second area some boards have below it (0 to 0 on this tablet)
 extern "C" {
@@ -32,15 +48,28 @@ extern unsigned long gPhysBase, gPhysSize;
 extern uint64_t arm_vm_outside_base, arm_vm_outside_end;
 }
 
+extern "C" {
+bool baldur_screen_lit(void) __attribute__((weak_import));              // package/BaldurPlatform: the tablet's own display
+bool baldur_dp_live(void) __attribute__((weak_import));                 // package/BaldurDp: a monitor
+int baldur_platform_usb_online(void) __attribute__((weak_import));      // package/BaldurPlatform: 1 5 V come in, 0 none, -1 not known yet
+}
+bool gUsbQuiet;
+
 namespace {
 
 uint32_t gStarted, gLevel, gPort, gVotes = 1;
+volatile uint32_t gMayRest;         // boot argument baldur-usb-rest, live debug.baldur_usb_rest
+enum : uint32_t {kHost, kDevice, kChoose};
+volatile bool gUsed;                // a device is plugged in, or a computer uses the port
+volatile uint32_t gRole;            // what the port shall be: boot argument baldur-usb-role, live debug.baldur_usb_role
+PlugBoard gPlugs;                                 // what the other drivers report about the connectors (baldur_usb_plug, below)
 Controller gController;
 Stream gStream;
 SwitchPin gSwitch;
 Connector gConnector;
 RootPorts gPorts;
 PmicLook gPmic;
+DarkRest gDark;
 SupplyVotes gSupplies;
 bool gHostUp;
 
@@ -76,12 +105,13 @@ uint64_t streamTable()              // for the life of the system
     return pa = at;
 }
 
-void stop(const char *why)
+void stop(const char *why, bool everything = false)
 {
     usb_log("stopping: %s", why);
+    gUsed = false;
     if (gHostUp) baldur_usb_host_leave();
     gHostUp = false;
-    gController.shutDown();         // no DMA after this
+    gController.shutDown(everything);       // no DMA after this
     gStream.off();
     gSwitch.giveBack();
     usb_flush();
@@ -117,7 +147,7 @@ bool start()
     gHostUp = true;
     baldur_usb_host_tend(0);
     usb_log("host is up: %u root ports (USB 3: %#x), %s connector%s", gPorts.count, gPorts.usb3, connectorName(gConnector.now()),
-            gConnector.automatic() ? ", looking at both" : "");
+            gConnector.automatic() ? ", following the plugs" : "");
     usb_flush();
     return true;
 }
@@ -154,12 +184,122 @@ void answer()
     if (void *owed = __atomic_exchange_n(&gOwed, nullptr, __ATOMIC_ACQ_REL)) (void)acknowledgeSleepWakeNotification(owed);
 }
 
+// Without the two that know, everything counts as lit.
+bool lit()
+{
+    return !&baldur_screen_lit || baldur_screen_lit() || (&baldur_dp_live && baldur_dp_live());
+}
+bool mayRest() {return __atomic_load_n(&gMayRest, __ATOMIC_ACQUIRE) != 0;}
+uint32_t role() {return __atomic_load_n(&gRole, __ATOMIC_ACQUIRE);}
+bool resting() {return __atomic_load_n(&gRest, __ATOMIC_ACQUIRE) != 0;}
+
+// This thread's: the rule for role 2, and whether it wants the port to be a device now.
+RoleChooser gChooser;
+bool gTry;
+bool asDevice() {return role() == kDevice || (role() == kChoose && gTry);}
+int fed() {return &baldur_platform_usb_online ? baldur_platform_usb_online() : -1;}
+
+struct sysctl_oid gMayRestOid, gRoleOid;
+int roleSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    uint32_t wanted;
+    int changed;
+    const int error = baldur_switch::number(oid, request, gRole, kHost, kChoose, &wanted, &changed);
+    if (!error && changed) __atomic_store_n(&gRole, wanted, __ATOMIC_RELEASE);
+    return error;
+}
+int mayRestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    uint32_t wanted;
+    int changed;
+    const int error = baldur_switch::number(oid, request, gMayRest, 0, 1, &wanted, &changed);
+    if (!error && changed) __atomic_store_n(&gMayRest, wanted, __ATOMIC_RELEASE);
+    return error;
+}
+
+Broken gBroken;
+bool gRepair;                       // the host goes because the controller broke: the next one at once
+uint32_t gRests;
+uint64_t gBack;                     // ms, when the host was wanted again
+
+// After watch(): macOS goes to sleep, or nobody needs the host in the dark. Comes back when it is wanted again.
 void rest()
 {
-    stop("macOS goes to sleep");
+    constexpr uint32_t toldInFull = 3;
+    if (asDevice()) return stop("the port is to be a device", true);
+    if (gRepair) {
+        gRepair = false;
+        stop("the controller broke", true);
+        answer();
+        while (resting()) IOSleep(100), answer();
+        usb_log("starting the host again, repair %u", gBroken.tries());
+        return;
+    }
+    const bool dark = !resting();
+    gUsbQuiet = dark && gRests >= toldInFull;
+    const uint64_t from = milliseconds();
+    stop(dark ? "no display is lit and nothing is plugged in" : "macOS goes to sleep", dark);
     answer();
-    while (__atomic_load_n(&gRest, __ATOMIC_ACQUIRE)) IOSleep(100);
-    usb_log("macOS is awake: starting the host again");
+    while (resting() || (dark && mayRest() && !lit() && role() != kDevice)) {
+        IOSleep(100);
+        answer();                   // macOS can go to sleep in the dark
+    }
+    gBack = milliseconds();
+    if (dark) ++gRests;
+    usb_log("%s after %llu s: starting the host again", dark ? "a display is lit" : "macOS is awake", (gBack - from) / 1000);
+}
+
+// ---------------------------------------------------------------- the other role
+
+// Asked by the device side, once a second at least. Told to be a device, it listens at the bottom connector, the one that charges fastest.
+bool stillDevice(const DeviceLook &now)
+{
+    static unsigned at;
+    if (!now.at) at = Bottom;                                   // the first look: serveComputer() has put the lines there
+    const uint64_t ms = milliseconds();
+    gUsed = now.seen && now.unused < 5000;                      // not a computer that sleeps
+    const bool stay = gChooser.stay(ms, fed(), now.seen, now.unused);
+    if (resting() || role() == kHost) return false;
+    if (role() == kDevice) return true;
+    const unsigned to = gChooser.connector(ms, now.seen) ? Side : Bottom;
+    if (stay && to != at) gSwitch.select(at = to);
+    return stay;
+}
+
+// The port as a device, until the switch, the rule or a sleep of macOS ends it.
+const char *serveComputer()
+{
+    next("power domain and clocks");
+    if (!gController.powerUp()) return "power and clocks";
+    next("the controller's registers");
+    gController.look("powered");
+    next("PHY setup and core reset");
+    if (!gController.initialise()) return "PHY setup and core reset";
+    gSwitch.select(Bottom);
+    next("SMMU");
+    const uint64_t table = streamTable();
+    if (!table || !gStream.on(table)) return "SMMU";
+    next("device role");
+    gController.enterDevice();
+    gChooser.begin(milliseconds());
+    return baldur_usb_device(gController.registers().va, gController.id, stillDevice);
+}
+
+void device()
+{
+    while (resting()) IOSleep(100), answer();
+    gTry = true;                                                // told to choose from now on, it goes on as it is
+    const char *failed = serveComputer();
+    gTry = false;
+    uint64_t address = 0;
+    uint32_t status = 0, detail = 0;
+    if (gStream.fault(&address, &status, &detail)) usb_log("SMMU refused an access to %#llx (%08x, %08x)", address, status, detail);
+    if (failed) {
+        usb_log("no device: %s; the port is a host again", failed);
+        if (role() == kDevice) __atomic_store_n(&gRole, uint32_t(kHost), __ATOMIC_RELEASE);
+    }
+    stop(failed ? "the device role failed" : resting() ? "macOS goes to sleep" : role() == kHost ? "the port is wanted as a host" : "no computer there", true);
+    answer();
 }
 
 // ---------------------------------------------------------------- while the host runs
@@ -172,14 +312,15 @@ bool mayLog()                       // the log is small and everything here can 
     return ++gLines <= most;
 }
 
-void portNews(uint32_t (&seen)[RootPorts::kMost], bool *usb2, bool *usb3)
+void portNews(uint32_t (&seen)[RootPorts::kMost], Connector::Look *look)
 {
     static const char *const links[] = {"U0", "U1", "U2", "U3", "disabled", "waiting", "inactive", "polling", "recovery", "hot reset",
                                         "compliance", "test", "?", "?", "?", "resume"};
-    *usb2 = *usb3 = false;
+    look->usb2 = look->usb3 = look->enabled = false;
     for (unsigned i = 0; i < gPorts.count; ++i) {
         const uint32_t status = gPorts.status(gController.registers(), i);
-        if (connected(status)) *(gPorts.isUsb3(i) ? usb3 : usb2) = true;
+        if (connected(status)) *(gPorts.isUsb3(i) ? &look->usb3 : &look->usb2) = true;
+        if (connected(status) && (status & 2) && !gPorts.isUsb3(i)) look->enabled = true;
         if (!((status ^ seen[i]) & kPortNews)) continue;
         seen[i] = status;
         if (!mayLog()) continue;
@@ -189,30 +330,79 @@ void portNews(uint32_t (&seen)[RootPorts::kMost], bool *usb2, bool *usb3)
     }
 }
 
+// Every move of the lines with its reason, and the two things that happen without one. Looking around is only worth a line when something
+// hangs on the connector left behind.
+void logMove(const Connector &c, bool moved, bool usb2)
+{
+    const char *to = connectorName(c.now()), *from = connectorName(c.from()), *here = connectorName(c.now());
+    if (c.why() == Connector::Stayed || (c.why() == Connector::Looking && !usb2) || !mayLog()) return;
+    if (!moved) {
+        if (c.why() == Connector::Held) usb_log("a plug at the %s connector waits: a storage device is on the %s one", connectorName(c.now() ^ 1u), here);
+        else if (c.why() == Connector::NothingAnswered) usb_log("nothing answered in %u s on the %s connector, and nothing asks for the lines", static_cast<unsigned>(Connector::kAnswer / 1000), here);
+        return;
+    }
+    switch (c.why()) {
+    case Connector::Looking: usb_log("nothing answers on the %s connector, the %s one is next", from, to); break;
+    case Connector::Usb3: usb_log("lines to the %s connector: a USB 3 device", to); break;
+    case Connector::PlugThere: usb_log("lines to the %s connector: a plug there", to); break;
+    case Connector::MonitorThere: usb_log("lines to the %s connector: a monitor there, for its hub", to); break;
+    case Connector::NothingAnswered:
+        usb_log("back to the %s connector: nothing answered in %u s", to, static_cast<unsigned>(Connector::kAnswer / 1000));
+        break;
+    case Connector::PlugGone: usb_log("lines to the %s connector: the plug at the %s went", to, from); break;
+    case Connector::Monitor: usb_log("back to the %s connector: the plug at the %s is a monitor", to, from); break;
+    case Connector::Peek: usb_log("lines to the %s connector: a look there, nobody reports on it", to); break;
+    case Connector::NothingThere: usb_log("back to the %s connector: nothing at the %s one", to, from); break;
+    case Connector::EmptyHere: usb_log("lines to the %s connector: the %s one is reported empty", to, from); break;
+    default: break;
+    }
+    usb_flush();
+}
+
+// Comes back when the host has to go or can.
 void watch()
 {
-    constexpr uint32_t tick = 50;                                                                   // ms
-    constexpr uint64_t devicesEvery = 500, reportEvery = 2000, countersEvery = 60000;
+    if (gRests && gBack) {
+        gUsbQuiet = false;
+        if (gRests <= 40) usb_log("up again after %llu ms, rest %u", milliseconds() - gBack, gRests);
+        gBack = 0;
+    }
+    Pace pace;
+    uint32_t tick = Pace::kNear;                                                                    // ms
+    constexpr uint64_t devicesEvery = 250, reportEvery = 2000, countersEvery = 60000;
     uint32_t seen[RootPorts::kMost] = {}, stateSeen = 0;
     char report[256] = "", reported[256] = "";
     BaldurUsbCounts counts = {};
     uint64_t countAt = 0, reportAt = 0, countersAt = milliseconds() + 10000;
-    while (!__atomic_load_n(&gRest, __ATOMIC_ACQUIRE)) {
+    while (!resting() && !asDevice()) {
         baldur_usb_host_tend(tick);
         const uint64_t now = milliseconds();
-        bool usb2 = false, usb3 = false;
-        portNews(seen, &usb2, &usb3);
-        if (now >= countAt) {
+        Connector::Look look = {};
+        portNews(seen, &look);
+        gUsed = look.usb2 || look.usb3;
+        if (now >= countAt && (tick == Pace::kNear || look.usb2 || look.usb3)) {                    // it goes through all of macOS's services
             baldur_usb_host_counts(&counts);
             countAt = now + devicesEvery;
         }
-        const unsigned before = gConnector.now(), wanted = gConnector.next(now, usb2, usb3, counts.devices != 0);
-        if (wanted != before) {
-            gSwitch.select(wanted);
-            if (usb2 && mayLog()) usb_log("nothing answers on the %s connector, the %s one is next", connectorName(before), connectorName(wanted));
+        tick = pace.next(now, look.usb2 || look.usb3 || counts.devices);
+        baldur_usb_host_quiet(tick == Pace::kFar);
+        if (gDark.due(now, mayRest(), lit(), look.usb2 || look.usb3)) return;
+        if (role() == kHost) {
+            gChooser = RoleChooser();                   // told to choose again, it looks again, also when the 5 V never went
+        } else if (gChooser.tryDevice(now, fed(), look.usb2 || look.usb3 || counts.devices || counts.storage)) {
+            usb_log("5 V come in and nothing answers: is it a computer?");
+            gTry = true;
+            return;
         }
+        look.answered = counts.devices != 0;
+        look.storage = counts.storage != 0;
+        look.busy = counts.busy != 0;
+        gPlugs.merge(&look, now, mayLog);
+        const unsigned before = gConnector.now(), wanted = gConnector.next(now, look);
+        if (wanted != before) gSwitch.select(wanted);
+        logMove(gConnector, wanted != before, look.usb2);
         if (now >= reportAt) {
-            reportAt = now + reportEvery;
+            reportAt = now + (tick == Pace::kNear ? reportEvery : 10 * reportEvery);
             baldur_usb_host_report(report, sizeof report);
             if (strcmp(report, reported)) {
                 strlcpy(reported, report, sizeof reported);
@@ -228,6 +418,10 @@ void watch()
                         state & 1u << 12 ? ", INTERNAL ERROR" : "");
             }
             stateSeen = state;
+            if (mayRest() && gBroken.due(now, state)) {     // the way down and up again is the one of the rest in the dark: allowed together
+                gRepair = true;
+                return;
+            }
             uint64_t address = 0;
             uint32_t status = 0, detail = 0;
             if (gStream.fault(&address, &status, &detail) && mayLog()) {
@@ -264,15 +458,25 @@ void work(void *, wait_result_t)
             next("the repeater's reset line");
             gPmic.releaseRepeater();
             gPmic.look("before the host");
-            gConnector.begin(gPort, milliseconds());
+            Connector::Look plugged = {};
+            const uint64_t now = milliseconds();
+            gPlugs.merge(&plugged, now, nullptr);        // what the sources said before the host was up, unlogged
+            gConnector.begin(gPort, now, plugged);
             uint32_t sleep = 0;     // only then: without it macOS never sleeps
             if (PE_parse_boot_argn("baldur-sleep", &sleep, sizeof sleep) && sleep >= 2 && !registerSleepWakeInterest(sleepMessage, nullptr))
                 usb_log("not told about sleep");
             gTending = true;
-            while (start()) {
-                watch();            // comes back when macOS goes to sleep
-                rest();
+            for (;;) {
+                if (asDevice()) {
+                    device();
+                } else if (start()) {
+                    watch();
+                    rest();
+                } else {
+                    break;
+                }
             }
+            gUsbQuiet = false;
             stop("the step above failed");
             gTending = false;
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -289,6 +493,17 @@ void work(void *, wait_result_t)
 
 // For package/BaldurIdle (BaldurSleep.cpp): this driver takes its host down before macOS sleeps.
 extern "C" _Bool baldur_usb_sleeps(void) {return true;}
+// Also for it: something is connected that a sleep nobody told it about would cut off.
+extern "C" _Bool baldur_usb_used(void) {return __atomic_load_n(&gUsed, __ATOMIC_ACQUIRE);}
+
+// A plug at a connector, as a source sees it: connector 0 the bottom one, 1 the side one; source 0 the DisplayPort driver (the power firmware's
+// alternate mode notices, which only come for the bottom connector), 1 the battery driver's UCSI reader (both connectors, baldur-typec=1);
+// present < 0: the source withdraws what it said (its channel went, or it gave up). Called on their threads at any time, also before this
+// driver runs; only noted here (BaldurUsbPlugs.h), the driver's thread acts on it (watch()).
+extern "C" void baldur_usb_plug(unsigned connector, unsigned source, int present, int monitor)
+{
+    gPlugs.report(connector, source, present, monitor, milliseconds());
+}
 
 extern "C" void baldur_usb_start(void)
 {
@@ -299,6 +514,17 @@ extern "C" void baldur_usb_start(void)
     (void)PE_parse_boot_argn("baldur-usb-port", &gPort, sizeof gPort);
     if (gPort > Automatic) gPort = Side;
     (void)PE_parse_boot_argn("baldur-usb-rails", &gVotes, sizeof gVotes);
+    uint32_t rests = 0;
+    (void)PE_parse_boot_argn("baldur-usb-rest", &rests, sizeof rests);
+    gMayRest = rests != 0;
+    uint32_t as = kHost;
+    (void)PE_parse_boot_argn("baldur-usb-role", &as, sizeof as);
+    gRole = as <= kChoose ? as : uint32_t(kHost);
+    if (gLevel >= 2)
+        baldur_switch::publish(gRoleOid, "baldur_usb_role", roleSysctl, "The USB port: 0 takes devices, 1 is a device of the computer at the bottom connector, 2 finds out what is there",
+                               baldur_switch::Who::Screen);
+    baldur_switch::publish(gMayRestOid, "baldur_usb_rest", mayRestSysctl, "USB in the dark with nothing plugged in: 0 stays on, 1 goes off after a minute",
+                           baldur_switch::Who::Screen);
     thread_t thread = nullptr;
     if (kernel_thread_start(work, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }

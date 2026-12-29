@@ -15,7 +15,8 @@ void usb_flush(void);
 #else
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
-#define usb_log(format, ...) IOLog("BALDUR Usb: " format "\n", ##__VA_ARGS__)
+#define usb_log(format, ...) do {if (!gUsbQuiet) IOLog("BALDUR Usb: " format "\n", ##__VA_ARGS__);} while (0)
+extern bool gUsbQuiet;                                                  // the host rests in the dark again and again: told in full the first times only
 extern "C" void boot_log_flush_now(void) __attribute__((weak_import));  // the log so far, to flash
 #endif
 
@@ -47,7 +48,7 @@ void usb_pause(uint32_t us)
 
 inline void usb_flush(void)
 {
-    if (&boot_log_flush_now) boot_log_flush_now();
+    if (!gUsbQuiet && &boot_log_flush_now) boot_log_flush_now();
 }
 #endif
 

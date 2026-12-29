@@ -1,0 +1,9 @@
+The device side of the USB controller: control transfers and descriptors (Dwc3Gadget.h, UsbDescriptors.h, Dwc3Regs.h), the network frames (Ncm.h), the
+transmit memory (TxFifoPlan.h), how long the thread may wait (UsbIdle.h), the reader of the kernel's log (LogCursor.h), and their tests.
+
+MiaM1ku/Y700-5th-Gen-macOS, xnu-kit/drivers/soc/usb/Sm8750Dwc3, commit 6cf39ec0 (pull request 19 by fxxx23333), BSD-2-Clause-Patent
+    Copyright (c) 2026 Leo Zhang; written there for another tablet (OnePlus Pad 2 Pro, SM8750) with the same kind of controller
+
+Taken over as they are, nothing changed. What connects them to this tablet is ours: ../BaldurUsbDevice.h, ../BaldurUsbDevice.cpp, ../BaldurUsbEther.cpp and
+Controller::enterDevice() in ../BaldurUsbCore.h. Not taken over: the command monitor on the first serial port (a way into the kernel without a login), the
+second port's pipe to a shell, the third port's keyboard.

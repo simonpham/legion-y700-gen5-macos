@@ -14,6 +14,9 @@
 // The header is written last in each round, so a reader never trusts a slot or an export the header does not count yet.
 #include <kern/startup.h>
 #include "BootLatencyFiles.h"
+#include "PanicEnd.h"
+#include "PanicRecord.h"
+#include "Nap.h"
 #include "BootTime.h"
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -139,6 +142,13 @@ static const char boot_log_dc_fmt_86[] __attribute__((section("__DATA_CONST,__co
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 extern void boot_cache_loader_log_capture(unsigned) __attribute__((weak_import));
 extern uint32_t boot_cache_input_ready(void) __attribute__((weak_import));
+extern _Bool baldur_screen_lit(void) __attribute__((weak_import));   // package/BaldurPlatform
+extern size_t baldur_trail_text(uint64_t now, uint64_t ticks_a_second, char *out, size_t cap) __attribute__((weak_import));   // package/BaldurQcom/Trail.h
+extern size_t baldur_trail_registers(uint64_t now, uint64_t ticks_a_second, char *out, size_t cap) __attribute__((weak_import));
+extern size_t baldur_trail_firmware(uint64_t now, uint64_t ticks_a_second, char *out, size_t cap) __attribute__((weak_import));
+extern size_t baldur_trail_callers(uint64_t fp, int (*read)(uint64_t from, uint64_t to[2]), char *out, size_t cap) __attribute__((weak_import));
+extern size_t baldur_trail_cores(int (*taken)(unsigned, uint32_t *, uint64_t *, uint64_t *), unsigned cores, uint64_t now, uint64_t ticks_a_second, char *out, size_t cap) __attribute__((weak_import));
+extern int armcpu_core_taken(unsigned core, uint32_t *intid, uint64_t *entered, uint64_t *left) __attribute__((weak_import));   // drivers/ArmCpu, patches/unixnu/0007
 
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
 extern void boot_process_start(void);
@@ -539,6 +549,7 @@ static void clean_reboot(void *arg, wait_result_t result) {
   reboot_kernel(0 /* RB_AUTOBOOT */, (char *)"autoreset");
 }
 extern int boot_reset_watchdog(uint32_t, char *, unsigned) __attribute__((weak_import));
+extern void baldur_hang_arrange(void) __attribute__((weak_import));   // BaldurPlatform/BaldurHang.cpp: a hang restarts the tablet
 extern volatile uint64_t native_adreno_import_diag[10] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_import_stage __attribute__((weak_import));
 extern volatile uint64_t native_adreno_import_live[3 + 8 * 4] __attribute__((weak_import));
@@ -554,6 +565,10 @@ enum {LogBlock = 4096, LogMsgFirst = 1, LogMsgBlocks = 256, LogSlotFirst = 257, 
       // LogSteadyPeriodMs stays at the 2 s period: cd52-oc reset hard 0.3 s after its first 30 s steady sleep began, and the
       // log kept nothing of the last seconds. Relax it again only once desktop sessions run stable for long.
       LogSteadyUptimeS = 180, LogSteadyPeriodMs = LogPeriodMs, LogMaxErrors = 3,
+      // baldur: with a dark screen, five times fewer. A round writes up to 17 blocks, has the flash put away its cache and wakes it, a processor and
+      // the link in between, all night long. LogStall.h counts on no more than this. A panic, and the drivers at their
+      // critical steps, write at once in any case.
+      LogDarkPeriodMs = 10000,
       LogExportStage = 64};   // export bytes staged per write: 256 KiB
 
 
@@ -3012,6 +3027,7 @@ static size_t diag_msg_lines(char *out, size_t at, size_t cap) {
 // buffer with its step (once per step, then every 30 s while it stays there), so a writer that never comes back still says where it
 // is: in the message stream the next round or the panic flush writes, and in the panic flush's own [boot_log] line.
 static volatile uint32_t round_watch_reports;
+static volatile uint32_t log_news;              // counts who wants the next round now (boot_log_wake)
 static void round_watch(void *arg, wait_result_t result) {
   (void)arg; (void)result;
   thread_set_thread_name(current_thread(), "boot_log_watch");
@@ -3176,6 +3192,7 @@ static void writer(void *arg, wait_result_t result) {
   const size_t hci_reserve = bluetooth_log >= 3 && &sheng_bluetooth_hci_dump ? 16384 : 0;
   boot_log_hci_on = hci_reserve != 0;
   for (;;) {
+    const uint32_t noted = __atomic_load_n(&log_news, __ATOMIC_ACQUIRE);     // a wish that comes during this round gets one of its own
     const uint64_t began = log_ticks();
     const unsigned now = (unsigned)((began - start) / f);
     log_step_max = 0; log_step_max_where = "";
@@ -3329,11 +3346,13 @@ static void writer(void *arg, wait_result_t result) {
     uint32_t sleep_ms = LogPeriodMs;
     if (now > LogSteadyUptimeS && !boot_log_panicked && ok && !errors && diag != 1 &&
         (!autoreset || now + 35 < autoreset)) {
-      sleep_ms = LogSteadyPeriodMs;
+      sleep_ms = &baldur_screen_lit && !baldur_screen_lit() ? LogDarkPeriodMs : LogSteadyPeriodMs;
     }
-    IOSleep(sleep_ms);
+    baldur_nap(&log_news, noted, sleep_ms);
   }
 }
+// The screen comes on: drivers and the GPU wake up now, and what they say must not wait for the end of a dark tablet's long sleep.
+void boot_log_wake(void) {baldur_news(&log_news);}
 
 // Synchronously flushes any new kernel message-buffer bytes and an updated header to UFS while keeping state == 2 alive,
 // so hangcheck / stall / recovery breadcrumbs reach UFS before raw GX MMIO or bus reset can wedge the CPU.
@@ -3358,6 +3377,20 @@ void boot_log_flush_now(void) {
     (void)ok;
   }
   IOLockUnlock(writer_lock);
+}
+
+// baldur: the kernel's exception handler (patch 0136) leaves the frame of the code that failed here before it panics. Its call chain is on that stack
+// and nowhere in the panic's message.
+extern vm_size_t ml_nofault_copy(vm_offset_t from, vm_offset_t to, vm_size_t size);
+static volatile uint64_t boot_log_failed_frame, boot_log_failed_at;
+void boot_log_failed(uint64_t frame);
+void boot_log_failed(uint64_t frame) {
+  if (boot_log_failed_at) return;   // the first one counts
+  boot_log_failed_at = log_ticks();
+  boot_log_failed_frame = frame;
+}
+static int boot_log_read_frame(uint64_t from, uint64_t to[2]) {
+  return from >> 47 == 0x1ffff && ml_nofault_copy((vm_offset_t)from, (vm_offset_t)to, 16) == 16;
 }
 
 // Called by the panic screen (scripts/xnu-panic-screen.c) once the message is in boot_progress_panic_text, with interrupts masked and the
@@ -3408,6 +3441,22 @@ void boot_log_panic_flush(void) {
     n += 9 + len;
     boot_log_panic_buffer[n++] = '\n';
   }
+  // baldur: what the drivers did last and who called the code that failed. Behind the message, so that neither can cost it.
+  if (&baldur_trail_text) {
+    const uint32_t reserve = 40960;
+    if (n > cap - reserve) {
+      const uint32_t drop = n - (cap - reserve);
+      memmove(boot_log_panic_buffer, boot_log_panic_buffer + drop, n - drop);
+      n -= drop;
+    }
+    uint64_t hz = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    n += (uint32_t)baldur_trail_text(boot_log_failed_at ? boot_log_failed_at : log_ticks(), hz ? hz : 19200000, (char *)boot_log_panic_buffer + n, reserve - 1600);
+    if (&armcpu_core_taken) n += (uint32_t)baldur_trail_cores(armcpu_core_taken, 8, boot_log_failed_at ? boot_log_failed_at : log_ticks(), hz ? hz : 19200000, (char *)boot_log_panic_buffer + n, 480);
+    if (&baldur_trail_registers) n += (uint32_t)baldur_trail_registers(boot_log_failed_at ? boot_log_failed_at : log_ticks(), hz ? hz : 19200000, (char *)boot_log_panic_buffer + n, 520);
+    if (&baldur_trail_firmware) n += (uint32_t)baldur_trail_firmware(boot_log_failed_at ? boot_log_failed_at : log_ticks(), hz ? hz : 19200000, (char *)boot_log_panic_buffer + n, 400);
+    if (boot_log_failed_frame) n += (uint32_t)baldur_trail_callers(boot_log_failed_frame, boot_log_read_frame, (char *)boot_log_panic_buffer + n, 500);
+  }
   struct boot_log_header h = *live;
   if (boot_log_hci_on && &sheng_bluetooth_hci_dump) {
     const uint32_t reserve = 16384;
@@ -3419,20 +3468,22 @@ void boot_log_panic_flush(void) {
     uint64_t cursor = UINT64_MAX;
     n += (uint32_t)sheng_bluetooth_hci_dump((char *)boot_log_panic_buffer + n, cap - n, &cursor);
   }
-  h.msg_bytes = n; h.msg_mode = 0; h.rounds++; h.state = 5;   // the linear form, whole area
-  native_ufs_log_write(LogMsgFirst, LogMsgBlocks, boot_log_panic_buffer);
-  memset(boot_log_panic_buffer, 0, LogBlock);
-  memcpy(boot_log_panic_buffer, &h, sizeof h);
-  native_ufs_log_write(0, 1, boot_log_panic_buffer);
-  native_ufs_log_sync();
+  h.msg_bytes = n; h.msg_mode = 0; h.rounds++; h.state = 5;   // the linear form
+  _Static_assert((int)PanicBlock == (int)LogBlock, "one size of a block");
+  static uint8_t header[LogBlock] __attribute__((aligned(LogBlock)));
+  memcpy(header, &h, sizeof h);
+  const struct panic_medium medium = {native_ufs_log_write, native_ufs_log_sync};
+  panic_record(&medium, boot_log_panic_buffer, n, LogMsgFirst, header);
 }
 
-// baldur: baldur-lab=<s> means that nobody is at the tablet. A panic there restarts at once, by the firmware call and nothing else: the way
-// through XNU's debugger and panic-hold=1 ended once with a tablet that stood still for a night (test 54, docs/baldur-sleep.md).
+// baldur: with baldur-lab=<s> (nobody is at the tablet) and baldur-hang=2 (a crash restarts it) a panic ends here, by the firmware call and nothing else.
+// PanicEnd.h says why. It comes back only when the firmware refuses; then the watchdog is left, which nobody serves any more.
 extern void boot_reset_panic_now(void) __attribute__((weak_import));   // package/BootReset.c
-static void boot_log_panic_nobody_there(void) {
-  uint32_t lab = 0;
-  if (&boot_reset_panic_now && PE_parse_boot_argn("baldur-lab", &lab, sizeof lab) && lab) boot_reset_panic_now();
+static void boot_log_panic_restart(void) {
+  uint32_t lab = 0, hang = 0;
+  PE_parse_boot_argn("baldur-lab", &lab, sizeof lab);
+  PE_parse_boot_argn("baldur-hang", &hang, sizeof hang);
+  if (&boot_reset_panic_now && panic_restarts_at_once(lab, hang)) boot_reset_panic_now();
 }
 
 void boot_log_panic_record(const char *format, va_list *args, unsigned long caller) {
@@ -3440,7 +3491,7 @@ void boot_log_panic_record(const char *format, va_list *args, unsigned long call
   uint32_t probe = 0;
   if (boot_log_state != 2 || !&boot_progress_panic_text ||
       !PE_parse_boot_argn("storage-probe", &probe, sizeof probe) || probe != 1) {
-    if (!boot_log_panicked) boot_log_panic_nobody_there();
+    if (!boot_log_panicked) boot_log_panic_restart();
     return;
   }
   if (__atomic_exchange_n(&recorded, 1, __ATOMIC_ACQ_REL)) return;
@@ -3453,7 +3504,7 @@ void boot_log_panic_record(const char *format, va_list *args, unsigned long call
     snprintf(boot_progress_panic_text + length, sizeof boot_progress_panic_text - length,
              " caller=%lx", caller);
   boot_log_panic_flush();
-  boot_log_panic_nobody_there();
+  boot_log_panic_restart();
 }
 
 // EARLY_BOOT takes over the firmware watchdog before memory adoption and IOKit startup.
@@ -3463,6 +3514,7 @@ static void boot_reset_arm(void) {
   uint32_t autoreset = 0, inherited = 0;
   if (armed) return;
   armed = 1;
+  if (&baldur_hang_arrange) baldur_hang_arrange();
   PE_parse_boot_argn("autoreset", &autoreset, sizeof autoreset);
   PE_parse_boot_argn("uefi-watchdog", &inherited, sizeof inherited);
   if ((autoreset || inherited) && &boot_reset_probe &&

@@ -61,3 +61,19 @@
 0131-shared-auth-cache.patch
 0132-16-bit-asids.patch
 0133-compressor-reserve-4k.patch
+# Video: the add-on's VideoToolbox plug-in for programs in a sandbox, shown among the system's own (boot argument baldur-video-plugin, on when absent).
+0134-baldur-video-plugin-view.patch
+# Memory: 795 of the 892 MiB of RAM below macOS's window, tested page by page first (boot argument baldur-more-memory, off).
+0135-baldur-more-memory.patch
+# Panics: the registers at a bus error, and the call chain for package/BootLog.c.
+0136-baldur-name-the-failing-code.patch
+# Two guards from UniXNU: the root folder is counted once more before a volume is mounted over it, and nobody wakes the memory threads before they exist.
+0137-rootvnode-union-refcount.patch
+0138-jetsam-thread-wake-guard.patch
+# Sleep: an app that takes its registration back while it is asked is not waited for (30 s).
+0139-pm-app-leaves-while-asked.patch
+# Measuring: who keeps the cores awake, by name (sysctl debug.baldur_wakers); nothing before somebody asks.
+0140-baldur-who-wakes.patch
+0141-baldur-idle-latency.patch
+# Programs: a signal while the shared cache is paged in is no error of the page.
+0142-shared-cache-interrupted-peek.patch

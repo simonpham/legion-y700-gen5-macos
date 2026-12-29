@@ -1,0 +1,32 @@
+baldur: a bus error (external abort) panics with the registers, as every other fault of the kernel does, and the log on the flash gets the call
+chain of the code that failed. On 2026-12-28 a panic said only "esr 0x96001610" and its caller, the exception handler itself.
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -551,9 +551,9 @@
+ static void
+ arm64_implementation_specific_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far)
+ {
+-#pragma unused (state)
+-	/* The syndrome and the address name the access the system refused (an external abort: memory another owner keeps). */
+-	panic_plain("Unhandled implementation specific error: esr 0x%llx far 0x%llx\n", (unsigned long long)esr, (unsigned long long)far);
++#pragma unused (esr, far)
++	/* baldur: an access the system refused (an external abort). The registers name the instruction; both syndrome and address are in them. */
++	panic_with_thread_kernel_state("Unhandled implementation specific error", state);
+ }
+ 
+ #if CONFIG_KERNEL_INTEGRITY
+@@ -642,6 +642,12 @@
+ 	arm_saved_state64_t *state = saved_state64(ss);
+ 
+ 	os_atomic_cmpxchg(&original_faulting_state, NULL, state, seq_cst);
++
++	/* baldur: package/BootLog.c follows the call chain of the code that failed from here, for the log on the flash. */
++	extern void boot_log_failed(uint64_t frame) __attribute__((weak_import));
++	if (&boot_log_failed) {
++		boot_log_failed(state->fp);
++	}
+ 
+ 	// rdar://80659177
+ 	// Read SoCD tracepoints up to twice — once the first time we call panic and

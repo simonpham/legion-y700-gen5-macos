@@ -1,0 +1,37 @@
+Subject: [PATCH] Adreno740: a process that keeps hanging the GPU loses it, not everybody
+
+Every hang cost only the hung command buffer, for ever: a program that hangs the GPU with every command buffer used up the board's restarts
+(BaldurGpuRecover.h: five a minute) in six seconds, the sixth was refused, and with it every process lost the GPU, WindowServer first. The VM's
+"unusable" state and all that respects it (submit, replay) was there already, only nothing set it.
+---
+--- a/drivers/Adreno740/NativeAdrenoVm.h
++++ b/drivers/Adreno740/NativeAdrenoVm.h
+@@ -181,6 +181,7 @@
+     unsigned budget_=0;
+     uint64_t next_handle_=1;
+     bool attached_=false,poisoned_=false,distrust_write_combined_=false,unusable_=false;
++    uint64_t hang_us_[2]={};   /* when the last two hangs were noted, the later one first */
+     uint64_t faults_=0,hangs_=0;
+     bool fault_streams_=true;   /* a failure faults the bank's streams; off for a process table, whose streams are the kernel table's too */
+     NativeAdrenoVmResult result_{};
+@@ -326,8 +327,18 @@
+     /* A GPU hang this VM's submission caused. As Metal does after a GPU restart, only the hung command buffer is lost: the process keeps
+      * its device, its queued submissions run again and new ones are taken (msm instead makes the VM unusable, and the client then
+      * reports its device lost; when that client was the render server, backboardd ended and SpringBoard's restart stalled, untagged-1f4ba0a24).
+-     * hangs() counts them; faults(), which a client turns into a lost device, stays for a VM whose table failed. */
+-    void noteHang(bool) {++hangs_;}
++     * hangs() counts them; faults(), which a client turns into a lost device, stays for a VM whose table failed.
++     * A process that does it again and again is another matter: every hang stops the GPU for everybody for a second, and the board restarts it
++     * only a few times a minute before it is lost for good, for the render server too. Its third hang within a minute makes the VM unusable: what it
++     * has queued is replayed as empty commands and it can submit nothing more. lockable is false for the kernel and the render server, whose
++     * loss would be everyone's; now_us 0 (no clock) only counts. */
++    static constexpr uint64_t HangWindowUs=60000000;
++    void noteHang(bool lockable,uint64_t now_us=0)
++    {
++        ++hangs_;
++        if(lockable && now_us && hang_us_[1] && now_us-hang_us_[1]<HangWindowUs)unusable_=true;
++        hang_us_[1]=hang_us_[0];hang_us_[0]=now_us;
++    }
+     uint64_t hangs() const {return hangs_;}
+     uint64_t faults() const {return faults_;}
+     bool unusable() const {return unusable_;}

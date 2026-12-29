@@ -1,0 +1,51 @@
+Subject: [PATCH] ArmCpu: which interrupt each core is in, and since when
+
+A handler that reads a register nobody answers holds its core for good, and then another core is the one that fails: the crash of 28 December (log 27).
+armcpu_irq_id and armcpu_irq_phase are one word for all cores. The text of a panic lists them (package/BootLog.c, package/BaldurQcom/Trail.h).
+---
+--- a/drivers/ArmCpu/ArmCpu.cpp
++++ b/drivers/ArmCpu/ArmCpu.cpp
+@@ -112,6 +112,26 @@ struct ArmCpuCoreStats {
+ } __attribute__ ((aligned (128)));
+ static ArmCpuCoreStats gCore[ARMCPU_SMP_SLOTS];
+ static volatile uint32_t gCoreSeen = 0;   // logical cores that registered, one bit each
++
++// Which interrupt each core took last, when, and when it was done with it, for the log of a panic: a handler that reads a register nobody answers
++// holds its core for good, and then another core is the one that fails. armcpu_irq_id and armcpu_irq_phase are one word for all cores.
++struct ArmCpuTaken { volatile uint64_t entered, left; volatile uint32_t intid; } __attribute__ ((aligned (64)));
++static ArmCpuTaken gTaken[ARMCPU_SMP_SLOTS];
++static inline uint64_t takenNow (void)
++{
++  uint64_t v;
++  __asm__ volatile ("mrs %0, cntvct_el0" : "=r" (v));
++  return v;
++}
++// 0: no such core. entered after left: it is still in there.
++extern "C" int armcpu_core_taken (unsigned core, uint32_t *intid, uint64_t *entered, uint64_t *left)
++{
++  if (core >= ARMCPU_SMP_SLOTS || !(gCoreSeen >> core & 1)) { return 0; }
++  *intid = gTaken[core].intid;
++  *entered = gTaken[core].entered;
++  *left = gTaken[core].left;
++  return 1;
++}
+ static bool gStats = false;               // boot-arg diag=1
+ static uint64_t gCounterHz = 0;           // CNTFRQ_EL0
+ // Boot-arg armcpu-idle-latency-us: the time a core needs to leave idle, given to the kernel as the processor's power gate latency.
+@@ -1302,6 +1322,8 @@ void ArmCpu::interrupt (void)
+       if (drained > armcpu_irq_drain_most) { armcpu_irq_drain_most = drained; }
+       break;
+     }
++    gTaken[slot].intid = static_cast<uint32_t> (id & 0xffffff);
++    gTaken[slot].entered = takenNow ();
+     // Only an interrupt that never stops coming (a level line nobody clears) is a fault: a million in one drain.
+     ++drained;
+     if(diagnosePower && drained>1000000)panic("ArmCpu: IRQ drain exceeds 1000000 id=%llx timer=%llu IPI=%llu",id,armcpu_timer_interrupts,armcpu_ipi_interrupts);
+@@ -1344,6 +1366,7 @@ void ArmCpu::interrupt (void)
+       }
+     }
+     armcpu_irq_phase=6;
++    gTaken[slot].left = takenNow ();
+     __asm__ volatile ("msr icc_eoir1_el1, %0\n\tisb" :: "r" (id) : "memory");
+   }
+ }

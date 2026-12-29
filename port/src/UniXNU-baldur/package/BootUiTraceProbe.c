@@ -737,6 +737,49 @@ static unsigned kcpu_published_count,kcpu_interval,kcpu_total_ms;
 // The time each thread had at the last scan, hashed by thread id with linear probing. An entry no scan has refreshed since the one
 // before the current is free again (its thread ended), so two live threads with the same hash each keep a slot.
 #define BT_KCPU_PROBE 16
+// For the bench of a test image (BaldurPowerLab.cpp): how often each kernel thread ran a second since this was last asked, the busiest first. A thread
+// without a name shows where it waits.
+int boot_kthread_switches(char *out,unsigned size) {
+ enum {MOST=512,ROWS=36};
+ static struct {uint64_t tid,cpu;uint32_t cs;} seen[MOST],fresh[MOST];
+ static uint64_t before;static unsigned known;
+ struct {uint64_t tid,cpu;uint32_t cs;} top[ROWS];
+ memset(top,0,sizeof(top));out[0]=0;
+ if(!task_lock_try(kernel_task))return -1;
+ const uint64_t now=mach_absolute_time();uint64_t ns=0;absolutetime_to_nanoseconds(now-before,&ns);
+ thread_t thread;unsigned count=0;int at=0;
+ queue_iterate(&kernel_task->threads,thread,thread_t,task_threads) {
+  if(count==MOST)break;
+  if(thread->state&TH_IDLE)continue;
+  fresh[count].tid=thread->thread_id;fresh[count].cs=thread->c_switch;fresh[count].cpu=recount_thread_time_mach(thread);
+  for(unsigned i=0;i<known;++i)if(seen[i].tid==fresh[count].tid) {
+   const uint32_t cs=fresh[count].cs-seen[i].cs;
+   for(unsigned k=0;cs && k<ROWS;++k)if(cs>top[k].cs) {
+    for(unsigned m=ROWS-1;m>k;--m)top[m]=top[m-1];
+    top[k].tid=fresh[count].tid;top[k].cs=cs;top[k].cpu=fresh[count].cpu-seen[i].cpu;break;
+   }
+   break;
+  }
+  ++count;
+ }
+ for(unsigned k=0;k<ROWS && top[k].cs && ns;++k)queue_iterate(&kernel_task->threads,thread,thread_t,task_threads) {
+  if(thread->thread_id!=top[k].tid)continue;
+  char name[64];name[0]=0;thread_get_thread_name(thread,name);name[sizeof(name)-1]=0;
+  uint64_t frames[BT_KFRAMES],used=0;memset(frames,0,sizeof(frames));absolutetime_to_nanoseconds(top[k].cpu,&used);
+  bool irq=ml_set_interrupts_enabled(false);
+  if(simple_lock_try(&thread->sched_lock,&thread_lck_grp)) {bt_kernel_stack(thread,frames);thread_unlock(thread);}
+  ml_set_interrupts_enabled(irq);
+  if(at<0 || (unsigned)at+120>=size)break;
+  at+=snprintf(out+at,size-(unsigned)at,"%llu.%llu/s %llu us/s %s",(unsigned long long)(top[k].cs*1000000000ull/ns),(unsigned long long)(top[k].cs*10000000000ull/ns%10),
+   (unsigned long long)(used*1000000/ns),name[0]?name:"-");
+  if(!name[0])for(unsigned i=0;i<5 && frames[i];++i)at+=snprintf(out+at,size-(unsigned)at," %llx",(unsigned long long)VM_KERNEL_UNSLIDE(frames[i]));
+  at+=snprintf(out+at,size-(unsigned)at,"\n");
+  break;
+ }
+ task_unlock(kernel_task);
+ memcpy(seen,fresh,sizeof(seen));known=count;before=now;
+ return 0;
+}
 static struct {uint64_t tid,time;uint32_t scan;} kcpu_seen[BT_KCPU_SEEN];
 void boot_kcpu_scan(unsigned seconds) {
  static unsigned last;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Explicit temporary bring-up policy for an unavailable watchdog backend.
-// Runs after writable scratch Data mounts, before the unchanged launchd exec.
+// Runs after writable scratch Data mounts, before the unchanged launchd exec. Not on macOS: there launchd mounts Data itself, nothing calls this,
+// and disable-watchdogd, disable-jobs, enable-jobs and lite do nothing. macOS's jobs are switched off by package/BaldurDesktop/tune.sh.
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -94,12 +95,6 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
     " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 platform-sleep=1 gop-timed-present=1 kernel_stack_pages=2"
 #endif
     ;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-// prngseedd asks the Secure Enclave for random numbers, finds none, ends at once and was started again every ten seconds. modelcatalogd looks after
-// models for hardware that is not here. "launchctl disable" does not reach either: this file is written anew at every start.
-static const char macos_disabled_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
- "com.apple.ReportMemoryException,com.apple.prngseedd,com.apple.modelcatalogd";
-#endif
 static char policy[6144],jobs[200],enable_jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 
@@ -167,12 +162,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   return error;
  }
  if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
- const int has_macos_defaults=1;
-#else
- const int has_macos_defaults=0;
-#endif
- if(!enabled && !jobs[0] && !enable_jobs[0] && !lite && !has_macos_defaults)return 0;
+ if(!enabled && !jobs[0] && !enable_jobs[0] && !lite)return 0;
  policy[0]=0;if(strlcat(policy,policy_head,sizeof(policy))>=sizeof(policy))return EINVAL;
  if(enabled && strlcat(policy,policy_watchdogd,sizeof(policy))>=sizeof(policy))return EINVAL;
  if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
@@ -180,13 +170,6 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   const char *icon_agent="com.apple.iconservices.iconservicesagent";
   if((error=append_job(&icon_agent)))return error;
  }
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
- for(const char *c=macos_disabled_jobs;*c;) {
-  const char *e=c;while(*e && *e!=',')++e;
-  if(e>c && (job_in_list(jobs,c,(size_t)(e-c)) || job_in_list(enable_jobs,c,(size_t)(e-c)))) {c=*e?e+1:e;continue;}
-  if((error=append_job(&c)))return error;
- }
-#endif
  for(const char *c=jobs;*c;) {
   const char *e=c;while(*e && *e!=',')++e;
   if(e>c && job_in_list(enable_jobs,c,(size_t)(e-c))) {c=*e?e+1:e;continue;}

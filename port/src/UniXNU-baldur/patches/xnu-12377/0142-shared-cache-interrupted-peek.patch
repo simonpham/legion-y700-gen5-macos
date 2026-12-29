@@ -1,0 +1,35 @@
+A signal while a neighbour page of the shared cache is read no longer ends the program.
+
+The shared cache's slide pages have 16 KiB, this kernel's have 4. To slide a part the pager may have to read the parts before it
+(shared_region_pager_peek). vm_fault_page answers VM_FAULT_INTERRUPTED there when the thread has a signal pending, and VM_FAULT_BUSY
+to a caller that must not wait. Both came out as an error of the page, and the program got SIGBUS. Now they are answered as the source
+fault of the same request answers them, and the fault is taken again. Errors of the file and bad signatures stay errors.
+
+After UniXNU's pull request 448 (not merged there on 29 December 2026). Their test: tests/xnu/test_shared_region_pager_peek.py.
+--- a/osfmk/vm/vm_shared_region_pager.c
++++ b/osfmk/vm/vm_shared_region_pager.c
+@@ -513,7 +513,11 @@
+ 		if (vm_page_wait(fault_info->interruptible)) {
+ 			goto retry;
+ 		}
+-		return KERN_RESOURCE_SHORTAGE;
++		OS_FALLTHROUGH;
++	case VM_FAULT_INTERRUPTED:
++		return MACH_SEND_INTERRUPTED;
++	case VM_FAULT_BUSY:
++		return KERN_ALREADY_WAITING;
+ 	case VM_FAULT_SUCCESS_NO_VM_PAGE:
+ 		vm_object_paging_end(object);
+ 		vm_object_unlock(object);
+@@ -930,6 +934,11 @@
+ 					top_page = VM_PAGE_NULL;
+ 				}
+ 				kr = shared_region_pager_slide_part(pager, dst_vaddr, offset_in_backing_object, slide_start_address, &fault_info);
++				if (kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING) {
++					/* Not a slide error: the source page is already released, and the fault is taken again. */
++					retval = kr;
++					goto done;
++				}
+ 				if (kr != KERN_SUCCESS) {
+ 					if (panic_on_dyld_issue) {
+ 						panic("%s(): shared region 4 KiB part slide error %d", __func__, kr);

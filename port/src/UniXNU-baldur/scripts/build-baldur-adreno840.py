@@ -13,7 +13,11 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import baldur_adreno_submit  # noqa: E402
 
 DEVICE_DEFAULT = Path(__file__).resolve().parents[1]
 
@@ -21,7 +25,9 @@ EXPECTED_FIRMWARE = {
     'iceland_gmu_firmware': ('gen80200_gmu.bin', '06f4484fa06f91638aa4ae2412051bcddffdad69a7e2f83849c72412e6daa44d'),
     'iceland_sqe_firmware': ('gen80200_sqe.fw', 'e2d4e74282f50e40788b83b9ba4a5f5894c7975ed356c03a0161372d78f12932'),
     'iceland_aqe_firmware': ('gen80200_aqe.fw', 'ed7916ca84e663d63fa94b0d40cc8c222e362e6cff860c539a8cca30d3721b68'),
-    'iceland_zap_firmware': ('gen80200_zap.mbn', 'a2c5c9159e30ce7267997a47d6221e136711cfad43829d228b3401b23cc84a35'),
+    # Signed by Lenovo anew for every Android build, and authenticated by TrustZone when it is loaded. This is the file of international
+    # ZUI 18.0.12.187, copied from this tablet on 2026-12-26; the author's Chinese 2.0.12.043 has a2c5c9159e30ce72...
+    'iceland_zap_firmware': ('gen80200_zap.mbn', '0120eb61170b3323109e210fecd93c21be5bf1df2a873759b52bcb993f2cbfe1'),
 }
 
 
@@ -309,6 +315,8 @@ def main():
         a840_dir / 'NativeAdrenoRing.cpp',
         a840_dir / 'IcelandGpuPower.cpp',
         a840_dir / 'GpuCalls.cpp',
+        a840_dir / 'GpuClock.cpp',
+        a840_dir / 'GpuUse.cpp',
         a840_dir / 'GpuFree.cpp',
     ]
     # A connection the driver refuses stayed attached to the accelerator for ever: a restart then waited 30 s for it (m3-log19).
@@ -325,6 +333,72 @@ def main():
                       'extern "C" {volatile uint32_t native_adreno_freed_outside;bool baldur_gpu_free_later(NativeAdrenoSystemPages *);}\n')):
         require(publish.count(old) == 1, f'NativeAdrenoPublish.cpp changed: {old!r}')
         publish = publish.replace(old, new)
+    # A program that ends while its job hangs: only the hang check ends that job, and it needs the driver's lock, which clientClose held for the 2 s
+    # it waited. So the wait always failed, the program's buffers and address space stayed until the next start, and nobody could submit meanwhile.
+    for old, new in (('IOReturn AGXDeviceUserClient::clientClose()\n',
+                      '/* The driver\'s lock is held on entry and on return, and let go of between short waits: the hang check and everyone\'s submissions go on. */\n'
+                      'static IOReturn closeClient(NativeAdrenoUserClient *core,NativeAdrenoVm *vm,const bool &live)\n'
+                      '{\n'
+                      '    enum : uint32_t {PieceUs=20000,GiveUpUs=10000000};\n'
+                      '    const uint64_t begun=g.clock.now_us(g.clock.cookie);\n'
+                      '    bool released=false;\n'
+                      '    for(;;) {\n'
+                      '        IOReturn status=released?kIOReturnSuccess:core->releaseAll(&g.clock,PieceUs);\n'
+                      '        released=!status;\n'
+                      '        /* The address space goes once the GPU no longer runs it: idle, and the kernel table back in the bank if it was installed. */\n'
+                      '        if(released && vm)status=g.submit->forgetVm(vm,&g.clock,PieceUs);\n'
+                      '        if(status!=kIOReturnTimeout || g.clock.now_us(g.clock.cookie)-begun>=GiveUpUs)return status;\n'
+                      '        IOLockUnlock(g.lock);IOSleep(2);IOLockLock(g.lock);\n'
+                      '        waitRetireIdleLocked();\n'
+                      '        if(!live)return kIOReturnNotReady;   /* closed by another call meanwhile */\n'
+                      '    }\n'
+                      '}\n'
+                      'IOReturn AGXDeviceUserClient::clientClose()\n'),
+                     ('        status=core_->releaseAll(&g.clock,2000000);\n'
+                      '        /* The address space goes once the GPU no longer runs it: idle, and the kernel table back in the bank if it was installed. */\n'
+                      '        if(!status && space_)status=g.submit->forgetVm(space_->vm(),&g.clock,2000000);\n',
+                      '        status=closeClient(core_,space_?space_->vm():nullptr,live_);\n')):
+        require(publish.count(old) == 1, f'NativeAdrenoPublish.cpp changed: {old!r}')
+        publish = publish.replace(old, new)
+    # After a restart threw work away, the shared status page sends everybody to the kernel, which knows whose it was (BaldurGpuHang.inc).
+    for old, new in (('    if(poisoned)flags|=NativeAdrenoStatusPoisoned;\n',
+                      '    if(poisoned || baldur_gpu_hang_ask(g.clock.now_us?g.clock.now_us(g.clock.cookie):0))flags|=NativeAdrenoStatusPoisoned;\n'),
+                     ('static void publishSharedStatus()\n',
+                      'extern "C" bool baldur_gpu_hang_ask(uint64_t now_us);\nstatic void publishSharedStatus()\n')):
+        require(publish.count(old) == 1, f'NativeAdrenoPublish.cpp changed: {old!r}')
+        publish = publish.replace(old, new)
+    # While the next restart has to wait, nobody looks for a hang: one found then would be refused its restart, and that loses the GPU.
+    for old, new in (('        const IOReturn checked=g.submit?g.submit->hangCheck(&hung):kIOReturnSuccess;\n',
+                      '        const IOReturn checked=g.submit && !baldur_gpu_restart_waits()?g.submit->hangCheck(&hung):kIOReturnSuccess;\n'),
+                     ('static void nativeAdrenoHangcheck(void *,wait_result_t)\n',
+                      'extern "C" bool baldur_gpu_restart_waits(void);\nstatic void nativeAdrenoHangcheck(void *,wait_result_t)\n')):
+        require(publish.count(old) == 1, f'NativeAdrenoPublish.cpp changed: {old!r}')
+        publish = publish.replace(old, new)
+    # Who uses the GPU and how much, where Activity Monitor looks for it: worked out by GpuUse.cpp when somebody reads the two keys. A program that asks for
+    # one key comes in by its name (IOUserClient.cpp, IOCopyPropertyCompatible), one that asks for all of them, as ioreg, by serializeProperties.
+    tells = ('extern "C" {void baldur_gpu_use_tell(IORegistryEntry *);void baldur_gpu_use_tell_program(IORegistryEntry *,int32_t);'
+             'void baldur_gpu_use_forget(const void *,int32_t);}\n')
+    # Activity Monitor (SafeEjectGPU.framework) takes a connection for a program's only if its class descends from this one. It is IOGPUFamily's, which is not on
+    # this kernel: the driver brings it itself, empty. A macOS that loads IOGPUFamily would refuse the second class of that name.
+    parent = 'class IOGPUDeviceUserClient : public IOUserClient {\n    OSDeclareAbstractStructors(IOGPUDeviceUserClient)\n};\n'
+    for old, new in (('class AGXDeviceUserClient : public IOUserClient {\n', tells + parent + 'class AGXDeviceUserClient : public IOGPUDeviceUserClient {\n'),
+                     ('OSDefineMetaClassAndStructors(AGXDeviceUserClient,IOUserClient)\n',
+                      'OSDefineMetaClassAndAbstractStructors(IOGPUDeviceUserClient,IOUserClient)\n'
+                      'OSDefineMetaClassAndStructors(AGXDeviceUserClient,IOGPUDeviceUserClient)\n'),
+                     ('    void free() APPLE_KEXT_OVERRIDE;\n    IOReturn clientMemoryForType(',
+                      '    void free() APPLE_KEXT_OVERRIDE;\n    using IORegistryEntry::copyProperty;\n'
+                      '    OSObject *copyProperty(const char *key) const APPLE_KEXT_OVERRIDE;\n'
+                      '    bool serializeProperties(OSSerialize *s) const APPLE_KEXT_OVERRIDE;\n    IOReturn clientMemoryForType('),
+                     ('void AGXDeviceUserClient::free()\n{\n',
+                      'OSObject *AGXDeviceUserClient::copyProperty(const char *key) const\n{\n'
+                      '    if(key && !strcmp(key,"AppUsage"))baldur_gpu_use_tell_program(const_cast<AGXDeviceUserClient *>(this),pid_);\n'
+                      '    return IOUserClient::copyProperty(key);\n}\n'
+                      'bool AGXDeviceUserClient::serializeProperties(OSSerialize *s) const\n{\n'
+                      '    baldur_gpu_use_tell_program(const_cast<AGXDeviceUserClient *>(this),pid_);\n'
+                      '    return IOUserClient::serializeProperties(s);\n}\n'
+                      'void AGXDeviceUserClient::free()\n{\n    baldur_gpu_use_forget(this,pid_);\n')):
+        require(publish.count(old) == 1, f'NativeAdrenoPublish.cpp changed: {old!r}')
+        publish = publish.replace(old, new)
     # baldur-gpu-turn: the display lets the GPU turn its pictures. Needs that file's globals, so it is compiled as its end.
     publish += '\n#include "BaldurGpuTurn.inc"\n'
     patched = objs_dir / 'patched/NativeAdrenoPublish.cpp'
@@ -332,51 +406,7 @@ def main():
     patched.write_text(publish)
     cpp_sources = [patched if src.name == patched.name else src for src in cpp_sources]
 
-    # baldur: a hang that the GPU recovery cannot replay is thrown away, and the restart writes its fence word so
-    # that everything behind it still runs: the process that submitted it would otherwise be told its work was
-    # done. wait() answers kIOReturnAborted for such a fence, which NativeMetal turns into an error on that one
-    # command buffer (patches/nm/0002-lost-fence.patch).
-    submit = (adreno_dir / 'NativeAdrenoSubmit.cpp').read_text()
-    submit_edits = (
-        ('extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);\n',
-         'extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);\n'
-         '/* baldur: the fences a GPU recovery threw away; wait() answers kIOReturnAborted for them. */\n'
-         'static uint32_t baldur_lost_fences[8];\n'
-         'static unsigned baldur_lost_next,baldur_lost_count;\n'
-         'static bool baldurFenceLost(uint32_t fence)\n'
-         '{\n'
-         '    for(unsigned i=0;i<baldur_lost_count;++i)if(baldur_lost_fences[i]==fence)return true;\n'
-         '    return false;\n'
-         '}\n'
-         'static void baldurNoteLostFence(uint32_t fence)\n'
-         '{\n'
-         '    if(!fence || baldurFenceLost(fence))return;\n'
-         '    baldur_lost_fences[baldur_lost_next]=fence;\n'
-         '    baldur_lost_next=(baldur_lost_next+1)%(sizeof baldur_lost_fences/sizeof baldur_lost_fences[0]);\n'
-         '    if(baldur_lost_count<sizeof baldur_lost_fences/sizeof baldur_lost_fences[0])++baldur_lost_count;\n'
-         '}\n'),
-        ('    if(!attached_ || poisoned_)return kIOReturnNotReady;\n'
-         '    if(hasRetiringFenceAtOrBefore(fence))return kIOReturnBusy;\n',
-         '    if(!attached_ || poisoned_)return kIOReturnNotReady;\n'
-         '    if(baldurFenceLost(fence))return kIOReturnAborted;\n'
-         '    if(hasRetiringFenceAtOrBefore(fence))return kIOReturnBusy;\n'),
-        ('        vm->noteHang(vm!=vm_);out->guilty=vm;\n',
-         '        vm->noteHang(vm!=vm_);out->guilty=vm;\n        baldurNoteLostFence(hung);\n'),
-        # baldur: the board is told that the GPU is needed before a single word of the ring is written: that is
-        # what takes the GX vote back (IFPC) and what brings the GPU out of a slumber, with the caller's lock
-        # keeping every other ring user out. Null without baldur-gpupower.
-        ('    if(!attached_ || poisoned_)return kIOReturnNotReady;\n'
-         '    /* msm_ioctl_gem_submit refuses a VM a hang made unusable. */\n',
-         '    if(!attached_ || poisoned_)return kIOReturnNotReady;\n'
-         '    if(native_adreno_board_wake)native_adreno_board_wake();\n'
-         '    /* msm_ioctl_gem_submit refuses a VM a hang made unusable. */\n'),
-        ('static uint32_t baldur_lost_fences[8];\n',
-         'extern "C" {void (*native_adreno_board_wake)(void);}\n'
-         'static uint32_t baldur_lost_fences[8];\n'),
-    )
-    for old_text, new_text in submit_edits:
-        require(submit.count(old_text) == 1, f'NativeAdrenoSubmit.cpp changed: {old_text!r}')
-        submit = submit.replace(old_text, new_text)
+    submit = baldur_adreno_submit.patch((adreno_dir / 'NativeAdrenoSubmit.cpp').read_text())
     patched_submit = objs_dir / 'patched/NativeAdrenoSubmit.cpp'
     patched_submit.write_text(submit)
     cpp_sources = [patched_submit if src.name == patched_submit.name else src for src in cpp_sources]
@@ -392,7 +422,19 @@ def main():
     plan = json.loads(plan_path.read_text())
     require(not plan['operational_overrides'] and plan['instance_bytes'] == 136 and plan['virtual_entries'] == 272,
             'Unexpected macOS 27.3 IOAccelerator base ABI')
-    acc_src = adreno_dir / 'NativeAdrenoAccelerator.cpp'
+    accelerator = (adreno_dir / 'NativeAdrenoAccelerator.cpp').read_text()
+    for old, new in (('class AGXAccelerator : public NATIVE_ACCELERATOR_BASE {\n', tells + 'class AGXAccelerator : public NATIVE_ACCELERATOR_BASE {\n'),
+                     ('    OSObject *copyProperty(const char *key) const APPLE_KEXT_OVERRIDE;\n};\n',
+                      '    OSObject *copyProperty(const char *key) const APPLE_KEXT_OVERRIDE;\n    bool serializeProperties(OSSerialize *s) const APPLE_KEXT_OVERRIDE;\n};\n'),
+                     ('OSObject *AGXAccelerator::copyProperty(const char *key) const\n{\n',
+                      'bool AGXAccelerator::serializeProperties(OSSerialize *s) const\n{\n'
+                      '    baldur_gpu_use_tell(const_cast<AGXAccelerator *>(this));\n    return IOService::serializeProperties(s);\n}\n'
+                      'OSObject *AGXAccelerator::copyProperty(const char *key) const\n{\n'
+                      '    if(key && !strcmp(key,"PerformanceStatistics"))baldur_gpu_use_tell(const_cast<AGXAccelerator *>(this));\n')):
+        require(accelerator.count(old) == 1, f'NativeAdrenoAccelerator.cpp changed: {old!r}')
+        accelerator = accelerator.replace(old, new)
+    acc_src = objs_dir / 'patched/NativeAdrenoAccelerator.cpp'
+    acc_src.write_text(accelerator)
     acc_obj = objs_dir / 'NativeAdrenoAccelerator.o'
     acc_late = objs_dir / 'NativeAdrenoAccelerator.late.o'
     compile_cpp(acc_src, acc_obj)

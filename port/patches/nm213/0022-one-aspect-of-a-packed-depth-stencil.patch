@@ -1,0 +1,185 @@
+--- a/cpp/pm4-a740/src/gmem_a740.cpp	2026-12-26 16:36:24
++++ b/cpp/pm4-a740/src/gmem_a740.cpp	2026-12-26 19:47:43
+@@ -2585,6 +2585,11 @@
+                     has_any_clear = true;
+                     if (depth_preload) any_preload_clear_conflict = true;
+                 }
++                // One aspect loaded (the LOAD brings both) and the other cleared: the same buffer_id again.
++                if ((ds.load_action == NM_LOAD_ACTION_LOAD && s_load0 == NM_LOAD_ACTION_CLEAR) ||
++                    (ds.load_action == NM_LOAD_ACTION_CLEAR && s_load0 == NM_LOAD_ACTION_LOAD)) {
++                    any_preload_clear_conflict = true;
++                }
+             }
+         }
+         if (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 || has_sep_stencil) {
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp	2026-12-26 16:36:25
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp	2026-12-26 19:46:55
+@@ -336,6 +336,7 @@
+     uint32_t depth_compare_after_first = 0;   // when set, draws after the first test with this compare func
+     bool fb_fetch = false;                    // pipeline reads colour attachment 0 (fs_flags mask bit 0; NM-P4 cases)
+     uint32_t samples = 1;                     // pass sample count (NM-P4 MSAA case)
++    bool stencil_clear_only = false;          // D24S8 with depth_load: the stencil in the same plane is cleared
+ };
+ 
+ // BEGIN_PASS, BIND_RENDER_PIPELINE, SET_VIEWPORT_SCISSOR (only with `scissor`: viewport w x h, scissor `sc` or, when
+@@ -435,7 +436,7 @@
+         rp.depth_stencil.store_action = k.depth_store;
+         if (k.samples > 1u) rp.depth_stencil.sample_count = k.samples;
+         rp.depth_stencil.clear_value[0] = 0x3F800000u; // 1.0
+-        if (depth_fmt == NM_FMT_DEPTH24_STENCIL8 && !k.depth_load) {
++        if (depth_fmt == NM_FMT_DEPTH24_STENCIL8 && (!k.depth_load || k.stencil_clear_only)) {
+             // Combined attachment: stencil actions ride the packed plane (load CLEAR, store STORE).
+             rp.depth_stencil.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS |
+                 ((static_cast<uint32_t>(NM_LOAD_ACTION_CLEAR) & NM_ATT_FLAG_STENCIL_LOAD_MASK)
+@@ -2652,6 +2653,35 @@
+     if (!g_fail) std::printf("PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)\n");
+ }
+ 
++// A GMEM pass that loads the depth of a packed D24S8 target and clears its stencil (glClear of the stencil at the start
++// of a pass) does both to one buffer_id: the load group has to end before the clear, or the load may bring the old
++// stencil back over the cleared one.
++void test_packed_load_before_clear() {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    Pass k{NM_RENDER_MODE_GMEM, 64, 64, 1, NM_LOAD_ACTION_LOAD, false, true, true, 0, 0, NM_FMT_DEPTH24_STENCIL8};
++    k.stencil_clear_only = true;
++    std::vector<uint32_t> words;
++    const NmEmitStatus st = emit(kA840, true, make_batch(k, true), &words);
++    CHECK(st == NM_EMIT_OK, "packed load and clear: emit rc=%d [%s]", static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
++    // The type of each resolve is in the register write before its event; the group end is an event of its own.
++    std::string order;
++    for (size_t i = 0; i < words.size();) {
++        const uint32_t h = words[i];
++        const uint32_t type = h >> 28, n = type == 7u ? (h & 0x3FFFu) : (h & 0x7Fu);
++        if (type == 4u && ((h >> 8) & 0x3FFFFu) == REG_A6XX_RB_RESOLVE_OPERATION) {
++            const uint32_t t = (words[i + 1] & A6XX_RB_RESOLVE_OPERATION_TYPE__MASK) >> A6XX_RB_RESOLVE_OPERATION_TYPE__SHIFT;
++            order += t == BLIT_EVENT_LOAD ? 'L' : t == BLIT_EVENT_CLEAR ? 'C' : 's';
++        } else if (type == 7u && ((h >> 16) & 0x7Fu) == CP_EVENT_WRITE7 && (words[i + 1] & 0xFFu) == CCU_END_RESOLVE_GROUP) {
++            order += '|';
++        }
++        i += 1u + n;
++    }
++    const size_t clear = order.find('C'), load = order.rfind('L', clear);
++    CHECK(clear != std::string::npos && load != std::string::npos && order.find('|', load) < clear,
++          "packed load and clear: resolve events \"%s\" (L load, C clear, s store, | group end): no end between", order.c_str());
++    if (!g_fail) std::printf("PASS: a packed depth-stencil load ends its group before the clear (%s)\n", order.c_str());
++}
++
+ // GMEM scissor-union clip (upstream; iceland 0034 adds NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1): a Load + Store
+ // GMEM pass whose draw is scissored to a 64 x 64 corner replays only the tiles that touch the scissor, so it writes
+ // GRAS_SC_WINDOW_SCISSOR_BR (one per replayed tile) fewer times than the same pass scissored to the whole target. With
+@@ -5140,6 +5170,7 @@
+     test_lrz((on || comp_off) && !lrz_off);
+     test_clear_area(on || comp_off, (on || comp_off) && !clear_off);
+     test_gmem_scissor_clip((on || comp_off) && !clip_off);
++    test_packed_load_before_clear();
+     const uint32_t fbd_mode = fbd_off ? 0u : fbd_all ? 2u : 1u;
+     test_fb_fetch_drain(fbd_mode, fbd_spm);
+     if (g_fail) {
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 19:36:55
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 19:46:15
+@@ -27396,13 +27396,15 @@
+                 if (passTextureCount < 20u) passTextures[passTextureCount++] = stex;
+             }
+         } else {
+-            // Stencil-only pass (depthAttachment == nil): accepts STENCIL8 (253) or DEPTH32_FLOAT_STENCIL8 (260).
++            // Stencil-only pass (depthAttachment == nil): any format with a stencil (a view of the stencil of a packed
++            // texture is one of its own, X24S8, that no pass can store to).
+             if (stex->_nmPixelFormat != NM_FMT_STENCIL8 &&
+-                stex->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++                stex->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
++                stex->_nmPixelFormat != NM_FMT_DEPTH24_STENCIL8) {
+                 NMV2_LOCK(self) {
+                     _error = nm_make_error(
+                         NM_V2_ERR_UNSUPPORTED,
+-                        @"stencil-only attachment requires MTLPixelFormatStencil8 or MTLPixelFormatDepth32Float_Stencil8");
++                        @"stencil-only attachment requires MTLPixelFormatStencil8, MTLPixelFormatDepth32Float_Stencil8 or MTLPixelFormatDepth24Unorm_Stencil8");
+                 }
+                 return nil;
+             }
+@@ -27432,8 +27434,12 @@
+             rp.depth_stencil.token_generation = stex->_res.token_generation;
+             rp.depth_stencil.token_kind = stex->_res.token_kind;
+             rp.depth_stencil.token_flags = stex->_res.token_flags;
+-            rp.depth_stencil.load_action = NM_LOAD_ACTION_DONT_CARE;
+-            rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
++            // Packed depth and stencil are stored together: a pass that stores the stencil stores the depth it is not
++            // attached to as well, so it has to load it, or that depth is lost.
++            const BOOL keepsDepth =
++                stex->_nmPixelFormat == NM_FMT_DEPTH24_STENCIL8 && sStore == NM_STORE_ACTION_STORE;
++            rp.depth_stencil.load_action = keepsDepth ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_DONT_CARE;
++            rp.depth_stencil.store_action = keepsDepth ? NM_STORE_ACTION_STORE : NM_STORE_ACTION_DONT_CARE;
+             rp.depth_stencil.clear_value[0] = nm_v2_f32_bits(1.0);
+             stencil0Tex = stex;
+             stencil0Stores = (sStore != NM_STORE_ACTION_DONT_CARE);
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-26 19:34:40
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-26 19:47:43
+@@ -5469,6 +5469,61 @@
+     printf("PASS: a copy of level 0 of a BC7 texture covers that level only\n");
+ }
+ 
++// The attachments of the first pass in the last batch the back end got.
++static NmRenderPassBeginPayload nmv2_last_pass(id<MTLTexture> t) {
++    NmV2Device *raw = nullptr;
++    get_ivar_bytes(object_getIvar(t, class_getInstanceVariable(object_getClass(t), "_backendBox")), "_dev", &raw, sizeof(raw));
++    std::vector<uint8_t> batch(65536);
++    size_t len = 0;
++    uint64_t gen = 0;
++    assert(nm_v2_host_test_copy_last_frozen_batch(raw, batch.data(), batch.size(), &len, &gen) == NM_V2_OK);
++    const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(batch.data());
++    const auto *cmds = reinterpret_cast<const NmCommandRecord *>(batch.data() + hdr->commands_offset);
++    NmRenderPassBeginPayload rp{};
++    for (uint32_t i = 0; i < hdr->command_count; ++i) {
++        if (cmds[i].opcode != NM_CMD_BEGIN_PASS) continue;
++        memcpy(&rp, batch.data() + hdr->payload_offset + cmds[i].payload_offset, sizeof(rp));
++        return rp;
++    }
++    assert(false && "no pass in the last batch");
++    return rp;
++}
++
++// A pass may use only the stencil of a packed Depth24Unorm_Stencil8 texture (glFramebufferRenderbuffer with the stencil
++// attachment alone). Both are stored together, so the depth, which the pass does not touch, is loaded and stored too.
++static void test_stencil_only_pass_on_packed_texture(id<MTLDevice> dev) {
++    if (!dev.depth24Stencil8PixelFormatSupported) {
++        printf("PASS: test_stencil_only_pass_on_packed_texture (not on this chip)\n");
++        return;
++    }
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth24Unorm_Stencil8
++                                                                                  width:256 height:256 mipmapped:NO];
++    td.storageMode = MTLStorageModePrivate;
++    td.usage = MTLTextureUsageRenderTarget;
++    id<MTLTexture> ds = [dev newTextureWithDescriptor:td];
++    assert(ds != nil);
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    for (const MTLStoreAction store : {MTLStoreActionStore, MTLStoreActionDontCare}) {
++        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++        rp.stencilAttachment.texture = ds;
++        rp.stencilAttachment.loadAction = MTLLoadActionClear;
++        rp.stencilAttachment.storeAction = store;
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++        assert(enc != nil);
++        [enc endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++        const NmRenderPassAttachmentDesc a = nmv2_last_pass(ds).depth_stencil;
++        const bool stores = store == MTLStoreActionStore;
++        assert(a.load_action == (stores ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_DONT_CARE));
++        assert(a.store_action == (stores ? NM_STORE_ACTION_STORE : NM_STORE_ACTION_DONT_CARE));
++        assert(((a.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK) == NM_LOAD_ACTION_CLEAR);
++    }
++    printf("PASS: test_stencil_only_pass_on_packed_texture\n");
++}
++
+ static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLDevice> dev) {
+     @autoreleasepool {
+         // 1. Batched pure indexed draws (> 64 consecutive draws on same NoCopy Managed IB):
+@@ -6290,6 +6345,7 @@
+         NMV2_RUN_TEST(test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy, dev);
+         NMV2_RUN_TEST(test_bc1_to_bc7_textures_uploads_and_blits, dev);
+         NMV2_RUN_TEST(test_bc_level0_copy_range, dev);
++        NMV2_RUN_TEST(test_stencil_only_pass_on_packed_texture, dev);
+         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
+         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
+         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);

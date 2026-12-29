@@ -1,0 +1,129 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 20:12:47
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 20:29:57
+@@ -12962,7 +12962,8 @@
+     uint8_t _cachedCsPushConsts[256];
+     uint32_t _cachedCsPushConstBytes;
+     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
+-    NSMutableArray<NMV2DeclaredResourceEntry *> *_declaredResources;
++    NSMapTable<id<MTLResource>, NMV2DeclaredResourceEntry *> *_declaredResources;   // by pointer
++    NSMutableArray<NMV2DeclaredResourceEntry *> *_declaredSharers;   // those of them that nm_v2_shares_memory
+     NSMutableArray<NMV2Heap *> *_declaredHeaps;
+     // R13 P0-1: All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
+     // for the full command-buffer lifetime; `__unsafe_unretained` eliminates 336 ARC retains/releases per dispatch.
+@@ -13609,6 +13610,14 @@
+     }
+ }
+ 
++// Whether anything but the resource itself can reach its bytes (an IOSurface, no-copy memory, a buffer below a texture).
++// Only such a resource adds an access above, so only such a one can conflict with another.
++static inline BOOL nm_v2_shares_memory(__unsafe_unretained NMV2Buffer *b) { return b->_physRange.byteExtent != 0ULL; }
++static inline BOOL nm_v2_shares_memory(__unsafe_unretained NMV2Texture *t) {
++    return t->_isBufferShadow || t->_iosurfaceShadowRoot || t->_plane1ShadowRoot || t->_iosurfaceRoot ||
++           t->_iosurface || t->_parentBuffer || t->_parentTexture;
++}
++
+ struct NMV2IoSurfaceLockPair {
+     IOSurfaceRef firstSurf;
+     IOSurfaceLockOptions firstOpts;
+@@ -30465,7 +30474,7 @@
+ - (void)_replayDeclaredResourcesToCurrentBatch {
+     _tier2HeapsBound = NO;
+     if (!_cmdBuf || !_cmdBuf->_batch) return;
+-    for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
++    for (NMV2DeclaredResourceEntry *entry in _declaredResources.objectEnumerator) {
+         if (!entry || !entry->_resource) continue;
+         const uint32_t isWrite = (entry->_usage & MTLResourceUsageWrite) ? 1u : 0u;
+         if ([entry->_resource isKindOfClass:[NMV2Buffer class]]) {
+@@ -30520,13 +30529,16 @@
+     const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
+     const uint32_t isWrite = isWriteBool ? 1u : 0u;
+     std::vector<NMV2CmdPhysAccess> resAcc;
++    BOOL sharer = NO;
+     if ([resource isKindOfClass:[NMV2Buffer class]]) {
+         NMV2Buffer *b = (NMV2Buffer *)resource;
+         if (b->_res.token_id == 0) return;
++        sharer = nm_v2_shares_memory(b);
+         nm_v2_append_buffer_subrange_access(resAcc, b, 0ULL, (uint64_t)b->_length, isWriteBool);
+     } else if ([resource isKindOfClass:[NMV2Texture class]]) {
+         NMV2Texture *t = (NMV2Texture *)resource;
+         if (t->_res.token_id == 0) return;
++        sharer = nm_v2_shares_memory(t);
+         nm_v2_append_texture_accesses(resAcc, t, isWriteBool);
+     } else {
+         return;
+@@ -30537,12 +30549,11 @@
+     //    WITHOUT ever deleting previously declared resources.
+     // 2) Otherwise record the full self-consistent encoder declaration set with `allowSplit:YES` so
+     //    cross-encoder transitions (e.g. blit -> compute `useResource:`) split cleanly before dispatch!
++    //    Only declarations that share memory take part.
+     std::vector<NMV2CmdPhysAccess> allEncoderAcc;
+-    NMV2DeclaredResourceEntry *existingEntry = nil;
+-    for (NMV2DeclaredResourceEntry *prev in _declaredResources) {
+-        if (!prev || !prev->_resource) continue;
+-        if (prev->_resource == resource) {
+-            existingEntry = prev;
++    NMV2DeclaredResourceEntry *existingEntry = [_declaredResources objectForKey:resource];
++    for (NMV2DeclaredResourceEntry *prev in (sharer ? _declaredSharers : nil)) {
++        if (prev == existingEntry) {
+             const BOOL mergedW = ((prev->_usage | usage) & MTLResourceUsageWrite) != 0;
+             if ([prev->_resource isKindOfClass:[NMV2Buffer class]]) {
+                 NMV2Buffer *pb = (NMV2Buffer *)prev->_resource;
+@@ -30585,17 +30596,23 @@
+     }
+ 
+     BOOL didSplit = NO;
+-    if (![_cmdBuf _recordCommandAccesses:allEncoderAcc allowSplit:YES outDidSplit:&didSplit]) {
++    if (sharer && ![_cmdBuf _recordCommandAccesses:allEncoderAcc allowSplit:YES outDidSplit:&didSplit]) {
+         return;
+     }
+-    if (!_declaredResources) _declaredResources = [[NSMutableArray alloc] init];
++    if (!_declaredResources) {
++        _declaredResources = [NSMapTable
++            mapTableWithKeyOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality
++                      valueOptions:NSPointerFunctionsStrongMemory];
++        _declaredSharers = [[NSMutableArray alloc] init];
++    }
+     if (existingEntry) {
+         existingEntry->_usage |= usage;
+     } else {
+         NMV2DeclaredResourceEntry *ne = [[NMV2DeclaredResourceEntry alloc] init];
+         ne->_resource = resource;
+         ne->_usage = usage;
+-        [_declaredResources addObject:ne];
++        [_declaredResources setObject:ne forKey:resource];
++        if (sharer) [_declaredSharers addObject:ne];
+     }
+     [_cmdBuf->_retainedObjects addObject:resource];
+ 
+@@ -30757,9 +30774,8 @@
+         if (indirectBuf && indirectBuf->_physRange.byteExtent != 0ULL) {
+             nm_v2_append_buffer_subrange_access(_scratchPhysAcc, indirectBuf, (uint64_t)indirectOffset, 12ULL, NO);
+         }
+-        if (_declaredResources && _declaredResources.count > 0) {
+-            for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
+-                if (!entry || !entry->_resource) continue;
++        if (_declaredSharers.count > 0) {
++            for (NMV2DeclaredResourceEntry *entry in _declaredSharers) {
+                 const BOOL dw = (entry->_usage & MTLResourceUsageWrite) != 0;
+                 if ([entry->_resource isKindOfClass:[NMV2Buffer class]]) {
+                     NMV2Buffer *db = (NMV2Buffer *)entry->_resource;
+@@ -33817,7 +33833,7 @@
+     const size_t memoIdx = ((rPtr >> 4) ^ (rPtr >> 12)) & 31u;
+     if (NMV2Buffer *b = nm_v2_as_buffer(resource)) {
+         if (b->_res.token_id != 0) {
+-            const BOOL memoSafe = (b->_physRange.byteExtent == 0ULL);
++            const BOOL memoSafe = !nm_v2_shares_memory(b);
+             if (memoSafe && __builtin_expect(
+                     _useMemo[memoIdx].ptr == rPtr &&
+                     _useMemo[memoIdx].tokenId == b->_res.token_id &&
+@@ -33859,9 +33875,7 @@
+         }
+     } else if (NMV2Texture *t = nm_v2_as_texture(resource)) {
+         if (t->_res.token_id != 0) {
+-            const BOOL memoSafe = !(t->_isBufferShadow || t->_iosurfaceShadowRoot ||
+-                                    t->_plane1ShadowRoot || t->_iosurfaceRoot || t->_iosurface ||
+-                                    t->_parentBuffer || t->_parentTexture);
++            const BOOL memoSafe = !nm_v2_shares_memory(t);
+             if (memoSafe && __builtin_expect(
+                     _useMemo[memoIdx].ptr == rPtr &&
+                     _useMemo[memoIdx].tokenId == t->_res.token_id &&

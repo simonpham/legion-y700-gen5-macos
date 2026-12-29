@@ -1,0 +1,265 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -63,6 +63,7 @@
+ #include "nm_shcache_files.h"
+ #include "nm_surface_use_count.h"
+ #include "nm_xr10.h"
++#include "PackedPicture.h"  // the kernel's, src/UniXNU-baldur/package/adreno840
+ 
+ // M3b: bindless descriptors are packed for the chip GetDeviceInfo reports (one GPU per process; set by
+ // NMV2DeviceState init). Gen8 (A830 / A840) gets the A8XX_TEX_MEMOBJ / A8XX_TEX_SAMP layouts, every other
+@@ -13544,7 +13545,7 @@
+     if (!base->_iosurface || base->_iosurfaceShadowRoot || !base->_iosurfaceRoot) return NO;
+     if (base->_layout == NM_LAYOUT_UBWC_4) return NO;
+     const OSType fourcc = IOSurfaceGetPixelFormat(base->_iosurface);
+-    if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
++    if (baldur_packed::bytesPerPixel(fourcc) != 0u || fourcc == 0x26773461u /* '&w4a' */) return NO;
+     const uint32_t extra = nm_v2_capsync_extra_skip_fourcc();
+     if (extra != 0u && fourcc == extra) return NO;
+     const NmWsCapDecision capDecision = nm_v2_ws_capture_decide_now();
+@@ -37233,6 +37234,21 @@
+             planeHeight = sh;
+         }
+     }
++    // A surface made for a compressed picture. Its row length is one of Apple's format; what lies in it here is what the
++    // kernel's displays expect as well.
++    baldur_packed::Picture packed{};
++    if (baldur_packed::bytesPerPixel(surfFourCC) != 0u) {
++        const size_t sw = IOSurfaceGetWidth(iosurface), sh = IOSurfaceGetHeight(iosurface);
++        if (planeCount > 1 || planeBase != surfBase || desc.width != sw || desc.height != sh ||
++            nm_v2_bytes_per_pixel(nm_v2_map_mtl_pixel_format(rawMtlFmt)) != baldur_packed::bytesPerPixel(surfFourCC) ||
++            !baldur_packed::find(surfFourCC, (uint32_t)sw, (uint32_t)sh, allocSize, packed)) {
++            IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, nullptr);
++            nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "packed_surface_err", desc, 0, (int32_t)plane);
++            return nil;
++        }
++        bpr = packed.stride;
++        planeHeight = sh;
++    }
+     uint64_t nextPlaneRel = (uint64_t)allocSize;
+     uint64_t p1NextPlaneRel = (uint64_t)allocSize;
+     if (surfBase && planeBase && planeCount > 1) {
+@@ -37290,7 +37306,7 @@
+     }
+     const uint64_t planeOffsetFromPage = (uint64_t)planeAddr - pageAlignedBase;
+     const uint64_t planeRegionLimit = nextPlaneRel - planeRelToSurf;
+-    const uint64_t rawPlaneBytes = (uint64_t)bpr * (uint64_t)planeHeight;
++    const uint64_t rawPlaneBytes = packed.compressed ? packed.bytes : (uint64_t)bpr * (uint64_t)planeHeight;
+     const uint64_t planeBytes = (rawPlaneBytes <= planeRegionLimit) ? rawPlaneBytes : planeRegionLimit;
+     if (planeBytes == 0) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "zero_plane_bytes", desc, 0, 0);
+@@ -37394,6 +37410,8 @@
+         const BOOL mixed = p0NeedsShadow || p1NeedsShadow;
+         int32_t rootRc = NM_V2_OK;
+         BOOL aliasConflict = NO;
++        // A packed surface is always imported for writing: one import then serves reader and writer, and the copy by the
++        // CPU that a conflict of the two ends in cannot work for a compressed picture.
+         directRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+                                               iosurface:iosurface
+                                         pageAlignedBase:pageAlignedBase
+@@ -37403,7 +37421,7 @@
+                                                   width:(uint32_t)desc.width
+                                                  height:(uint32_t)desc.height
+                                             strideBytes:(uint32_t)(p0NeedsShadow ? plane1Bpr : bpr)
+-                                        wantGpuReadOnly:nm_v2_is_strict_ro_texture_usage(desc.usage)
++                                        wantGpuReadOnly:packed.bytes == 0u && nm_v2_is_strict_ro_texture_usage(desc.usage)
+                                                   outRc:&rootRc
+                                        outAliasConflict:&aliasConflict];
+         if (!directRoot && aliasConflict &&
+@@ -37449,11 +37467,11 @@
+             }
+         }
+         NmV2ResourceInfo activeInfo{};
+-        const int32_t viewRc = nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
+-                                                          root->_res.token_kind, root->_res.token_flags,
+-                                                          NM_RES_EXTERNAL_IOSURFACE, planeOffsetFromPage, viewBytes,
+-                                                          fmt, (uint32_t)desc.width, (uint32_t)desc.height,
+-                                                          (uint32_t)bpr, &activeInfo);
++        const uint16_t layout = packed.compressed ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
++        const int32_t viewRc = nm_v2_resource_create_view_with_layout(
++            st->_dev, root->_res.token_id, root->_res.token_generation, root->_res.token_kind, root->_res.token_flags,
++            NM_RES_EXTERNAL_IOSURFACE, layout, planeOffsetFromPage, viewBytes, fmt, (uint32_t)desc.width, (uint32_t)desc.height,
++            (uint32_t)bpr, &activeInfo);
+         if (viewRc != NM_V2_OK) {
+             nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_view_err", desc, fmt, viewRc, st->_dev);
+             [st _releaseIoSurfaceRoot:root];
+@@ -37495,6 +37513,7 @@
+         tex->_bytesPerImage = (NSUInteger)planeBytes;
+         tex->_bufferOffset = (NSUInteger)planeOffsetFromPage;
+         tex->_nmPixelFormat = fmt;
++        tex->_layout = layout;
+         tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
+         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+         return tex;
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -961,12 +961,11 @@
+         return false;
+     }
+     // Phase 3 Layer 3: GMEM + UBWC 4.0 combined!
+-    // Require explicit backend approval, non-external ownership, 4 KiB VA, exact macrotile pitch,
+-    // and backing size >= flag_plane + macrotile_pixels.
++    // Require explicit backend approval, 4 KiB VA, exact macrotile pitch, and backing size >= flag_plane +
++    // macrotile_pixels. Whose memory it is does not matter to the chip: a surface that macOS made for a compressed
++    // picture gets the approval too, no other import does.
+     if desc.layout == ImageLayout::Ubwc4 as u16 {
+-        if (desc.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND) == 0
+-            || (desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0
+-        {
++        if (desc.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND) == 0 {
+             return false;
+         }
+         if !needs_mem_io && desc.gpu_addr.va == 0 {
+@@ -1403,9 +1402,6 @@
+         return false;
+     }
+     if (desc.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND) == 0 {
+-        return false;
+-    }
+-    if (desc.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0 {
+         return false;
+     }
+     if desc.width < ADRENO740_UBWC_MIN_WIDTH {
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -1580,6 +1580,20 @@
+                     u1024.total_bo_bytes,
+                     u1024.pixel_pitch,
+                     ImageLayout::Ubwc4,
++                    visibility_flags::GMEM_APPROVED_BY_BACKEND | visibility_flags::EXTERNAL_SHARED,
++                ),
++                None,
++                None,
++            )
++            .unwrap();
++        let ubwc_surface = reg
++            .register_resource(
++                mk_res(
++                    504,
++                    ADRENO740_VA_START + 0x20C0_0000,
++                    u1024.total_bo_bytes,
++                    u1024.pixel_pitch,
++                    ImageLayout::Ubwc4,
+                     visibility_flags::GMEM_APPROVED_BY_BACKEND
+                         | visibility_flags::UBWC_APPROVED_BY_BACKEND
+                         | visibility_flags::EXTERNAL_SHARED,
+@@ -1635,7 +1649,13 @@
+             Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
+         ));
+ 
+-        // Negative 2: External shared UBWC rejected
++        // A compressed picture in a surface's memory, which the backend approved.
++        let mut p_surface = CommandPlan::new(506, BackendKind::XnuAdreno, 0, flags_all);
++        p_surface.blit_copy_texture(lin, ubwc_surface, 1024, 768);
++        p_surface.blit_copy_texture(ubwc_surface, lin, 1024, 768);
++        assert!(!p_surface.freeze_to_batch(&reg, &mut cache, 1).unwrap().batch_bytes.is_empty());
++
++        // Negative 2: External shared UBWC without the backend's approval rejected
+         let mut p_ext = CommandPlan::new(503, BackendKind::XnuAdreno, 0, flags_all);
+         p_ext.blit_clear_texture(ubwc_ext, [0; 4]);
+         assert!(matches!(
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -2853,6 +2853,7 @@
+             place
+         }
+     };
++    let mut view_visibility = parent_desc.visibility;
+     // Contract 7: UBWC_4 parents only allow full-surface same-layout views (format/swizzle
+     // reinterpret); TILE6_3 parents allow full-surface views OR level-0 slice views aligned to
+     // the A740 macrotile `layer_size` (e.g. RenderBox/QuartzCore multi-slice Stencil8/D32S8).
+@@ -2922,6 +2923,26 @@
+             );
+             return NM_V2_ERR_UNSUPPORTED;
+         }
++    } else if view_layout == ImageLayout::Ubwc4 as u16 && parent_desc.token.kind == ResourceKind::ExternalIoSurface as u16 {
++        // A surface that macOS made for a compressed picture. The import itself is plain memory; this view, which starts
++        // where the surface starts and holds the whole picture, says what is in it.
++        let chip = g.backend.device_info().chip_id;
++        let fits = (chip == native_metal_schema::ADRENO840_CHIP_ID || !native_metal_schema::is_gen8_adreno_chip(chip))
++            && g.root_bo_token(parent_tok) == parent_tok
++            && byte_offset == 0
++            && (parent_desc.gpu_addr.va & 4095) == 0
++            && metal_plan::compute_ubwc4_layout(width, height, pixel_format, 1, 1, 1)
++                .is_some_and(|u| u.pixel_pitch == stride_bytes && view_size_bytes >= u.total_bo_bytes);
++        if !fits {
++            g.last_error = format!(
++                "no compressed view of this surface: off={} sz={} {}x{} fmt={} stride={}",
++                byte_offset, view_size_bytes, width, height, pixel_format, stride_bytes
++            );
++            return NM_V2_ERR_UNSUPPORTED;
++        }
++        view_visibility.capability_flags |= native_metal_schema::visibility_flags::UBWC_APPROVED_BY_BACKEND
++            | native_metal_schema::visibility_flags::GMEM_APPROVED_BY_BACKEND;
++        view_visibility.capability_flags &= !native_metal_schema::visibility_flags::SCANOUT_COMPATIBLE;
+     } else if view_layout != ImageLayout::Linear as u16 {
+         g.last_error = format!("linear parent cannot create non-linear view layout={}", view_layout);
+         return NM_V2_ERR_UNSUPPORTED;
+@@ -3001,7 +3022,7 @@
+             align_bytes: view_align,
+             flags: 0,
+         },
+-        visibility: parent_desc.visibility,
++        visibility: view_visibility,
+         layout: view_layout,
+         pixel_format,
+         width,
+@@ -14722,6 +14743,58 @@
+         let _ = nm_v2_resource_destroy(dev, parent.token_id, parent.token_generation, parent.token_kind, parent.token_flags);
+         let _ = nm_v2_resource_destroy(dev, dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags);
+         nm_v2_device_destroy(dev);
++    }
++
++    /// A compressed picture in the memory of a surface: a view that names the layout gets it, and only one that starts
++    /// where the surface starts, has the layout's row length and holds all of it.
++    #[test]
++    fn a_surface_can_hold_a_compressed_picture() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let (bgra, srgb) = (PixelFormat::Bgra8Unorm as u16, PixelFormat::Bgra8UnormSrgb as u16);
++        let (external, ubwc) = (ResourceKind::ExternalIoSurface as u16, ImageLayout::Ubwc4 as u16);
++        let u = metal_plan::compute_ubwc4_layout(256, 200, bgra, 1, 1, 1).unwrap();
++        let size = (u.total_bo_bytes + 16384) & !4095;
++        let mut memory = vec![0u8; size as usize + 4096];
++        let base = (memory.as_mut_ptr() as usize + 4095) & !4095;
++        let mut mask = 0u32;
++        let import = |kind: u16, at: usize, root: &mut NmV2ResourceInfo, mask: &mut u32| {
++            nm_v2_resource_alloc_ex(
++                dev, kind, size, 4096, bgra, ImageLayout::Linear as u16, 256, 200, u.pixel_pitch, at as u64, 3, mask, root,
++            )
++        };
++        let mut root = NmV2ResourceInfo::default();
++        assert_eq!(import(external, base, &mut root, &mut mask), NM_V2_OK);
++        let view = |parent: &NmV2ResourceInfo, off: u64, bytes: u64, fmt: u16, w: u32, stride: u32, out: &mut NmV2ResourceInfo| {
++            nm_v2_resource_create_view_with_layout(
++                dev, parent.token_id, parent.token_generation, parent.token_kind, parent.token_flags, external, ubwc, off, bytes,
++                fmt, w, 200, stride, out,
++            )
++        };
++        let mut texture = NmV2ResourceInfo::default();
++        assert_eq!(view(&root, 0, u.total_bo_bytes, bgra, 256, u.pixel_pitch, &mut texture), NM_V2_OK);
++        assert_eq!((texture.gpu_va, texture.token_kind), (root.gpu_va, external));
++        let mut other = NmV2ResourceInfo::default();
++        assert_eq!(view(&texture, 0, u.total_bo_bytes, srgb, 256, u.pixel_pitch, &mut other), NM_V2_OK);
++        for (off, bytes, w, stride) in [
++            (4096, u.total_bo_bytes, 256, u.pixel_pitch),
++            (0, u.total_bo_bytes - 4096, 256, u.pixel_pitch),
++            (0, u.total_bo_bytes, 256, u.pixel_pitch + 256),
++            (0, u.total_bo_bytes, 8, u.pixel_pitch),
++        ] {
++            assert_eq!(view(&root, off, bytes, bgra, w, stride, &mut other), NM_V2_ERR_UNSUPPORTED, "{off} {bytes} {w} {stride}");
++        }
++        // The chip gets commands for it: cleared, then copied out.
++        {
++            let d = unsafe { &*dev };
++            let g = d.inner.lock().unwrap();
++            let tok = token_from_raw(texture.token_id, texture.token_generation, texture.token_kind, texture.token_flags);
++            let desc = g.registry.get_live(tok).unwrap().descriptor;
++            assert!(metal_plan::ubwc_eligible(&desc, true));
++            assert!(metal_plan::validate_ubwc4_surface(&desc, 1).is_some());
++        }
++        nm_v2_device_destroy(dev);
++        drop(memory);
+     }
+ 
+     /// A texture view of a surface the GPU may write is still that surface: a commit that reads it does not clean the

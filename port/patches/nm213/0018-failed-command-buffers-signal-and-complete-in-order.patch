@@ -1,0 +1,161 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 19:32:29
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 19:35:08
+@@ -25326,13 +25326,25 @@
+                             NMV2BackendBox *sigBox = st->_backendBox;
+                             dispatch_block_t sigBlock = ^{
+                                 NmV2Device *sigDev = sigBox ? sigBox->_dev : nullptr;
+-                                if (sigDev && nm_v2_wait_fence(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
+-                                    for (NMV2PendingEventOp *sig in asyncSigs) {
+-                                        if (sig->_event) {
+-                                            [sig->_event _signalFromGpuOrCpu:sig->_value];
++                                const int32_t sigRc = sigDev
++                                    ? nm_v2_wait_fence(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns())
++                                    : (int32_t)NM_V2_ERR_BACKEND;
++                                if (sigRc != NM_V2_OK) {
++                                    // Only the last fence is waited for at completion: a segment that failed before
++                                    // it fails the command buffer here.
++                                    NMV2_LOCK(self) {
++                                        if (!self->_error) {
++                                            self->_error = nm_make_error(sigRc, @"the work of an earlier segment failed");
+                                         }
++                                        if (!self->_finished) self->_status = MTLCommandBufferStatusError;
+                                     }
+                                 }
++                                // Failed or not, as in _completeWithWaitCode: a waiter must not block until it times out.
++                                for (NMV2PendingEventOp *sig in asyncSigs) {
++                                    if (sig->_event) {
++                                        [sig->_event _signalFromGpuOrCpu:sig->_value];
++                                    }
++                                }
+                             };
+                             // iceland A740ALIGN (0043, upstream 6a24ac4): FIFO with the command buffers' completions.
+                             if (nm_v2_signal_fifo_enabled()) {
+@@ -25599,7 +25611,8 @@
+                 _error = nm_make_error(commitRc, @"nm_v2_batch_commit failed");
+             } else {
+                 _fenceValue = submittedFence;
+-                _status = MTLCommandBufferStatusScheduled;
++                // An earlier segment may have failed on the completion executor by now.
++                if (_status != MTLCommandBufferStatusError) _status = MTLCommandBufferStatusScheduled;
+             }
+         }
+     }
+@@ -25895,7 +25908,9 @@
+                            tailCommitOk:tailCommitOk
+                       tailDirectLeaseId:tailDirectLeaseId];
+         }
+-    } else if (hasAnyPresent && st && st->_completionQueue) {
++    } else if (st && st->_completionQueue) {
++        // Nothing of it reached the GPU, but the command buffers committed before it may still be running: its events
++        // and completed handlers follow theirs.
+         [st _dispatchCompletion:^{
+             [self _completeWithWaitCode:commitRc
+                            fenceRetired:allSubmittedFencesRetired
+@@ -42801,6 +42816,10 @@
+ extern "C" int32_t nm_v2_host_test_set_kernel_status(id<MTLDevice> device, uint64_t faults, uint64_t suspends) {
+     NMV2DeviceState *st = nm_v2_state(device);
+     return (st && st->_dev) ? nm_v2_host_mock_set_status(st->_dev, faults, suspends) : (int32_t)NM_V2_ERR_INVALID_ARG;
++}
++
++extern "C" void nm_v2_host_test_run_on_completion_executor(id<MTLDevice> device, dispatch_block_t block) {
++    [nm_v2_state(device) _dispatchCompletion:block];
+ }
+ 
+ // The next kernel submission is one a GPU recovery throws away.
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-26 19:32:29
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-26 19:34:40
+@@ -211,6 +211,7 @@
+ extern "C" int32_t nm_v2_host_test_poll_device_status(id<MTLDevice> device, NmV2DeviceStatus *outStatus);
+ extern "C" int32_t nm_v2_host_test_set_kernel_status(id<MTLDevice> device, uint64_t faults, uint64_t suspends);
+ extern "C" int32_t nm_v2_host_test_lose_next_submit(id<MTLDevice> device);
++extern "C" void nm_v2_host_test_run_on_completion_executor(id<MTLDevice> device, dispatch_block_t block);
+ extern "C" BOOL nm_v2_host_test_install_layer_formats(Class layer);
+ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
+                                                     uint32_t *outWords,
+@@ -6175,6 +6176,77 @@
+     printf("PASS: a GPU restart fails only the command buffer whose work it threw away\n");
+ }
+ 
++// The work a GPU recovery threw away is one segment of a command buffer that a mid-buffer event wait split: the event
++// that segment signals is still signalled (somebody may wait for it), and the command buffer reports the failure.
++static void test_lost_segment_signals_its_event_and_fails(id<MTLDevice> dev) {
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
++    for (int tail = 0; tail < 2; ++tail) {
++        id<MTLSharedEvent> ev = [dev newSharedEvent];
++        assert(nm_v2_host_test_lose_next_submit(dev) == NM_V2_OK);
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLBlitCommandEncoder> b1 = [cb blitCommandEncoder];
++        [b1 fillBuffer:buf range:NSMakeRange(0, 64) value:1];
++        [b1 endEncoding];
++        [cb encodeSignalEvent:ev value:1];
++        if (tail) {
++            // The wait for another event splits the command buffer: the lost fill is a submission of its own.
++            id<MTLSharedEvent> go = [dev newSharedEvent];
++            go.signaledValue = 1;
++            [cb encodeWaitForEvent:go value:1];
++            id<MTLBlitCommandEncoder> b2 = [cb blitCommandEncoder];
++            [b2 fillBuffer:buf range:NSMakeRange(64, 64) value:1];
++            [b2 endEncoding];
++        }
++        [cb commit];
++        [cb waitUntilCompleted];
++        for (int spin = 0; spin < 500 && ev.signaledValue < 1; ++spin) usleep(1000);
++        if (ev.signaledValue != 1 || cb.status != MTLCommandBufferStatusError) {
++            fprintf(stderr, "lost segment (tail %d): event %llu status %lu\n", tail,
++                    (unsigned long long)ev.signaledValue, (unsigned long)cb.status);
++        }
++        assert(ev.signaledValue == 1);
++        assert(cb.status == MTLCommandBufferStatusError);
++    }
++    printf("PASS: a lost segment signals its event and fails its command buffer\n");
++}
++
++// A command buffer that fails before it reaches the GPU completes after the ones committed before it, as every other
++// one does: its events and completed handlers must not overtake work that is still running.
++static void test_failed_command_buffer_completes_in_order(id<MTLDevice> dev) {
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
++    id<MTLTexture> a = make_private_rgba8_64(dev);
++    id<MTLTexture> b = make_private_rgba8_64(dev);
++    id<MTLSharedEvent> ev = [dev newSharedEvent];
++    [commit_one_fill(q, buf) waitUntilCompleted];
++    // Stands for the fence wait of the first command buffer: nothing committed after it completes before it does.
++    dispatch_semaphore_t gpuDone = dispatch_semaphore_create(0);
++    nm_v2_host_test_run_on_completion_executor(dev, ^{
++        dispatch_semaphore_wait(gpuDone, DISPATCH_TIME_FOREVER);
++    });
++    id<MTLCommandBuffer> first = commit_one_fill(q, buf);
++    id<MTLCommandBuffer> failing = [q commandBuffer];
++    id<MTLBlitCommandEncoder> bl = [failing blitCommandEncoder];
++    [bl copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(48, 48, 0)
++             sourceSize:MTLSizeMake(32, 32, 1) toTexture:b destinationSlice:0 destinationLevel:0
++      destinationOrigin:MTLOriginMake(0, 0, 0)];
++    [bl endEncoding];
++    [failing encodeSignalEvent:ev value:1];
++    [failing commit];
++    usleep(100000);
++    assert(first.status < MTLCommandBufferStatusCompleted);
++    const uint64_t early = ev.signaledValue;
++    dispatch_semaphore_signal(gpuDone);
++    [failing waitUntilCompleted];
++    assert(first.status == MTLCommandBufferStatusCompleted);
++    assert(failing.status == MTLCommandBufferStatusError);
++    assert(ev.signaledValue == 1);
++    if (early != 0) fprintf(stderr, "the failed command buffer signalled %llu before the first one finished\n", (unsigned long long)early);
++    assert(early == 0);
++    printf("PASS: a failed command buffer completes after the ones committed before it\n");
++}
++
+ int main() {
+     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
+     setvbuf(stdout, nullptr, _IOLBF, 0);
+@@ -6249,6 +6321,8 @@
+         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
+         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
+         NMV2_RUN_TEST(test_gpu_restart_fails_only_its_command_buffer, dev);
++        NMV2_RUN_TEST(test_lost_segment_signals_its_event_and_fails, dev);
++        NMV2_RUN_TEST(test_failed_command_buffer_completes_in_order, dev);
+         NMV2_RUN_TEST(test_r16_device_status_poll_restart_and_fault, dev);
+     }
+     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

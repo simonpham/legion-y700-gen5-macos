@@ -3,3 +3,5 @@ Local changes (TB323FU): GPU level table from this tablet's device tree (qcom,gp
 instead of 967 and 539), this tablet's own firmware, baldur-gpu boot argument, software GPU as the way back, log to the kernel log.
 GpuTurnPackets.h, GpuTurnPreamble.h, BaldurGpuTurn.inc (MIT): the 2D engine's commands follow Turnip's r2d_* functions (Mesa, tu_clear_blit.cc, MIT)
 and Mesa's register names; the static state is what NativeMetal's own command writer puts in front of every command buffer (printed by it, MIT).
+BaldurGpuHang.h: from juniorWee/y700-gen5-macos 074ea44 (BSD-2-Clause-Patent), after counhopig/xiaomipad-8pro-macos-linux ffa618c. Changed: only the queue
+that hung loses its waiting jobs, the rule can be changed in a running system.

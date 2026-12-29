@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // What a command buffer of its own begins with on the Adreno 840: caches invalidated, the static state, the colour cache and the attribute buffers
 // laid out for drawing to memory, one pipe. Turnip's tu6_init_static_regs<A8XX> and tu_init_hw<A8XX> (Mesa, MIT) as NativeMetal's plug-in writes
-// them at the start of every one of its own command buffers. Made by tools/reference.cpp ("reference preamble"); not for editing by hand.
+// them at the start of every one of its own command buffers. Printed by a program that called the plug-in's writer; not for editing by hand.
 #pragma once
 #include <stdint.h>
 

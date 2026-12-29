@@ -1,0 +1,167 @@
+Metal: the pass timer tells the long jobs, with their copies, in macOS's log (test images only)
+
+For the search after WindowServer's jobs of 40 to 300 ms (backlog item 92). The timer (nm-prof=1, with nm-prof-ext=1 also for copies) wrote to
+stderr, which nobody reads of WindowServer: now also to macOS's log. New word nm-prof-min=<ms>: every batch is timed, only one that took so long is
+told. A batch of copies alone is timed as well, and a copy's entry says how much it copies: for a buffer in KiB and by how many bytes source and
+target are out of step in 64, because then the 2D engine cannot do it and the command processor copies word by word. Off without the words: the
+command streams are the same. Test: a8xx_perf_rules_test profext-on.
+
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -90,6 +90,32 @@
+     }
+ }
+ 
++// Baldur: how much such an entry copies, so that its time can be judged.
++static void prof_ext_size(const NmCommandRecord &cmd, const uint8_t *payload, NmPm4PassProfileEntry &pe) {
++    const auto kib = [](uint64_t bytes) { return static_cast<uint32_t>(std::min<uint64_t>((bytes + 1023u) >> 10u, UINT32_MAX)); };
++    switch (cmd.opcode) {
++        case NM_CMD_BLIT_FILL_BUFFER: pe.width = kib(cmd.inline_args[1]); return;
++        case NM_CMD_BLIT_COPY_BUFFER:
++            pe.width = kib(cmd.inline_args[2]);
++            pe.height = static_cast<uint32_t>((cmd.inline_args[0] ^ cmd.inline_args[1]) & 63u);
++            return;
++        case NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE:
++        case NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER: {
++            NmBufferTextureCopyPayload cp{};
++            if (cmd.payload_bytes < sizeof(cp)) return;
++            std::memcpy(&cp, payload, sizeof(cp));
++            pe.width = cp.copy_width;
++            pe.height = cp.copy_height;
++            return;
++        }
++        case NM_CMD_BLIT_COPY_TEXTURE:
++            pe.width = static_cast<uint32_t>(cmd.inline_args[2]);
++            pe.height = static_cast<uint32_t>(cmd.inline_args[2] >> 32u);
++            return;
++        default: return;
++    }
++}
++
+ inline NmEmitStatus emit_prof_ts(IbWriter &writer, uint32_t &slot_out) {
+     slot_out = UINT32_MAX;
+     if (!t_prof.armed || t_prof.ts_bo_va == 0ULL || t_prof.next_slot >= t_prof.max_slots) {
+@@ -8427,6 +8453,7 @@
+             NmPm4PassProfileEntry pe{};
+             pe.kind = prof_ext_k;
+             pe.c0_fmt = static_cast<uint16_t>(cmd.opcode);
++            prof_ext_size(cmd, batch_bytes + hdr.payload_offset + cmd.payload_offset, pe);
+             pe.ts_start_slot = prof_ext_start;
+             pe.ts_end_slot = prof_ext_end;
+             pe.barriers_before = t_prof.cur_barriers;
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -202,7 +202,8 @@
+ typedef struct NmPm4PassProfileEntry {
+     uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE; W12 G26 (UniXNU/NativeMetal PR #74 f4e09e78, BSD-2-Clause-Patent),
+                            * only with NATIVE_METAL_PROFILE_PASSES_EXT=1 (boot word nm-prof-ext=1, default off): 4=BLIT,
+-                           * 5=COMPUTE_INDIRECT; for those c0_fmt holds the NM_CMD opcode and width/height/draws are 0 */
++                           * 5=COMPUTE_INDIRECT; for those c0_fmt holds the NM_CMD opcode and draws is 0. Baldur: width/height = the size copied;
++                           * for a buffer (20, 21) KiB and the bytes by which source and target are out of step in 64 (not 0: no 2D engine) */
+     uint32_t width;
+     uint32_t height;
+     uint16_t draws;
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -4103,8 +4103,26 @@
+                   entries[i].ts_end_slot < total,
+               "profext on: blit entry opcode=%u slots %u..%u of %u", entries[i].c0_fmt, entries[i].ts_start_slot,
+               entries[i].ts_end_slot, total);
++        CHECK(entries[i].width == 1u && entries[i].height == 0u, "profext on: a fill of 256 bytes says %u KiB, %u", entries[i].width,
++              entries[i].height);
+     }
+-    if (ext_on) {
++    if (ext_on) {      // a copy that is out of step: 100000 bytes from +0 to +20
++        NmCommandRecord copy{};
++        copy.opcode = NM_CMD_BLIT_COPY_BUFFER;
++        copy.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++        copy.resource_count = 2;
++        copy.inline_args[0] = kDstVa;
++        copy.inline_args[1] = kDstVa + 0x40014u;
++        copy.inline_args[2] = 100000u;
++        const std::vector<NmResourceDescriptor> two = {make_res(7, NM_RES_BUFFER, kDstVa, 0x20000), make_res(8, NM_RES_BUFFER, kDstVa + 0x40000u, 0x20000)};
++        const std::vector<uint8_t> b2 = build_batch({copy}, two, {NmRelocEntry{0, 0, 0, kDstVa, 1, 0}, NmRelocEntry{0, 1, 0, kDstVa + 0x40000u, 2, 0}}, {});
++        nm_pm4_a8xx_profile_arm(kTsVa, 2048);
++        const NmEmitStatus s2 = emit(kA840, true, b2, &words);
++        NmPm4PassProfileEntry e2[4]{};
++        const uint32_t n2 = nm_pm4_a8xx_profile_take(e2, 4, nullptr, nullptr, nullptr);
++        CHECK(s2 == NM_EMIT_OK && n2 == 1u && e2[0].kind == 4u && e2[0].width == 98u && e2[0].height == 20u,
++              "profext on: copy rc=%d entries=%u kind=%u %u KiB, out of step by %u (want 98, 20) [%s]", (int)s2, n2, e2[0].kind, e2[0].width,
++              e2[0].height, nm_pm4_a8xx_last_error_detail());
+         CHECK(blits == 1u && total == 4u, "profext on: %u blit entries, %u slots (want 1, 4)", blits, total);
+     } else {
+         CHECK(blits == 0u && total == 2u, "profext off: %u blit entries, %u slots (want 0, 2)", blits, total);
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -803,6 +803,28 @@
+     *ON.get_or_init(|| matches!(std::env::var("NATIVE_METAL_PROFILE_PASS_DRAWS").as_deref(), Ok("1")))
+ }
+ 
++/// Baldur: a report of the pass profiler goes to stderr, which nobody reads of WindowServer, and to macOS's log. With
++/// NATIVE_METAL_PROFILE_PASSES_MIN_MS=N (boot word nm-prof-min=N) only that of a batch of N ms or more: all are timed, the long ones are told.
++#[cfg_attr(any(test, feature = "host-mock", not(target_os = "macos")), allow(dead_code))]
++fn prof_say(report: &str, total_us: f64) {
++    unsafe extern "C" {
++        fn syslog(priority: i32, format: *const core::ffi::c_char, ...);
++    }
++    static MIN_US: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
++    let min = *MIN_US.get_or_init(|| {
++        std::env::var("NATIVE_METAL_PROFILE_PASSES_MIN_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) * 1000.0
++    });
++    if total_us < min {
++        return;
++    }
++    eprintln!("{}", report);
++    for line in report.lines().take(64) {
++        if let Ok(text) = std::ffi::CString::new(line) {
++            unsafe { syslog(4, c"%s".as_ptr(), text.as_ptr()) };
++        }
++    }
++}
++
+ /// Baldur (nm-fbf-gmem=4): the timestamps of the passes with a record in the submits without a report. Nothing waits for them: each
+ /// submit writes into a part of the BO of its own, and a later commit reads the part when the fence has retired.
+ #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+@@ -10141,6 +10163,11 @@
+                         .unwrap_or(1)
+                 });
+                 let prof_due = g.telemetry.submit_count.saturating_add(1) % prof_every == 0;
++                // Baldur: with an entry for every copy, a batch of copies alone is worth a report too.
++                static PROF_EXT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                let has_work = has_work || *PROF_EXT.get_or_init(|| {
++                    matches!(std::env::var("NATIVE_METAL_PROFILE_PASSES_EXT").as_deref(), Ok(v) if !v.is_empty() && v != "0")
++                });
+                 if prof_on && has_work && prof_due && native_metal_schema::is_gen8_adreno_chip(d.chip_id) {
+                     let need_prof_alloc = match g.profile_ts_bo {
+                         Some((saved_gen, tok, va, ptr)) if saved_gen == as_gen && va != 0 && ptr != 0 => {
+@@ -11292,7 +11319,7 @@
+                                 metal_plan::fbf_record_measured(e.record_number(), e.kind == 1, us as u32);
+                             }
+                         }
+-                        eprintln!("{}", report);
++                        prof_say(&report, total_us);
+                     }
+                 }
+                 return NM_V2_OK;
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4296,7 +4296,8 @@
+ }
+ // Baldur: the pass profiler itself from the boot line (test images only). nm-prof=1 -> NATIVE_METAL_PROFILE_PASSES=1; the report
+ // of every Nth submit only with nm-prof-every=16|64|256 -> NATIVE_METAL_PROFILE_PASSES_EVERY (the profiler waits for the
+-// fence of every submit it reports, so a report of every submit would serialise the frames it measures).
++// fence of every submit it reports, so a report of every submit would serialise the frames it measures). nm-prof-min=<ms>
++// -> NATIVE_METAL_PROFILE_PASSES_MIN_MS: every submit is timed (and waited for), only one that took so long is reported.
+ __attribute__((constructor)) static void nm_v2_prof_bridge(void) {
+     if (getenv("NATIVE_METAL_PROFILE_PASSES") == nullptr && nm_v2_boot_word_present("nm-prof=1"))
+         setenv("NATIVE_METAL_PROFILE_PASSES", "1", 0);
+@@ -4305,6 +4306,9 @@
+         else if (nm_v2_boot_word_present("nm-prof-every=64")) setenv("NATIVE_METAL_PROFILE_PASSES_EVERY", "64", 0);
+         else if (nm_v2_boot_word_present("nm-prof-every=256")) setenv("NATIVE_METAL_PROFILE_PASSES_EVERY", "256", 0);
+     }
++    char ms[8];
++    if (getenv("NATIVE_METAL_PROFILE_PASSES_MIN_MS") == nullptr && nm_v2_boot_word_digits("nm-prof-min=", ms, sizeof(ms)))
++        setenv("NATIVE_METAL_PROFILE_PASSES_MIN_MS", ms, 0);
+ }
+ static bool nm_v2_fbf_gmem_on(void) {
+     static const bool on = []() {

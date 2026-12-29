@@ -1,0 +1,237 @@
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index c38423c..d4739ba 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1343,6 +1343,22 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         }
+     }
+ 
++    // All waves of a group must run at the same time to meet at a barrier, and they start wave_granularity at a time: a
++    // group of a known size that cannot is refused here, one whose size comes with the dispatch is compared there
++    // (maxTotalThreadsPerThreadgroup). Mesa ended the process for both (patches/0010-*).
++    uint32_t max_waves = v->info.max_waves;
++    if (entry.stage == AirStage::Compute && v->has_barrier) {
++        const auto &ls = res.meta.local_size;  // all zero when the size comes with the dispatch
++        max_waves -= max_waves % wave_step;
++        if (max_waves == 0u || uint64_t(ls[0]) * ls[1] * ls[2] > uint64_t(max_waves) * v->info.subgroup_size ||
++            v->shared_size > compiler->info->cs_shared_mem_size) {
++            ir3_shader_destroy(shader);
++            res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
++            res.error_detail = "Workgroup exceeds IR3 barrier residency";
++            return res;
++        }
++    }
++
+     res.ir3_bytes.resize(v->info.size);
+     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
+ 
+@@ -1366,7 +1382,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     refl.shared_size_bytes = v->shared_size;
+     refl.pvtmem_size_bytes = v->pvtmem_size;
+     refl.subgroup_size = v->info.subgroup_size;
+-    refl.max_waves = v->info.max_waves;
++    refl.max_waves = max_waves;
+     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
+     refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];
+     refl.local_size[2] = v->local_size[2] ? v->local_size[2] : res.meta.local_size[2];
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index 5a3064d..fc291d6 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -4095,7 +4095,7 @@ bool test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(struct ir3_compil
+         ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+         ep.inputs = {
+             make_buf_arg(0, 0, 1, 0, 4),
+-            make_buf_arg(1, 0, 3, 256, 4),
++            make_buf_arg(1, 0, 3, 4096, 4),
+             make_sys_arg(2, AirArgKind::ThreadIndexInThreadgroup),
+         };
+         LoweringOptions opts;
+@@ -4110,6 +4110,42 @@ bool test_v19_indirect_local_array_no_rel_gpr_and_cs_max_waves(struct ir3_compil
+                          res.status, res.reflection.flags, res.reflection.max_waves, res.error_detail.c_str());
+             return false;
+         }
++
++        // A large group that fits keeps its size.
++        opts.local_size_override[0] = 32;
++        opts.local_size_override[1] = 16;
++        opts.local_size_override[2] = 1;
++        auto large = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++        if (large.status != NM_AIR_OK || large.reflection.local_size[0] != 32 ||
++            large.reflection.local_size[1] != 16 || large.reflection.local_size[2] != 1) {
++            std::fprintf(stderr, "[FAIL] valid 32x16 barrier specialization: %s\n", large.error_detail.c_str());
++            return false;
++        }
++
++        // Room for three waves, which start in pairs: a group with a barrier can use two. Mesa called exit(1) for the
++        // group that does not fit.
++        struct fd_dev_info limited = *ir3->info;
++        limited.max_waves = 3;
++        auto *small = ir3_compiler_create(nullptr, ir3->dev_id, &limited, &ir3->options);
++        if (!small) return false;
++        ep.reqd_workgroup_size[0] = ep.reqd_workgroup_size[1] = ep.reqd_workgroup_size[2] = 0;
++        opts.local_size_override[0] = 1024;
++        opts.local_size_override[1] = opts.local_size_override[2] = 1;
++        auto rejected = compile_air_entry_to_ir3(small, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++        opts.local_size_override[0] = 128;
++        auto valid = compile_air_entry_to_ir3(small, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++        opts.local_size_override[0] = opts.local_size_override[1] = opts.local_size_override[2] = 0;
++        auto dynamic = compile_air_entry_to_ir3(small, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++        ir3_compiler_destroy(small);
++        if (rejected.status != NM_AIR_ERR_IR3_COMPILE_FAILED || !rejected.ir3_bytes.empty() ||
++            valid.status != NM_AIR_OK || valid.reflection.local_size[0] != 128 ||
++            dynamic.status != NM_AIR_OK || dynamic.reflection.local_size[0] != 0 ||
++            dynamic.reflection.max_waves != 2) {
++            std::fprintf(stderr, "[FAIL] barrier residency: fixed=%d retry=%d dynamic=%d waves=%u\n",
++                         rejected.status, valid.status, dynamic.status, dynamic.reflection.max_waves);
++            return false;
++        }
++        std::printf("[PASS] barrier residency: a fixed group that does not fit is refused, waves count in pairs\n");
+     }
+ 
+     std::printf("[PASS] v19 indirect local array (nested loop + dynamic index: 0 a0.x) and CS max_waves/has_barrier reflection\n");
+@@ -6043,8 +6079,8 @@ int main() {
+         if (ir3_spill_matrix_exceeds_budget(1000000u, 0u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;
+         if (ir3_spill_matrix_exceeds_budget(185u, 47944u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // MPSMatrix max (~8.87M)
+         if (ir3_spill_matrix_exceeds_budget(481u, 18190u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // RenderBox max (~8.75M)
+-        if (ir3_spill_matrix_exceeds_budget(4096u, 4096u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // Exact 16M boundary
+-        if (!ir3_spill_matrix_exceeds_budget(4096u, 4097u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;  // Just over 16M
++        if (ir3_spill_matrix_exceeds_budget(8192u, 8192u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;   // Exact 64M boundary
++        if (!ir3_spill_matrix_exceeds_budget(8192u, 8193u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false;  // Just over 64M
+         if (!ir3_spill_matrix_exceeds_budget(3014u, 104095u, kIr3PostFinalizeBlockDefLimit)) guard_ok = false; // MXI 4x4 (~313M)
+         if (!ir3_spill_matrix_exceeds_budget(9029u, 387006u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;  // MXI 8x8 (~3.49B)
+         if (ir3_spill_matrix_exceeds_budget(1510u, 35469u, kIr3PreFinalizeBlockDefLimit)) guard_ok = false;    // MPSMatrix pre-fin (~53.6M)
+diff --git a/manifests/mesa_pin.json b/manifests/mesa_pin.json
+index 005dfd0..4dfa5e8 100644
+--- a/manifests/mesa_pin.json
++++ b/manifests/mesa_pin.json
+@@ -234,6 +234,11 @@
+       "patch": "patches/0009-ir3-spill-next-use-of-live-values.patch",
+       "kind": "nm-native",
+       "merge_request": null
++    },
++    {
++      "patch": "patches/0010-ir3-report-waves-of-a-barrier-workgroup.patch",
++      "kind": "nm-native",
++      "merge_request": null
+     }
+   ]
+ }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 62790fd..e718e11 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -30702,6 +30702,21 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             }
+         }
+     } restoreSpecPipe{self, origPipe, swappedSpecPipe};
++    // NativeMetal PR #122: reject infeasible compute barrier threadgroups cleanly instead of deadlocking the GPU.
++    if (_pipeline->_hasBarrier) {
++        const NSUInteger limit = _pipeline.maxTotalThreadsPerThreadgroup;
++        const MTLSize t = threadsPerThreadgroup;
++        if (limit > 0 && (t.width > limit || t.height > limit || t.depth > limit ||
++            t.width * t.height * t.depth > limit)) {
++            NMV2_LOCK(_cmdBuf) {
++                if (!_cmdBuf->_error) {
++                    _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
++                        @"Threadgroup exceeds the compute pipeline's barrier residency limit");
++                }
++            }
++            return;
++        }
++    }
+ 
+     // #510 P1 #2/#3: Collect EVERY resource touched by this dispatch via bitmasks (reusing
+     // _scratchPhysAcc with zero heap allocs!) and record them ATOMICALLY in one call.
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 199d527..158338f 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -2447,6 +2447,19 @@ static void test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy(id<MTLDev
+         assert(psoBar64.threadExecutionWidth == 64u);
+         assert(psoBar64.maxTotalThreadsPerThreadgroup == 384u);
+ 
++        id<MTLCommandQueue> queue = [dev newCommandQueue];
++        for (NSUInteger height : {12u, 13u}) {
++            id<MTLCommandBuffer> cb = [queue commandBuffer];
++            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++            [enc setComputePipelineState:psoBar64];
++            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, height, 1)];
++            [enc endEncoding];
++            [cb commit];
++            [cb waitUntilCompleted];
++            assert(cb.status == (height == 12u ? MTLCommandBufferStatusCompleted : MTLCommandBufferStatusError));
++            assert((cb.error == nil) == (height == 12u));
++        }
++
+         id<MTLFunction> fnBar128 = make_synthetic_ir3_function(dev, @"test_bar_occ_128_cs", MTLFunctionTypeKernel);
+         const uint32_t flags128 = 1u << 1; // THREAD128 (width=128)
+         const uint32_t maxWaves4 = 4u;
+diff --git a/patches/0010-ir3-report-waves-of-a-barrier-workgroup.patch b/patches/0010-ir3-report-waves-of-a-barrier-workgroup.patch
+new file mode 100644
+index 0000000..9f85ea7
+--- /dev/null
++++ b/patches/0010-ir3-report-waves-of-a-barrier-workgroup.patch
+@@ -0,0 +1,62 @@
++Subject: [PATCH] ir3: report the waves of a workgroup with a barrier, do not end the process
++
++ir3_get_reg_independent_max_waves() called exit(1) when a workgroup with a
++barrier could not have all its waves running at the same time: because of the
++branch stack, of the shared memory, or of round_robin_errata. A driver that
++compiles inside the application took the application down with it, and a
++shader with a variable workgroup size was judged by the largest size (1024
++threads), whatever the dispatch used.
++
++info.max_waves already says how many waves can run. NativeMetal compares it
++with a fixed size after the compile and with the size of each dispatch
++otherwise. No shader that compiled before gets other machine code.
++
++SPDX-License-Identifier: MIT
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++
++diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
++--- a/src/freedreno/ir3/ir3.c
+++++ b/src/freedreno/ir3/ir3.c
++@@ -277,35 +277,16 @@
++          max_waves = MIN2(max_waves, waves_per_wg * wgs_per_core);
++       }
++ 
++-      /* If we have a compute shader that has a big workgroup, a barrier, and
++-       * a branchstack which limits max_waves - this may result in a situation
++-       * when we cannot run concurrently all waves of the workgroup, which
++-       * would lead to a hang.
+++      /* A workgroup with a barrier hangs when not all of its waves can run at
+++       * the same time. For a variable workgroup size only the caller knows how
+++       * many there are, so it has to compare them with info.max_waves, also for
+++       * a fixed size.
++        *
++-       * TODO: Could we spill branchstack or is there other way around?
++-       * Blob just explodes in such case.
++-       */
++-      if (v->has_barrier && (max_waves < waves_per_wg)) {
++-         mesa_loge(
++-            "Compute shader (%s) which has workgroup barrier cannot be used "
++-            "because it's impossible to have enough concurrent waves.",
++-            v->name);
++-         exit(1);
++-      }
++-
++-      /* Due to round_robin_errata we may be unable to support forward progress
+++       * Due to round_robin_errata we may be unable to support forward progress
++        * guarantees between waves if there are more than 8 waves active.
++        */
++-      if (v->cs.round_robin_mode && compiler->info->props.round_robin_errata) {
++-         if (waves_per_wg > 8 && v->has_barrier) {
++-            mesa_loge(
++-               "Compute shader (%s) requires forward progress but uses more "
++-               "than 8 waves.",
++-               v->name);
++-            exit(1);
++-         }
+++      if (v->cs.round_robin_mode && compiler->info->props.round_robin_errata)
++          max_waves = MIN2(max_waves, 8);
++-      }
++    }
++ 
++    return max_waves;

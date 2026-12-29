@@ -1,0 +1,393 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 791a4e9..fe9d81e 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3293,7 +3293,8 @@ struct NMV2CmdPhysAccess {
+                                                height:(uint32_t)height
+                                           strideBytes:(uint32_t)bpr
+                                       wantGpuReadOnly:(BOOL)wantGpuReadOnly
+-                                                outRc:(int32_t *)outRc;
++                                                outRc:(int32_t *)outRc
++                                     outAliasConflict:(BOOL *)outAliasConflict;
+ - (void)_releaseIoSurfaceRoot:(NMV2IoSurfaceRoot *)root;
+ - (NMV2IoSurfaceShadowRoot *)_acquireShadowRootForDevice:(id<MTLDevice>)device
+                                                iosurface:(IOSurfaceRef)iosurface
+@@ -7226,8 +7227,10 @@ static void nm_v2_trim_shared_compilers_after(uint64_t delayNs) {
+                                                height:(uint32_t)height
+                                           strideBytes:(uint32_t)bpr
+                                       wantGpuReadOnly:(BOOL)wantGpuReadOnly
+-                                                outRc:(int32_t *)outRc {
++                                                outRc:(int32_t *)outRc
++                                     outAliasConflict:(BOOL *)outAliasConflict {
+     if (outRc) *outRc = NM_V2_OK;
++    if (outAliasConflict) *outAliasConflict = NO;
+     if (!_dev || !iosurface || pageAlignedBase == 0ULL || totalPinBytes == 0ULL ||
+         totalPinBytes > UINT64_MAX - pageAlignedBase) {
+         if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
+@@ -7247,6 +7250,9 @@ static void nm_v2_trim_shared_compilers_after(uint64_t delayNs) {
+     BOOL retriedFailedDestroy = NO;
+     BOOL reapedPendingLease = NO;
+     BOOL waitedIdleForPendingLease = NO;
++    // A live read-only import of the same pages. The GPU reads it through the CPU caches, and the kernel refuses a second
++    // map of the pages that does not (NativeAdrenoVm::preflight, kIOReturnBadArgument).
++    BOOL activeCachedRo = NO;
+ 
+     [_ioSurfaceRootCond lock];
+     for (;;) {
+@@ -7257,6 +7263,7 @@ static void nm_v2_trim_shared_compilers_after(uint64_t delayNs) {
+         }
+         const uint64_t nowNs = nm_v2_uptime_ns();
+         effWantRo = policyWantRo;
++        activeCachedRo = NO;
+         // Pass 1: determine whether any overlapping Active entry forces RW before classifying Idle entries.
+         if (effWantRo) {
+             for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
+@@ -7348,15 +7355,18 @@ static void nm_v2_trim_shared_compilers_after(uint64_t delayNs) {
+                     [_pendingDestroyIoSurfaceRoots indexOfObjectIdenticalTo:r] != NSNotFound) {
+                     hasIdlePendingLease = YES;
+                 }
+-            } else if (r->_state == NMV2IoSurfaceRootStateActive && !activeHit &&
+-                       r->_res.token_id != 0 &&
+-                       r->_pageAlignedBase == pageAlignedBase &&
+-                       r->_totalPinBytes == totalPinBytes) {
++            } else if (r->_state == NMV2IoSurfaceRootStateActive) {
+                 const BOOL rIsRw = ((r->_gpuAccessMask & 2u) != 0u);
++                if (!wantGpuReadOnly && !rIsRw && r->_res.coherency_mode == NM_COHERENCY_OWNED_COHERENT) {
++                    activeCachedRo = YES;
++                }
+                 const BOOL canReuseActive = wantGpuReadOnly ||
+                     (rIsRw && r->_fmt == fmt && r->_width == width &&
+                      r->_height == height && r->_strideBytes == bpr);
+-                if (canReuseActive) {
++                if (canReuseActive && !activeHit &&
++                    r->_res.token_id != 0 &&
++                    r->_pageAlignedBase == pageAlignedBase &&
++                    r->_totalPinBytes == totalPinBytes) {
+                     activeHit = r;
+                 }
+             }
+@@ -7490,6 +7500,14 @@ static void nm_v2_trim_shared_compilers_after(uint64_t delayNs) {
+             [_ioSurfaceRootCond unlock];
+             return idleHit;
+         }
++        if (activeCachedRo && (_devInfo.abi_flags & NM_V2_ABI_IMPORT_RW_COHERENT) == 0u) {
++            // This kernel maps a surface the GPU writes past the CPU caches: do not ask for a map it must refuse (the
++            // refusal waits for the GPU first). Callers with a shadow copy use that one.
++            [_ioSurfaceRootCond unlock];
++            if (outAliasConflict) *outAliasConflict = YES;
++            if (outRc) *outRc = NM_V2_ERR_BACKEND;
++            return nil;
++        }
+ 
+         // Cache miss: publish an `Importing` reservation BEFORE unlocking so concurrent requests
+         // on overlapping VAs or the same IOSurfaceID wait cleanly instead of racing RO vs RW!
+@@ -7629,6 +7647,7 @@ nmv2_ios_root_unlocked:
+                         : UINT64_MAX];
+             }
+         } else {
++            if (outAliasConflict && activeCachedRo && rc == NM_V2_ERR_BACKEND) *outAliasConflict = YES;
+             IOSurfaceRef surfToRelease = nullptr;
+             [_ioSurfaceRootCond lock];
+             surfToRelease = pending->_iosurface;
+@@ -36264,7 +36283,8 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+                                                           height:1u
+                                                      strideBytes:(uint32_t)allocSize
+                                                  wantGpuReadOnly:NO
+-                                                           outRc:&rootRc];
++                                                           outRc:&rootRc
++                                                outAliasConflict:nullptr];
+     if (!root) {
+         return nil;
+     }
+@@ -37225,8 +37245,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         p1PhysRange = nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)(uintptr_t)plane1Base, p1Rel, p1Bytes);
+     }
+ 
+-    const BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
+-    const BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
++    BOOL p0NeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, planeOffsetFromPage);
++    BOOL p1NeedsShadow = bindBiPlanarYCbCr && nm_v2_plane_needs_shadow((uint64_t)plane1Bpr, p1OffPage);
+ 
+     // #510 P1 #10 / #11 / F4 / P5-10: Unconditionally validate subresource layout (single 2D level
+     // of `MTLTextureType2D` only — rejecting 1D, 1DArray, 2DArray even with arrayLength=1, multi-mip,
+@@ -37276,29 +37296,53 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         effUvH = (uint32_t)reqUvH;
+     }
+ 
++    // The import of the surface's own memory, for the planes the GPU can address there.
++    NMV2IoSurfaceRoot *directRoot = nil;
++    if (!p0NeedsShadow || (bindBiPlanarYCbCr && !p1NeedsShadow)) {
++        const BOOL mixed = p0NeedsShadow || p1NeedsShadow;
++        int32_t rootRc = NM_V2_OK;
++        BOOL aliasConflict = NO;
++        directRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
++                                              iosurface:iosurface
++                                        pageAlignedBase:pageAlignedBase
++                                          totalPinBytes:totalPinBytes
++                                            iosurfaceId:surfId
++                                            pixelFormat:fmt
++                                                  width:(uint32_t)desc.width
++                                                 height:(uint32_t)desc.height
++                                            strideBytes:(uint32_t)(p0NeedsShadow ? plane1Bpr : bpr)
++                                        wantGpuReadOnly:nm_v2_is_strict_ro_texture_usage(desc.usage)
++                                                  outRc:&rootRc
++                                       outAliasConflict:&aliasConflict];
++        if (!directRoot && aliasConflict &&
++            nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, planeBytes, desc.width, desc.height,
++                                                bindBiPlanarYCbCr ? ((ycbcrFmt == NM_FMT_YCBCR_P010) ? 2u : 1u)
++                                                                  : nm_v2_bytes_per_pixel(fmt),
++                                                YES, &p0LastRowBytes) &&
++            (!bindBiPlanarYCbCr ||
++             nm_v2_validate_iosurface_plane_rows(plane1Bpr, plane1Height, p1Bytes, (NSUInteger)uvW, (NSUInteger)effUvH,
++                                                 (ycbcrFmt == NM_FMT_YCBCR_P010) ? 4u : 2u, YES, &p1LastRowBytes))) {
++            // Another texture reads this surface now and that import excludes one the GPU writes: write a copy, which goes
++            // back into the surface when the command buffer completes, as for a surface with an unaligned pitch.
++            p0NeedsShadow = YES;
++            p1NeedsShadow = bindBiPlanarYCbCr;
++        } else if (!directRoot) {
++            if (mixed) {
++                st->_diagShadowImportAttempts.fetch_add(1ULL, std::memory_order_relaxed);
++                st->_diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
++            }
++            nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:",
++                              mixed ? "shadow_mixed_direct_err" : "iosurface_alloc_err", desc, fmt, rootRc, st->_dev);
++            return nil;
++        }
++    }
++
+     // ========================================================================
+     // FAST PATH: 100% Zero-Copy Direct Import (completely untouched when all
+     // required planes satisfy A740 64B pitch & base alignment — WindowServer!)
+     // ========================================================================
+     if (!p0NeedsShadow && !p1NeedsShadow) {
+-        const BOOL wantRo = nm_v2_is_strict_ro_texture_usage(desc.usage);
+-        int32_t rootRc = NM_V2_OK;
+-        NMV2IoSurfaceRoot *root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+-                                                           iosurface:iosurface
+-                                                     pageAlignedBase:pageAlignedBase
+-                                                       totalPinBytes:totalPinBytes
+-                                                         iosurfaceId:surfId
+-                                                         pixelFormat:fmt
+-                                                               width:(uint32_t)desc.width
+-                                                              height:(uint32_t)desc.height
+-                                                         strideBytes:(uint32_t)bpr
+-                                                     wantGpuReadOnly:wantRo
+-                                                               outRc:&rootRc];
+-        if (!root) {
+-            nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_alloc_err", desc, fmt, rootRc, st->_dev);
+-            return nil;
+-        }
+-
++        NMV2IoSurfaceRoot *root = directRoot;
+         uint64_t viewBytes = planeBytes;
+         if (planeCount <= 1 && !bindBiPlanarYCbCr && planeHeight <= (size_t)(UINT64_MAX - 3u)) {
+             const uint64_t alignedH = ((uint64_t)planeHeight + 3ULL) & ~3ULL;
+@@ -37370,7 +37414,6 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     // ========================================================================
+     st->_diagShadowImportAttempts.fetch_add(1ULL, std::memory_order_relaxed);
+ 
+-    NMV2IoSurfaceRoot *directRoot = nil;
+     NMV2IoSurfaceShadowRoot *p0ShadowRoot = nil;
+     NMV2IoSurfaceShadowRoot *p1ShadowRoot = nil;
+     NmV2ResourceInfo activeInfo{};
+@@ -37397,29 +37440,6 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         if (directRoot) { [st _releaseIoSurfaceRoot:directRoot]; directRoot = nil; }
+     };
+ 
+-    // Acquire direct root ONLY if at least one plane is direct (bi-planar mixed alignment).
+-    const BOOL needDirectRoot = (!p0NeedsShadow) || (bindBiPlanarYCbCr && !p1NeedsShadow);
+-    if (needDirectRoot) {
+-        const BOOL wantRo = nm_v2_is_strict_ro_texture_usage(desc.usage);
+-        int32_t dRc = NM_V2_OK;
+-        directRoot = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+-                                              iosurface:iosurface
+-                                        pageAlignedBase:pageAlignedBase
+-                                          totalPinBytes:totalPinBytes
+-                                            iosurfaceId:surfId
+-                                            pixelFormat:fmt
+-                                                  width:(uint32_t)desc.width
+-                                                 height:(uint32_t)desc.height
+-                                            strideBytes:(uint32_t)(p0NeedsShadow ? plane1Bpr : bpr)
+-                                        wantGpuReadOnly:wantRo
+-                                                  outRc:&dRc];
+-        if (!directRoot) {
+-            st->_diagShadowImportFails.fetch_add(1ULL, std::memory_order_relaxed);
+-            nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "shadow_mixed_direct_err", desc, fmt, dRc, st->_dev);
+-            return nil;
+-        }
+-    }
+-
+     // Build plane 0 (shadow OR direct).
+     if (p0NeedsShadow) {
+         int32_t srRc = NM_V2_OK;
+@@ -37602,7 +37622,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     const uint64_t totalPinBytes = (headSlack + (uint64_t)allocSize + pageMask) & ~pageMask;
+     if (totalPinBytes == 0ULL || totalPinBytes > UINT64_MAX - pageAlignedBase) return nil;
+     const uint64_t sliceOffsetFromPage = headSlack + relBase;
+-    const BOOL sliceNeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, sliceOffsetFromPage);
++    BOOL sliceNeedsShadow = nm_v2_plane_needs_shadow((uint64_t)bpr, sliceOffsetFromPage);
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+     const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
+     const NSUInteger reqMips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+@@ -37624,23 +37644,29 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     const NMV2PhysRange slicePhysRange =
+         nm_v2_make_phys_range(surfId, fallbackPtr, (uint64_t)surfAddr + relBase, relBase, sliceAccessible);
+ 
++    NMV2IoSurfaceRoot *root = nil;
+     if (!sliceNeedsShadow) {
+-        const BOOL wantRo = nm_v2_is_strict_ro_texture_usage(desc.usage);
+         int32_t rootRc = NM_V2_OK;
+-        NMV2IoSurfaceRoot *root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
+-                                                           iosurface:iosurface
+-                                                     pageAlignedBase:pageAlignedBase
+-                                                       totalPinBytes:totalPinBytes
+-                                                         iosurfaceId:surfId
+-                                                         pixelFormat:fmt
+-                                                               width:(uint32_t)desc.width
+-                                                              height:(uint32_t)desc.height
+-                                                         strideBytes:(uint32_t)bpr
+-                                                     wantGpuReadOnly:wantRo
+-                                                               outRc:&rootRc];
+-        if (!root) {
+-            return nil;
+-        }
++        BOOL aliasConflict = NO;
++        root = [st _acquireIoSurfaceRootForDevice:(id<MTLDevice>)self
++                                        iosurface:iosurface
++                                  pageAlignedBase:pageAlignedBase
++                                    totalPinBytes:totalPinBytes
++                                      iosurfaceId:surfId
++                                      pixelFormat:fmt
++                                            width:(uint32_t)desc.width
++                                           height:(uint32_t)desc.height
++                                      strideBytes:(uint32_t)bpr
++                                  wantGpuReadOnly:nm_v2_is_strict_ro_texture_usage(desc.usage)
++                                            outRc:&rootRc
++                                 outAliasConflict:&aliasConflict];
++        // As for a plane: the surface is read through an import that excludes a written one, so write a copy.
++        sliceNeedsShadow = !root && aliasConflict &&
++            nm_v2_validate_iosurface_plane_rows(bpr, planeHeight, sliceAccessible, desc.width, desc.height, bpp, YES,
++                                                &sliceLastRowBytes);
++        if (!root && !sliceNeedsShadow) return nil;
++    }
++    if (root) {
+         NmV2ResourceInfo activeInfo{};
+         if (nm_v2_resource_create_view(st->_dev, root->_res.token_id, root->_res.token_generation,
+                                        root->_res.token_kind, root->_res.token_flags,
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index f1001f8..0baeec9 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -40,6 +40,8 @@ typedef struct NmV2DeviceInfo {
+     uint32_t abi_flags;
+     uint32_t reserved_abi_flags;
+ } NmV2DeviceInfo;
++/* abi_flags (abi.rs IMPORT_RW_COHERENT): the kernel maps imported memory the GPU writes through the CPU caches as well. */
++#define NM_V2_ABI_IMPORT_RW_COHERENT 128u
+ 
+ typedef struct NmV2ResourceInfo {
+     uint64_t token_id;
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 869bf31..73c3d1d 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -3019,6 +3019,78 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+     printf("PASS: test_r4_purgeable_memory_chrome_and_gl_apis\n");
+ }
+ 
++@protocol NMV2SurfaceSliceTextures
++- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)iosurface
++                                     plane:(NSUInteger)plane slice:(NSUInteger)slice;
++@end
++
++// A texture the GPU writes, made while another texture reads the same surface: the kernel refuses the second import of the
++// pages, so the new texture writes a copy that goes into the surface when the command buffer completes. It was nil.
++static void test_iosurface_written_while_another_texture_reads_it(id<MTLDevice> dev) {
++    for (NSUInteger slice = 0; slice < 2; ++slice) {
++        const NSUInteger rows = 64;
++        NSDictionary *props = @{
++            (__bridge NSString *)kIOSurfaceWidth : @64,
++            (__bridge NSString *)kIOSurfaceHeight : @(rows),
++            (__bridge NSString *)kIOSurfaceBytesPerElement : @4,
++            (__bridge NSString *)kIOSurfaceBytesPerRow : @256,
++            (__bridge NSString *)kIOSurfaceAllocSize : @(256 * rows * 2),
++            (__bridge NSString *)kIOSurfacePixelFormat : @((uint32_t)'BGRA'),
++        };
++        IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
++        assert(surf != nullptr);
++        IOSurfaceIncrementUseCount(surf);
++        MTLTextureDescriptor *readTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                                          width:64 height:rows mipmapped:NO];
++        readTd.usage = MTLTextureUsageShaderRead;
++        MTLTextureDescriptor *writeTd = [readTd copy];
++        writeTd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++        id<NMV2SurfaceSliceTextures> maker = (id<NMV2SurfaceSliceTextures>)dev;
++        @autoreleasepool {
++            id<MTLTexture> reader = [maker newTextureWithDescriptor:readTd iosurface:surf plane:0 slice:slice];
++            assert(reader != nil && nm_v2_host_test_texture_iosurface_root_access_mask(reader) == 1u);
++            const uint64_t readRoot = nm_v2_host_test_texture_iosurface_root_token(reader, nullptr);
++            id<MTLTexture> writer = [maker newTextureWithDescriptor:writeTd iosurface:surf plane:0 slice:slice];
++            assert(writer != nil);
++            assert(nm_v2_host_test_texture_iosurface_root_token(writer, nullptr) == 0ULL);  // no second import
++
++            // A pass into it completes.
++            id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
++            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++            rp.colorAttachments[0].texture = writer;
++            rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
++            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++            assert(enc != nil);
++            [enc endEncoding];
++            [cb commit];
++            [cb waitUntilCompleted];
++            assert(cb.status == MTLCommandBufferStatusCompleted);
++
++            // What is written through it reaches the surface and the texture that reads it.
++            uint32_t px[16];
++            for (uint32_t &v : px) v = 0xff112233u;
++            [writer replaceRegion:MTLRegionMake2D(4, 4, 4, 4) mipmapLevel:0 withBytes:px bytesPerRow:16];
++            uint32_t got[16] = {};
++            [reader getBytes:got bytesPerRow:16 fromRegion:MTLRegionMake2D(4, 4, 4, 4) mipmapLevel:0];
++            assert(memcmp(px, got, sizeof(px)) == 0);
++            assert(IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr) == kIOReturnSuccess);
++            const uint8_t *base = (const uint8_t *)IOSurfaceGetBaseAddress(surf) + slice * 256 * rows;
++            assert(memcmp(base + 4 * 256 + 4 * 4, px, 16) == 0);
++            IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
++            assert(nm_v2_host_test_texture_iosurface_root_token(reader, nullptr) == readRoot);
++        }
++        @autoreleasepool {
++            // Nothing reads it any more: the surface itself is written again.
++            id<MTLTexture> writer = [maker newTextureWithDescriptor:writeTd iosurface:surf plane:0 slice:slice];
++            assert(writer != nil && nm_v2_host_test_texture_iosurface_root_access_mask(writer) == 3u);
++        }
++        IOSurfaceDecrementUseCount(surf);
++        CFRelease(surf);
++    }
++    printf("PASS: test_iosurface_written_while_another_texture_reads_it\n");
++}
++
+ static void test_r5_unload_shader_caches_and_iosurface_lru(id<MTLDevice> dev) {
+     // 1. -[unloadShaderCaches] must be implemented and safe to invoke repeatedly.
+     SEL unloadSel = NSSelectorFromString(@"unloadShaderCaches");
+@@ -6151,6 +6223,7 @@ int main() {
+         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
+         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
+         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
++        NMV2_RUN_TEST(test_iosurface_written_while_another_texture_reads_it, dev);
+         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
+         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
+         NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+index b2003d4..f2dbcb2 100644
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -797,6 +797,8 @@ impl MockXnuTransport {
+     pub fn iceland_a840() -> Self {
+         Self {
+             params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
++            // `NativeAdrenoVm::preflight` refuses a read-only and a writable import of the same pages side by side.
++            enforce_import_alias_class: true,
+             device_info_override: Some(crate::chip::a840_device_info_stub()),
+             ..Self::default()
+         }

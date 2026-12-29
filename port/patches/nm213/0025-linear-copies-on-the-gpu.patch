@@ -1,0 +1,85 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 19:51:42
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 19:52:56
+@@ -28222,7 +28222,7 @@
+     if (![t _resolveMipLevel:level slice:slice outOffset:outOff outPitch:outPitch outWidth:outW outHeight:outH]) return NO;
+     return (((uint64_t)*outPitch & 63ULL) == 0ULL) && (((t->_res.gpu_va + *outOff) & 63ULL) == 0ULL);
+ }
+-- (BOOL)_stagedTiledCopyFromTexture:(NMV2Texture *)s
++- (BOOL)_stagedCopyFromTexture:(NMV2Texture *)s
+                         sourceSlice:(NSUInteger)sourceSlice
+                         sourceLevel:(NSUInteger)sourceLevel
+                        sourceOrigin:(MTLOrigin)sourceOrigin
+@@ -28655,14 +28655,14 @@
+         }
+     }
+ 
+-    // Sub-rect copy where either side is tiled/UBWC (glyph/image atlas updates, canvas blits): detile the
+-    // source region into a 64B-pitched staging BO with the A2D blit, then blit the staging BO into the
+-    // destination region. The planner orders the two blits through the staging BO's write->read hazard.
+-    if ((s->_layout != NM_LAYOUT_LINEAR || d->_layout != NM_LAYOUT_LINEAR) &&
+-        [self _stagedTiledCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
+-                             sourceOrigin:sourceOrigin sourceSize:sourceSize
+-                                toTexture:d destinationSlice:destinationSlice
+-                         destinationLevel:destinationLevel destinationOrigin:destinationOrigin]) {
++    // Sub-rect, slice or level copy (glyph/image atlas updates, canvas blits, cube faces): the A2D blit takes the source
++    // region to a 64B-pitched staging BO and the staging BO to the destination region. The planner orders the two through
++    // the staging BO's write->read hazard. Two linear textures go this way as well when their rows are aligned: the CPU
++    // copy below ends the segment and has the submission wait for the GPU.
++    if ([self _stagedCopyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel
++                        sourceOrigin:sourceOrigin sourceSize:sourceSize
++                           toTexture:d destinationSlice:destinationSlice
++                    destinationLevel:destinationLevel destinationOrigin:destinationOrigin]) {
+         return;
+     }
+ 
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-26 19:51:26
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-26 19:52:42
+@@ -5596,6 +5596,40 @@
+     printf("PASS: test_depth_stencil_array_copies_every_slice\n");
+ }
+ 
++// A copy between slices and levels of two linear textures is GPU work of the command buffer it is in: done by the CPU it
++// would split the command buffer and have the submission wait for all GPU work before it.
++static void test_linear_level_copies_stay_on_the_gpu(id<MTLDevice> dev) {
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                  width:256 height:256 mipmapped:YES];
++    td.textureType = MTLTextureTypeCube;
++    td.storageMode = MTLStorageModeShared;
++    id<MTLTexture> src = [dev newTextureWithDescriptor:td], dst = [dev newTextureWithDescriptor:td];
++    assert(src != nil && dst != nil && nm_v2_host_test_texture_layout(src) == NM_LAYOUT_LINEAR);
++    id<MTLCommandBuffer> cb = [q commandBuffer];
++    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++    [bl copyFromTexture:src sourceSlice:2 sourceLevel:1 sourceOrigin:MTLOriginMake(5, 7, 0) sourceSize:MTLSizeMake(33, 20, 1)
++              toTexture:dst destinationSlice:4 destinationLevel:0 destinationOrigin:MTLOriginMake(3, 11, 0)];
++    [bl endEncoding];
++    NSArray *segments = object_getIvar(cb, class_getInstanceVariable(object_getClass(cb), "_segments"));
++    assert(segments.count == 0u);
++    [cb commit];
++    [cb waitUntilCompleted];
++    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++
++    // The first blit of it reads slice 2 level 1.
++    NmBufferTextureCopyPayload out{};
++    assert(nmv2_last_buffer_texture_copy(src, &out) == NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER);
++    NmV2ResourceInfo s{};
++    get_ivar_bytes(src, "_res", &s, sizeof(s));
++    NmV2LinearMipLayout l{};
++    assert(nm_v2_compute_linear_mip_layout(256u, 256u, NM_FMT_RGBA8_UNORM, 9u, 6u, &l) == NM_V2_OK);
++    assert(out.tex_va == s.gpu_va + 2u * (uint64_t)l.layer_size_bytes + l.level_offset[1]);
++    assert(out.tex_bytes_per_row == l.level_pitch[1] && out.tex_width == 128u && out.tex_height == 128u);
++    assert(out.origin_x == 5u && out.origin_y == 7u && out.copy_width == 33u && out.copy_height == 20u);
++    printf("PASS: test_linear_level_copies_stay_on_the_gpu\n");
++}
++
+ static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLDevice> dev) {
+     @autoreleasepool {
+         // 1. Batched pure indexed draws (> 64 consecutive draws on same NoCopy Managed IB):
+@@ -6420,6 +6454,7 @@
+         NMV2_RUN_TEST(test_stencil_only_pass_on_packed_texture, dev);
+         NMV2_RUN_TEST(test_lowered_multisample_resolves_into_a_slice, dev);
+         NMV2_RUN_TEST(test_depth_stencil_array_copies_every_slice, dev);
++        NMV2_RUN_TEST(test_linear_level_copies_stay_on_the_gpu, dev);
+         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
+         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
+         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);

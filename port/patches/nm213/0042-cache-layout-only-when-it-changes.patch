@@ -1,0 +1,199 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -381,6 +381,8 @@ public:
+ 
+     // NM0 Gen8 (A830 / A840): RB_CCU_CACHE_CNTL + VPC/PC attr / pos / bv_pos GMEM buffers for one mode
+     // (Mesa 85fda3b tu_cmd_buffer.cc emit_rb_ccu_cntl<A8XX> + emit_vpc_attr_buf<A8XX>). No-op on A7XX.
++    // Emits nothing while the command list already has that layout (Mesa's cmd->state.ccu_state): it divides the
++    // GMEM among the caches, so it may only change with the CCUs cleaned and invalidated, which the caller does.
+     NmEmitStatus emit_a8xx_ccu_vpc(bool gmem, bool already_both_threads = false);
+     // NM0 Gen8 static registers (Mesa 85fda3b tu6_init_static_regs<A8XX>: a8xx_base_raw_magic_regs, no
+     // KMD-owned non-context regs). Called from ensure_a740_3d_static_init on the A8XX instance only.
+@@ -472,6 +474,8 @@ private:
+     SegmentedBatch batch_;
+     bool segment_open_ = false;
+     bool hw_3d_init_emitted_ = false;
++    enum class CacheLayout : uint8_t { kUnknown, kSysmem, kGmem };
++    CacheLayout cache_layout_ = CacheLayout::kUnknown;  // gen8: what emit_a8xx_ccu_vpc last wrote in this IB1
+     bool in_barrier_emit_ = false;
+     bool barrier_uche_flushed_ = false;
+     bool barrier_ccu_flushed_ = false;
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -257,6 +257,7 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
+     batch_.segments.push_back(seg);
+     segment_open_ = true;
+     hw_3d_init_emitted_ = false;
++    cache_layout_ = CacheLayout::kUnknown;
+     seg_had_cp_reg_to_mem_ = false;
+     seg_had_lrz_flush_ = false;
+     reset_barrier_state();
+@@ -2515,15 +2516,12 @@ NmEmitStatus IbWriter::emit_a8xx_ccu_vpc(bool gmem, bool already_both_threads) {
+         (void)already_both_threads;
+         return NM_EMIT_OK;
+     } else {
++        const CacheLayout wanted = gmem ? CacheLayout::kGmem : CacheLayout::kSysmem;
++        if (cache_layout_ == wanted) return NM_EMIT_OK;
+         const nm::A8xxCcuConfig c = nm::a8xx_ccu_config(limits_.chip_id, gmem);
+-        NmEmitStatus st = NM_EMIT_OK;
+-        if (!already_both_threads) {
+-            const uint32_t both_threads = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
+-            st = emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
+-            if (st != NM_EMIT_OK) return st;
+-        }
+-        // emit_rb_ccu_cntl<A8XX>: one register, absolute offsets, per-mode fractions.
+-        st = emit_reg32(RB_CCU_CACHE_CNTL(
++        // emit_rb_ccu_cntl<A8XX>: one register, absolute offsets, per-mode fractions. Before the switch to both threads,
++        // as tu_emit_cache_flush_ccu has it: the CCUs belong to BR.
++        NmEmitStatus st = emit_reg32(RB_CCU_CACHE_CNTL(
+             NM_PM4_CHIP,
+             .depth_cache_size = static_cast<enum a6xx_ccu_cache_size>(c.depth_cache_fraction),
+             .depth_offset = c.depth_ccu_offset,
+@@ -2531,6 +2529,11 @@ NmEmitStatus IbWriter::emit_a8xx_ccu_vpc(bool gmem, bool already_both_threads) {
+             .color_offset = c.color_ccu_offset,
+         ));
+         if (st != NM_EMIT_OK) return st;
++        if (!already_both_threads) {
++            const uint32_t both_threads = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BOTH);
++            st = emit_pkt7(CP_THREAD_CONTROL, &both_threads, 1);
++            if (st != NM_EMIT_OK) return st;
++        }
+         // emit_vpc_attr_buf<A8XX>: attr + pos + bv_pos buffers (CRB).
+         const fd_reg_pair regs[9] = {
+             VPC_ATTR_BUF_GMEM_SIZE(NM_PM4_CHIP, c.vpc_attr_buf_size),
+@@ -2553,6 +2556,7 @@ NmEmitStatus IbWriter::emit_a8xx_ccu_vpc(bool gmem, bool already_both_threads) {
+             st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
+             if (st != NM_EMIT_OK) return st;
+         }
++        cache_layout_ = wanted;
+         return NM_EMIT_OK;
+     }
+ }
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -4734,8 +4734,96 @@ void test_bindless_safe(bool on) {
+                 static_cast<unsigned long long>(b1.bindless_restores - b0.bindless_restores));
+ }
+ 
++// The cache layout (RB_CCU_CACHE_CNTL and the VPC / PC buffers beside it) divides the GMEM among the caches. In the
++// finished list: it is written when it changes and not again, after the first time on BR alone, and only when nothing
++// was drawn or copied since the CCUs were cleaned, invalidated and waited for.
++std::vector<uint8_t> join_batches(const std::vector<std::vector<uint8_t>> &parts) { // with the same resources
++    std::vector<NmCommandRecord> cmds;
++    std::vector<NmResourceDescriptor> ress;
++    std::vector<NmRelocEntry> rels;
++    std::vector<uint8_t> payload;
++    for (const auto &b : parts) {
++        NmCommandBatchHeader h{};
++        std::memcpy(&h, b.data(), sizeof(h));
++        const uint32_t first = static_cast<uint32_t>(cmds.size()), base = static_cast<uint32_t>(payload.size());
++        if (ress.empty()) {
++            ress.resize(h.resource_count);
++            std::memcpy(ress.data(), b.data() + h.resources_offset, h.resources_bytes);
++        }
++        for (uint32_t i = 0; i < h.command_count; ++i) {
++            NmCommandRecord c{};
++            std::memcpy(&c, b.data() + h.commands_offset + i * sizeof(c), sizeof(c));
++            if (c.payload_bytes) c.payload_offset += base;
++            c.pass_id = static_cast<uint32_t>(&b - parts.data()) + 1u;
++            cmds.push_back(c);
++        }
++        for (uint32_t i = 0; i < h.reloc_count; ++i) {
++            NmRelocEntry r{};
++            std::memcpy(&r, b.data() + h.relocs_offset + i * sizeof(r), sizeof(r));
++            r.command_index += first;
++            rels.push_back(r);
++        }
++        payload.insert(payload.end(), b.begin() + h.payload_offset, b.begin() + h.payload_offset + h.payload_bytes);
++    }
++    return build_batch(cmds, ress, rels, payload);
++}
++void test_cache_layout() {
++    const uint32_t reg = RB_CCU_CACHE_CNTL(A8XX, .dword = 0u).reg;
++    const std::vector<uint8_t> clear_only = make_batch({NM_RENDER_MODE_SYSMEM, 1024, 1024, 0, NM_LOAD_ACTION_CLEAR}, false),
++                               sysmem = make_batch({NM_RENDER_MODE_SYSMEM, 1024, 1024, 1, NM_LOAD_ACTION_CLEAR}, false),
++                               gmem = make_batch({NM_RENDER_MODE_GMEM, 1024, 1024, 8, NM_LOAD_ACTION_CLEAR});
++    const struct {
++        const char *name;
++        std::vector<uint8_t> batch;
++        size_t writes;
++    } cases[] = {
++        {"clear only", clear_only, 1u},
++        {"three sysmem passes", join_batches({clear_only, sysmem, clear_only}), 1u},
++        {"sysmem, GMEM, sysmem", join_batches({clear_only, gmem, sysmem}), 3u},
++    };
++    for (const auto &k : cases) {
++        std::vector<uint32_t> w;
++        const NmEmitStatus st = emit(0x44050a31u, true, k.batch, &w);
++        CHECK(st == NM_EMIT_OK, "cache layout, %s: emit rc=%d [%s]", k.name, static_cast<int>(st),
++              nm_pm4_a8xx_last_error_detail());
++        std::vector<uint32_t> values;
++        uint32_t thread = 0u;
++        bool cleaned[2] = {}, invalidated[2] = {}, idle = false;
++        for (size_t i = 0; i < w.size();) {
++            if ((w[i] >> 28) == 4u) {
++                if (((w[i] >> 8) & 0x3FFFFu) == reg) {
++                    CHECK(values.empty() || values.back() != w[i + 1u], "cache layout, %s: word %zu writes 0x%08x again",
++                          k.name, i, w[i + 1u]);
++                    CHECK(values.empty() || thread == CP_SET_THREAD_BR, "cache layout, %s: word %zu is not on BR alone",
++                          k.name, i);
++                    CHECK(values.empty() || (idle && invalidated[0] && invalidated[1]),
++                          "cache layout, %s: word %zu writes it with the CCUs in use", k.name, i);
++                    values.push_back(w[i + 1u]);
++                }
++                i += 1u + (w[i] & 0x7Fu);
++            } else {
++                const uint32_t opcode = (w[i] >> 16) & 0x7Fu;
++                if (opcode == CP_THREAD_CONTROL) thread = w[i + 1u] & CP_THREAD_CONTROL_0_THREAD__MASK;
++                if (opcode == CP_WAIT_FOR_IDLE) idle = true;
++                if (opcode == CP_BLIT || opcode == CP_DRAW_INDX_OFFSET || opcode == CP_INDIRECT_BUFFER)
++                    idle = cleaned[0] = cleaned[1] = invalidated[0] = invalidated[1] = false;
++                if (opcode == CP_EVENT_WRITE7) {
++                    const uint32_t event = (w[i + 1u] & CP_EVENT_WRITE7_0_EVENT__MASK) >> CP_EVENT_WRITE7_0_EVENT__SHIFT;
++                    if (event == CCU_CLEAN_COLOR) cleaned[0] = true;
++                    if (event == CCU_CLEAN_DEPTH) cleaned[1] = true;
++                    if (event == CCU_INVALIDATE_COLOR) invalidated[0] = cleaned[0], idle = false;
++                    if (event == CCU_INVALIDATE_DEPTH) invalidated[1] = cleaned[1], idle = false;
++                }
++                i += 1u + (w[i] & 0x3FFFu);
++            }
++        }
++        std::printf("A840   cache layout, %-22s written %zu time(s)\n", k.name, values.size());
++        CHECK(values.size() == k.writes, "cache layout, %s: written %zu times, not %zu", k.name, values.size(), k.writes);
++    }
++}
++
+ int main(int argc, char **argv) {
+-    static const char *const kModes[] = {"bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
++    static const char *const kModes[] = {"layout", "bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+                                          "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+@@ -4750,7 +4838,7 @@ int main(int argc, char **argv) {
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+-                     "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
++                     "usage: %s layout|on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+                      "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t|dsmips [batch-dir]\n",
+                      argv[0]);
+@@ -4800,6 +4888,15 @@ int main(int argc, char **argv) {
+                     "(77 sizes and formats, the layout the creation gate selects)\n");
+         return 0;
+     }
++    if (std::strcmp(argv[1], "layout") == 0) {
++        test_cache_layout();
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: layout: the cache layout is written when it changes, on BR, with the CCUs clean and idle\n");
++        return 0;
++    }
+     if (std::strcmp(argv[1], "dsmips") == 0) {
+         test_ds_mips();
+         if (g_fail) {

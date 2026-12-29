@@ -1,0 +1,623 @@
+Metal: argument buffers of Tier 2, and the waits that programs with pointers need
+
+A Metal 3 program finds its data through a table in memory: addresses and handles instead of bindings. On the A840 the driver said it can't do that (Tier 1), but
+programs that write gpuAddress into a buffer don't always ask. They read zeros and their writes were lost, without a word. With NATIVE_METAL_TIER2_ARGBUF=1 the
+path works on the chip: pictures, samplers, arrays, nested tables, MTLArgumentEncoder. Now the word nm-argbuf=1 turns it on for the whole system, and every
+answer of the device (argumentBuffersSupport, supportsArgumentBuffers, maxArgumentBufferSamplerCount, the compiler's flag) comes from one place.
+
+What was wrong with it: the steps of a serial encoder didn't wait for each other. The planner knows a step's bindings. useResource: only tells it once, before
+the first step. So a step that read what the one before had written through a table read too early. The compiler now says whether a program reads or writes
+through pointers (NmAirReflection.pointer_access), and the encoder waits as soon as one of two steps uses them and one of them writes
+(nm_pointer_steps.h). Steps that use bindings only wait as before. Of macOS's own programs next to none use pointers.
+And at the end of an encoder the declared resources count as written once more: a bound use in the middle had taken the note away, and the next encoder,
+copy or picture did not wait for what came after it (NoteWritten in the plan).
+Tests: tests/nm_pointer_steps_test.cpp (random encoders against a model of the memory), test_r13 in nmv2_objc_runtime_test.mm, v21 in
+test_air_v6_unit.cpp, a_write_through_a_pointer_is_waited_for_after_its_encoder in batch_builder.rs. On the tablet: tools/ordertest and tools/tabletest in the
+notes repository; before, 5 of 19 and 2 of 17 cases were wrong with tables on.
+diff --color --color=never -ruN a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h	2026-12-29 16:45:29
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h	2026-12-29 16:49:20
+@@ -111,6 +111,13 @@
+     NM_AIR_REFL_CS_SIMD32              = 1u << 30, /* Compute kernel uses virtual 32-lane SIMD-groups (PR #108) */
+ };
+ 
++/* What a program does with memory that no binding names: it follows an address or a handle found in an argument buffer. */
++enum NmAirPointerAccess {
++    NM_AIR_POINTER_READS    = 1u << 0,
++    NM_AIR_POINTER_WRITES   = 1u << 1,
++    NM_AIR_POINTER_TEXTURES = 1u << 2, /* one of them is a picture */
++};
++
+ typedef enum NmAirBindingKind {
+     NM_AIR_BIND_BUFFER_DEVICE      = 1,
+     NM_AIR_BIND_BUFFER_CONSTANT    = 2,
+@@ -449,6 +456,8 @@
+     uint32_t            vs_clip_dist0_regid;         /* VARYING_SLOT_CLIP_DIST0 output regid (0xFC if unused) */
+     uint32_t            vs_clip_dist1_regid;         /* VARYING_SLOT_CLIP_DIST1 output regid (0xFC if unused) */
+     uint32_t            vs_clip_mask;                /* 8-bit clip distance write mask (bits 0..7) */
++
++    uint32_t            pointer_access;              /* NmAirPointerAccess */
+ } NmAirReflection;
+ 
+ typedef struct NmAirCompiledShader {
+diff --color --color=never -ruN a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+--- a/cpp/air-to-nir/src/air_cache.cpp	2026-12-29 16:45:29
++++ b/cpp/air-to-nir/src/air_cache.cpp	2026-12-29 16:49:20
+@@ -559,6 +559,7 @@
+     put_u32(b, r.vs_clip_dist0_regid);
+     put_u32(b, r.vs_clip_dist1_regid);
+     put_u32(b, r.vs_clip_mask);
++    put_u32(b, r.pointer_access);
+ }
+ 
+ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
+@@ -611,7 +612,7 @@
+     ok = ok && rd.get_u32(r.imm_const_offset_vec4) &&
+          rd.get_u32(r.vs_driver_param_offset_vec4) && rd.get_u32(r.vs_driver_param_dwords) &&
+          rd.get_u32(r.vs_clip_dist0_regid) && rd.get_u32(r.vs_clip_dist1_regid) &&
+-         rd.get_u32(r.vs_clip_mask);
++         rd.get_u32(r.vs_clip_mask) && rd.get_u32(r.pointer_access);
+     return ok;
+ }
+ 
+diff --color --color=never -ruN a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp	2026-12-29 16:45:29
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp	2026-12-29 16:49:20
+@@ -53,6 +53,63 @@
+     dst[62] = '\0';
+ }
+ 
++// A handle of the heaps that argument buffers point into (make_tex_bindless_handle: set 2), not of a binding.
++bool is_heap_picture(const nir_src &handle) {
++    nir_intrinsic_instr *r = nir_src_as_intrinsic(handle);
++    return r && r->intrinsic == nir_intrinsic_bindless_resource_ir3 && nir_intrinsic_desc_set(r) == 2u;
++}
++
++// NmAirPointerAccess: memory the program reaches by an address or a handle it found in memory. The driver knows the bound resources of a step and
++// waits for them; of these it knows nothing, so it has to be told that there are some.
++uint32_t pointer_access_of(nir_shader *nir) {
++    constexpr uint32_t R = NM_AIR_POINTER_READS, W = NM_AIR_POINTER_WRITES, T = NM_AIR_POINTER_TEXTURES;
++    uint32_t got = 0u;
++    nir_foreach_function_impl (impl, nir) {
++        nir_foreach_block (block, impl) {
++            nir_foreach_instr (instr, block) {
++                if (instr->type == nir_instr_type_tex) {
++                    nir_tex_instr *tex = nir_instr_as_tex(instr);
++                    const int at = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
++                    if (at >= 0 && is_heap_picture(tex->src[at].src)) got |= R | T;
++                    continue;
++                }
++                if (instr->type != nir_instr_type_intrinsic) continue;
++                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                switch (intr->intrinsic) {
++                case nir_intrinsic_load_global:
++                case nir_intrinsic_load_global_offset:
++                case nir_intrinsic_load_global_constant:
++                case nir_intrinsic_load_global_constant_offset:
++                case nir_intrinsic_copy_global_to_uniform_ir3:
++                    got |= R;
++                    break;
++                case nir_intrinsic_store_global:
++                case nir_intrinsic_store_global_offset:
++                    got |= W;
++                    break;
++                case nir_intrinsic_global_atomic:
++                case nir_intrinsic_global_atomic_swap:
++                    got |= R | W;
++                    break;
++                case nir_intrinsic_bindless_image_load:
++                    if (is_heap_picture(intr->src[0])) got |= R | T;
++                    break;
++                case nir_intrinsic_bindless_image_store:
++                    if (is_heap_picture(intr->src[0])) got |= W | T;
++                    break;
++                case nir_intrinsic_bindless_image_atomic:
++                case nir_intrinsic_bindless_image_atomic_swap:
++                    if (is_heap_picture(intr->src[0])) got |= R | W | T;
++                    break;
++                default:
++                    break;
++                }
++            }
++        }
++    }
++    return got;
++}
++
+ void mark_readonly_global_loads(nir_shader *nir) {
+     static const bool s_enable = []() {
+         const char *e = std::getenv("NM_AIR_PREAMBLE_GLOBAL_OPT");
+@@ -1129,6 +1186,7 @@
+     }
+ 
+     const bool nir_uses_fp16 = (nir->info.bit_sizes_float & 16u) != 0;
++    const uint32_t pointer_access = pointer_access_of(nir);   // here: ir3_shader_from_nir takes `nir`
+     // W12 G21 (UniXNU/NativeMetal PR #74, BSD-2-Clause-Patent): a CS that stores to (or does atomics
+     // on) a 3D or array image; scanned here, before ir3_shader_from_nir takes `nir`.
+     bool nir_cs_writes_3d_image = false;
+@@ -1443,6 +1501,7 @@
+     // on the chip id: never on A740/A750 (gen7) or A840 (a8xx_gen2).
+     const bool double_pvtmem_erratum =
+         (chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_830_KGSL);
++    refl.pointer_access = pointer_access;
+     if (double_pvtmem_erratum) refl.flags |= NM_AIR_REFL_QCTDD10982019_PVTMEM2X;
+     // W12 G21 (UniXNU/NativeMetal PR #74, BSD-2-Clause-Patent): reflection bits later items read.
+     // The ir3 fields are the ones Mesa 1b7dfc3d sets (ir3_shader.h has_no_side_effects / empty /
+diff --color --color=never -ruN a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp	2026-12-29 16:45:29
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp	2026-12-29 16:49:20
+@@ -4662,6 +4662,11 @@
+                      res.nir_text.c_str());
+         return false;
+     }
++    // The driver has to hear of it: it knows bindings only, and waits between two steps because of what it hears here.
++    if (res.reflection.pointer_access != (NM_AIR_POINTER_READS | NM_AIR_POINTER_WRITES)) {
++        std::fprintf(stderr, "[FAIL] v21 tier2 argbuf: pointer_access %#x instead of reads and writes\n", res.reflection.pointer_access);
++        return false;
++    }
+     std::printf("[PASS] v21 tier2 argbuf lowers structured air.indirect_buffer to 64-bit GlobalAddr (0 Tier-1 >=256 slots, load_global+store_global)\n");
+     return true;
+ }
+diff --color --color=never -ruN a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-29 16:45:29
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-29 16:49:20
+@@ -62,6 +62,7 @@
+ #include "nm_ws_capture_skip.h"
+ #include "nm_shcache_files.h"
+ #include "nm_import_budget.h"
++#include "nm_pointer_steps.h"
+ #include "nm_surface_use_count.h"
+ #include "nm_xr10.h"
+ #include "NativeMetalPlanar.h"
+@@ -11809,6 +11810,7 @@
+     BOOL _hasReflectedSlotMask;
+     BOOL _usesArgbufSlots;
+     BOOL _usesBufferVaTable;
++    uint32_t _pointerAccess;   // NmAirPointerAccess
+     uint32_t _dynTgSlotCount;
+     uint32_t _dynTgSlots[kNMV2MaxComputeBufferSlots];
+     BOOL _usesDescSet1;
+@@ -11985,6 +11987,7 @@
+     uint32_t _subgroupSize;
+     BOOL _usesArgbufSlots;
+     BOOL _usesBufferVaTable;
++    uint32_t _pointerAccess;   // NmAirPointerAccess
+     uint32_t _dynTgSlotCount;
+     uint32_t _dynTgSlots[kNMV2MaxComputeBufferSlots];
+     BOOL _hasBindingReflection;
+@@ -13135,6 +13138,7 @@
+     NSMapTable<id<MTLResource>, NMV2DeclaredResourceEntry *> *_declaredResources;   // by pointer
+     NSMutableArray<NMV2DeclaredResourceEntry *> *_declaredSharers;   // those of them that nm_v2_shares_memory
+     NSMutableArray<NMV2Heap *> *_declaredHeaps;
++    NmPointerSteps _pointerSteps;
+     // R13 P0-1: All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
+     // for the full command-buffer lifetime; `__unsafe_unretained` eliminates 336 ARC retains/releases per dispatch.
+     __unsafe_unretained NMV2Buffer *_boundBuffers[kNMV2MaxComputeBufferSlots];
+@@ -19595,12 +19599,8 @@
+         if (singleSampleMode) {
+             req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+         }
+-        static const BOOL sTier2ArgbufEnv = []() {
+-            const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
+-            return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+-        }();
+         id<MTLDevice> airDev = fn->_device;
+-        if (sTier2ArgbufEnv || (airDev && [airDev argumentBuffersSupport] == MTLArgumentBuffersTier2)) {
++        if (airDev && [airDev argumentBuffersSupport] == MTLArgumentBuffersTier2) {
+             req.flags |= NM_AIR_FLAG_TIER2_ARGBUF;
+         }
+         if (fn->_functionType == MTLFunctionTypeFragment || forceFsDescSet1) {
+@@ -19964,6 +19964,7 @@
+         // Extract binding reflection masks for UBO vs SSBO descriptor packing (#203.1),
+         // read/write hazard tracking (#203.4), FB fetch mask (Layer 2), and #206 argbuf/subgroup metadata.
+         fn->_uboSlotMask = 0;
++        fn->_pointerAccess = r.pointer_access;
+         fn->_usedBufSlotMask = 0;
+         fn->_rwBufSlotMask = 0;
+         fn->_usedTexSlotMaskLo = 0;
+@@ -21441,6 +21442,7 @@
+     fn->_hasReflectedSlotMask = src->_hasReflectedSlotMask;
+     fn->_usesArgbufSlots = src->_usesArgbufSlots;
+     fn->_usesBufferVaTable = src->_usesBufferVaTable;
++    fn->_pointerAccess = src->_pointerAccess;
+     fn->_dynTgSlotCount = src->_dynTgSlotCount;
+     memcpy(fn->_dynTgSlots, src->_dynTgSlots, sizeof(fn->_dynTgSlots));
+     fn->_usesDescSet1 = src->_usesDescSet1;
+@@ -30532,9 +30534,47 @@
+             }
+             return;
+         }
++        if (flushMode == 4u) _pointerSteps.waitedForEverything();
+         _cmdBuf->_hasGpuCommands = YES;
+     }
+ }
++// Before each step: the wait for memory that only the programs' pointers name (nm_pointer_steps.h).
++- (void)_waitForPointerSteps {
++    const NMV2ComputePipelineState *p = _pipeline;
++    uint32_t now = 0u;
++    if (p->_pointerAccess & NM_AIR_POINTER_READS) now |= NmPointerSteps::PointerReads;
++    if (p->_pointerAccess & NM_AIR_POINTER_WRITES) now |= NmPointerSteps::PointerWrites;
++    if ((p->_pointerAccess & NM_AIR_POINTER_TEXTURES) || _csTexMaskLo != 0ULL || _csTexMaskHi != 0ULL) now |= NmPointerSteps::Pictures;
++    if (!p->_hasBindingReflection || p->_rwBufSlotMask != 0u || p->_rwTexSlotMaskLo != 0ULL || p->_rwTexSlotMaskHi != 0ULL) now |= NmPointerSteps::BoundWrites;
++    const NmPointerSteps::Wait wait = _pointerSteps.step(now, _dispatchType == MTLDispatchTypeSerial);
++    if (wait == NmPointerSteps::None) return;
++    const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, wait == NmPointerSteps::Buffers ? 3u : 4u, 1u);
++    if (rc != NM_V2_OK) {
++        NMV2_LOCK(_cmdBuf) {
++            if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"wait between compute steps failed");
++        }
++    }
++}
++// useResource: notes a write where it stands, before the first step. A bound use after it takes the note away, and a later step may write once more through
++// its pointer. So it is noted again at the end, for whatever comes after this encoder.
++- (void)_noteWritesThroughPointers {
++    if (!_pointerSteps.wrote || !_cmdBuf || !_cmdBuf->_batch) return;
++    _pointerSteps.wrote = false;
++    for (NMV2DeclaredResourceEntry *entry in _declaredResources.objectEnumerator) {
++        if (!(entry->_usage & MTLResourceUsageWrite)) continue;
++        if ([entry->_resource isKindOfClass:[NMV2Buffer class]]) {
++            NMV2Buffer *b = (NMV2Buffer *)entry->_resource;
++            nm_v2_batch_note_written(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation, b->_res.token_kind, b->_res.token_flags);
++        } else if ([entry->_resource isKindOfClass:[NMV2Texture class]]) {
++            NMV2Texture *t = (NMV2Texture *)entry->_resource;
++            nm_v2_batch_note_written(_cmdBuf->_batch, t->_res.token_id, t->_res.token_generation, t->_res.token_kind, t->_res.token_flags);
++            if (t->_plane1Res.token_id != 0) {
++                nm_v2_batch_note_written(_cmdBuf->_batch, t->_plane1Res.token_id, t->_plane1Res.token_generation, t->_plane1Res.token_kind,
++                                         t->_plane1Res.token_flags);
++            }
++        }
++    }
++}
+ - (void)memoryBarrierWithResources:(const id<MTLResource> __nonnull [__nonnull])resources count:(NSUInteger)count {
+     BOOL allStandaloneBuffers = (resources != nullptr && count > 0);
+     for (NSUInteger i = 0; allStandaloneBuffers && i < count; ++i) {
+@@ -30570,6 +30610,7 @@
+ - (void)insertCompressedTextureReinterpretationFlush {}
+ - (void)insertUncompressedToCompressedFlush {}
+ - (void)endEncoding {
++    [self _noteWritesThroughPointers];
+     for (uint32_t i = 0; i < kNMV2MaxComputeBufferSlots; ++i) {
+         _boundTransientBuffers[i] = nil;
+     }
+@@ -31279,6 +31320,7 @@
+         }
+         nm_v2_cb_retain_fast(_cmdBuf, indirectBuf);
+     }
++    [self _waitForPointerSteps];
+ 
+     const uint32_t csReflBufMask = nm_v2_disable_bindless_skip() ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask;
+     const BOOL needCsBindless =
+@@ -35719,6 +35761,15 @@
+     NMV2DeviceState *st = nm_v2_state(device);
+     return (st && nm_chip_is_gen8(st->_devInfo.chip_id) != 0) ? YES : NO;
+ }
++// Argument buffers as Metal 3 programs use them (Tier 2: pointers and handles in memory). On the A840 since tools/ordertest and tools/tabletest passed there:
++// word nm-argbuf=1, or NATIVE_METAL_TIER2_ARGBUF=1 for one process. Without it such a program reads zeros and its writes are lost, without a word.
++static inline BOOL nm_v2_argument_tables(id device) {
++    static const BOOL gen8 = []() -> BOOL {
++        const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
++        return (e && (e[0] == '0' || e[0] == '1')) ? e[0] == '1' : nm_v2_boot_word_present("nm-argbuf=1");
++    }();
++    return !nm_v2_device_is_gen8(device) || gen8;
++}
+ // f884d7e had no method of its own for some getters; the device class's superclass answered them.
+ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+     Class superCls = nm_v2_device_superclass();
+@@ -35989,7 +36040,7 @@
+     // supportsArgumentBuffersTier2 / maxArgumentBufferSamplerCount above; loud error
+     // on fake/null encode writes (see NMV2ArgumentEncoder). The AIR compile-flag pick
+     // above only tests ==Tier2, so gen8 shader compilation is unchanged.
+-    return nm_v2_device_is_gen8(self) ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2;
++    return nm_v2_argument_tables(self) ? MTLArgumentBuffersTier2 : MTLArgumentBuffersTier1;
+ }
+ - (BOOL)areRasterOrderGroupsSupported { return NO; }
+ - (BOOL)areBarycentricCoordsSupported { return nm_v2_device_is_gen8(self) ? NO : YES; }
+@@ -36085,8 +36136,8 @@
+ - (BOOL)supportsViewportAndScissorArray { return YES; }
+ - (BOOL)supportsArrayOfTextures { return YES; }
+ - (BOOL)supportsArrayOfSamplers { return YES; }
+-- (BOOL)supportsArgumentBuffers { return nm_v2_device_is_gen8(self) ? NO : YES; }
+-- (BOOL)supportsArgumentBuffersTier2 { return nm_v2_device_is_gen8(self) ? NO : YES; }
++- (BOOL)supportsArgumentBuffers { return nm_v2_argument_tables(self); }
++- (BOOL)supportsArgumentBuffersTier2 { return nm_v2_argument_tables(self); }
+ - (BOOL)supportsNativeHardwareFP16 { return YES; }
+ - (BOOL)supportsSIMDGroup { return YES; }
+ - (BOOL)supportsSIMDShufflesAndBroadcast { return YES; }
+@@ -40857,7 +40908,7 @@
+     {
+         CC_SHA256_CTX ctx;
+         CC_SHA256_Init(&ctx);
+-        const uint32_t specWords[20] = {
++        const uint32_t specWords[21] = {
+             fn->_constlenVec4s, fn->_fullRegs, fn->_halfRegs, fn->_branchstack,
+             fn->_sharedSizeBytes, fn->_shaderFlags,
+             fn->_pvtmemSizeBytes, fn->_pvtmemPerWave ? 1u : 0u,
+@@ -40866,7 +40917,7 @@
+             fn->_immConstOffsetVec4,
+             fn->_uboSlotMask, fn->_rwBufSlotMask, fn->_subgroupSize,
+             (fn->_usesArgbufSlots ? 1u : 0u) | (fn->_usesBufferVaTable ? 2u : 0u),
+-            fn->_hasBindingReflection ? 1u : 0u,
++            fn->_hasBindingReflection ? 1u : 0u, fn->_pointerAccess,
+         };
+         CC_SHA256_Update(&ctx, specWords, (CC_LONG)sizeof(specWords));
+         const uint64_t rwTexMasks[2] = { fn->_rwTexSlotMaskLo, fn->_rwTexSlotMaskHi };
+@@ -41006,6 +41057,7 @@
+     pso->_subgroupSize = fn->_subgroupSize;
+     pso->_usesArgbufSlots = fn->_usesArgbufSlots;
+     pso->_usesBufferVaTable = fn->_usesBufferVaTable;
++    pso->_pointerAccess = fn->_pointerAccess;
+     pso->_maxBindlessSlot = fn->_maxReflectedBindlessSlot;
+     memcpy(pso->_reflectedSlotMask, fn->_reflectedSlotMask, sizeof(pso->_reflectedSlotMask));
+     pso->_hasReflectedSlotMask = fn->_hasReflectedSlotMask;
+@@ -42556,7 +42608,7 @@
+ // fallback in sampleTimestamps: is scaled into the same tick units, so this frequency
+ // is a hardware constant and never changes over a device's lifetime.
+ - (uint64_t)queryTimestampFrequency { return NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ; }
+-- (NSUInteger)maxArgumentBufferSamplerCount { return nm_v2_device_is_gen8(self) ? 0u : 2048u; }
++- (NSUInteger)maxArgumentBufferSamplerCount { return nm_v2_argument_tables(self) ? 2048u : 0u; }
+ // No FP-capability bits are claimed for any precision.
+ - (NSUInteger)singleFPConfig { return 0; }
+ - (NSUInteger)halfFPConfig { return 0; }
+diff --color --color=never -ruN a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h	2026-12-29 16:45:29
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h	2026-12-29 16:49:20
+@@ -693,6 +693,9 @@
+                                         NmV2LinearMipLayout *out_layout);
+ int32_t nm_v2_batch_use_resource(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen,
+                                  uint16_t res_kind, uint16_t res_flags, uint32_t is_write);
++/* A write that already happened: nothing waits here, whatever uses the resource next does. */
++int32_t nm_v2_batch_note_written(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen,
++                                 uint16_t res_kind, uint16_t res_flags);
+ int32_t nm_v2_batch_dispatch_compute_indirect(NmV2CommandBatch *batch,
+                                               uint64_t ind_id, uint32_t ind_gen,
+                                               uint16_t ind_kind, uint16_t ind_flags,
+diff --color --color=never -ruN a/objc/NativeAdrenoMetalV2/nm_pointer_steps.h b/objc/NativeAdrenoMetalV2/nm_pointer_steps.h
+--- a/objc/NativeAdrenoMetalV2/nm_pointer_steps.h	1970-01-01 08:00:00
++++ b/objc/NativeAdrenoMetalV2/nm_pointer_steps.h	2026-12-29 16:49:20
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: MIT
++// Which steps of a compute encoder have to wait for the ones before them because of memory that no binding names.
++//
++// A serial encoder promises that a step sees what the steps before it wrote. The planner (HazardTracker) keeps that promise for the bound resources of
++// a step. What a program reaches by a pointer or a handle out of an argument buffer it can't know: useResource: says which resources an encoder may
++// use, not which step does, and a heap or a residency set says even less. So two steps wait as soon as one of them uses pointers and one of them
++// writes, whatever the memory is; two steps that only use bindings stay the planner's business. In a concurrent encoder the application says it.
++#ifndef NM_POINTER_STEPS_H
++#define NM_POINTER_STEPS_H
++
++#include <cstdint>
++
++struct NmPointerSteps {
++    enum : uint32_t { PointerReads = 1u, PointerWrites = 2u, Pictures = 4u, BoundWrites = 8u, Any = 16u };
++    enum Wait { None, Buffers, Everything };
++
++    uint32_t since = 0u;   // what the steps since the last wait for everything did
++    bool wrote = false;    // a step of this encoder wrote through a pointer
++
++    // The wait that has to come before this step; the step then counts as done.
++    Wait step(uint32_t now, bool serial) {
++        now |= Any;
++        constexpr uint32_t pointers = PointerReads | PointerWrites, writes = PointerWrites | BoundWrites;
++        wrote = wrote || (now & PointerWrites) != 0u;
++        const bool wait = serial && (((since & pointers) && (now & writes)) || ((since & writes) && (now & pointers)) ||
++                                     ((since & PointerWrites) && now) || ((now & PointerWrites) && since));
++        // A picture may be the same memory as a buffer, and its writes wait in other caches.
++        const Wait kind = !wait ? None : ((since | now) & Pictures) ? Everything : Buffers;
++        since = wait ? now : (since | now);
++        return kind;
++    }
++    void waitedForEverything() { since = 0u; }
++};
++
++#endif
+diff --color --color=never -ruN a/objc/NativeAdrenoMetalV2/tests/nm_pointer_steps_test.cpp b/objc/NativeAdrenoMetalV2/tests/nm_pointer_steps_test.cpp
+--- a/objc/NativeAdrenoMetalV2/tests/nm_pointer_steps_test.cpp	1970-01-01 08:00:00
++++ b/objc/NativeAdrenoMetalV2/tests/nm_pointer_steps_test.cpp	2026-12-29 16:49:20
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: MIT
++// Random encoders on a model of the memory: every step may use a few places, some bound and some through a pointer. The model of the planner waits for
++// bound places; NmPointerSteps has to fill exactly the gaps: after both, no step may use a place that an earlier step still writes, nor write one that is
++// still read. And it may not wait where bindings alone are used.
++#include "../nm_pointer_steps.h"
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++
++int main() {
++    std::mt19937 rng(20261229);
++    constexpr int kPlaces = 5;
++    long waits = 0, steps = 0, pointerSteps = 0;
++    for (int round = 0; round < 200000; ++round) {
++        NmPointerSteps s;
++        bool writing[kPlaces]{}, reading[kPlaces]{};   // by steps that nobody waited for yet
++        const bool tables = (rng() & 3u) != 0u;        // every fourth encoder uses bindings only
++        for (int n = 0; n < 8; ++n, ++steps) {
++            uint32_t now = 0u; bool bound[kPlaces]{}, r[kPlaces]{}, w[kPlaces]{}; const bool pictures = (rng() & 7u) == 0u;
++            for (int p = 0; p < kPlaces; ++p) {
++                if (rng() & 1u) continue;
++                bound[p] = !tables || (rng() & 1u); const bool write = (rng() & 1u) != 0u; (write ? w : r)[p] = true;
++                now |= bound[p] ? (write ? NmPointerSteps::BoundWrites : 0u) : (write ? NmPointerSteps::PointerWrites : NmPointerSteps::PointerReads);
++            }
++            if (pictures) now |= NmPointerSteps::Pictures;
++            const uint32_t before = s.since;
++            const NmPointerSteps::Wait wait = s.step(now, true);
++            if (now & (NmPointerSteps::PointerReads | NmPointerSteps::PointerWrites)) ++pointerSteps;
++            if (wait != NmPointerSteps::None) {
++                ++waits;
++                for (int p = 0; p < kPlaces; ++p) writing[p] = reading[p] = false;
++                if (!tables) { std::printf("waited although only bindings are used\n"); return 1; }
++                if ((wait == NmPointerSteps::Everything) != (((before | now) & NmPointerSteps::Pictures) != 0u)) { std::printf("wrong kind of wait\n"); return 1; }
++            }
++            // The planner: it knows a place only from steps that had it bound, so between two bound uses it waits.
++            static bool knownWrite[kPlaces], knownRead[kPlaces]; if (n == 0) for (int p = 0; p < kPlaces; ++p) knownWrite[p] = knownRead[p] = false;
++            for (int p = 0; p < kPlaces; ++p) {
++                if (!(r[p] || w[p])) continue;
++                if (bound[p] && (knownWrite[p] || (w[p] && knownRead[p]))) { writing[p] = reading[p] = false; knownWrite[p] = knownRead[p] = false; }
++                if (writing[p] || (w[p] && reading[p])) { std::printf("round %d step %d: place %d is used too early\n", round, n, p); return 1; }
++            }
++            for (int p = 0; p < kPlaces; ++p) {
++                writing[p] |= w[p]; reading[p] |= r[p];
++                if (bound[p]) { knownWrite[p] |= w[p]; knownRead[p] |= r[p]; }
++            }
++        }
++    }
++    NmPointerSteps c;   // a concurrent encoder never waits by itself, but remembers that it wrote
++    if (c.step(NmPointerSteps::PointerWrites, false) != NmPointerSteps::None || c.step(NmPointerSteps::PointerReads, false) != NmPointerSteps::None || !c.wrote) { std::printf("concurrent\n"); return 1; }
++    std::printf("pointer steps: %ld steps, %ld with pointers, %ld waits\n", steps, pointerSteps, waits);
++    return waits > 0 ? 0 : 1;
++}
+diff --color --color=never -ruN a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-29 16:45:29
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-29 16:49:20
+@@ -16,6 +16,7 @@
+ 
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
++#include "../nm_pointer_steps.h"
+ #import <OSLog/OSLog.h>
+ #include <os/log.h>
+ #import <IOSurface/IOSurface.h>
+@@ -5525,6 +5526,32 @@
+         [enc dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+         const uint64_t afterDisp10 = desc_arena_offset(cb);
+         assert(afterDisp10 == afterDisp9 + afterDisp1);
++
++        // Programs that use pointers wait for each other in a serial encoder (nm_pointer_steps.h), not in a concurrent one; programs that use
++        // bindings only never do. `since` starts anew with the step that waited. 1 = reads, 2 = writes (NmAirPointerAccess).
++        for (int serial = 1; serial >= 0; --serial) {
++            id<MTLComputeCommandEncoder> pe =
++                [cb computeCommandEncoderWithDispatchType:serial ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent];
++            [pe setComputePipelineState:cps];
++            [pe setBuffer:buf0 offset:0 atIndex:0];
++            [pe useResource:buf1 usage:MTLResourceUsageRead | MTLResourceUsageWrite];
++            const NmPointerSteps *steps = (const NmPointerSteps *)((const uint8_t *)(__bridge const void *)pe +
++                                                                   ivar_getOffset(class_getInstanceVariable([(id)pe class], "_pointerSteps")));
++            auto go = [&](uint32_t access) {
++                set_ivar_bytes(cps, "_pointerAccess", &access, sizeof(access));
++                [pe dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
++                return steps->since & (NmPointerSteps::PointerReads | NmPointerSteps::PointerWrites);
++            };
++            assert(go(1u) == 1u && go(1u) == 1u && !steps->wrote);
++            assert(go(2u) == (serial ? 2u : 3u) && steps->wrote);
++            assert(go(1u) == (serial ? 1u : 3u));
++            assert(go(2u) == (serial ? 2u : 3u));
++            assert(go(0u) == (serial ? 0u : 3u));
++            [pe memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
++            assert(steps->since == 0u);
++            [pe endEncoding];
++            assert(!steps->wrote);   // the declared buffer was noted as written
++        }
+ 
+         [enc endEncoding];
+         [cb commit]; // Async OpenGL submit via _submitQueue
+diff --color --color=never -ruN a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs	2026-12-29 16:45:29
++++ b/rust/metal-plan/src/batch_builder.rs	2026-12-29 16:49:20
+@@ -668,6 +668,10 @@
+         token: NmResourceToken,
+         access_mask: u32,
+     } = 38966,
++    /// A compute encoder ended that wrote `token` through a pointer; see `note_written`.
++    NoteWritten {
++        token: NmResourceToken,
++    } = 39934,
+ }
+ 
+ /// NM_A840_UBWC_MIP (read once, default on): UBWC mipgen in the planner. The C++ layout
+@@ -1017,6 +1021,16 @@
+         }
+     }
+ 
++    /// A declared resource was written through a pointer by now (end of a compute encoder). `use_resource` recorded that write before the
++    /// encoder's first step; a bound use in the encoder waited for it and took it out of the history. Recorded again without a wait of its own, so
++    /// that the next user waits for the steps after that one too.
++    pub fn note_written(&mut self, token: NmResourceToken) {
++        if self.active_pass_id == 0 {
++            self.explicit_leases.add(token, ACCESS_WRITE);
++            self.ops.push(PlannedOp::NoteWritten { token });
++        }
++    }
++
+     pub fn begin_render_pass(&mut self, unsplittable: bool) -> Result<u32, PlanError> {
+         if self.active_pass_id != 0 {
+             return Err(PlanError::PassAlreadyOpen(self.active_pass_id));
+@@ -7621,6 +7635,10 @@
+                         reserved: 0,
+                     });
+                 }
++                PlannedOp::NoteWritten { token } => {
++                    let stages = stage_mask::COMPUTE | stage_mask::VERTEX | stage_mask::FRAGMENT;
++                    let _ = hazards.record_access(registry, token, stages, ACCESS_READ | ACCESS_WRITE);
++                }
+                 PlannedOp::UseResource { token, access_mask } => {
+                     // Bindless/heap residency declarations outside render passes represent
+                     // shader accesses (COMPUTE|VERTEX|FRAGMENT); CCU/Blit/Indirect/Present
+@@ -11287,6 +11305,36 @@
+             }),
+             "UseResource write -> Blit fill must barrier [SP, BLIT]"
+         );
++    }
++
++    #[test]
++    fn a_write_through_a_pointer_is_waited_for_after_its_encoder() {
++        // An encoder declares a buffer for writing, reads it bound (that waits and takes the declared write out of the history) and then writes it
++        // through a pointer, which only the end of the encoder tells. What reads the buffer next has to wait, and the note itself does not.
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let buf = reg_buf(&mut reg, 10, 4096);
++        let other = reg_buf(&mut reg, 11, 4096);
++        let waits = |note: bool| {
++            let mut plan = CommandPlan::new(80, BackendKind::XnuAdreno, 0, 0);
++            plan.use_resource(buf, ACCESS_READ | ACCESS_WRITE);
++            plan.blit_copy_buffer(buf, 0, other, 0, 64);
++            if note {
++                plan.note_written(buf);
++            }
++            let before = plan.ops.len();
++            plan.blit_copy_buffer(buf, 0, other, 64, 64);
++            let mut cache = CacheOwnershipTracker::default();
++            let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let (cmds, _) = decode_batch(&frozen.batch_bytes);
++            let sp = stage_mask::COMPUTE | stage_mask::VERTEX | stage_mask::FRAGMENT;
++            let from_shader = cmds
++                .iter()
++                .filter(|c| c.opcode == CommandOpcode::Barrier as u16 && c.inline_args[0] as u32 & sp == sp)
++                .count();
++            (before, from_shader)
++        };
++        assert_eq!(waits(false).1, 1, "the declared write is waited for once");
++        assert_eq!(waits(true).1, 2, "the write through the pointer is waited for too");
+     }
+ 
+     #[test]
+diff --color --color=never -ruN a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs	2026-12-29 16:45:29
++++ b/rust/native-metal-v2-ffi/src/lib.rs	2026-12-29 16:49:20
+@@ -7211,6 +7211,28 @@
+     })
+ }
+ 
++/// A write that already happened through a pointer: nothing waits here, whatever uses the resource next does.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_note_written(
++    batch: *mut NmV2CommandBatch,
++    res_id: u64,
++    res_gen: u32,
++    res_kind: u16,
++    res_flags: u16,
++) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() || res_id == 0 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let b = unsafe { &*batch };
++        let Ok(mut p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        p.note_written(token_from_raw(res_id, res_gen, res_kind, res_flags));
++        NM_V2_OK
++    })
++}
++
+ #[unsafe(no_mangle)]
+ #[allow(clippy::too_many_arguments)]
+ pub extern "C" fn nm_v2_batch_dispatch_compute_indirect(

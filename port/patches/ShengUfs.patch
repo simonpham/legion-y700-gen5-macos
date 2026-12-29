@@ -1,7 +1,7 @@
 Changes to https://github.com/UniXNU/ShengUfs at 31f953f472bc6c06a0483585583283a7fb3ff2ce
 
 diff --git a/NativeUfs.cpp b/NativeUfs.cpp
-index f40f0a9..2854e3a 100644
+index f40f0a9..33243d6 100644
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
 @@ -15,6 +15,7 @@
@@ -151,7 +151,7 @@ index f40f0a9..2854e3a 100644
    write32 (gHost.hc, 0x18, enc);
    __asm__ volatile ("dsb sy" ::: "memory");
    const uint32_t rb = read32 (gHost.hc, 0x18);
-@@ -1476,6 +1521,73 @@ static void hostConfigureWriteBooster (void)
+@@ -1476,6 +1521,76 @@ static void hostConfigureWriteBooster (void)
      });
  }
  
@@ -173,6 +173,9 @@ index f40f0a9..2854e3a 100644
 +  IODelay (20);
 +  return true;
 +}
++// For who watches the storage from outside (SourceStorage.cpp): how many repairs there were, twice, and 1 more while one goes on; each ends by itself.
++extern "C" uint32_t native_ufs_repairs (void) { return static_cast<uint32_t> (gRecoverStats.events << 1) | (__atomic_load_n (&gRecoverBusy, __ATOMIC_ACQUIRE) != 0); }
++
 +// debug.baldur_ufs_recover_test: 1 the next READ(10) counts as never completed and is taken back, 2 it leads to a host reset, 3 to one with the
 +// device's reset line. Reads as the test that still waits for its read, or 0.
 +extern "C" int native_ufs_recover_test (int level)
@@ -225,7 +228,7 @@ index f40f0a9..2854e3a 100644
  // The request list on a write-combined page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots use
  // entries 0..n-1. With 32 entries and region A's 16 slots, region B adds slots 16..31. Any refusal (allocation, address beyond the
  // stream's bypass width or 32 bits without 64-bit addressing, mapping) keeps region A's list and entries 0, 2, ...
-@@ -1832,6 +1944,11 @@ static bool hostBringUp (const char **why)
+@@ -1832,6 +1947,11 @@ static bool hostBringUp (const char **why)
    }
    hostSlotsUpgrade (regionSlots, entries, wide, !ufsCoherenceWanted ());
    if (!hostStartQueue (why)) return false;
@@ -237,7 +240,7 @@ index f40f0a9..2854e3a 100644
    gRootDiagnostic.stage = "NOP OUT";
    // NOP OUT proves the transport before touching the SCSI layer.
    if (hostNop () != kIOReturnSuccess) {
-@@ -1872,6 +1989,7 @@ static bool hostBringUp (const char **why)
+@@ -1872,6 +1992,7 @@ static bool hostBringUp (const char **why)
        hostEnableInterrupt ();
        hostConfigureAutoHibern8 ();
        hostConfigureWriteBooster ();
@@ -245,7 +248,7 @@ index f40f0a9..2854e3a 100644
        return true;
      }
      if (gHost.poisoned) break;
-@@ -2396,7 +2514,8 @@ extern "C" int native_ufs_dme_get (uint32_t attribute, uint32_t selector, uint32
+@@ -2396,7 +2517,8 @@ extern "C" int native_ufs_dme_get (uint32_t attribute, uint32_t selector, uint32
    IOLockLock (gHost.lock);
    int ok = 0;
    *value = 0xffffffffU;
@@ -255,7 +258,7 @@ index f40f0a9..2854e3a 100644
      hostWrite (0x20, 1U << 10);                       // clear a stale UIC completion
      hostWrite (0x94, (attribute << 16) | (selector & 0xffff));
      hostWrite (0x98, 0);
-@@ -2576,6 +2695,12 @@ static void rootDiagnosticFailure (const char *reason)
+@@ -2576,6 +2698,12 @@ static void rootDiagnosticFailure (const char *reason)
    gRootDiagnostic.failures = native_ufs_block_failures;
    formatUfsRootDiagnostics (gRootDiagnosticText, sizeof (gRootDiagnosticText), gRootDiagnostic, reason);
    strlcat (gRootDiagnosticText, gRootMediaText, sizeof (gRootDiagnosticText));
@@ -268,7 +271,7 @@ index f40f0a9..2854e3a 100644
    panic ("%s", gRootDiagnosticText);
  }
  
-@@ -2855,11 +2980,11 @@ bool NativeUfsBlock::configureVerification ()
+@@ -2855,11 +2983,11 @@ bool NativeUfsBlock::configureVerification ()
    }
    gRootDiagnostic.stage = "policy storage";
    vm_size_t tableBytes = round_page (static_cast<vm_size_t> (manifestBytes));
@@ -282,7 +285,7 @@ index f40f0a9..2854e3a 100644
    gRootDiagnostic.stage = "policy allocation";
    if (kmem_alloc (kernel_map, &verifiedStorage, verifiedStorageBytes,
                    static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA), VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
-@@ -3132,7 +3257,7 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
+@@ -3132,7 +3260,7 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
    const uint64_t now = mach_absolute_time ();
    for (unsigned slot = 0; slot < kSlots; ++slot) {
      const uint64_t at = __atomic_load_n (&gSlotIssuedAt[slot], __ATOMIC_RELAXED);
@@ -291,7 +294,7 @@ index f40f0a9..2854e3a 100644
    }
    snprintf (out, size, "UFS direct=%llu staged=%llu busy=%llu long=%c/%u pauses=%llu/%lluus spins=%llu/%lluus yields=%llu "
              "done=%llu/%llu/%llu/%llu/%llu old=%llu/%x/%u takers=%u poison=%u/%x/%x irqs=%llu sleeps=%llu wakes=%llu/%lluus "
-@@ -3153,6 +3278,14 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
+@@ -3153,6 +3281,14 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
              __atomic_load_n (&gUfsAh8Reg, __ATOMIC_RELAXED));
  }
  
@@ -306,7 +309,7 @@ index f40f0a9..2854e3a 100644
  void NativeUfsBlock::free ()
  {
  #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
-@@ -3537,7 +3670,8 @@ bool NativeUfs::startRoot (IOService *provider)
+@@ -3537,7 +3673,8 @@ bool NativeUfs::startRoot (IOService *provider)
      IOFree (layout, sizeof (RootLayout));
      return false;
    }

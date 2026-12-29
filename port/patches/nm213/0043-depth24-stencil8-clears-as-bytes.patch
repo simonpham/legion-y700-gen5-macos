@@ -1,0 +1,109 @@
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1295,6 +1295,9 @@
+         // FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 with the aspect write mask.
+         const enum a6xx_format ds_a2d_fmt = is_d16 ? FMT6_16_UNORM
+             : (is_d24s8 ? FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 : FMT6_32_FLOAT);
++        // Mesa tu_clear_blit.cc format_to_ifmt: that view is four unorm bytes. With R2D_FLOAT32 the first such clear
++        // stops the Adreno 840 for good (flag cache and UCHE stay busy); Z16 and Z32 are floats to the 2D engine.
++        const enum adreno_2d_ifmt ds_ifmt = is_d24s8 ? R2D_UNORM8 : R2D_FLOAT32;
+         const uint32_t ds_clear_mask = is_d24s8
+             ? ((ds.load_action == NM_LOAD_ACTION_CLEAR ? 0x7u : 0u) |
+                (ds_s_load == NM_LOAD_ACTION_CLEAR ? 0x8u : 0u))
+@@ -1303,11 +1306,11 @@
+         if (st != NM_EMIT_OK) return st;
+         st = writer.emit_reg32(A6XX_RB_A2D_BLT_CNTL(
+             .rotate = ROTATE_0, .solid_color = true, .color_format = ds_a2d_fmt,
+-            .mask = ds_clear_mask, .ifmt = R2D_FLOAT32, .raster_mode = TYPE_TILED));
++            .mask = ds_clear_mask, .ifmt = ds_ifmt, .raster_mode = TYPE_TILED));
+         if (st != NM_EMIT_OK) return st;
+         st = writer.emit_reg32(GRAS_A2D_BLT_CNTL(
+             NM_PM4_CHIP, .rotate = ROTATE_0, .solid_color = true, .color_format = ds_a2d_fmt,
+-            .mask = ds_clear_mask, .ifmt = R2D_FLOAT32, .raster_mode = TYPE_TILED));
++            .mask = ds_clear_mask, .ifmt = ds_ifmt, .raster_mode = TYPE_TILED));
+         if (st != NM_EMIT_OK) return st;
+         st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(
+             NM_PM4_CHIP, .type = A6XX_TEX_2D, .start_offset_texels = 0));
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -4822,8 +4822,52 @@
+     }
+ }
+ 
++// The 2D engine's internal format of a depth clear, in the RB and in the GRAS register (Mesa format_to_ifmt). A D24S8 plane is
++// cleared as four unorm bytes; R2D_FLOAT32 there stops the Adreno 840 (tools/pm4-probe of the Y700 port: every time, any size).
++void test_ds_clear_format() {
++    const struct {
++        const char *name;
++        uint32_t depth_fmt, hw_fmt, ifmt;
++        bool stencil_only;
++    } cases[] = {
++        {"Depth16Unorm", NM_FMT_DEPTH16_UNORM, FMT6_16_UNORM, R2D_FLOAT32, false},
++        {"Depth32Float", NM_FMT_DEPTH32_FLOAT, FMT6_32_FLOAT, R2D_FLOAT32, false},
++        {"Depth24Stencil8", NM_FMT_DEPTH24_STENCIL8, FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8, R2D_UNORM8, false},
++        {"Depth24Stencil8, stencil", NM_FMT_DEPTH24_STENCIL8, FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8, R2D_UNORM8, true},
++    };
++    const uint32_t rb = REG_A6XX_RB_A2D_BLT_CNTL, gras = GRAS_A2D_BLT_CNTL(A8XX, .solid_color = true).reg;
++    for (const auto &k : cases) {
++        Pass p{NM_RENDER_MODE_SYSMEM, 320, 160, 0, NM_LOAD_ACTION_CLEAR};
++        p.depth = true;
++        p.depth_fmt = k.depth_fmt;
++        p.depth_load = p.stencil_clear_only = k.stencil_only;
++        std::vector<uint32_t> w;
++        const NmEmitStatus st = emit(0x44050a31u, true, make_batch(p, false), &w);
++        CHECK(st == NM_EMIT_OK, "ds clear, %s: emit rc=%d [%s]", k.name, static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
++        uint32_t cntl[2] = {}, clears = 0u;
++        for (size_t i = 0; i < w.size();) {
++            const bool regs = (w[i] >> 28) == 4u;
++            const uint32_t count = w[i] & (regs ? 0x7Fu : 0x3FFFu), first = (w[i] >> 8) & 0x3FFFFu;
++            for (uint32_t r = 0; regs && r < count; ++r) {
++                if (first + r == rb) cntl[0] = w[i + 1u + r];
++                if (first + r == gras) cntl[1] = w[i + 1u + r];
++            }
++            if (!regs && ((w[i] >> 16) & 0x7Fu) == CP_BLIT &&
++                (cntl[0] & A6XX_RB_A2D_BLT_CNTL_COLOR_FORMAT__MASK) == A6XX_RB_A2D_BLT_CNTL_COLOR_FORMAT(static_cast<a6xx_format>(k.hw_fmt))) {
++                ++clears;
++                for (const uint32_t v : cntl)
++                    CHECK((v & A6XX_RB_A2D_BLT_CNTL_IFMT__MASK) == A6XX_RB_A2D_BLT_CNTL_IFMT(static_cast<adreno_2d_ifmt>(k.ifmt)),
++                          "ds clear, %s: A2D_BLT_CNTL 0x%08x, its internal format is not %u", k.name, v, k.ifmt);
++            }
++            i += 1u + count;
++        }
++        std::printf("A840   ds clear, %-26s %u clear(s), RB 0x%08x GRAS 0x%08x\n", k.name, clears, cntl[0], cntl[1]);
++        CHECK(clears == 1u, "ds clear, %s: %u clears of the depth plane, not 1", k.name, clears);
++    }
++}
++
+ int main(int argc, char **argv) {
+-    static const char *const kModes[] = {"layout", "bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
++    static const char *const kModes[] = {"layout", "ds-clear", "bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+                                          "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+@@ -4838,7 +4882,7 @@
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+-                     "usage: %s layout|on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
++                     "usage: %s layout|ds-clear|on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+                      "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t|dsmips [batch-dir]\n",
+                      argv[0]);
+@@ -4897,6 +4941,15 @@
+         std::printf("PASS: layout: the cache layout is written when it changes, on BR, with the CCUs clean and idle\n");
+         return 0;
+     }
++    if (std::strcmp(argv[1], "ds-clear") == 0) {
++        test_ds_clear_format();
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: ds-clear: the 2D engine clears Z16 and Z32 as floats and Z24S8 as unorm bytes\n");
++        return 0;
++    }
+     if (std::strcmp(argv[1], "dsmips") == 0) {
+         test_ds_mips();
+         if (g_fail) {

@@ -1,0 +1,146 @@
+Metal: is_null_texture() is true for an argument that has no texture
+
+A shader may leave a texture argument out and ask for it: "if (!is_null_texture(lut)) colour *= lut.sample(..)". Our compiler answered "there is one" for every argument, so
+the shader read the empty slot, got 0 and the picture turned black or grey. NativeMetal found it in Apple's video stabilizer and fixed it on 29 December (fb8a2c6): the shader
+now also asks the slot, whose empty descriptor is all zeroes and so has the width 0. The same here, written for our version.
+
+For depth textures the question was not known at all (air.is_null_depth_2d): the whole pipeline was refused. Theirs does not know it either.
+
+tools/nulltexture of the notes: 15 cases, on an M1 Pro all right. With the driver before this patch the pipeline is refused.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1517,6 +1517,30 @@
+             return make_bindless_handle_dynamic(2u, tier2_slot_from_va(p, 65536u));
+         }
+         return make_bindless_handle(stage_desc_set(), p.desc_slot);
++    }
++
++    // Whether the slot a texture argument names was left empty: such a slot is Turnip's null descriptor, all zeroes, whose width is 0. NAME is the
++    // intrinsic, for pointers that do not carry the texture's type.
++    nir_def *tex_slot_is_empty(const std::string &name, const PointerRef &p) {
++        uint32_t tex_dim = p.tex_dim;
++        bool is_array = p.tex_array;
++        if (p.kind == PtrKind::GlobalAddr || !tex_dim) parse_tex_dim_from_intrinsic(name, tex_dim, is_array);
++        const enum glsl_sampler_dim dim = tex_dim_to_glsl(tex_dim);
++        nir_tex_instr *tex = nir_tex_instr_create(b_.shader, opts_.bindless ? 2u : 1u);
++        tex->op = nir_texop_txs;
++        tex->sampler_dim = (opts_.single_sample && dim == GLSL_SAMPLER_DIM_MS) ? GLSL_SAMPLER_DIM_2D : dim;
++        tex->is_array = is_array;
++        tex->dest_type = nir_type_uint32;
++        unsigned si = 0;
++        if (opts_.bindless) {
++            tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(p));
++        } else {
++            tex->texture_index = p.metal_index;
++        }
++        tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0));
++        nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
++        nir_builder_instr_insert(&b_, &tex->instr);
++        return nir_ieq_imm(&b_, nir_channel(&b_, &tex->def, 0), 0);
+     }
+ 
+     nir_def *make_sampler_bindless_handle(const PointerRef &p) {
+@@ -5383,8 +5407,8 @@
+             return true;
+         }
+ 
+-        // Null texture helpers: air.get_null_texture_* / air.is_null_texture_*
+-        if (starts_with(name, "air.get_null_texture_")) {
++        // Null texture helpers: air.get_null_texture_* / air.is_null_texture_*, for depth textures ..._depth_*
++        if (starts_with(name, "air.get_null_texture_") || starts_with(name, "air.get_null_depth_")) {
+             out.is_ptr = true;
+             out.ptr.kind = PtrKind::Texture;
+             out.ptr.is_null_tex = true;
+@@ -5392,15 +5416,22 @@
+             out.ptr.byte_offset = nir_imm_int(&b_, 0);
+             return true;
+         }
+-        if (starts_with(name, "air.is_null_texture_")) {
++        if (starts_with(name, "air.is_null_texture_") || starts_with(name, "air.is_null_depth_")) {
++            // An argument that the encoder left without a texture is null too, which only its slot tells (as NativeMetal fb8a2c6).
+             // B1-P0.4: Check null_tex_cond BEFORE recursing into Selected leaves so 3-way texture
+             // PHIs (T0, T1, null) properly report true when null!
+             auto eval_tex_is_null = [&](auto &self, const PointerRef &tp) -> nir_def * {
+-                if (tp.null_tex_cond) return tp.null_tex_cond;
++                nir_def *known = tp.null_tex_cond;
++                nir_def *slot = nullptr;
+                 if (tp.kind == PtrKind::Selected && tp.sel_cond && tp.sel_true && tp.sel_false) {
+-                    return nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
++                    slot = nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
++                } else if (!tp.is_null_tex && (tp.kind == PtrKind::Texture || tp.kind == PtrKind::GlobalAddr)) {
++                    slot = tex_slot_is_empty(name, tp);
++                } else if (!known) {
++                    known = nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff);
+                 }
+-                return nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff);
++                if (!known || !slot) return known ? known : slot;
++                return nir_ior(&b_, known, slot);
+             };
+             if (!args.empty() && args[0].is_ptr) {
+                 out.ssa = eval_tex_is_null(eval_tex_is_null, args[0].ptr);
+@@ -9548,7 +9579,7 @@
+                         }
+                     } else if (inst.kind == InstKind::Call) {
+                         const AirFunction *callee = cur_mod_->lookup_function(inst.callee_val_id);
+-                        if (callee && starts_with(callee->name, "air.get_null_texture_")) {
++                        if (callee && (starts_with(callee->name, "air.get_null_texture_") || starts_with(callee->name, "air.get_null_depth_"))) {
+                             cand.kind = PtrKind::Texture;
+                             cand.is_null_tex = true;
+                             have_cand = true;
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -460,6 +460,44 @@
+     }
+     std::printf("[PASS] B1-P0.4 3-way texture PHI (T0,T1,null) preserved null_tex_cond + guarded sample (ir3=%zuB)\n",
+                 res.ir3_bytes.size());
++    return true;
++}
++
++// 3b. An argument that nobody bound a texture to: only its slot tells, so the shader has to ask for the size, for depth textures too.
++bool test_unbound_argument_is_null(struct ir3_compiler *ir3, const char *is_null, const char *opaque) {
++    ModBuilder mb;
++    const uint32_t ti1 = mb.t_int(1);
++    const uint32_t tf4 = mb.t_vec(mb.t_float(), 4);
++    const uint32_t tp_tex = mb.t_ptr(mb.t_opaque(opaque), 1);
++    const uint32_t fidx = mb.add_func("unbound_fs", mb.t_fn(tf4, {tp_tex, tf4}), false);
++    const uint32_t f_is_null = mb.add_func(is_null, mb.t_fn(ti1, {tp_tex}), true);
++    const uint32_t zero = mb.add_const_null(tf4);
++    mb.begin_func_body(fidx, 1);
++    const auto args = mb.mod.functions[fidx].arg_value_ids;
++    AirInst ask{}; ask.kind = InstKind::Call; ask.type_id = ti1; ask.callee_val_id = mb.mod.functions[f_is_null].value_id; ask.operands = {args[0]};
++    const uint32_t v_null = mb.emit(fidx, 0, ask);
++    AirInst sel{}; sel.kind = InstKind::Select; sel.type_id = tf4; sel.operands = {v_null, zero, args[1]};
++    const uint32_t v_out = mb.emit(fidx, 0, sel);
++    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tf4; ret.operands = {v_out};
++    mb.emit(fidx, 0, ret, false);
++    AirEntryPointMeta ep;
++    ep.stage = AirStage::Fragment;
++    ep.func_val_id = mb.mod.functions[fidx].value_id;
++    ep.func_name = "unbound_fs";
++    AirArgMeta t0; t0.arg_index = 0; t0.kind = AirArgKind::Texture; t0.location_index = 0; t0.has_location_index = true; t0.tex_dim = 2;
++    AirArgMeta color; color.arg_index = 1; color.kind = AirArgKind::FragmentInput; color.stage_io_tag = "user(color)";
++    ep.inputs = {t0, color};
++    AirOutputMeta out0; out0.kind = AirOutputKind::RenderTarget; out0.rt_index = 0;
++    ep.outputs = {out0};
++    LoweringOptions opts;
++    opts.capture_nir = true;
++    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++    const bool asks = res.nir_text.find("txs") != std::string::npos;
++    if (res.status != NM_AIR_OK || res.ir3_bytes.empty() || !asks) {
++        std::fprintf(stderr, "[FAIL] %s of an argument: st=%d err=%s, asks the slot: %d\n", is_null, res.status, res.error_detail.c_str(), asks);
++        return false;
++    }
++    std::printf("[PASS] %s of an argument asks its slot\n", is_null);
+     return true;
+ }
+ 
+@@ -6028,6 +6066,8 @@
+     if (!test_b1_p0_2_shared_atomic_base(ir3)) ++failures;
+     if (!test_b1_p0_3_select_ptr_and_null(ir3)) ++failures;
+     if (!test_b1_p0_4_tex3way_phi_null(ir3)) ++failures;
++    if (!test_unbound_argument_is_null(ir3, "air.is_null_texture_2d", "metal.texture2d")) ++failures;
++    if (!test_unbound_argument_is_null(ir3, "air.is_null_depth_2d", "metal.depth2d")) ++failures;
+     if (!test_b1_p0_5_multi_exit_helper_ptr(ir3)) ++failures;
+     if (!test_b1_p0_6_nested_struct_array_phi(ir3)) ++failures;
+     if (!test_b1_p0_7_narrow_fb_fetch(ir3)) ++failures;

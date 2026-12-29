@@ -69,6 +69,15 @@ enum igm_status igm_cold_start(const struct igm_io *io, const struct igm_config 
     unsigned count = 0;
     if (igm_plan(c->firmware, c->firmware_bytes, c, blocks, IGM_MAX_BLOCKS, &count, &r->small)) return r->status = IGM_FIRMWARE;
     r->blocks = count;
+    if (c->access_limit) {      // before every other access: the clocks have only just started
+        for (unsigned i = 0; i < IGM_AHB_PORTS; ++i) if (wr(io, IGM_WIN_CXMISC, IGM_CX_AHB_CNTL(i), c->access_limit)) return r->status = IGM_IO;
+        barrier(io);
+        for (unsigned i = 0; i < IGM_AHB_PORTS; ++i) {
+            uint32_t now = 0;
+            if (rd(io, IGM_WIN_CXMISC, IGM_CX_AHB_CNTL(i), &now)) return r->status = IGM_IO;
+            if (now == c->access_limit) r->limits |= 1u << i;
+        }
+    }
     if (grd(io, IGM_CM3_SYSRESET, &r->sysreset) || grd(io, IGM_HFI_CTRL_STATUS, &r->hfi_before) ||
         rd(io, IGM_WIN_CXMISC, IGM_CX_TCM_RET_CNTL, &r->tcm_ret) || rd(io, IGM_WIN_RSCC, IGM_RSC_STATUS0, &r->rsc_status) ||
         rd(io, IGM_WIN_RSCC, IGM_RSCC_SEQ_BUSY, &r->seq_busy) || grd(io, IGM_RSCC_CONTROL_ACK, &r->rscc_ack))
@@ -121,6 +130,11 @@ enum igm_status igm_cold_start(const struct igm_io *io, const struct igm_config 
         gwr(io, IGM_MRC_GBIF_QOS_CTRL, 0x33) || gwr(io, IGM_SYS_BUS_CONFIG, 1) || gwr(io, IGM_ICACHE_CONFIG, 1) ||
         gwr(io, IGM_DCACHE_CONFIG, 1))
         return fail(io, r, IGM_IO);
+    if (c->throttles) {
+        uint32_t select = 0;
+        if (grd(io, IGM_POWER_COUNTER_SELECT_XO0, &select) || gwr(io, IGM_POWER_COUNTER_SELECT_XO0, (select & 0xffu) | IGM_BCL_COUNTERS))
+            return fail(io, r, IGM_IO);
+    }
     if (grd(io, IGM_CM3_DTCM_START + 0xff8, &r->version)) return fail(io, r, IGM_IO);
     r->mask = r->version <= 0x20010004u ? 0xffffffffu : 0x1ffu;
     r->ready = r->version <= 0x20010004u ? 0xbabefaceu : 0x100u;

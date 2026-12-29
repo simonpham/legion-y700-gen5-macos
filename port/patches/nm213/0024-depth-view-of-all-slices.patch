@@ -1,0 +1,53 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 19:48:30
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 19:51:42
+@@ -16663,7 +16663,7 @@
+             const uint64_t sliceStride = _layerSizeBytes ? (uint64_t)_layerSizeBytes : ((uint64_t)d32L.layer_size + (uint64_t)s8L.layer_size);
+             if (isD32PlaneView) {
+                 viewOffset = (uint64_t)sliceRange.location * sliceStride;
+-                viewBytes = (uint64_t)d32L.layer_size;
++                viewBytes = (uint64_t)(sliceRange.length - 1u) * sliceStride + (uint64_t)d32L.layer_size;
+                 hwStride = d32L.pixel_pitch;
+             } else {
+                 viewOffset = (uint64_t)sliceRange.location * sliceStride + (uint64_t)d32L.layer_size;
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-26 19:48:17
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-26 19:51:26
+@@ -5571,6 +5571,31 @@
+     printf("PASS: test_lowered_multisample_resolves_into_a_slice\n");
+ }
+ 
++// Every slice of a Depth32Float_Stencil8 array and cube can be copied: the view of the depth of all slices reaches to the
++// last one.
++static void test_depth_stencil_array_copies_every_slice(id<MTLDevice> dev) {
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    for (const MTLTextureType type : {MTLTextureType2DArray, MTLTextureTypeCube}) {
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
++                                                                                      width:64 height:64 mipmapped:NO];
++        td.textureType = type;
++        if (type == MTLTextureType2DArray) td.arrayLength = 4;
++        td.storageMode = MTLStorageModePrivate;
++        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++        id<MTLTexture> src = [dev newTextureWithDescriptor:td], dst = [dev newTextureWithDescriptor:td];
++        assert(src != nil && dst != nil);
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++        [bl copyFromTexture:src toTexture:dst];
++        [bl endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        if (cb.error) fprintf(stderr, "type %lu: %s\n", (unsigned long)type, cb.error.localizedDescription.UTF8String);
++        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++    }
++    printf("PASS: test_depth_stencil_array_copies_every_slice\n");
++}
++
+ static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLDevice> dev) {
+     @autoreleasepool {
+         // 1. Batched pure indexed draws (> 64 consecutive draws on same NoCopy Managed IB):
+@@ -6394,6 +6419,7 @@
+         NMV2_RUN_TEST(test_bc_level0_copy_range, dev);
+         NMV2_RUN_TEST(test_stencil_only_pass_on_packed_texture, dev);
+         NMV2_RUN_TEST(test_lowered_multisample_resolves_into_a_slice, dev);
++        NMV2_RUN_TEST(test_depth_stencil_array_copies_every_slice, dev);
+         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
+         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
+         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);

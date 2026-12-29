@@ -1,0 +1,911 @@
+--- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h	2026-12-26 16:36:24
++++ b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h	2026-12-26 20:11:57
+@@ -103,7 +103,7 @@
+     uint32_t level_size[NM_A740_MAX_MIP_LEVELS];
+     uint32_t layer_size_bytes; /* 4096-byte aligned for TEX_MEMOBJ_3_ARRAY_PITCH */
+     uint64_t total_bo_bytes;
+-} NmA740LinearMipLayout;
++} NmA740LinearMipLayout; /* 3D (nm_a740_compute_linear_3d_mip_layout): level_size holds all slices of the level */
+ 
+ typedef struct NmA740TextureDescParams {
+     uint64_t gpu_va;
+@@ -170,6 +170,12 @@
+ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t height0,
+                                                   uint16_t pixel_format, uint32_t mip_levels,
+                                                   uint32_t array_layers, uint32_t pitch0_override,
++                                                  NmA740LinearMipLayout *out_layout);
++
++/* The levels of a linear 3D texture. slice0_override: the size of one slice of level 0 (0 = computed), for a view. */
++NmEmitStatus nm_a740_compute_linear_3d_mip_layout(uint32_t width0, uint32_t height0, uint32_t depth0,
++                                                  uint16_t pixel_format, uint32_t mip_levels,
++                                                  uint32_t pitch0_override, uint64_t slice0_override,
+                                                   NmA740LinearMipLayout *out_layout);
+ 
+ /* Pack a 64B A740 texture/image/YCbCr descriptor (identity swizzle, min_lod=0). */
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp	2026-12-26 16:36:24
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp	2026-12-26 20:11:38
+@@ -1083,6 +1083,47 @@
+         width0, height0, pixel_format, mip_levels, array_layers, 0u, out_layout);
+ }
+ 
++// Mesa fd6_layout.c:291-324 (3D): the slice size of a level is that of level 0 divided by four per level, until the pitch no
++// longer halves, the rows no longer fit or it would leave the 4 KiB grid; from there on it stays. The pitch is fdl_pitch as
++// for every other texture: the hardware works it out from level 0's.
++NmEmitStatus nm_a740_compute_linear_3d_mip_layout(uint32_t width0, uint32_t height0, uint32_t depth0,
++                                                  uint16_t pixel_format, uint32_t mip_levels,
++                                                  uint32_t pitch0_override, uint64_t slice0_override,
++                                                  NmA740LinearMipLayout *out_layout) {
++    const uint32_t depth = std::max<uint32_t>(1u, depth0);
++    // Pitches, rows and argument checks are those of the 2D chain.
++    const NmEmitStatus st = nm_a740_compute_linear_mip_layout_ex(
++        width0, height0, pixel_format, mip_levels, 1u, pitch0_override, out_layout);
++    if (st != NM_EMIT_OK) return st;
++    const uint64_t slice0 = slice0_override ? slice0_override
++                                            : ((static_cast<uint64_t>(out_layout->level_size[0]) + 4095ULL) & ~4095ULL);
++    uint64_t offset = 0u;
++    uint64_t min_slice = 0u;
++    for (uint32_t lvl = 0; lvl < mip_levels; ++lvl) {
++        const uint64_t plane = out_layout->level_size[lvl];
++        uint64_t slice = slice0;
++        if (lvl > 0u && min_slice != 0u) {
++            slice = min_slice;
++        } else if (lvl > 0u) {
++            slice = std::max<uint64_t>(1u, slice0 >> (2u * lvl));
++            if (out_layout->level_pitch[lvl] != out_layout->level_pitch[lvl - 1u] / 2u || slice < plane) {
++                min_slice = slice = plane;
++            }
++            if ((slice & 4095ULL) != 0ULL) {
++                min_slice = slice = (slice + 4095ULL) & ~4095ULL;
++            }
++        }
++        const uint64_t bytes = slice * std::max<uint32_t>(1u, depth >> lvl);
++        if (offset + bytes > UINT32_MAX) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        out_layout->level_offset[lvl] = static_cast<uint32_t>(offset);
++        out_layout->level_size[lvl] = static_cast<uint32_t>(bytes);
++        offset += bytes;
++    }
++    out_layout->layer_size_bytes = static_cast<uint32_t>(slice0);
++    out_layout->total_bo_bytes = (offset + 4095ULL) & ~4095ULL;
++    return NM_EMIT_OK;
++}
++
+ NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                             uint32_t out_dwords[16]) {
+     if (!out_dwords || gpu_va == 0 || size_bytes == 0 || size_bytes > UINT32_MAX) {
+@@ -1451,39 +1492,13 @@
+     if (params->tex_type == NM_A740_TEX_3D) {
+         // Mesa fd6_view.cc:341-344 + fd6_layout.c:291-324: Adreno A6xx/A7xx TPL1 requires
+         // TEX_MEMOBJ_3_MIN_LAYERSZ to match the last mip level's 4 KiB-aligned 3D slice stride.
+-        const bool is_bc = is_bc_tex_format(params->pixel_format);
+-        const uint32_t bw = is_bc ? 4u : 1u;
+-        const uint32_t bh = is_bc ? 4u : 1u;
+-        const uint32_t cpp = tex_format_block_bytes(params->pixel_format);
+-        uint64_t slice0 = array_pitch;
+-        uint64_t min_3d_layer_size = 0;
+-        uint64_t last_slice_size = slice0;
+-        uint32_t prev_pitch = params->stride_bytes;
+-        for (uint32_t lvl = 1u; lvl < mips; ++lvl) {
+-            const uint32_t lw = (params->width >> lvl) ? (params->width >> lvl) : 1u;
+-            const uint32_t lh = (params->height >> lvl) ? (params->height >> lvl) : 1u;
+-            const uint32_t bx = (lw + bw - 1u) / bw;
+-            uint32_t by = (lh + bh - 1u) / bh;
+-            if (lvl == mips - 1u) {
+-                by = (by + 3u) & ~3u;
+-            }
+-            const uint32_t pitch_l = ((bx * cpp) + 63u) & ~63u;
+-            uint64_t s = 0;
+-            if (min_3d_layer_size != 0) {
+-                s = min_3d_layer_size;
+-            } else {
+-                s = slice0 >> (2u * lvl);
+-                if (s == 0) s = 1;
+-                const uint64_t min_plane = static_cast<uint64_t>(by) * static_cast<uint64_t>(pitch_l);
+-                if (pitch_l != prev_pitch / 2u || s < min_plane) {
+-                    min_3d_layer_size = s = min_plane;
+-                }
+-                if ((s & 4095ULL) != 0ULL) {
+-                    min_3d_layer_size = s = (s + 4095ULL) & ~4095ULL;
+-                }
+-            }
+-            last_slice_size = s;
+-            prev_pitch = pitch_l;
++        uint64_t last_slice_size = array_pitch;
++        NmA740LinearMipLayout l3{};
++        if (mips > 1u &&
++            nm_a740_compute_linear_3d_mip_layout(params->width, params->height, params->depth_or_layers,
++                                                 params->pixel_format, mips, params->stride_bytes, array_pitch,
++                                                 &l3) == NM_EMIT_OK) {
++            last_slice_size = l3.level_size[mips - 1u] / std::max<uint32_t>(1u, params->depth_or_layers >> (mips - 1u));
+         }
+         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_MIN_LAYERSZ(
+             static_cast<uint32_t>(std::min<uint64_t>(last_slice_size, 15ULL * 4096ULL)));
+--- a/cpp/pm4-a740/src/emitter.cpp	2026-12-26 16:36:25
++++ b/cpp/pm4-a740/src/emitter.cpp	2026-12-26 20:12:24
+@@ -7807,7 +7807,6 @@
+                     ? FMT6_16_16_16_16_FLOAT
+                     : hw_dst_fmt;
+ 
+-                NmA740LinearMipLayout mip_layout{};
+                 NmA740Ubwc4Layout ubwc_layout{};
+                 if (ubwc_mipgen) {
+                     st = nm_a740_compute_ubwc4_layout(
+@@ -7821,20 +7820,36 @@
+                         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                     }
+                 } else {
+-                    st = nm_a740_compute_linear_mip_layout_ex(
+-                        mp.width0, mp.height0, mp.pixel_format,
+-                        mp.mip_levels, mp.array_layers, mp.pitch0, &mip_layout);
++                    NmA740LinearMipLayout texel{};
++                    st = nm_a740_compute_linear_mip_layout(mp.width0, mp.height0, mp.pixel_format, 1u, 1u, &texel);
+                     if (st != NM_EMIT_OK) return st;
+-                    if (mp.total_size_bytes < mip_layout.total_bo_bytes) {
+-                        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                    // The payload says where the levels and slices lie (a view's cannot be computed from its size).
++                    for (uint32_t lvl = 0; lvl < mp.mip_levels; ++lvl) {
++                        const uint32_t w = std::max(1u, mp.width0 >> lvl);
++                        const uint32_t h = std::max(1u, mp.height0 >> lvl);
++                        const uint32_t slices = mp.linear.depth0 ? std::max(1u, mp.linear.depth0 >> lvl) : mp.array_layers;
++                        const uint64_t row = static_cast<uint64_t>(w) * texel.cpp;
++                        const uint32_t pitch = mp.linear.level_pitch[lvl];
++                        if ((pitch & 63u) != 0u || pitch < row || (mp.linear.level_offset[lvl] & 63u) != 0u ||
++                            (slices > 1u && (mp.linear.level_slice_bytes[lvl] & 63u) != 0u)) {
++                            return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                        }
++                        if (mp.linear.level_offset[lvl] +
++                                static_cast<uint64_t>(slices - 1u) * mp.linear.level_slice_bytes[lvl] +
++                                static_cast<uint64_t>(h - 1u) * pitch + row > mp.total_size_bytes) {
++                            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                        }
+                     }
+                 }
+ 
+                 bool attached_once = false;
+-                for (uint32_t layer = 0; layer < mp.array_layers; ++layer) {
+-                    const uint64_t layer_base = mp.base_va +
+-                        static_cast<uint64_t>(layer) * static_cast<uint64_t>(mip_layout.layer_size_bytes);
+-                    for (uint32_t lvl = 0; lvl + 1u < mp.mip_levels; ++lvl) {
++                for (uint32_t lvl = 0; lvl + 1u < mp.mip_levels; ++lvl) {
++                    // 3D: the hardware filters within a slice; between two slices the first is taken.
++                    const uint32_t src_slices = std::max(1u, mp.linear.depth0 >> lvl);
++                    const uint32_t dst_slices =
++                        mp.linear.depth0 ? std::max(1u, mp.linear.depth0 >> (lvl + 1u)) : mp.array_layers;
++                    for (uint32_t layer = 0; layer < dst_slices; ++layer) {
++                        const uint32_t src_layer = mp.linear.depth0 ? std::min(layer * 2u, src_slices - 1u) : layer;
+                         const uint32_t seg_before = writer.segment_count();
+                         st = writer.ensure_budget(84, n_bos + 1, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
+                         if (st != NM_EMIT_OK) return st;
+@@ -7850,15 +7865,16 @@
+                         const uint32_t src_h = std::max(1u, mp.height0 >> lvl);
+                         const uint32_t dst_w = std::max(1u, mp.width0 >> (lvl + 1u));
+                         const uint32_t dst_h = std::max(1u, mp.height0 >> (lvl + 1u));
+-                        // Per-level A2D addressing. Linear: the former level_offset/level_pitch
+-                        // with zero flags (stream-identical). UBWC (gen8): Mesa fdl6_view per
++                        // Per-level A2D addressing. Linear: the payload's, with zero flags. UBWC (gen8): Mesa fdl6_view per
+                         // level -- pixel VA = pixel plane + slices[lvl].offset, flag VA =
+                         // flag plane + ubwc_slices[lvl].offset, tile mode/flags per
+                         // fdl_tile_mode/fdl_ubwc_enabled(level), tiled levels swap WZYX.
+-                        uint64_t src_va = layer_base + mip_layout.level_offset[lvl];
+-                        uint64_t dst_va = layer_base + mip_layout.level_offset[lvl + 1u];
+-                        uint32_t src_pitch = mip_layout.level_pitch[lvl];
+-                        uint32_t dst_pitch = mip_layout.level_pitch[lvl + 1u];
++                        uint64_t src_va = mp.base_va + mp.linear.level_offset[lvl] +
++                            static_cast<uint64_t>(src_layer) * mp.linear.level_slice_bytes[lvl];
++                        uint64_t dst_va = mp.base_va + mp.linear.level_offset[lvl + 1u] +
++                            static_cast<uint64_t>(layer) * mp.linear.level_slice_bytes[lvl + 1u];
++                        uint32_t src_pitch = mp.linear.level_pitch[lvl];
++                        uint32_t dst_pitch = mp.linear.level_pitch[lvl + 1u];
+                         enum a6xx_tile_mode src_tile = TILE6_LINEAR;
+                         enum a6xx_tile_mode dst_tile = TILE6_LINEAR;
+                         bool src_ubwc = false;
+@@ -8003,10 +8019,10 @@
+                         st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+                         if (st != NM_EMIT_OK) return st;
+ 
+-                        // Flush CCU/UCHE before next mip level reads lvl+1 as its TPL1 source!
+-                        st = writer.emit_a740_barrier(true, true, true);
+-                        if (st != NM_EMIT_OK) return st;
+                     }
++                    // Flush CCU/UCHE before next mip level reads lvl+1 as its TPL1 source!
++                    st = writer.emit_a740_barrier(true, true, true);
++                    if (st != NM_EMIT_OK) return st;
+                 }
+                 break;
+             }
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp	2026-12-26 16:36:22
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp	2026-12-26 20:13:23
+@@ -55,6 +55,17 @@
+ void assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(const uint32_t *words, uint32_t word_count,
+                                                        bool require_ccu_cntl_seen);
+ 
++// The whole linear texture as the levels to generate.
++NmMipChain mip_chain(const NmA740LinearMipLayout &l) {
++    NmMipChain c{};
++    for (uint32_t i = 0; i < l.mip_levels; ++i) {
++        c.level_offset[i] = l.level_offset[i];
++        c.level_pitch[i] = l.level_pitch[i];
++        c.level_slice_bytes[i] = l.layer_size_bytes;
++    }
++    return c;
++}
++
+ NmResourceDescriptor make_res(uint64_t id, uint16_t kind, uint64_t va, uint64_t size,
+                               uint64_t as_gen, uint16_t fmt = NM_FMT_NONE,
+                               uint32_t w = 0, uint32_t h = 0, uint32_t stride = 0,
+@@ -2917,6 +2928,7 @@
+     mip_pl.mip_levels = 4;
+     mip_pl.array_layers = 2;
+     mip_pl.pitchalign_shift = 6;
++    mip_pl.linear = mip_chain(mip_lay);
+     auto [mip_off, mip_sz] = push_bytes(&mip_pl, sizeof(mip_pl));
+ 
+     // Multi-MRT 4x GMEM render pass
+@@ -9674,6 +9686,7 @@
+         mp.array_layers = 1;
+         mp.pixel_format = NM_FMT_A1BGR5_UNORM;
+         mp.layout = NM_LAYOUT_LINEAR;
++        mp.linear = mip_chain(mip_lay);
+         std::vector<uint8_t> pl(sizeof(mp));
+         std::memcpy(pl.data(), &mp, sizeof(mp));
+         NmCommandRecord c{};
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 19:52:56
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 20:12:47
+@@ -15889,6 +15889,19 @@
+     const uint64_t levelRows = ((uint64_t)lh + (uint64_t)bh - 1ULL) / (uint64_t)bh;
+     return (uint64_t)pitch * levelRows;
+ }
++- (BOOL)_linearMipChain:(NmMipChain *)outChain levels:(NSUInteger)levels {
++    if (levels > NM_MIP_CHAIN_MAX_LEVELS) return NO;
++    for (NSUInteger l = 0; l < levels; ++l) {
++        uint64_t offset = 0;
++        NSUInteger pitch = 0, w = 0, h = 0;
++        if (![self _resolveMipLevel:l slice:0 outOffset:&offset outPitch:&pitch outWidth:&w outHeight:&h]) return NO;
++        outChain->level_offset[l] = (uint32_t)offset;
++        outChain->level_pitch[l] = (uint32_t)pitch;
++        outChain->level_slice_bytes[l] = (uint32_t)[self _sliceStrideForMipLevel:l pitch:pitch height:h];
++    }
++    outChain->depth0 = (_desc.textureType == MTLTextureType3D) ? (uint32_t)(_desc.depth ? _desc.depth : 1) : 0u;
++    return YES;
++}
+ - (void)replaceRegion:(MTLRegion)region
+           mipmapLevel:(NSUInteger)level
+                 slice:(NSUInteger)slice
+@@ -17248,61 +17261,32 @@
+                               offset:(NSUInteger)offset {
+     return [self _newHeapBufferWithLength:length options:options explicitOffset:offset hasExplicitOffset:YES];
+ }
+-// Shared Mesa fd6_layout.c:291-324 linear 3D mip-pyramid layout helper used identically by
++// The linear 3D mip layout (nm_a740_compute_linear_3d_mip_layout), used identically by
+ // newTextureWithDescriptor:, heapTextureSizeAndAlignWithDescriptor:, and NMV2Heap.
+ static inline BOOL nm_v2_compute_3d_linear_mip_layout(MTLTextureDescriptor *desc,
+                                                       uint16_t fmt,
+                                                       NSUInteger mips,
+                                                       NmV2LinearMipLayout *outLayout) {
+     if (!desc || !outLayout || mips == 0 || mips > 16) return NO;
+-    const uint32_t bpp = nm_v2_block_size_bytes(fmt);
+-    const uint32_t bw = nm_v2_block_width(fmt);
+-    const uint32_t bh = nm_v2_block_height(fmt);
+-    if (bpp == 0) return NO;
+-    NmV2LinearMipLayout ml{};
+-    ml.mip_levels = (uint32_t)mips;
+-    ml.array_layers = 1u;
+-    const NSUInteger depth0 = desc.depth ? desc.depth : 1u;
+-    uint64_t off3d = 0;
+-    uint64_t minSlice3d = 0;
+-    uint64_t slice0 = 0;
+-    for (NSUInteger l = 0; l < mips; ++l) {
+-        const uint32_t lw = (desc.width >> l) ? (uint32_t)(desc.width >> l) : 1u;
+-        const uint32_t lh = (desc.height >> l) ? (uint32_t)(desc.height >> l) : 1u;
+-        const uint32_t ld = (depth0 >> l) ? (uint32_t)(depth0 >> l) : 1u;
+-        const uint32_t bx = (lw + bw - 1u) / bw;
+-        uint32_t by = (lh + bh - 1u) / bh;
+-        if (l == mips - 1u) {
+-            by = (by + 3u) & ~3u;
+-        }
+-        const uint32_t pitch = ((bx * bpp) + 63u) & ~63u;
+-        uint64_t sliceBytes = (uint64_t)by * (uint64_t)pitch;
+-        if (l == 0) {
+-            sliceBytes = (sliceBytes + 4095ULL) & ~4095ULL;
+-            slice0 = sliceBytes;
+-        } else if (minSlice3d != 0) {
+-            sliceBytes = minSlice3d;
+-        } else {
+-            uint64_t shrunk = slice0 >> (2u * l);
+-            if (shrunk == 0) shrunk = 1;
+-            const uint64_t minPlane = sliceBytes;
+-            if (pitch != ml.level_pitch[l - 1] / 2u || shrunk < minPlane) {
+-                minSlice3d = sliceBytes = minPlane;
+-            } else {
+-                sliceBytes = shrunk;
+-            }
+-            if ((sliceBytes & 4095ULL) != 0ULL) {
+-                minSlice3d = sliceBytes = (sliceBytes + 4095ULL) & ~4095ULL;
+-            }
+-        }
+-        const uint64_t lvlBytes = sliceBytes * (uint64_t)ld;
+-        ml.level_offset[l] = off3d;
+-        ml.level_pitch[l] = pitch;
+-        ml.level_size[l] = lvlBytes;
+-        off3d += lvlBytes;
++    if (desc.width > UINT32_MAX || desc.height > UINT32_MAX || desc.depth > UINT32_MAX) return NO;
++    NmA740LinearMipLayout l{};
++    if (nm_a740_compute_linear_3d_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)desc.depth, fmt,
++                                             (uint32_t)mips, 0u, 0u, &l) != NM_EMIT_OK) {
++        return NO;
+     }
+-    ml.layer_size_bytes = (uint32_t)std::min<uint64_t>(slice0, 0xFFFFF000ULL);
+-    ml.total_bo_bytes = (off3d + 4095ULL) & ~4095ULL;
++    NmV2LinearMipLayout ml{};
++    ml.width0 = l.width0;
++    ml.height0 = l.height0;
++    ml.mip_levels = l.mip_levels;
++    ml.array_layers = l.array_layers;
++    ml.cpp = l.cpp;
++    ml.pitchalign_shift = l.pitchalign_shift;
++    static_assert(sizeof(ml.level_offset) == sizeof(l.level_offset), "both layouts have the same levels");
++    memcpy(ml.level_offset, l.level_offset, sizeof(ml.level_offset));
++    memcpy(ml.level_pitch, l.level_pitch, sizeof(ml.level_pitch));
++    memcpy(ml.level_size, l.level_size, sizeof(ml.level_size));
++    ml.layer_size_bytes = l.layer_size_bytes;
++    ml.total_bo_bytes = l.total_bo_bytes;
+     *outLayout = ml;
+     return YES;
+ }
+@@ -29999,9 +29983,16 @@
+         if (![_cmdBuf _recordCommandAccesses:texAcc allowSplit:YES outDidSplit:nullptr]) return;
+     }
+     [_cmdBuf->_retainedObjects addObject:tex];
++    NmMipChain chain{};
++    if (!ubwcMipgenOk && ![tex _linearMipChain:&chain levels:mips]) {
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"generateMipmapsForTexture: mip levels out of range");
++        }
++        return;
++    }
+     const int32_t rc = nm_v2_batch_blit_generate_mipmaps(
+         _cmdBuf->_batch, tex->_res.token_id, tex->_res.token_generation,
+-        tex->_res.token_kind, tex->_res.token_flags, (uint32_t)mips, slices);
++        tex->_res.token_kind, tex->_res.token_flags, (uint32_t)mips, slices, ubwcMipgenOk ? nullptr : &chain);
+     if (rc != NM_V2_OK) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(rc, @"nm_v2_batch_blit_generate_mipmaps failed");
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h	2026-12-26 19:29:52
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h	2026-12-26 20:12:24
+@@ -722,9 +722,12 @@
+                                                         uint32_t stride,
+                                                         uint32_t prim_restart_flags,
+                                                         uint32_t prim_restart_index);
++/* linear: where the levels and slices of a linear texture (or view) lie; NULL for UBWC. */
++struct NmMipChain;
+ int32_t nm_v2_batch_blit_generate_mipmaps(NmV2CommandBatch *batch, uint64_t tex_id,
+                                           uint32_t tex_gen, uint16_t tex_kind, uint16_t tex_flags,
+-                                          uint32_t mip_levels, uint32_t array_layers);
++                                          uint32_t mip_levels, uint32_t array_layers,
++                                          const struct NmMipChain *linear);
+ int32_t nm_v2_batch_signal_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
+                                  uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
+                                  uint64_t value);
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-26 19:52:42
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-26 20:14:55
+@@ -44,6 +44,7 @@
+ #include <ctime>
+ #include <algorithm>
+ #include <atomic>
++#include <map>
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -5596,6 +5597,104 @@
+     printf("PASS: test_depth_stencil_array_copies_every_slice\n");
+ }
+ 
++// The destinations of the last batch's 2D blits, in order: address, size and pitch.
++struct NmV2BlitDst { uint64_t va; uint32_t w, h, pitch; uint64_t src; };
++static std::vector<NmV2BlitDst> nmv2_last_blits(id<MTLDevice> dev) {
++    std::vector<uint32_t> w(262144, 0u);
++    uint32_t n = 0u;
++    assert(nm_v2_host_test_emit_last_batch_pm4(dev, w.data(), (uint32_t)w.size(), &n) && n <= w.size());
++    std::map<uint32_t, uint32_t> regs;
++    std::vector<NmV2BlitDst> out;
++    const bool gen8 = nmv2_mock_is_a840();
++    const uint32_t srcReg = 0xb2c2u;                    // TPL1_A2D_SRC_TEXTURE_BASE on A7XX and A8XX
++    const uint32_t brReg = gen8 ? 0x8506u : 0x8406u;    // GRAS_A2D_DEST_BR
++    for (uint32_t i = 0; i < n;) {
++        const bool t4 = (w[i] >> 28) == 4u;
++        const uint32_t cnt = t4 ? (w[i] & 0x7Fu) : (w[i] & 0x7FFFu);
++        const uint32_t reg = (w[i] >> 8) & 0x3FFFFu;
++        for (uint32_t k = 0; t4 && k < cnt; ++k) regs[reg + k] = w[i + 1u + k];
++        if (!t4 && ((w[i] >> 16) & 0x7Fu) == CP_BLIT) {
++            const uint32_t br = regs[brReg];
++            out.push_back({regs[REG_A6XX_RB_A2D_DEST_BUFFER_BASE] |
++                               ((uint64_t)regs[REG_A6XX_RB_A2D_DEST_BUFFER_BASE + 1u] << 32),
++                           (br & 0x3FFFu) + 1u, ((br >> 16) & 0x3FFFu) + 1u,
++                           regs[REG_A6XX_RB_A2D_DEST_BUFFER_PITCH] << 6,
++                           regs[srcReg] | ((uint64_t)regs[srcReg + 1u] << 32)});
++        }
++        i += 1u + cnt;
++    }
++    return out;
++}
++
++// generateMipmapsForTexture: on a view writes the texture's own levels: WebGL's TEXTURE_BASE_LEVEL and TEXTURE_MAX_LEVEL
++// make one. The place of a level or slice was worked out from the size of the view as if it were a texture of its own, so
++// the faces of a cube landed in each other, a view that starts at a later level failed the command buffer, and a 3D
++// texture wrote its levels over the slices of level 0.
++static void test_mipmaps_of_a_view_land_in_its_texture(id<MTLDevice> dev) {
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    auto gpuVa = [](id<MTLTexture> t) {
++        NmV2ResourceInfo r{};
++        get_ivar_bytes(t, "_res", &r, sizeof(r));
++        return r.gpu_va;
++    };
++    auto generate = [&](id<MTLTexture> t) {
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
++        [e generateMipmapsForTexture:t];
++        [e endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++        return nmv2_last_blits(dev);
++    };
++    MTLTextureDescriptor *d = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                    size:100 mipmapped:YES];
++    d.usage = MTLTextureUsageShaderRead;
++    d.storageMode = MTLStorageModeShared;
++    id<MTLTexture> cube = [dev newTextureWithDescriptor:d];
++    NmV2LinearMipLayout l{};
++    assert(nm_v2_compute_linear_mip_layout(100u, 100u, NM_FMT_RGBA8_UNORM, 7u, 6u, &l) == NM_V2_OK);
++    const uint64_t base = gpuVa(cube);
++    for (NSUInteger first = 0; first < 3; ++first) {
++        id<MTLTexture> v = [cube newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm textureType:MTLTextureTypeCube
++                                                        levels:NSMakeRange(first, 3) slices:NSMakeRange(0, 6)];
++        assert(v != nil);
++        const std::vector<NmV2BlitDst> b = generate(v);
++        assert(b.size() == 12u);
++        for (uint32_t i = 0; i < 12u; ++i) {
++            const uint32_t lvl = (uint32_t)first + 1u + i / 6u, face = i % 6u;
++            const uint64_t faceBase = base + face * (uint64_t)l.layer_size_bytes;
++            assert(b[i].va == faceBase + l.level_offset[lvl] && b[i].src == faceBase + l.level_offset[lvl - 1u]);
++            assert(b[i].w == (100u >> lvl) && b[i].h == (100u >> lvl) && b[i].pitch == l.level_pitch[lvl]);
++        }
++    }
++
++    // 3D: every slice of a level comes from the level before it and stays inside its own level.
++    d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:65 height:40 mipmapped:YES];
++    d.textureType = MTLTextureType3D;
++    d.depth = 12;
++    d.mipmapLevelCount = 4;
++    d.usage = MTLTextureUsageShaderRead;
++    d.storageMode = MTLStorageModeShared;
++    id<MTLTexture> vol = [dev newTextureWithDescriptor:d];
++    assert(vol != nil);
++    const uint64_t volBase = gpuVa(vol);
++    // Level 0: 320 bytes a row; the hardware halves that and rounds up to 64: 192, 128, 64.
++    const uint64_t slice0 = 16384u, slice1 = 4096u;
++    const std::vector<NmV2BlitDst> b = generate(vol);
++    assert(b.size() == 6u + 3u + 1u);
++    for (uint32_t z = 0; z < 6u; ++z) {
++        assert(b[z].w == 32u && b[z].h == 20u && b[z].pitch == 192u);
++        assert(b[z].va == volBase + 12u * slice0 + z * slice1 && b[z].src == volBase + 2u * z * slice0);
++    }
++    for (uint32_t z = 0; z < 3u; ++z) {
++        assert(b[6u + z].pitch == 128u && b[6u + z].va == volBase + 12u * slice0 + (6u + z) * slice1);
++        assert(b[6u + z].src == volBase + 12u * slice0 + 2u * z * slice1);
++    }
++    assert(b[9].pitch == 64u && b[9].va == volBase + 12u * slice0 + 9u * slice1);
++    fprintf(stdout, "PASS: mipmaps of a cube or 3D texture, or of a view, land in their own levels\n");
++}
++
+ // A copy between slices and levels of two linear textures is GPU work of the command buffer it is in: done by the CPU it
+ // would split the command buffer and have the submission wait for all GPU work before it.
+ static void test_linear_level_copies_stay_on_the_gpu(id<MTLDevice> dev) {
+@@ -6455,6 +6554,7 @@
+         NMV2_RUN_TEST(test_lowered_multisample_resolves_into_a_slice, dev);
+         NMV2_RUN_TEST(test_depth_stencil_array_copies_every_slice, dev);
+         NMV2_RUN_TEST(test_linear_level_copies_stay_on_the_gpu, dev);
++    NMV2_RUN_TEST(test_mipmaps_of_a_view_land_in_its_texture, dev);
+         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
+         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
+         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
+--- a/rust/metal-plan/examples/emit_layer6_7_batch.rs	2026-12-26 16:36:17
++++ b/rust/metal-plan/examples/emit_layer6_7_batch.rs	2026-12-26 20:15:16
+@@ -192,7 +192,7 @@
+         .unwrap();
+ 
+     // 2. Hardware A2D Bilinear Mipmap Generation
+-    plan.blit_generate_mipmaps(mip_tex, 4, 1).unwrap();
++    plan.blit_generate_mipmaps(mip_tex, 4, 1, Some(mip.chain())).unwrap();
+ 
+     // 3. MTLEvent / MTLSharedEvent GPU signal + same-submit wait
+     plan.signal_event(Some(ev_buf), 0, 42).unwrap();
+--- a/rust/metal-plan/src/batch_builder.rs	2026-12-26 19:45:39
++++ b/rust/metal-plan/src/batch_builder.rs	2026-12-26 20:13:54
+@@ -102,7 +102,7 @@
+     batch_flags, begin_pass_flags, command_flags, serialize_command_batch,
+     serialize_command_batch_inprocess_into, stage_mask, BackendKind, CommandOpcode, EmitStatus,
+     ImageLayout, IndexType, LoadAction, NmBufferTextureCopyPayload, NmCommandRecord,
+-    NmFenceDependency, NmFenceToken, NmFsPrefetchPayload, NmMipmapGenPayload, NmRelocEntry,
++    NmFenceDependency, NmFenceToken, NmFsPrefetchPayload, NmMipChain, NmMipmapGenPayload, NmRelocEntry,
+     NmRenderPassAttachmentDesc, NmRenderPassBeginPayload, NmRenderPipelineExt2Payload,
+     NmRenderPipelineLinkageExtPayload, NmRenderPipelineMrtExtPayload, NmResourceDescriptor,
+     NmResourceToken, NmVertexAttributeDesc, NmVertexBufferBinding, NmVertexInputPayload,
+@@ -111,7 +111,7 @@
+ };
+ 
+ use crate::layout::{
+-    bytes_per_pixel, compute_linear_mip_layout_with_pitch0,
++    bytes_per_pixel, is_bc_format,
+     decide_render_mode_for_pass_mrt_checked_for_chip,
+     validate_tiled63_surface, GmemAttachmentCheck, RenderModeDecision,
+ };
+@@ -286,6 +286,7 @@
+     bytes: Vec<u8>,
+     resource_refs: Vec<(NmResourceToken, u32)>,
+     tokens: Vec<NmResourceToken>,
++    mip_chains: Vec<NmMipChain>,
+     /// Scratch for GMEM pass fusion, which rebuilds the op list into it.
+     spare_ops: Vec<PlannedOp>,
+     spare_pass_ids: Vec<u32>,
+@@ -304,6 +305,7 @@
+     bytes: usize,
+     resource_refs: usize,
+     tokens: usize,
++    mip_chains: usize,
+ }
+ 
+ /// A pooled plan keeps at most this many bytes per arena across `reset_for_reuse`; a larger one
+@@ -333,6 +335,7 @@
+             bytes: self.bytes.len(),
+             resource_refs: self.resource_refs.len(),
+             tokens: self.tokens.len(),
++            mip_chains: self.mip_chains.len(),
+         }
+     }
+ 
+@@ -347,6 +350,7 @@
+         self.bytes.truncate(m.bytes);
+         self.resource_refs.truncate(m.resource_refs);
+         self.tokens.truncate(m.tokens);
++        self.mip_chains.truncate(m.mip_chains);
+     }
+ 
+     fn clear(&mut self) {
+@@ -366,6 +370,7 @@
+         clear_and_cap(&mut self.bytes);
+         clear_and_cap(&mut self.resource_refs);
+         clear_and_cap(&mut self.tokens);
++        clear_and_cap(&mut self.mip_chains);
+         clear_and_cap(&mut self.spare_ops);
+         clear_and_cap(&mut self.spare_pass_ids);
+     }
+@@ -579,6 +584,8 @@
+         texture: NmResourceToken,
+         mip_levels: u32,
+         array_layers: u32,
++        /// One entry of `PlanArenas::mip_chains`, or none.
++        linear: ArenaRange,
+     } = 29004,
+     SignalEvent {
+         event_buffer: Option<NmResourceToken>,
+@@ -2602,20 +2609,25 @@
+     }
+ 
+     /// Phase 3 Layer 6: Hardware A2D bilinear mipmap generation chain (`generateMipmapsForTexture:`).
++    /// `linear`: where the levels and slices of a linear texture lie. The caller knows; `texture` may be a view, and then
++    /// neither its slice stride nor its 3D slice sizes follow from its own size. `None` for UBWC, which has no such views.
+     pub fn blit_generate_mipmaps(
+         &mut self,
+         texture: NmResourceToken,
+         mip_levels: u32,
+         array_layers: u32,
++        linear: Option<NmMipChain>,
+     ) -> Result<(), PlanError> {
+         if !(2..=15).contains(&mip_levels) || array_layers == 0 || array_layers > 2048 {
+             return Err(EmitStatus::InvalidArgument.into());
+         }
+         self.explicit_leases.add(texture, ACCESS_READ | ACCESS_WRITE);
++        let linear = push_range(&mut self.arenas.mip_chains, linear.as_slice());
+         self.ops.push(PlannedOp::BlitGenerateMipmaps {
+             texture,
+             mip_levels,
+             array_layers,
++            linear,
+         });
+         Ok(())
+     }
+@@ -6963,6 +6975,7 @@
+                     texture,
+                     mip_levels,
+                     array_layers,
++                    linear,
+                 } => {
+                     let tex_idx = ensure_res(texture, &mut resources, res_index_by_id)?;
+                     let desc = resources[tex_idx as usize];
+@@ -6984,8 +6997,7 @@
+                     {
+                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                     }
+-                    // C1-P0.3: Honor registered linear texture's actual stride_bytes as pitch0.
+-                    let (pitch0, layer_size_bytes, total_needed, pitchalign_shift) = if ubwc_mipgen {
++                    let (chain, layer_size_bytes, pitchalign_shift) = if ubwc_mipgen {
+                         let Some(u) = crate::layout::compute_ubwc4_layout(
+                             desc.width,
+                             desc.height,
+@@ -6998,33 +7010,21 @@
+                         else {
+                             return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                         };
+-                        (
+-                            u.pixel_pitch,
+-                            u.pixel_layer_size,
+-                            u.total_bo_bytes,
+-                            u.pitchalign_rel + 6,
+-                        )
++                        if desc.gpu_addr.size_bytes < u.total_bo_bytes {
++                            return Err(EmitStatus::BoundsOverflow.into());
++                        }
++                        (NmMipChain::default(), u.pixel_layer_size, u.pitchalign_rel + 6)
+                     } else {
+-                        let Some(mip_layout) = compute_linear_mip_layout_with_pitch0(
+-                            desc.width,
+-                            desc.height,
+-                            desc.pixel_format,
+-                            mip_levels,
+-                            array_layers,
+-                            desc.stride_bytes,
+-                        ) else {
++                        let Some(chain) = linear
++                            .of(&arenas.mip_chains)
++                            .first()
++                            .filter(|c| c.level_pitch[0] == desc.stride_bytes && !is_bc_format(desc.pixel_format))
++                        else {
+                             return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                         };
+-                        (
+-                            mip_layout.level_pitch[0],
+-                            mip_layout.layer_size_bytes,
+-                            mip_layout.total_bo_bytes,
+-                            mip_layout.pitchalign_shift,
+-                        )
++                        // What the chain covers is checked against the texture by the emitter, level by level.
++                        (*chain, chain.level_slice_bytes[0], 6)
+                     };
+-                    if desc.gpu_addr.size_bytes < total_needed {
+-                        return Err(EmitStatus::BoundsOverflow.into());
+-                    }
+                     emit_barrier_if_needed(
+                         hazards,
+                         &mut commands,
+@@ -7039,7 +7039,7 @@
+                         total_size_bytes: desc.gpu_addr.size_bytes,
+                         width0: desc.width,
+                         height0: desc.height,
+-                        pitch0,
++                        pitch0: desc.stride_bytes,
+                         layer_size_bytes,
+                         pixel_format: desc.pixel_format,
+                         layout: desc.layout,
+@@ -7047,6 +7047,7 @@
+                         array_layers: array_layers as u16,
+                         pitchalign_shift,
+                         flags: 0,
++                        linear: chain,
+                     };
+                     while payload.len() % 8 != 0 {
+                         payload.push(0);
+--- a/rust/metal-plan/src/layout.rs	2026-12-26 19:45:39
++++ b/rust/metal-plan/src/layout.rs	2026-12-26 20:12:59
+@@ -716,6 +716,18 @@
+     pub total_bo_bytes: u64,
+ }
+ 
++impl LinearMipLayout {
++    /// The whole texture as the levels to generate (`CommandPlan::blit_generate_mipmaps`).
++    pub fn chain(&self) -> native_metal_schema::NmMipChain {
++        native_metal_schema::NmMipChain {
++            level_offset: self.level_offset,
++            level_pitch: self.level_pitch,
++            level_slice_bytes: [self.layer_size_bytes; ADRENO740_MAX_MIP_LEVELS],
++            depth0: 0,
++        }
++    }
++}
++
+ /// Computes the exact Adreno 740 linear mipmap chain layout:
+ /// - `pitch0 = align_up(ceil(width0 / block_w) * bytes_per_block, 64)`
+ /// - `level_pitch[L] = align_up(max(pitch0 >> L, 1), 64)` (matches hardware `fdl_pitch`)
+--- a/rust/metal-plan/src/lib.rs	2026-12-26 16:36:24
++++ b/rust/metal-plan/src/lib.rs	2026-12-26 20:12:59
+@@ -2592,7 +2592,7 @@
+         plan.bind_compute_pipeline(cs, 0, 4, 8, 2, 1);
+         plan.dispatch_compute_indirect(ind_buf, 0, [8, 8, 1], 0x10, None, vec![], vec![])
+             .unwrap();
+-        plan.blit_generate_mipmaps(mip_tex, 4, 2).unwrap();
++        plan.blit_generate_mipmaps(mip_tex, 4, 2, Some(mip.chain())).unwrap();
+         plan.signal_event(Some(ev_buf), 0, 7).unwrap();
+         plan.wait_event(Some(ev_buf), 0, 7, true).unwrap();
+ 
+@@ -2700,7 +2700,7 @@
+ 
+         // Negative 1: UBWC mipmap generation rejected honestly under Contract 7!
+         let mut p_ubwc_mip = CommandPlan::new(902, BackendKind::XnuAdreno, 0, flags_all);
+-        p_ubwc_mip.blit_generate_mipmaps(ubwc_tex, 4, 1).unwrap();
++        p_ubwc_mip.blit_generate_mipmaps(ubwc_tex, 4, 1, None).unwrap();
+         assert!(matches!(
+             p_ubwc_mip.freeze_to_batch(&reg, &mut cache, 1),
+             Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
+@@ -2727,11 +2727,11 @@
+             .unwrap();
+         let mut p_ubwc_gen8 = CommandPlan::new(9021, BackendKind::XnuAdreno, 0, flags_all);
+         p_ubwc_gen8.set_chip_id(native_metal_schema::ADRENO840_CHIP_ID);
+-        p_ubwc_gen8.blit_generate_mipmaps(mip_ubwc_tex, 3, 1).unwrap();
++        p_ubwc_gen8.blit_generate_mipmaps(mip_ubwc_tex, 3, 1, None).unwrap();
+         let frozen_mip = p_ubwc_gen8.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+         assert!(frozen_mip.command_count >= 1);
+         let mut p_ubwc_a7 = CommandPlan::new(9022, BackendKind::XnuAdreno, 0, flags_all);
+-        p_ubwc_a7.blit_generate_mipmaps(mip_ubwc_tex, 3, 1).unwrap();
++        p_ubwc_a7.blit_generate_mipmaps(mip_ubwc_tex, 3, 1, None).unwrap();
+         assert!(matches!(
+             p_ubwc_a7.freeze_to_batch(&reg, &mut cache, 1),
+             Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
+@@ -5326,7 +5326,7 @@
+         );
+ 
+         let mut bad_mip = CommandPlan::new(9204, BackendKind::XnuAdreno, 0, 0);
+-        bad_mip.blit_generate_mipmaps(bc7_tok, 4, 1).unwrap();
++        bad_mip.blit_generate_mipmaps(bc7_tok, 4, 1, None).unwrap();
+         assert_eq!(
+             bad_mip.freeze_to_batch(&reg, &mut cache, 1).unwrap_err(),
+             PlanError::Emit(EmitStatus::UnsupportedFeature)
+--- a/rust/native-metal-v2-ffi/src/lib.rs	2026-12-26 19:36:48
++++ b/rust/native-metal-v2-ffi/src/lib.rs	2026-12-26 20:12:59
+@@ -7226,6 +7226,7 @@
+     tex_flags: u16,
+     mip_levels: u32,
+     array_layers: u32,
++    linear: *const native_metal_schema::NmMipChain,
+ ) -> i32 {
+     guard_ffi(|| {
+         if batch.is_null() || tex_id == 0 {
+@@ -7239,6 +7240,7 @@
+             token_from_raw(tex_id, tex_gen, tex_kind, tex_flags),
+             mip_levels,
+             array_layers,
++            unsafe { linear.as_ref() }.copied(),
+         ) {
+             Ok(()) => NM_V2_OK,
+             Err(_) => NM_V2_ERR_PLAN,
+@@ -13120,7 +13122,12 @@
+         assert_eq!(
+             nm_v2_batch_blit_generate_mipmaps(
+                 batch, mip_tex.token_id, mip_tex.token_generation, mip_tex.token_kind, mip_tex.token_flags,
+-                4, 2
++                4, 2, &native_metal_schema::NmMipChain {
++                    level_offset: mip.level_offset,
++                    level_pitch: mip.level_pitch,
++                    level_slice_bytes: [mip.layer_size_bytes; 15],
++                    depth0: 0,
++                }
+             ),
+             NM_V2_OK
+         );
+--- a/schema/command_batch.schema	2026-12-26 16:36:22
++++ b/schema/command_batch.schema	2026-12-26 20:19:24
+@@ -467,8 +467,18 @@
+         {"name": "binning_vfd_dst_regid", "type": "[u16; 16]", "offset": 24}
+       ]
+     },
++    "NmMipChain": {
++      "size": 184,
++      "align": 4,
++      "fields": [
++        {"name": "level_offset", "type": "[u32; 15]", "offset": 0},
++        {"name": "level_pitch", "type": "[u32; 15]", "offset": 60},
++        {"name": "level_slice_bytes", "type": "[u32; 15]", "offset": 120},
++        {"name": "depth0", "type": "u32", "offset": 180}
++      ]
++    },
+     "NmMipmapGenPayload": {
+-      "size": 48,
++      "size": 232,
+       "align": 8,
+       "fields": [
+         {"name": "base_va", "type": "u64", "offset": 0},
+@@ -482,7 +492,8 @@
+         {"name": "mip_levels", "type": "u16", "offset": 36},
+         {"name": "array_layers", "type": "u16", "offset": 38},
+         {"name": "pitchalign_shift", "type": "u32", "offset": 40},
+-        {"name": "flags", "type": "u32", "offset": 44}
++        {"name": "flags", "type": "u32", "offset": 44},
++        {"name": "linear", "type": "NmMipChain", "offset": 48}
+       ]
+     },
+     "NmBufferTextureCopyPayload": {
+--- a/schema/include/native_metal/command_batch.h	2026-12-26 16:36:22
++++ b/schema/include/native_metal/command_batch.h	2026-12-26 20:11:38
+@@ -601,7 +601,17 @@
+     uint16_t binning_vfd_dst_regid[16];
+ } NmRenderPipelineBinningExtPayload;
+ 
+-/* Phase 3 Layer 6: Hardware A2D linear mipmap generation payload for NM_CMD_BLIT_GENERATE_MIPMAPS. */
++#define NM_MIP_CHAIN_MAX_LEVELS 15
++/* Where each level of a linear texture lies, from the owner of its layout: the levels and slices can be a view's, whose
++ * place cannot be worked out from its own size. Offsets are from the first slice of the first level. */
++typedef struct NmMipChain {
++    uint32_t level_offset[NM_MIP_CHAIN_MAX_LEVELS];
++    uint32_t level_pitch[NM_MIP_CHAIN_MAX_LEVELS];
++    uint32_t level_slice_bytes[NM_MIP_CHAIN_MAX_LEVELS]; /* from one array layer, or one 3D slice, to the next */
++    uint32_t depth0;                                     /* 3D: slices of the first level, halved per level; else 0 */
++} NmMipChain;
++
++/* Phase 3 Layer 6: Hardware A2D mipmap generation payload for NM_CMD_BLIT_GENERATE_MIPMAPS. */
+ typedef struct NmMipmapGenPayload {
+     uint64_t base_va;
+     uint64_t total_size_bytes;
+@@ -615,6 +625,7 @@
+     uint16_t array_layers;
+     uint32_t pitchalign_shift;
+     uint32_t flags;
++    NmMipChain linear; /* NM_LAYOUT_LINEAR only */
+ } NmMipmapGenPayload;
+ 
+ /* Phase 3 Layer 8A: Hardware A2D Buffer <-> Texture region copy payload for
+@@ -667,7 +678,7 @@
+ NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vs_dp_dwords) == 16, "binning.binning_vs_dp_dwords");
+ NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vfd_attr_count) == 20, "binning.binning_vfd_attr_count");
+ NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vfd_dst_regid) == 24, "binning.binning_vfd_dst_regid");
+-NM_STATIC_ASSERT(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload must be 48 bytes");
++NM_STATIC_ASSERT(sizeof(NmMipmapGenPayload) == 232, "NmMipmapGenPayload must be 232 bytes");
+ NM_STATIC_ASSERT(sizeof(NmBufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload must be 64 bytes");
+ 
+ NM_STATIC_ASSERT(sizeof(NmCommandBatchHeader) == 112, "NmCommandBatchHeader must be 112 bytes");
+--- a/schema/rust/src/command_batch.rs	2026-12-26 16:36:22
++++ b/schema/rust/src/command_batch.rs	2026-12-26 20:11:38
+@@ -718,8 +718,18 @@
+     }
+ }
+ 
++/// Where each level of a linear texture lies (NmMipChain in command_batch.h).
+ #[repr(C)]
+ #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct NmMipChain {
++    pub level_offset: [u32; 15],
++    pub level_pitch: [u32; 15],
++    pub level_slice_bytes: [u32; 15],
++    pub depth0: u32,
++}
++
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+ pub struct NmMipmapGenPayload {
+     pub base_va: u64,
+     pub total_size_bytes: u64,
+@@ -733,6 +743,7 @@
+     pub array_layers: u16,
+     pub pitchalign_shift: u32,
+     pub flags: u32,
++    pub linear: NmMipChain,
+ }
+ 
+ #[repr(C)]
+@@ -852,7 +863,7 @@
+     assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_vs_dp_dwords) == 16);
+     assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_vfd_attr_count) == 20);
+     assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_vfd_dst_regid) == 24);
+-    assert!(size_of::<NmMipmapGenPayload>() == 48 && align_of::<NmMipmapGenPayload>() == 8);
++    assert!(size_of::<NmMipmapGenPayload>() == 232 && align_of::<NmMipmapGenPayload>() == 8);
+     assert!(size_of::<NmBufferTextureCopyPayload>() == 64 && align_of::<NmBufferTextureCopyPayload>() == 8);
+ };
+ 
+--- a/schema/tests/schema_layout_test.cpp	2026-12-26 16:36:22
++++ b/schema/tests/schema_layout_test.cpp	2026-12-26 20:11:38
+@@ -252,7 +252,7 @@
+     static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_vs_dp_dwords) == 16, "binning.binning_vs_dp_dwords == 16");
+     static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_vfd_attr_count) == 20, "binning.binning_vfd_attr_count == 20");
+     static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_vfd_dst_regid) == 24, "binning.binning_vfd_dst_regid == 24");
+-    static_assert(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload == 48B");
++    static_assert(sizeof(NmMipmapGenPayload) == 232, "NmMipmapGenPayload == 232B");
+     static_assert(sizeof(NmBufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload == 64B");
+     static_assert(NM_FMT_R8_UNORM_SRGB == 11, "NM_FMT_R8_UNORM_SRGB == 11");
+     static_assert(NM_FMT_RG8_UNORM_SRGB == 31, "NM_FMT_RG8_UNORM_SRGB == 31");

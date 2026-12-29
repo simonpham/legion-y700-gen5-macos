@@ -1,0 +1,72 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9f35372..fe06277 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -17396,9 +17396,12 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_STORAGE_UBWC");
+         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+     }();
+-    static const BOOL sDisableHeapCsOnlyUbwc = []() {
++    // Nothing writes the flags of a compressed texture in a heap before its first use. A render target gets them from the
++    // clear at the start of its pass. A texture that only compute writes would meet the flags of whatever was in that part
++    // of the heap before (MPS blurs reuse one part for several textures of a command buffer), so it is tiled only.
++    static const BOOL sHeapCsOnlyUbwc = []() {
+         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
+-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++        return (e && e[0] == '0' && e[1] == '\0') ? YES : NO;
+     }();
+     // NM-P1 (rank 14): mipmapped heap UBWC on gen8 with NM_A840_UBWC_MIP (sampled/storage
+     // only; heap render targets keep the linear mip chain because batch attachments carry
+@@ -17439,12 +17442,12 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+         return NM_LAYOUT_LINEAR;
+     }
+     // v134/v134b/v135: Enable Adreno 750 UBWC 4.0 lossless bandwidth compression for MTLHeap
+-    // render targets (usage=0x5/0x7) AND compute-only storage textures (usage=0x3, guarded by
+-    // NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC=1).
++    // render targets (usage=0x5/0x7), and for compute-only storage textures (usage=0x3) with
++    // NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC=0.
+     const BOOL wantUbwc =
+         !sDisableHeapUbwc &&
+         ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
+-         (!isRt && isStorage && !sDisableHeapCsOnlyUbwc) ||
++         (!isRt && isStorage && sHeapCsOnlyUbwc) ||
+          wantSampledUbwc);
+     if (wantUbwc) {
+         NmA740Ubwc4Layout ubwc{};
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 09b7d5b..78100b9 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -4178,6 +4178,24 @@ static void test_t1_r3a_commit_waits_for_open_encoder(id<MTLDevice> dev) {
+            (unsigned long long)ms);
+ }
+ 
++// A texture of a heap that only compute writes is not compressed: nothing resets the flags an earlier texture left there.
++static void test_heap_texture_compute_writes_is_tiled(id<MTLDevice> dev) {
++    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
++    hd.size = 16u << 20;
++    hd.storageMode = MTLStorageModePrivate;
++    id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
++                                                                                  width:512 height:512 mipmapped:NO];
++    td.storageMode = MTLStorageModePrivate;
++    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++    id<MTLTexture> written = [heap newTextureWithDescriptor:td];
++    td.usage |= MTLTextureUsageRenderTarget;
++    id<MTLTexture> rendered = [heap newTextureWithDescriptor:td];
++    assert(written != nil && nm_v2_host_test_texture_layout(written) == NM_LAYOUT_TILED_6_3);
++    assert(rendered != nil && nm_v2_host_test_texture_layout(rendered) == NM_LAYOUT_UBWC_4);
++    printf("PASS: test_heap_texture_compute_writes_is_tiled\n");
++}
++
+ // A wait on a buffer that another thread still encodes waits for that thread's commit and does not commit by itself.
+ static void test_wait_does_not_commit(id<MTLDevice> dev) {
+     id<MTLCommandQueue> q = [dev newCommandQueue];
+@@ -6291,6 +6309,7 @@ int main() {
+         NMV2_RUN_TEST(test_we1_u2_refusing_render_encoder, dev);
+         NMV2_RUN_TEST(test_t1_r3a_commit_waits_for_open_encoder, dev);
+         NMV2_RUN_TEST(test_wait_does_not_commit, dev);
++        NMV2_RUN_TEST(test_heap_texture_compute_writes_is_tiled, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+ #endif

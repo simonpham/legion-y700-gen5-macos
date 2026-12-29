@@ -1,0 +1,89 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index fe9d81e..62790fd 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -26273,17 +26273,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         [q->_queueCond unlock];
+     }
+ }
++// Both waits only wait, as Apple's do. A buffer nobody has committed yet belongs to whoever encodes it, perhaps on another
++// thread with a pass still open: committing it here cut its work off and called its handlers too early.
+ - (void)waitUntilScheduled {
+     NM_CPUPROF_SCOPE(kNmProfWaitSched);
+     nm_v2_cpuprof_note_wait(1u, _diagDrawCount,
+                             (_submitDone ? 1u : 0u) | (_scheduledHandlersDone ? 2u : 0u) | (_completionStatePublished ? 4u : 0u));
+-    if ([self status] < MTLCommandBufferStatusCommitted) {
+-        if (_queue) {
+-            [_queue _commitBuffer:self preferInline:YES];
+-        } else {
+-            [self commit];
+-        }
+-    }
+     [self _ensureSubmittedIfOnSubmitQueue];
+     NMV2DeviceState *st = nm_v2_state(_device);
+     const BOOL onPresentQ = (st && dispatch_get_specific(&kNMV2PresentQueueKey) == (__bridge void *)st);
+@@ -26303,13 +26298,6 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     NM_CPUPROF_SCOPE(kNmProfWaitComp);
+     nm_v2_cpuprof_note_wait(2u, _diagDrawCount,
+                             (_submitDone ? 1u : 0u) | (_scheduledHandlersDone ? 2u : 0u) | (_completionStatePublished ? 4u : 0u));
+-    if ([self status] < MTLCommandBufferStatusCommitted) {
+-        if (_queue) {
+-            [_queue _commitBuffer:self preferInline:YES];
+-        } else {
+-            [self commit];
+-        }
+-    }
+     [self _ensureSubmittedIfOnSubmitQueue];
+     NMV2DeviceState *st = nm_v2_state(_device);
+     const BOOL onPresentQ = (st && dispatch_get_specific(&kNMV2PresentQueueKey) == (__bridge void *)st);
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 73c3d1d..199d527 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -4154,6 +4154,38 @@ static void test_t1_r3a_commit_waits_for_open_encoder(id<MTLDevice> dev) {
+            (unsigned long long)ms);
+ }
+ 
++// A wait on a buffer that another thread still encodes waits for that thread's commit and does not commit by itself.
++static void test_wait_does_not_commit(id<MTLDevice> dev) {
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    id<MTLTexture> rt = make_private_rgba8_64(dev);
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture = rt;
++    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    for (int scheduled = 0; scheduled < 2; ++scheduled) {
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        static std::atomic<int> handled{0};
++        handled.store(0);
++        [cb addCompletedHandler:^(id<MTLCommandBuffer>) { handled.fetch_add(1); }];
++        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++        assert(enc != nil);
++        dispatch_semaphore_t returned = dispatch_semaphore_create(0);
++        [NSThread detachNewThreadWithBlock:^{
++            if (scheduled) [cb waitUntilScheduled];
++            else [cb waitUntilCompleted];
++            dispatch_semaphore_signal(returned);
++        }];
++        assert(dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC)) != 0);
++        assert(cb.status < MTLCommandBufferStatusCommitted && handled.load() == 0);
++        [enc endEncoding];
++        [cb commit];
++        assert(dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
++        [cb waitUntilCompleted];
++        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil && handled.load() == 1);
++    }
++    printf("PASS: test_wait_does_not_commit\n");
++}
++
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+ static void test_r9_air_compiler_idle_teardown(void) {
+     const char *origEnv = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+@@ -6234,6 +6266,7 @@ int main() {
+         NMV2_RUN_TEST(test_ubwc_mip_default_linear, dev);
+         NMV2_RUN_TEST(test_we1_u2_refusing_render_encoder, dev);
+         NMV2_RUN_TEST(test_t1_r3a_commit_waits_for_open_encoder, dev);
++        NMV2_RUN_TEST(test_wait_does_not_commit, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+ #endif

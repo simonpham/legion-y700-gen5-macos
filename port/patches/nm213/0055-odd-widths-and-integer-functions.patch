@@ -1,0 +1,467 @@
+Metal: calculate with integers of odd widths, and the functions of metal_integer and metal_math that were missing
+
+LLVM shortens calculations to integers of any width. `for (uint i = 0; i < 1 + v % 4; ++i) sum += i;` becomes a formula with an i2 and an i33, a switch may
+become a lookup with an i3. Our compiler kept them in the next larger register and never cut a result back, nor did it know their sign: 0 - 3 was 253 and
+not 1. One rule now: what lies above the width is 0. keep_width() after everything that may leave something there, with_sign() before everything that
+reads the sign (casts, division, shift, compare, llvm.smax/smin/abs); a switch compares with its cases cut to the width.
+Refused until now, so that a program with one of them did not load at all: addsat, subsat, hadd, rhadd, mulhi, madhi, madsat, max3 and min3 of integers,
+extract_bits and insert_bits of 64 bits, interleave, deinterleave, asinh, acosh, atanh, frexp, ilogb, nextafter. pack and unpack with srgb left the bend out.
+Of macOS's own programs 3 of 1901 looked at compile now and did not before; the 1149 others come out the same to the instruction.
+Test: test_odd_widths_and_integer_functions in tests/test_air_v6_unit.cpp (27 of 27 wrong before). tools/foldtest in the notes repository compares with this Mac's
+graphics chip: each function for each type, and random programs.
+diff --color -ruN a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5,6 +5,9 @@
+ #include "nm_words.hpp"
+ #include "structured_cfg.hpp"
+ 
++#include "compiler/nir/nir_builtin_builder.h"
++#include "compiler/nir/nir_format_convert.h"
++
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
+@@ -1253,6 +1256,107 @@
+         }
+     }
+ 
++    // LLVM shortens calculations to integers of any width: i2 for a loop that runs up to three times, i33 for the sum of a
++    // loop's counter, i3 for a switch. They live in the next larger register, with zeros above their width: whatever may
++    // leave something there goes through keep_width(), and whatever reads the sign through with_sign().
++    // odd_width(): the width of such a type, or of a vector's elements, 0 for all others.
++    uint32_t odd_width(uint32_t tid) const {
++        if (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Vector) tid = cur_mod_->types[tid].elem_type;
++        if (tid >= cur_mod_->types.size() || cur_mod_->types[tid].kind != TypeKind::Integer) return 0;
++        const uint32_t w = cur_mod_->types[tid].bit_width;
++        return w < 64 && nir_bit_size_for_scalar(cur_mod_->types[tid]) != w ? w : 0;
++    }
++    nir_def *keep_width(nir_def *v, uint32_t tid) {
++        const uint32_t w = odd_width(tid);
++        return v && w && w < v->bit_size ? nir_iand_imm(&b_, v, mask_for_bits(w)) : v;
++    }
++    nir_def *with_sign(nir_def *v, uint32_t tid) {
++        const uint32_t w = odd_width(tid);
++        if (!v || !w || w >= v->bit_size) return v;
++        return nir_ishr_imm(&b_, nir_ishl_imm(&b_, v, v->bit_size - w), v->bit_size - w);
++    }
++
++    // The upper half of a * c, for every width.
++    nir_def *mul_high(nir_def *a, nir_def *c, bool is_signed) {
++        const uint32_t bs = a->bit_size;
++        if (bs >= 32) return is_signed ? nir_imul_high(&b_, a, c) : nir_umul_high(&b_, a, c);
++        if (is_signed) return nir_i2iN(&b_, nir_ishr_imm(&b_, nir_imul(&b_, nir_i2i32(&b_, a), nir_i2i32(&b_, c)), bs), bs);
++        return nir_u2uN(&b_, nir_ushr_imm(&b_, nir_imul(&b_, nir_u2u32(&b_, a), nir_u2u32(&b_, c)), bs), bs);
++    }
++    // metal_integer's functions on 8, 16, 32 and 64 bits that need more than one instruction. nullptr: not one of them.
++    nir_def *integer_math(const std::string &op, nir_def *a, nir_def *c, nir_def *d) {
++        const bool is_signed = contains(op, ".s.");
++        const uint32_t bs = a->bit_size;
++        const auto top = [&](nir_def *v) { return nir_ishr_imm(&b_, v, bs - 1u); }; // all bits are the sign
++        const auto limit = [&](nir_def *sign) { return nir_ixor(&b_, sign, nir_imm_intN_t(&b_, mask_for_bits(bs - 1u), bs)); }; // the largest number, or for a sign the smallest
++        if (starts_with(op, "air.add_sat.") && c) {
++            nir_def *sum = nir_iadd(&b_, a, c);
++            if (!is_signed) return nir_bcsel(&b_, nir_ult(&b_, sum, a), nir_imm_intN_t(&b_, mask_for_bits(bs), bs), sum);
++            nir_def *over = nir_iand(&b_, nir_ixor(&b_, a, sum), nir_ixor(&b_, c, sum));
++            return nir_bcsel(&b_, nir_ilt_imm(&b_, over, 0), limit(top(a)), sum);
++        }
++        if (starts_with(op, "air.sub_sat.") && c) {
++            nir_def *rest = nir_isub(&b_, a, c);
++            if (!is_signed) return nir_bcsel(&b_, nir_ult(&b_, a, c), nir_imm_intN_t(&b_, 0, bs), rest);
++            nir_def *over = nir_iand(&b_, nir_ixor(&b_, a, c), nir_ixor(&b_, a, rest));
++            return nir_bcsel(&b_, nir_ilt_imm(&b_, over, 0), limit(top(a)), rest);
++        }
++        if ((starts_with(op, "air.hadd.") || starts_with(op, "air.rhadd.")) && c) {
++            nir_def *odd = nir_ixor(&b_, a, c);
++            nir_def *half = is_signed ? nir_ishr_imm(&b_, odd, 1) : nir_ushr_imm(&b_, odd, 1);
++            return starts_with(op, "air.hadd.") ? nir_iadd(&b_, nir_iand(&b_, a, c), half) : nir_isub(&b_, nir_ior(&b_, a, c), half);
++        }
++        if (starts_with(op, "air.mul_hi.") && c) return mul_high(a, c, is_signed);
++        if (starts_with(op, "air.mad_hi.") && c && d) return nir_iadd(&b_, mul_high(a, c, is_signed), d);
++        if (starts_with(op, "air.mad_sat.") && c && d) {
++            // a * c + d with twice the bits, in two halves: it fits when the upper one only repeats the lower one's sign.
++            nir_def *product = nir_imul(&b_, a, c), *low = nir_iadd(&b_, product, d);
++            nir_def *carry = nir_b2iN(&b_, nir_ult(&b_, low, product), bs);
++            nir_def *high = nir_iadd(&b_, mul_high(a, c, is_signed), carry);
++            if (!is_signed) return nir_bcsel(&b_, nir_ine_imm(&b_, high, 0), nir_imm_intN_t(&b_, mask_for_bits(bs), bs), low);
++            high = nir_iadd(&b_, high, top(d));
++            return nir_bcsel(&b_, nir_ieq(&b_, high, top(low)), low, limit(top(high)));
++        }
++        if (starts_with(op, "air.max3.") && c && d) return is_signed ? nir_imax(&b_, nir_imax(&b_, a, c), d) : nir_umax(&b_, nir_umax(&b_, a, c), d);
++        if (starts_with(op, "air.min3.") && c && d) return is_signed ? nir_imin(&b_, nir_imin(&b_, a, c), d) : nir_umin(&b_, nir_umin(&b_, a, c), d);
++        return nullptr;
++    }
++    // Every second bit of v, from the first on, moved together; and back.
++    nir_def *even_bits(nir_def *v, bool spread) {
++        static const uint64_t kKeep[] = {0x5555555555555555ull, 0x3333333333333333ull, 0x0f0f0f0f0f0f0f0full, 0x00ff00ff00ff00ffull, 0x0000ffff0000ffffull, 0x00000000ffffffffull};
++        const uint32_t bs = v->bit_size, steps = bs == 64 ? 5 : bs == 32 ? 4 : bs == 16 ? 3 : 2;
++        if (!spread) v = nir_iand_imm(&b_, v, kKeep[0] & mask_for_bits(bs));
++        for (uint32_t i = 0; i < steps; ++i) {
++            const uint32_t k = spread ? steps - 1u - i : i;
++            nir_def *moved = spread ? nir_ishl_imm(&b_, v, 1u << k) : nir_ushr_imm(&b_, v, 1u << k);
++            v = nir_iand_imm(&b_, nir_ior(&b_, v, moved), kKeep[spread ? k : k + 1u] & mask_for_bits(bs));
++        }
++        return v;
++    }
++    // asinh, acosh and atanh. Near 0 the logarithm of a number near 1 keeps too few digits: the first terms of the series do there.
++    nir_def *inverse_hyperbolic(const std::string &op, nir_def *x) {
++        const uint32_t bs = x->bit_size;
++        const auto num = [&](double v) { return nir_imm_floatN_t(&b_, v, bs); };
++        const auto ln = [&](nir_def *v) { return nir_fmul(&b_, nir_flog2(&b_, v), num(0.6931471805599453)); };
++        nir_def *x2 = nir_fmul(&b_, x, x), *ax = nir_fabs(&b_, x);
++        if (starts_with(op, "air.acosh.")) {
++            // x * x is too large for the type long before the result is: from there on it is ln(2 x).
++            nir_def *all = ln(nir_fadd(&b_, x, nir_fsqrt(&b_, nir_fmul(&b_, nir_fsub(&b_, x, num(1)), nir_fadd(&b_, x, num(1))))));
++            return nir_bcsel(&b_, nir_flt(&b_, num(bs == 16 ? 128 : 1e9), x), nir_fadd(&b_, ln(x), num(0.6931471805599453)), all);
++        }
++        nir_def *series, *all;
++        if (starts_with(op, "air.asinh.")) {
++            series = nir_fmad(&b_, x2, nir_fmad(&b_, x2, num(3.0 / 40.0), num(-1.0 / 6.0)), num(1));
++            all = ln(nir_fadd(&b_, ax, nir_fsqrt(&b_, nir_fadd(&b_, x2, num(1)))));
++            all = nir_bcsel(&b_, nir_flt(&b_, num(bs == 16 ? 128 : 1e9), ax), nir_fadd(&b_, ln(ax), num(0.6931471805599453)), all);
++        } else {
++            series = nir_fmad(&b_, x2, nir_fmad(&b_, x2, num(1.0 / 5.0), num(1.0 / 3.0)), num(1));
++            all = nir_fmul(&b_, ln(nir_fdiv(&b_, nir_fadd(&b_, num(1), ax), nir_fsub(&b_, num(1), ax))), num(0.5));
++        }
++        all = nir_bcsel(&b_, nir_flt(&b_, x, num(0)), nir_fneg(&b_, all), all);
++        return nir_bcsel(&b_, nir_flt(&b_, ax, num(0.125)), nir_fmul(&b_, x, series), all);
++    }
++
+     bool is_fp_type(uint32_t tid) const {
+         if (tid >= cur_mod_->types.size()) return false;
+         const AirType &t = cur_mod_->types[tid];
+@@ -2317,7 +2421,7 @@
+         if (c.kind == ValueKind::ConstInt) {
+             const uint32_t bs = nir_bit_size_for_scalar(cur_mod_->types[c.type_id]);
+             if (bs == 1) av.ssa = nir_imm_bool(&b_, (c.int_val & 1u) != 0);
+-            else av.ssa = nir_imm_intN_t(&b_, c.int_val, bs);
++            else av.ssa = nir_imm_intN_t(&b_, odd_width(c.type_id) ? c.int_val & mask_for_bits(odd_width(c.type_id)) : c.int_val, bs);
+             return av;
+         }
+         if (c.kind == ValueKind::ConstFloat) {
+@@ -3844,11 +3948,13 @@
+         }
+         nir_def *s = src.ssa;
+         const uint32_t sbs = s->bit_size;
++        if (opcode == 2 || opcode == 6) s = with_sign(s, src.type_id);
+         switch (opcode) {
+             case 0: // Trunc
+                 if (dbs == 1) out.ssa = (sbs == 1) ? s : nir_i2b(&b_, nir_iand_imm(&b_, s, 1));
+                 else if (sbs == 1) out.ssa = nir_b2iN(&b_, s, dbs);
+                 else out.ssa = nir_u2uN(&b_, s, dbs);
++                out.ssa = keep_width(out.ssa, dst_tid);
+                 return true;
+             case 1: // ZExt
+                 if (sbs == 1) out.ssa = nir_b2iN(&b_, s, dbs);
+@@ -3857,12 +3963,13 @@
+             case 2: // SExt
+                 if (sbs == 1) out.ssa = nir_bcsel(&b_, s, nir_imm_intN_t(&b_, ~uint64_t(0), dbs), nir_imm_intN_t(&b_, 0, dbs));
+                 else out.ssa = nir_i2iN(&b_, s, dbs);
++                out.ssa = keep_width(out.ssa, dst_tid);
+                 return true;
+             case 3: // FPToUI
+-                out.ssa = nir_f2uN(&b_, s, dbs);
++                out.ssa = keep_width(nir_f2uN(&b_, s, dbs), dst_tid);
+                 return true;
+             case 4: // FPToSI
+-                out.ssa = nir_f2iN(&b_, s, dbs);
++                out.ssa = keep_width(nir_f2iN(&b_, s, dbs), dst_tid);
+                 return true;
+             case 5: // UIToFP
+                 out.ssa = (sbs == 1) ? nir_b2fN(&b_, s, dbs) : nir_u2fN(&b_, s, dbs);
+@@ -5032,6 +5139,26 @@
+             return true;
+         }
+ 
++        // LLVM's integer functions on an odd width (odd_width()): with the sign, or as they are where nothing above the
++        // width can matter. The others would count or turn the register's bits.
++        if (starts_with(name, "llvm.") && !args.empty() && args[0].ssa && odd_width(args[0].type_id)) {
++            const uint32_t t = args[0].type_id;
++            const bool is_max = starts_with(name, "llvm.smax."), is_min = starts_with(name, "llvm.smin.");
++            if ((is_max || is_min) && args.size() >= 2 && args[1].ssa) {
++                nir_def *a = with_sign(args[0].ssa, t), *c = with_sign(args[1].ssa, t);
++                out.ssa = keep_width(is_max ? nir_imax(&b_, a, c) : nir_imin(&b_, a, c), t);
++                return true;
++            }
++            if (starts_with(name, "llvm.abs.")) {
++                out.ssa = keep_width(nir_iabs(&b_, with_sign(args[0].ssa, t)), t);
++                return true;
++            }
++            if (!starts_with(name, "llvm.umax.") && !starts_with(name, "llvm.umin.") &&
++                !starts_with(name, "llvm.ctpop.") && !starts_with(name, "llvm.cttz.")) {
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " on an odd width");
++            }
++        }
++
+         // Function constant predicates
+         if (name == "air.is_function_constant_defined") {
+             if (args.empty() || !args[0].is_ptr || args[0].ptr.kind != PtrKind::FuncConstGlobal) {
+@@ -5360,9 +5487,11 @@
+                               nir_ior(&b_, nir_ishl_imm(&b_, bl, 20), nir_ishl_imm(&b_, a, 30)));
+             return true;
+         }
++        const bool srgb = contains(name, ".srgb."); // the colours are stored bent, alpha isn't
+         if ((starts_with(name, "air.unpack.unorm.4x8.") || starts_with(name, "air.unpack.unorm4x8.")) &&
+             !args.empty() && args[0].ssa) {
+             nir_def *v = nir_unpack_unorm_4x8(&b_, as_u32(args[0].ssa));
++            if (srgb) v = nir_vector_insert_imm(&b_, nir_format_srgb_to_linear(&b_, v), nir_channel(&b_, v, 3), 3);
+             out.ssa = (contains(name, "f16") && opts_.allow_fp16) ? nir_f2f16(&b_, v) : v;
+             return true;
+         }
+@@ -5370,6 +5499,7 @@
+             !args.empty() && args[0].ssa) {
+             nir_def *v = args[0].ssa;
+             if (v->bit_size == 16) v = nir_f2f32(&b_, v);
++            if (srgb) v = nir_vector_insert_imm(&b_, nir_format_linear_to_srgb(&b_, nir_fsat(&b_, v)), nir_channel(&b_, v, 3), 3);
+             out.ssa = nir_pack_unorm_4x8(&b_, v);
+             return true;
+         }
+@@ -5913,17 +6043,18 @@
+         if ((starts_with(op, "air.ctz.") || starts_with(op, "llvm.cttz.")) && a0()) {
+             nir_def *v = a0();
+             const uint32_t bs = v->bit_size;
++            const int none = static_cast<int>(odd_width(args[0].type_id) ? odd_width(args[0].type_id) : bs);
+             if (bs == 64) {
+                 nir_def *lo = nir_unpack_64_2x32_split_x(&b_, v);
+                 nir_def *hi = nir_unpack_64_2x32_split_y(&b_, v);
+                 nir_def *lsb_lo = nir_find_lsb(&b_, lo);
+                 nir_def *lsb_hi = nir_bcsel(&b_, nir_ieq_imm(&b_, hi, 0),
+-                                            nir_imm_int(&b_, 64), nir_iadd_imm(&b_, nir_find_lsb(&b_, hi), 32));
++                                            nir_imm_int(&b_, none), nir_iadd_imm(&b_, nir_find_lsb(&b_, hi), 32));
+                 out.ssa = nir_u2u64(&b_, nir_bcsel(&b_, nir_ieq_imm(&b_, lo, 0), lsb_hi, lsb_lo));
+             } else {
+                 nir_def *v32 = (bs == 32) ? v : (bs == 1 ? nir_b2i32(&b_, v) : nir_u2u32(&b_, v));
+                 nir_def *r32 = nir_bcsel(&b_, nir_ieq_imm(&b_, v32, 0),
+-                                         nir_imm_int(&b_, static_cast<int>(bs)), nir_find_lsb(&b_, v32));
++                                         nir_imm_int(&b_, none), nir_find_lsb(&b_, v32));
+                 out.ssa = (bs == 32) ? r32 : (bs == 1 ? nir_ine_imm(&b_, r32, 0) : nir_u2uN(&b_, r32, bs));
+             }
+             return true;
+@@ -6049,8 +6180,64 @@
+             out.ssa = starts_with(op, "air.sinh.") ? nir_fsub(&b_, ep, em) : nir_fadd(&b_, ep, em);
+             return true;
+         }
++        if (a0() && (contains(op, ".s.") || contains(op, ".u."))) {
++            if (nir_def *v = integer_math(op, a0(), a1(), a2())) {
++                out.ssa = v;
++                return true;
++            }
++        }
++        if (starts_with(op, "air.interleave.") && a0() && a0()->num_components == 2) {
++            uint32_t dnc = 1, dbs = 32; bool dfp = false;
++            get_vec_info(inst.type_id, dnc, dbs, dfp);
++            nir_def *v = even_bits(nir_u2uN(&b_, a0(), dbs), true);
++            out.ssa = nir_ior(&b_, nir_channel(&b_, v, 0), nir_ishl_imm(&b_, nir_channel(&b_, v, 1), 1));
++            return true;
++        }
++        if (starts_with(op, "air.deinterleave.") && a0() && a0()->num_components == 1) {
++            nir_def *v = nir_vec2(&b_, a0(), nir_ushr_imm(&b_, a0(), 1));
++            out.ssa = nir_u2uN(&b_, even_bits(v, false), a0()->bit_size / 2u);
++            return true;
++        }
++        if ((starts_with(op, "air.asinh.") || starts_with(op, "air.acosh.") || starts_with(op, "air.atanh.")) && a0()) {
++            out.ssa = inverse_hyperbolic(op, a0());
++            return true;
++        }
++        if (starts_with(op, "air.nextafter.") && a0() && a1()) {
++            out.ssa = nir_nextafter(&b_, a0(), a1());
++            return true;
++        }
++        if (starts_with(op, "air.frexp.") && a0() && args.size() >= 2 && args[1].is_ptr) {
++            AirVal exponent;
++            exponent.ssa = nir_frexp_exp(&b_, a0());
++            if (!lower_store(args[1].ptr, exponent, 4)) return false;
++            out.ssa = nir_frexp_sig(&b_, a0());
++            return true;
++        }
++        if (starts_with(op, "air.ilogb.") && a0()) {
++            nir_def *ax = nir_fabs(&b_, a0());
++            nir_def *none = nir_feq_imm(&b_, ax, 0.0), *large = nir_inot(&b_, nir_flt(&b_, ax, nir_imm_floatN_t(&b_, INFINITY, ax->bit_size)));
++            nir_def *e = nir_iadd_imm(&b_, nir_frexp_exp(&b_, a0()), -1);
++            out.ssa = nir_bcsel(&b_, none, nir_imm_int(&b_, INT32_MIN), nir_bcsel(&b_, large, nir_imm_int(&b_, INT32_MAX), e));
++            return true;
++        }
+         // Bitfield extract & insert: air.extract_bits.{u,s}.* / air.insert_bits.*
+         if ((starts_with(op, "air.extract_bits.u.") || starts_with(op, "air.extract_bits.s.")) &&
++            a0() && a1() && a2() && a0()->bit_size == 64) {
++            nir_def *bits = as_u32(a2());
++            nir_def *up = nir_ishl(&b_, a0(), nir_isub(&b_, nir_imm_int(&b_, 64), nir_iadd(&b_, as_u32(a1()), bits)));
++            nir_def *down = nir_isub(&b_, nir_imm_int(&b_, 64), bits);
++            nir_def *v = starts_with(op, "air.extract_bits.s.") ? nir_ishr(&b_, up, down) : nir_ushr(&b_, up, down);
++            out.ssa = nir_bcsel(&b_, nir_ieq_imm(&b_, bits, 0), nir_imm_int64(&b_, 0), v);
++            return true;
++        }
++        if (starts_with(op, "air.insert_bits.") && args.size() >= 4 && a0() && a1() && a2() && args[3].ssa && a0()->bit_size == 64) {
++            nir_def *off = as_u32(a2()), *bits = as_u32(args[3].ssa);
++            nir_def *mask = nir_ishl(&b_, nir_ushr(&b_, nir_imm_int64(&b_, -1), nir_isub(&b_, nir_imm_int(&b_, 64), bits)), off);
++            nir_def *v = nir_ior(&b_, nir_iand(&b_, nir_ishl(&b_, a1(), off), mask), nir_iand(&b_, a0(), nir_inot(&b_, mask)));
++            out.ssa = nir_bcsel(&b_, nir_ieq_imm(&b_, bits, 0), a0(), v);
++            return true;
++        }
++        if ((starts_with(op, "air.extract_bits.u.") || starts_with(op, "air.extract_bits.s.")) &&
+             a0() && a1() && a2() && a0()->bit_size <= 32) {
+             const bool is_signed = starts_with(op, "air.extract_bits.s.");
+             nir_def *v = a0();
+@@ -6681,6 +6868,8 @@
+                         default: return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported FP BinOp " + std::to_string(inst.opcode));
+                     }
+                 } else {
++                    if (inst.opcode == 4 || inst.opcode == 6 || inst.opcode == 9) a = with_sign(a, inst.type_id);
++                    if (inst.opcode == 4 || inst.opcode == 6) c = with_sign(c, inst.type_id);
+                     switch (inst.opcode) {
+                         case 0:  res.ssa = nir_iadd(&b_, a, c); break;
+                         case 1:  res.ssa = nir_isub(&b_, a, c); break;
+@@ -6697,6 +6886,8 @@
+                         case 12: res.ssa = nir_ixor(&b_, a, c); break;
+                         default: return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported Int BinOp " + std::to_string(inst.opcode));
+                     }
++                    const bool stays_within = inst.opcode == 3 || inst.opcode == 5 || inst.opcode == 8 || inst.opcode >= 10;
++                    if (!stays_within) res.ssa = keep_width(res.ssa, inst.type_id);
+                 }
+                 vals[inst.value_id] = std::move(res);
+                 return true;
+@@ -6874,6 +7065,10 @@
+                 }
+                 if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Cmp missing SSA operand");
+                 nir_def *a = lv.ssa, *c = rv.ssa;
++                if (inst.opcode >= 38 && inst.opcode <= 41) {
++                    a = with_sign(a, lv.type_id);
++                    c = with_sign(c, rv.type_id);
++                }
+                 const uint32_t nc = a->num_components;
+                 switch (inst.opcode) {
+                     case 0:  res.ssa = nir_imm_zero(&b_, nc, 1); break;
+@@ -10874,9 +11069,9 @@
+                             have_const_sv = true;
+                         }
+                     }
++                    const uint64_t sm = mask_for_bits(odd_width(sv.type_id) ? odd_width(sv.type_id) : sval->bit_size);
+                     if (have_const_sv) {
+                         uint32_t target = inst.br_false_bb;
+-                        const uint64_t sm = mask_for_bits(sval->bit_size);
+                         for (const auto &sc : inst.sw_cases) {
+                             if ((sc.val & sm) == (const_sv & sm)) {
+                                 target = sc.bb_idx;
+@@ -10890,7 +11085,7 @@
+                         bool ok = true;
+                         for (const auto &sc : inst.sw_cases) {
+                             if (sc.bb_idx < nbb) bb_is_dynamic[sc.bb_idx] = 1;
+-                            nir_if *sif = nir_push_if(&b_, nir_ieq_imm(&b_, sval, static_cast<int64_t>(sc.val)));
++                            nir_if *sif = nir_push_if(&b_, nir_ieq_imm(&b_, sval, static_cast<int64_t>(sc.val & sm)));
+                             sw_ifs.push_back(sif);
+                             if (ok) ok = emit_edge_transition(sc.bb_idx, dag_mode);
+                             nir_push_else(&b_, sif);
+diff --color -ruN a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -5079,6 +5079,102 @@
+ }
+ 
+ // 30. v23: air.abs_diff.{s,u}.* across 8/16/32-bit scalar & vector types (VideoProcessing TransitionDetection*)
++// Integers of odd widths, which LLVM makes of its own accord (i2 and i33 for the sum of a loop's counter), and metal_integer's functions: each calculation
++// has constant operands, so the number that is stored must be a constant, and the right one.
++bool test_odd_widths_and_integer_functions(struct ir3_compiler *ir3) {
++    struct Step { char kind; uint32_t op; const char *name; uint32_t bits; int64_t second, third; }; // kind: 'c'ast, 'b'inary, 's'igned compare, 'f'unction
++    struct Case { const char *what; uint32_t bits; uint64_t first; std::vector<Step> steps; uint32_t want; };
++    const uint32_t kTrunc = 0, kZExt = 1, kSExt = 2, kSub = 1, kMul = 2, kSDiv = 4, kSRem = 6, kShl = 7, kLShr = 8, kAShr = 9, kSlt = 40;
++    const Case cases[] = {
++        {"the sum 0 + 1 + 2 + ... as LLVM writes it", 32, 3, {{'c', kTrunc, "", 2, 0, 0}, {'b', kMul, "", 2, 3, 0}, {'c', kZExt, "", 33, 0, 0}, {'b', kMul, "", 33, 9, 0}, {'b', kLShr, "", 33, 1, 0}, {'c', kTrunc, "", 32, 0, 0}}, 4},
++        {"33 bits", 32, 0xffffffffu, {{'c', kZExt, "", 33, 0, 0}, {'b', kMul, "", 33, 3, 0}, {'b', kLShr, "", 33, 2, 0}, {'c', kTrunc, "", 32, 0, 0}}, 0x3fffffffu},
++        {"a sign", 2, 3, {{'c', kSExt, "", 32, 0, 0}}, 0xffffffffu},
++        {"a signed compare", 3, 5, {{'s', kSlt, "", 3, 1, 0}, {'c', kZExt, "", 32, 0, 0}}, 1},
++        {"a signed shift", 5, 28, {{'b', kAShr, "", 5, 1, 0}, {'c', kZExt, "", 32, 0, 0}}, 30},
++        {"a signed division", 7, 108, {{'b', kSDiv, "", 7, 3, 0}, {'c', kZExt, "", 32, 0, 0}}, 122},
++        {"a signed rest", 7, 108, {{'b', kSRem, "", 7, 3, 0}, {'c', kZExt, "", 32, 0, 0}}, 126},
++        {"a shift out", 3, 5, {{'b', kShl, "", 3, 1, 0}, {'c', kZExt, "", 32, 0, 0}}, 2},
++        {"below zero", 6, 2, {{'b', kSub, "", 6, 5, 0}, {'c', kZExt, "", 32, 0, 0}}, 61},
++        {"llvm.smax", 4, 15, {{'f', 0, "llvm.smax.i4", 4, 3, 0}, {'c', kZExt, "", 32, 0, 0}}, 3},
++        {"llvm.smin", 4, 15, {{'f', 0, "llvm.smin.i4", 4, 3, 0}, {'c', kZExt, "", 32, 0, 0}}, 15},
++        {"addsat, char", 8, 100, {{'f', 0, "air.add_sat.s.i8", 8, 100, 0}, {'c', kSExt, "", 32, 0, 0}}, 127},
++        {"addsat, below", 32, 0x80000005u, {{'f', 0, "air.add_sat.s.i32", 32, -9, 0}}, 0x80000000u},
++        {"addsat, uint", 32, 0xfffffff0u, {{'f', 0, "air.add_sat.u.i32", 32, 0x20, 0}}, 0xffffffffu},
++        {"subsat, ushort", 16, 3, {{'f', 0, "air.sub_sat.u.i16", 16, 5, 0}, {'c', kZExt, "", 32, 0, 0}}, 0},
++        {"subsat, int", 32, 0x7ffffff0u, {{'f', 0, "air.sub_sat.s.i32", 32, -99, 0}}, 0x7fffffffu},
++        {"hadd", 32, 0xffffffffu, {{'f', 0, "air.hadd.u.i32", 32, 2, 0}}, 0x80000000u},
++        {"rhadd", 32, 0xffffffffu, {{'f', 0, "air.rhadd.u.i32", 32, 2, 0}}, 0x80000001u},
++        {"mulhi, char", 8, 0x80, {{'f', 0, "air.mul_hi.s.i8", 8, -128, 0}, {'c', kSExt, "", 32, 0, 0}}, 64},
++        {"mulhi, uint", 32, 0xdeadbeefu, {{'f', 0, "air.mul_hi.u.i32", 32, 0x12345678, 0}}, 0x0fd5bdeeu},
++        {"madhi, int", 32, 0xdeadbeefu, {{'f', 0, "air.mad_hi.s.i32", 32, 0x12345678, 7}}, 0xfda1677du},
++        {"madsat, too large", 32, 0x7fffffffu, {{'f', 0, "air.mad_sat.s.i32", 32, 2, 5}}, 0x7fffffffu},
++        {"madsat, just not", 32, 0x40000000u, {{'f', 0, "air.mad_sat.s.i32", 32, 2, -1}}, 0x7fffffffu},
++        {"madsat, too small", 32, 0x40000000u, {{'f', 0, "air.mad_sat.s.i32", 32, -3, -1}}, 0x80000000u},
++        {"max3", 16, 0xfff0u, {{'f', 0, "air.max3.s.i16", 16, -3, -9}, {'c', kSExt, "", 32, 0, 0}}, 0xfffffffdu},
++        {"min3", 16, 0xfff0u, {{'f', 0, "air.min3.u.i16", 16, 3, 9}, {'c', kZExt, "", 32, 0, 0}}, 3},
++        {"extract_bits, long", 64, 0x123456789abcdef0ull, {{'f', 0, "air.extract_bits.s.i64", 64, 28, 8}, {'c', kTrunc, "", 32, 0, 0}}, 0xffffff89u},
++    };
++    int wrong = 0;
++    for (const Case &c : cases) {
++        ModBuilder mb;
++        const uint32_t tv = mb.t_void(), ti1 = mb.t_int(1), ti32 = mb.t_int(32), tp = mb.t_ptr(ti32, 1);
++        std::vector<uint32_t> types, seconds, thirds, callees;
++        const uint32_t t0 = mb.t_int(c.bits), first = mb.add_const_int(t0, c.first), zero = mb.add_const_int(ti32, 0);
++        for (const Step &st : c.steps) {
++            const uint32_t t = mb.t_int(st.bits), t2 = st.name[0] && std::strstr(st.name, "_bits") ? ti32 : t;
++            types.push_back(t);
++            seconds.push_back(mb.add_const_int(t2, static_cast<uint64_t>(st.second)));
++            thirds.push_back(mb.add_const_int(t2, static_cast<uint64_t>(st.third)));
++            const bool two = std::strstr(st.name, "sat.") ? !std::strstr(st.name, "mad_sat") : !std::strstr(st.name, "mad_hi") && !std::strstr(st.name, "3.") && !std::strstr(st.name, "_bits");
++            callees.push_back(st.kind != 'f' ? 0 : mb.add_func(st.name, two ? mb.t_fn(t, {t, t}) : mb.t_fn(t, {t, t2, t2}), true));
++            if (st.kind == 'f' && two) thirds.back() = 0;
++        }
++        const uint32_t fidx = mb.add_func("numbers", mb.t_fn(tv, {tp}), false);
++        mb.begin_func_body(fidx, 1);
++        uint32_t v = first;
++        for (size_t i = 0; i < c.steps.size(); ++i) {
++            const Step &st = c.steps[i];
++            AirInst in{};
++            in.opcode = st.op; in.type_id = st.kind == 's' ? ti1 : types[i];
++            in.kind = st.kind == 'c' ? InstKind::Cast : st.kind == 'b' ? InstKind::BinOp : st.kind == 's' ? InstKind::Cmp : InstKind::Call;
++            in.operands = {v};
++            if (st.kind != 'c') in.operands.push_back(seconds[i]);
++            if (st.kind == 'f') {
++                in.callee_val_id = mb.mod.functions[callees[i]].value_id;
++                if (thirds[i]) in.operands.push_back(thirds[i]);
++            }
++            v = mb.emit(fidx, 0, in);
++        }
++        AirInst gp{}; gp.kind = InstKind::Gep; gp.type_id = tp; gp.aux_type_id = ti32; gp.operands = {mb.mod.functions[fidx].arg_value_ids[0], zero};
++        const uint32_t p = mb.emit(fidx, 0, gp);
++        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {p, v};
++        mb.emit(fidx, 0, st, false);
++        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
++        mb.emit(fidx, 0, ret, false);
++        AirEntryPointMeta ep;
++        ep.stage = AirStage::Compute; ep.func_val_id = mb.mod.functions[fidx].value_id; ep.func_name = "numbers";
++        ep.reqd_workgroup_size[0] = ep.reqd_workgroup_size[1] = ep.reqd_workgroup_size[2] = 1;
++        ep.inputs = {make_buf_arg(0, 0, 1, 0, 4)};
++        LoweringOptions opts;
++        opts.allow_fp16 = true; opts.capture_nir = true;
++        const LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++        const size_t at = res.nir_text.find("@store_ssbo (");
++        std::string got = res.error_detail;
++        if (at != std::string::npos) {
++            const std::string name = res.nir_text.substr(at + 13, res.nir_text.find_first_of(" ,", at + 13) - at - 13);
++            const size_t def = res.nir_text.find(name + " = load_const (");
++            got = def == std::string::npos ? "not a constant" : res.nir_text.substr(def + name.size() + 15, 10);
++        }
++        char want[16];
++        std::snprintf(want, sizeof want, "0x%08x", c.want);
++        if (res.status == NM_AIR_OK && got == want) continue;
++        ++wrong;
++        std::fprintf(stderr, "[FAIL] %s: %s, not %s (st=%d)\n", c.what, got.c_str(), want, res.status);
++    }
++    if (!wrong) std::printf("[PASS] odd integer widths and metal_integer's functions: %zu calculations\n", sizeof cases / sizeof *cases);
++    return wrong == 0;
++}
++
+ bool test_v23_abs_diff_signed_and_unsigned_all_widths(struct ir3_compiler *ir3) {
+     ModBuilder mb;
+     const uint32_t tv = mb.t_void();
+@@ -6230,6 +6326,7 @@
+     if (!test_air_mad_intrinsics(ir3)) ++failures;
+     if (!test_vfx_inputs(ir3)) ++failures;
+     if (!test_v23_abs_diff_signed_and_unsigned_all_widths(ir3)) ++failures;
++    if (!test_odd_widths_and_integer_functions(ir3)) ++failures;
+     if (!test_v23_quadgroup_sysvals_metadata_and_lowering(ir3)) ++failures;
+     if (!test_compute_simd32_subgroups(ir3)) ++failures;
+     if (!test_v24_inline_asm_noop_and_contract7_guard(ir3)) ++failures;

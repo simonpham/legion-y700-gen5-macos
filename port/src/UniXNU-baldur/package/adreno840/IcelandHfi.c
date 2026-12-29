@@ -40,9 +40,11 @@ static int arc_votes(const struct icd_resource *pri, const struct icd_resource *
         unsigned level = levels[i].level, pindex = 0, sindex = 0, j;
         for (j = 0; j < pn; ++j) if (u16(pri->aux + 2 * j) >= level) {pindex = j; break;}
         if (j == pn) {*failed = (int)level; return -2;}
+        // The second supply carries the first one: it must reach what was chosen there, which can be more than was asked for (Linux 128a0edde5).
+        const unsigned chosen = u16(pri->aux + 2 * pindex);
         for (j = 0; j < sn; ++j) {
             uint16_t s = u16(sec->aux + 2 * j);
-            if (s >= level) {sindex = j; break;}
+            if (s >= chosen) {sindex = j; break;}
             if (s) sindex = j;
         }
         votes[i] = (uint32_t)u16(pri->aux + 2 * pindex) << 16 | sindex << 8 | pindex;
@@ -87,7 +89,7 @@ int ihf_build(const struct icd_result *db, struct ihf_tables *t) {
         for (unsigned b = 0; b < IHF_BCMS; ++b) {
             unsigned commit = b == IHF_BCMS - 1 || t->bcm_vcd[b] != t->bcm_vcd[b + 1];
             if (!ihf_bw_kbps[i]) {t->ib[i][b] = IHF_BCM_CMD(commit, 0, 0, 0); continue;}
-            if (b == 2) {t->ib[i][b] = IHF_BCM_CMD(commit, 1, 0, 1u << 2); continue;}
+            if (b == 2) {t->ib[i][b] = IHF_BCM_CMD(commit, 1, 0, ihf_bw_kbps[i] >= IHF_PERFMODE_KBPS ? 1u << 2 : 0); continue;}
             uint64_t peak = (uint64_t)ihf_bw_kbps[i] * t->bcm_width[b] / buswidth[b];
             peak = peak * 1000 / t->bcm_unit[b];
             uint32_t vote = peak < 1 ? 1 : peak > 0x3fff ? 0x3fff : (uint32_t)peak;
@@ -113,3 +115,32 @@ int ihf_build(const struct icd_result *db, struct ihf_tables *t) {
     t->bw_index = ihf_gpu_levels[gpu_levels - 1].bw;
     return t->status = IHF_OK;
 }
+
+const uint32_t ihf_acd_levels[IHF_GPU_LEVELS] = {
+    0, 0, 0, 0,                                                                 // off, 160, 191, 222 MHz: none
+    0xca2e5ffd, 0xe22a5ffd, 0xa22c5ffd, 0xa22c5ffd, 0xe82e5ffd, 0xe82c5ffd,     // 282, 342, 382, 422, 461, 500
+    0xc02c5ffd, 0xc02c5ffd, 0x882f5ffd, 0xa82c5ffd, 0xa82b5ffd,                 // 578, 646, 726, 826, 902
+    0x882a5ffd, 0x88295ffd, 0x88295ffd, 0xa02e5ffd,                             // 1000, 1050, 1100, 1200
+};
+void ihf_acd(unsigned levels, uint32_t out[IHF_ACD_WORDS]) {
+    __builtin_memset(out, 0, IHF_ACD_WORDS * sizeof *out);
+    out[0] = 1; out[2] = 1;
+    for (unsigned i = 1; i < levels && i < IHF_GPU_LEVELS; ++i)
+        if (ihf_acd_levels[i]) {out[1] |= 1u << i; out[4 + out[3]++] = ihf_acd_levels[i];}
+}
+
+// The rated current 60 A; phases of the supply; tell and use the other limits too: as KGSL's CLX_DATA.
+#define CLX_DATA(rated, phases) (1u << 29 | 1u << 28 | (uint32_t)(phases) << 22 | (uint32_t)(rated) << 16)
+const uint32_t ihf_clx[IHF_CLX_WORDS] = {
+    2u << 16 | 1u,
+    CLX_DATA(60, 5), 0, 0, 1, 0, 100,       // GX: times 0, throttled by the hardware at once, no estimate of the leakage, its budget
+    CLX_DATA(60, 1), 0, 0, 1, 0, 50,        // MX
+};
+#define LIMIT(what, supply) ((uint32_t)(what) | (uint32_t)(supply) << 8)
+const uint32_t ihf_limits[IHF_LIMITS_WORDS] = {
+    0, IHF_TABLE_LIMITS, 4, 8,
+    LIMIT(0, 0), 1, 0, 0, 0, 0xc, 5, 6000,      // IFF of GX: on, .., throttled to step 12 for 5 us, 6000 mA
+    LIMIT(0, 1), 1, 0, 0, 0, 0x9, 2000, 6000,   // IFF of MX
+    LIMIT(1, 0), 1, 0, 0, 0, 7, 3, 30000,       // PCLX of GX
+    LIMIT(1, 1), 0, 0, 0, 0, 7, 3, 6000,        // PCLX of MX: there, but off
+};

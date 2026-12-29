@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // The commands of GpuTurnPackets.h against the ones that NativeMetal's own writer (Turnip's) makes out of Mesa's register headers, word by word,
 // for a full picture both ways round; and a 2D engine in software that carries the commands out as Mesa describes them, against PanelTurn.h.
-// The reference words were printed by work/drivers/scanout/tools/reference.cpp ("reference turn 0x100000000 0x110000000 3040 1904 12160 7616 90").
+// The reference words were printed by a program that called NativeMetal's writer; tests/reference.cpp prints the registers of a picture from Mesa's
+// headers ("reference turn 3040 1904 90 7616"), and with "packed" those of a compressed one.
 //   xcrun clang++ -std=c++20 -O2 -Wall -Wextra package/adreno840/tests/gpu_turn_packets.cpp -o /tmp/packets && /tmp/packets [file with all reference words] [the same for 270]
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +10,7 @@
 #include <map>
 #include <vector>
 #include "../GpuTurnPackets.h"
+#include "../PackedPicture.h"
 #include "../../BaldurGopDisplay/PanelTurn.h"
 #define CHECK(ok) do { if (!(ok)) { printf("FAILED line %d: %s\n", __LINE__, #ok); exit(1); } } while (0)
 
@@ -17,6 +19,13 @@ static const uint32_t kReference[] = {     // from the draw state packet on, bef
     0x48b2c085, 0x00500030, 0x03b80be0, 0, 1, 0x00017c00, 0x48b2ca83, 0, 0, 0, 0x408c1704, 0x00000030, 0x10000000, 1, 0x00000077, 0x488c2083, 0, 0, 0,
     0x40850502, 0, 0x0bdf076f, 0x48850104, 0, 0x000bdf00, 0, 0x00076f00, 0x48850702, 0, 0x0bdf076f, 0x702c0001, 0x00000003,
     0x70460001, 0x21, 0x70460001, 0x20, 0x70460001, 0x31, 0x70460001, 0x1a, 0x70928000, 0x70268000};
+
+// A compressed picture's, turned for the panel and copied for the monitor.
+struct Register {uint32_t at, value;};
+static const Register kPackedTurn[] = {{0x8c00, 0x00f03003}, {0xb2c0, 0x00501330}, {0xb2c1, 0x03b80be0}, {0xb2c2, 0x00017000}, {0xb2c3, 1}, {0xb2c4, 0x00018000},
+    {0xb2ca, 0}, {0xb2cb, 1}, {0xb2cc, 0x0005c003}, {0x8c17, 0x00000430}, {0x8c18, 0x10000000}, {0x8c19, 1}, {0x8c1a, 0x77}, {0x8506, 0x0bdf076f}};
+static const Register kPackedCopy[] = {{0x8c00, 0x00f03000}, {0xb2c0, 0x00501330}, {0xb2c1, 0x04380f00}, {0xb2c2, 0x00022000}, {0xb2c3, 1}, {0xb2c4, 0x0001e000},
+    {0xb2ca, 0}, {0xb2cb, 1}, {0xb2cc, 0x00088004}, {0x8c17, 0x00000430}, {0x8c18, 0x10000000}, {0x8c19, 1}, {0x8c1a, 0xf0}, {0x8506, 0x086f0eff}};
 
 // Takes the commands apart again as the CP does and says what the 2D engine was told.
 static std::map<uint32_t, uint32_t> registers;
@@ -83,7 +92,7 @@ int main(int count, char **names)
         if (i == 3) b.pictureStride = 12160 - 64;
         if (i == 4) b.pictureStride = 12161;
         if (i == 5) b.panelStride = 7616 - 64;
-        if (i == 6) b.turn = 0;
+        if (i == 6) b.turn = 1;
         if (i == 7) b.turn = 180;
         if (i == 8) b.width = 16385, b.pictureStride = 65600;
         if (i == 9) b.height = 0;
@@ -114,6 +123,50 @@ int main(int count, char **names)
         const baldur_turn::Job job = {reinterpret_cast<uint8_t *>(picture.data()), ps, reinterpret_cast<uint8_t *>(want.data()), ts, w, h, turn, false};
         for (uint32_t b = 0; b < baldur_turn::bands(job); ++b) baldur_turn::band(job, b);
         CHECK(panel == want);
+    }
+    // Not turned: the monitor's copy, 3840 x 2160 as macOS draws it, and a small one carried out.
+    {
+        const Blit b = {0x100000000, 0x110000000, 15360, 15360, 3840, 2160, 0, 0x120004000};
+        CHECK(build(b, words.data()) && !build({0x100000000, 0x110000000, 5504, 5464, 1366, 768, 0, 0x120004000}, words.data()));
+        const uint32_t w = 336, h = 208, ps = 1408, ts = 1344;
+        std::vector<uint32_t> picture(ps / 4 * h), frame(ts / 4 * h, 0xdeadbeef);
+        for (uint32_t &p : picture) p = uint32_t(random());
+        parse(words.data(), build({0x40000, 0x80000, ps, ts, w, h, 0, 0x1000}, words.data()));
+        auto &r = registers;
+        CHECK(blits == 1 && !(r[0x8c00] & 7) && r[0x8c00] == r[0x8500] && r[0x8506] == ((w - 1) | (h - 1) << 16) && r[0x8508] == r[0x8506]);
+        CHECK((r[0xb2c1] & 0x7fff) == w && (r[0xb2c1] >> 15 & 0x7fff) == h && r[0x8502] >> 8 == w - 1 && r[0x8504] >> 8 == h - 1 && r[0x8c1a] << 6 == ts);
+        for (uint32_t y = 0; y <= r[0x8506] >> 16; ++y)
+            for (uint32_t x = 0; x <= (r[0x8506] & 0x3fff); ++x) frame.at(y * ts / 4 + x) = picture[y * ps / 4 + x];
+        for (uint32_t y = 0; y < h; ++y) CHECK(!memcmp(&frame[y * ts / 4], &picture[y * ps / 4], w * 4));
+    }
+    // Compressed pictures as PackedPicture.h describes them: every register as Mesa's headers make it, and the rest as for a plain one.
+    {
+        baldur_packed::Picture laid;
+        CHECK(baldur_packed::find(baldur_packed::kBgra, 3040, 1904, 1u << 25, laid) && laid.compressed);
+        Blit b = {0x100000000 + laid.pixels, 0x110000000, laid.stride, 7616, 3040, 1904, 90, 0x120004000, 0x100000000, laid.flagPitch};
+        parse(words.data(), build(b, words.data()));
+        for (const Register &r : kPackedTurn) if (registers.at(r.at) != r.value) return printf("FAILED: register %#x is %08x, not %08x\n", r.at, registers[r.at], r.value), 1;
+        const auto turned = registers;
+        parse(words.data(), build(full, words.data()));
+        for (const auto &[at, value] : registers) {
+            bool named = false;
+            for (const Register &r : kPackedTurn) named = named || r.at == at;
+            CHECK(named || turned.at(at) == value);
+        }
+        CHECK(turned.size() == registers.size() && blits == 1);
+        CHECK(baldur_packed::find(baldur_packed::kBgra, 3840, 2160, 1u << 26, laid) && laid.compressed);
+        b = {0x100000000 + laid.pixels, 0x110000000, laid.stride, 15360, 3840, 2160, 0, 0x120004000, 0x100000000, laid.flagPitch};
+        parse(words.data(), build(b, words.data()));
+        for (const Register &r : kPackedCopy) if (registers.at(r.at) != r.value) return printf("FAILED: register %#x is %08x, not %08x\n", r.at, registers[r.at], r.value), 1;
+        for (int i = 0; i < 6; ++i) {
+            Blit bad = b;
+            if (i == 0) bad.flags += 64;
+            if (i == 1) bad.picture += 64;
+            if (i == 2) bad.flagPitch = 0;
+            if (i == 3) bad.pictureStride += 64;
+            if (i == 4) bad.width = 15;
+            CHECK((build(bad, words.data()) == 0) == (i != 5));
+        }
     }
     puts("ok");
 }

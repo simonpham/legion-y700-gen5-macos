@@ -1,0 +1,88 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 19:46:15
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 19:48:30
+@@ -28232,8 +28232,9 @@
+                    destinationLevel:(NSUInteger)destinationLevel
+                   destinationOrigin:(MTLOrigin)destinationOrigin {
+     if (d->_gpuReadOnly || sourceSize.depth != 1 || sourceOrigin.z != 0 || destinationOrigin.z != 0 ||
+-        (s->_desc && (s->_desc.sampleCount > 1 || s->_desc.textureType == MTLTextureType3D)) ||
+-        (d->_desc && (d->_desc.sampleCount > 1 || d->_desc.textureType == MTLTextureType3D))) {
++        nm_v2_tex_hw_sample_count(s) > 1u || nm_v2_tex_hw_sample_count(d) > 1u ||
++        (s->_desc && s->_desc.textureType == MTLTextureType3D) ||
++        (d->_desc && d->_desc.textureType == MTLTextureType3D)) {
+         return NO;
+     }
+     const uint16_t sFmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
+@@ -28735,8 +28736,7 @@
+             }
+         }
+     }
+-    if (s->_layout != NM_LAYOUT_LINEAR || d->_layout != NM_LAYOUT_LINEAR ||
+-        (s->_desc && s->_desc.sampleCount > 1) || (d->_desc && d->_desc.sampleCount > 1)) {
++    if (s->_layout != NM_LAYOUT_LINEAR || d->_layout != NM_LAYOUT_LINEAR || sSamples > 1u || dSamples > 1u) {
+         nm_v2_diag_logf("copyFromTexture unsupported s=(fmt=%u lay=%u %lux%lu mip=%lu sl=%lu orig=%lu,%lu,%lu) d=(fmt=%u lay=%u %lux%lu mip=%lu sl=%lu orig=%lu,%lu,%lu) sz=%lux%lux%lu",
+                         sFmtFast, s->_layout, (unsigned long)s->_desc.width, (unsigned long)s->_desc.height, (unsigned long)sourceLevel, (unsigned long)sourceSlice,
+                         (unsigned long)sourceOrigin.x, (unsigned long)sourceOrigin.y, (unsigned long)sourceOrigin.z,
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-26 19:47:43
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-26 19:48:17
+@@ -5524,6 +5524,53 @@
+     printf("PASS: test_stencil_only_pass_on_packed_texture\n");
+ }
+ 
++// A multisample texture that the driver keeps with one sample is a texture of one sample to a copy as well: its resolve
++// into a slice of an array, a cube face or a level is one. Linear formats and UBWC ones, resolved with and without a store.
++static void test_lowered_multisample_resolves_into_a_slice(id<MTLDevice> dev) {
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    const MTLPixelFormat formats[] = {MTLPixelFormatRG16Snorm, MTLPixelFormatR8Unorm, MTLPixelFormatRGBA8Unorm,
++                                      MTLPixelFormatRGBA16Float};
++    for (const MTLPixelFormat f : formats) {
++        for (const NSUInteger size : {(NSUInteger)11, (NSUInteger)256}) {
++            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:size height:size
++                                                                                      mipmapped:NO];
++            td.usage = MTLTextureUsageRenderTarget;
++            td.storageMode = MTLStorageModePrivate;
++            td.textureType = MTLTextureType2DMultisample;
++            td.sampleCount = 4;
++            id<MTLTexture> color = [dev newTextureWithDescriptor:td];
++            td.sampleCount = 1;
++            td.textureType = MTLTextureType2DArray;
++            td.arrayLength = 3;
++            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++            id<MTLTexture> layers = [dev newTextureWithDescriptor:td];
++            assert(color != nil && layers != nil);
++            for (const MTLStoreAction store : {MTLStoreActionMultisampleResolve, MTLStoreActionStoreAndMultisampleResolve}) {
++                for (const MTLLoadAction load : {MTLLoadActionClear, MTLLoadActionLoad}) {
++                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++                    rp.colorAttachments[0].texture = color;
++                    rp.colorAttachments[0].loadAction = load;
++                    rp.colorAttachments[0].resolveTexture = layers;
++                    rp.colorAttachments[0].resolveSlice = 1;
++                    rp.colorAttachments[0].storeAction = store;
++                    id<MTLCommandBuffer> cb = [q commandBuffer];
++                    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++                    assert(enc != nil);
++                    [enc endEncoding];
++                    [cb commit];
++                    [cb waitUntilCompleted];
++                    if (cb.status != MTLCommandBufferStatusCompleted) {
++                        fprintf(stderr, "format %lu size %lu store %lu load %lu: %s\n", (unsigned long)f, (unsigned long)size,
++                                (unsigned long)store, (unsigned long)load, cb.error.localizedDescription.UTF8String);
++                    }
++                    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++                }
++            }
++        }
++    }
++    printf("PASS: test_lowered_multisample_resolves_into_a_slice\n");
++}
++
+ static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLDevice> dev) {
+     @autoreleasepool {
+         // 1. Batched pure indexed draws (> 64 consecutive draws on same NoCopy Managed IB):
+@@ -6346,6 +6393,7 @@
+         NMV2_RUN_TEST(test_bc1_to_bc7_textures_uploads_and_blits, dev);
+         NMV2_RUN_TEST(test_bc_level0_copy_range, dev);
+         NMV2_RUN_TEST(test_stencil_only_pass_on_packed_texture, dev);
++        NMV2_RUN_TEST(test_lowered_multisample_resolves_into_a_slice, dev);
+         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
+         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
+         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);

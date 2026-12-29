@@ -1,0 +1,281 @@
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 57e2233..0a400b5 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -6739,9 +6739,20 @@ impl CommandPlan {
+                         );
+                         return Err(EmitStatus::BoundsOverflow.into());
+                     }
++                    let is_bc = bw > 1 || bh > 1;
++                    // Origin on a block edge; a size that is not whole blocks covers the blocks it touches.
++                    if is_bc && ((origin_x % bw) != 0 || (origin_y % bh) != 0) {
++                        return Err(EmitStatus::InvalidArgument.into());
++                    }
+                     let copy_bx = (copy_width + bw - 1) / bw;
+                     let copy_by = (copy_height + bh - 1) / bh;
+                     let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
++                    let end_x_blocks =
++                        (u64::from(origin_x) + u64::from(copy_width) + u64::from(bw - 1)) / u64::from(bw);
++                    let min_tex_row = end_x_blocks.saturating_mul(u64::from(bpp));
++                    if u64::from(src_bytes_per_row) < row_bytes || u64::from(eff_stride) < min_tex_row || eff_stride == 0 {
++                        return Err(EmitStatus::InvalidArgument.into());
++                    }
+                     let buf_span = u64::from(copy_by.saturating_sub(1))
+                         .checked_mul(u64::from(src_bytes_per_row))
+                         .and_then(|v| v.checked_add(row_bytes))
+@@ -6763,6 +6774,21 @@ impl CommandPlan {
+                         );
+                         return Err(EmitStatus::BoundsOverflow.into());
+                     }
++                    if is_bc && dst_desc.layout == ImageLayout::Linear as u16 {
++                        let end_y_blocks =
++                            (u64::from(origin_y) + u64::from(copy_height) + u64::from(bh - 1)) / u64::from(bh);
++                        let tex_span = end_y_blocks
++                            .saturating_sub(1)
++                            .checked_mul(u64::from(eff_stride))
++                            .and_then(|v| v.checked_add(min_tex_row))
++                            .ok_or(EmitStatus::BoundsOverflow)?;
++                        if dst_tex_byte_offset
++                            .checked_add(tex_span)
++                            .is_none_or(|e| e > dst_desc.gpu_addr.size_bytes)
++                        {
++                            return Err(EmitStatus::BoundsOverflow.into());
++                        }
++                    }
+                     if dst_desc.layout == ImageLayout::Ubwc4 as u16 && dst_tex_byte_offset != 0 {
+                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                     }
+@@ -6886,9 +6912,20 @@ impl CommandPlan {
+                         );
+                         return Err(EmitStatus::BoundsOverflow.into());
+                     }
++                    let is_bc = bw > 1 || bh > 1;
++                    // Origin on a block edge; a size that is not whole blocks covers the blocks it touches.
++                    if is_bc && ((origin_x % bw) != 0 || (origin_y % bh) != 0) {
++                        return Err(EmitStatus::InvalidArgument.into());
++                    }
+                     let copy_bx = (copy_width + bw - 1) / bw;
+                     let copy_by = (copy_height + bh - 1) / bh;
+                     let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
++                    let end_x_blocks =
++                        (u64::from(origin_x) + u64::from(copy_width) + u64::from(bw - 1)) / u64::from(bw);
++                    let min_tex_row = end_x_blocks.saturating_mul(u64::from(bpp));
++                    if u64::from(dst_bytes_per_row) < row_bytes || u64::from(eff_stride) < min_tex_row || eff_stride == 0 {
++                        return Err(EmitStatus::InvalidArgument.into());
++                    }
+                     let buf_span = u64::from(copy_by.saturating_sub(1))
+                         .checked_mul(u64::from(dst_bytes_per_row))
+                         .and_then(|v| v.checked_add(row_bytes))
+@@ -6906,6 +6943,21 @@ impl CommandPlan {
+                     if src_tex_byte_offset > src_desc.gpu_addr.size_bytes {
+                         return Err(EmitStatus::BoundsOverflow.into());
+                     }
++                    if is_bc && src_desc.layout == ImageLayout::Linear as u16 {
++                        let end_y_blocks =
++                            (u64::from(origin_y) + u64::from(copy_height) + u64::from(bh - 1)) / u64::from(bh);
++                        let tex_span = end_y_blocks
++                            .saturating_sub(1)
++                            .checked_mul(u64::from(eff_stride))
++                            .and_then(|v| v.checked_add(min_tex_row))
++                            .ok_or(EmitStatus::BoundsOverflow)?;
++                        if src_tex_byte_offset
++                            .checked_add(tex_span)
++                            .is_none_or(|e| e > src_desc.gpu_addr.size_bytes)
++                        {
++                            return Err(EmitStatus::BoundsOverflow.into());
++                        }
++                    }
+                     if src_desc.layout == ImageLayout::Ubwc4 as u16 && src_tex_byte_offset != 0 {
+                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                     }
+@@ -7013,6 +7065,7 @@ impl CommandPlan {
+                         && native_metal_schema::is_gen8_adreno_chip(self.chip_id)
+                         && ubwc_mip_planner_enabled();
+                     if is_depth_fmt
++                        || crate::layout::is_compressed_format(desc.pixel_format)
+                         || (desc.layout != ImageLayout::Linear as u16 && !ubwc_mipgen)
+                     {
+                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index e08063d..a32bee4 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -5309,6 +5309,25 @@ mod tests {
+             PlanError::Emit(EmitStatus::InvalidArgument)
+         );
+ 
++        // A level whose block rows end past the texture's memory must be rejected, both ways.
++        for to_buffer in [false, true] {
++            let mut past_end = CommandPlan::new(9206, BackendKind::XnuAdreno, 0, 0);
++            let last_row = bc7_size - 64;
++            if to_buffer {
++                past_end
++                    .blit_copy_texture_to_buffer(bc7_tok, last_row, 4, 8, 64, 0, 0, 4, 8, staging_tok, 0, 64)
++                    .unwrap();
++            } else {
++                past_end
++                    .blit_copy_buffer_to_texture(staging_tok, 0, 64, bc7_tok, last_row, 4, 8, 64, 0, 0, 4, 8)
++                    .unwrap();
++            }
++            assert_eq!(
++                past_end.freeze_to_batch(&reg, &mut cache, 1).unwrap_err(),
++                PlanError::Emit(EmitStatus::BoundsOverflow)
++            );
++        }
++
+         // Compressed render-pass color attachment & mipmap generation must be rejected cleanly.
+         let mut bad_rp = CommandPlan::new(9203, BackendKind::XnuAdreno, 0, 0);
+         let rp = RenderPassDescriptor::sysmem_single_color(
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 99869cc..8e09524 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -2260,6 +2260,20 @@ pub extern "C" fn nm_v2_device_trim_on_pressure(
+     })
+ }
+ 
++/// A block-compressed picture of this size fits in `size_bytes` with 64-byte aligned rows of `stride_bytes`.
++fn compressed_backing_fits(pixel_format: u16, width: u32, height: u32, stride_bytes: u32, size_bytes: u64) -> bool {
++    let min_row = metal_plan::format_tight_row_bytes(pixel_format, width);
++    let block_rows = u64::from(metal_plan::format_block_rows(pixel_format, height));
++    if stride_bytes == 0 || (stride_bytes & 63) != 0 || u64::from(stride_bytes) < min_row {
++        return false;
++    }
++    block_rows
++        .saturating_sub(1)
++        .checked_mul(u64::from(stride_bytes))
++        .and_then(|v| v.checked_add(min_row))
++        .is_some_and(|need| size_bytes >= need)
++}
++
+ fn resource_alloc_impl(
+     dev: *mut NmV2Device,
+     kind: u16,
+@@ -2290,6 +2304,14 @@ fn resource_alloc_impl(
+     if layout == ImageLayout::Ubwc4 as u16 && host_import_addr != 0 {
+         return NM_V2_ERR_UNSUPPORTED;
+     }
++    if metal_plan::is_compressed_format(pixel_format) {
++        if layout == ImageLayout::Ubwc4 as u16 {
++            return NM_V2_ERR_UNSUPPORTED;
++        }
++        if width > 0 && height > 0 && !compressed_backing_fits(pixel_format, width, height, stride_bytes, size_bytes) {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++    }
+     let req_gpu_access = if gpu_access_mask == 0 {
+         3
+     } else {
+@@ -2783,8 +2805,9 @@ fn resource_create_view_impl(
+     } else if parent_desc.layout == ImageLayout::Ubwc4 as u16
+         || parent_desc.layout == ImageLayout::Tiled6_3 as u16
+     {
+-        let parent_bpp = metal_plan::bytes_per_pixel(parent_desc.pixel_format);
+-        let view_bpp = metal_plan::bytes_per_pixel(pixel_format);
++        // Bytes per pixel, or per block of a block-compressed format.
++        let parent_block = metal_plan::format_block_info(parent_desc.pixel_format);
++        let view_block = metal_plan::format_block_info(pixel_format);
+         let parent_samples = g
+             .tiled_sample_counts
+             .get(&parent_desc.token.id)
+@@ -2831,20 +2854,30 @@ fn resource_create_view_impl(
+                     || width != parent_desc.width
+                     || height != parent_desc.height
+                     || stride_bytes != parent_desc.stride_bytes
+-                    || parent_bpp == 0
+-                    || view_bpp != parent_bpp))
++                    || parent_block.2 == 0
++                    || view_block != parent_block))
+         {
+             g.last_error = format!(
+                 "tiled/ubwc view mismatch parent_layout={} view_layout={} off={} sz={}/{} {}x{} vs {}x{} stride={}/{} bpp={}/{}",
+                 parent_desc.layout, view_layout, byte_offset, view_size_bytes, parent_desc.gpu_addr.size_bytes,
+                 width, height, parent_desc.width, parent_desc.height, stride_bytes, parent_desc.stride_bytes,
+-                view_bpp, parent_bpp
++                view_block.2, parent_block.2
+             );
+             return NM_V2_ERR_UNSUPPORTED;
+         }
+     } else if view_layout != ImageLayout::Linear as u16 {
+         g.last_error = format!("linear parent cannot create non-linear view layout={}", view_layout);
+         return NM_V2_ERR_UNSUPPORTED;
++    } else if metal_plan::is_compressed_format(pixel_format)
++        && width > 0
++        && height > 0
++        && !compressed_backing_fits(pixel_format, width, height, stride_bytes, view_size_bytes)
++    {
++        g.last_error = format!(
++            "compressed linear view does not fit: {}x{} fmt={} stride={} in {} bytes",
++            width, height, pixel_format, stride_bytes, view_size_bytes
++        );
++        return NM_V2_ERR_INVALID_ARG;
+     }
+     let Some(end_off) = byte_offset.checked_add(view_size_bytes) else {
+         g.last_error = format!("view offset overflow off={} sz={}", byte_offset, view_size_bytes);
+@@ -3124,19 +3157,7 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
+             return NM_V2_ERR_INVALID_ARG;
+         }
+         if metal_plan::is_compressed_format(pixel_format) && width > 0 && height > 0 {
+-            let min_row = metal_plan::format_tight_row_bytes(pixel_format, width);
+-            let block_rows = u64::from(metal_plan::format_block_rows(pixel_format, height));
+-            if stride_bytes == 0 || (stride_bytes & 63) != 0 || u64::from(stride_bytes) < min_row {
+-                return NM_V2_ERR_INVALID_ARG;
+-            }
+-            let Some(min_tight) = block_rows
+-                .saturating_sub(1)
+-                .checked_mul(u64::from(stride_bytes))
+-                .and_then(|v| v.checked_add(min_row))
+-            else {
+-                return NM_V2_ERR_INVALID_ARG;
+-            };
+-            if size_bytes < min_tight {
++            if !compressed_backing_fits(pixel_format, width, height, stride_bytes, size_bytes) {
+                 return NM_V2_ERR_INVALID_ARG;
+             }
+             if img_layout == ImageLayout::Tiled6_3 {
+@@ -12958,7 +12979,7 @@ mod tests {
+         );
+         assert_eq!(hbuf_b.gpu_va, heap.gpu_va + 4096);
+ 
+-        // Contract 7 negative: UBWC4 inside MTLHeap rejected!
++        // Contract 7 negative: a UBWC4 texture that does not fit its place in the MTLHeap is rejected.
+         let mut bad_heap_ubwc = NmV2ResourceInfo::default();
+         assert_eq!(
+             nm_v2_resource_alloc_in_heap(
+@@ -12967,7 +12988,7 @@ mod tests {
+                 PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
+                 128, 128, 512, &mut bad_heap_ubwc
+             ),
+-            NM_V2_ERR_UNSUPPORTED
++            NM_V2_ERR_PLAN
+         );
+ 
+         // 3. Allocate mipmap texture, UBWC4 texture (+ valid same-layout sRGB view!), indirect/index/event buffers,
+@@ -14295,8 +14316,11 @@ mod tests {
+ 
+     #[test]
+     fn stage_b_run9_followup_regressions() {
+-        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+-        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        // Without coherent owned memory the driver does the cache maintenance this test counts.
++        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
++        mock.params_flags &= !backend_xnu_adreno::abi::params_flags::OWNED_COHERENT;
++        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect non-coherent mock backend");
++        let dev = device_create_with_backend(backend);
+ 
+         // 1) Exact parent sample_count validation for TILE6_3 slice views:
+         //    (a) A 64x1 1x Stencil8 surface with padded stride=256 (size=8192) MUST reject
+@@ -18128,8 +18152,11 @@ mod tests {
+ 
+     #[test]
+     fn test_r15_managed_nocopy_dcache_skip_compute_bundle_and_lease_pool() {
+-        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+-        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        // The kernel refuses the coherent read-write map: imports are cached, so the driver cleans them.
++        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
++        mock.reject_rw_coherent_map = true;
++        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
++        let dev = device_create_with_backend(backend);
+         assert!(!dev.is_null());
+ 
+         // Allocate two host-imported buffers (one Managed NoCopy, one Shared NoCopy), plus a

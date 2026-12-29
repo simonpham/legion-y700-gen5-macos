@@ -1,0 +1,178 @@
+--- a/rust/native-metal-v2-ffi/src/lib.rs	2026-12-26 19:29:52
++++ b/rust/native-metal-v2-ffi/src/lib.rs	2026-12-26 19:36:48
+@@ -929,6 +929,15 @@
+         (id & VIEW_TOKEN_TAG) != 0 || self.view_to_root.contains_key(&id)
+     }
+ 
++    /// Drops everything kept per root BO. Every path that frees one ends here.
++    fn forget_freed_bo(&mut self, tok: NmResourceToken) {
++        self.tiled_sample_counts.remove(&tok.id);
++        self.root_cpu_write_gen.remove(&tok.id);
++        self.root_cleaned_cpu_gen.remove(&tok.id);
++        self.root_dirty_byte_range.remove(&tok.id);
++        self.cache.remove(tok);
++    }
++
+     fn queue_failed_bo_free(&mut self, tok: NmResourceToken) {
+         if !self.pending_bo_free_retries.contains(&tok) {
+             self.pending_bo_free_retries.push(tok);
+@@ -954,11 +963,7 @@
+                         self.pending_lrz_invalidations.push((va, sz));
+                     }
+                 }
+-                self.tiled_sample_counts.remove(&tok.id);
+-                self.root_cpu_write_gen.remove(&tok.id);
+-                self.root_cleaned_cpu_gen.remove(&tok.id);
+-                self.root_dirty_byte_range.remove(&tok.id);
+-                self.cache.remove(tok);
++                self.forget_freed_bo(tok);
+                 let key = ex_root_key(tok);
+                 if self.pending_ex_roots.remove(&key) {
+                     self.retired_freed_ex_roots.insert(key);
+@@ -1016,11 +1021,7 @@
+                             self.pending_lrz_invalidations.push((va, sz));
+                         }
+                     }
+-                    self.tiled_sample_counts.remove(&tok.id);
+-                    self.root_cpu_write_gen.remove(&tok.id);
+-                self.root_cleaned_cpu_gen.remove(&tok.id);
+-                self.root_dirty_byte_range.remove(&tok.id);
+-                    self.cache.remove(tok);
++                    self.forget_freed_bo(tok);
+                     let key = ex_root_key(tok);
+                     if self.pending_ex_roots.remove(&key) {
+                         self.retired_freed_ex_roots.insert(key);
+@@ -1138,9 +1139,7 @@
+             if let Some((_, tok)) = self.pending_fence_bo_frees.pop_front() {
+                 self.note_lrz_bo_freed(tok);
+                 if self.backend.free_bo(tok).is_ok() {
+-                    self.tiled_sample_counts.remove(&tok.id);
+-                    self.root_cpu_write_gen.remove(&tok.id);
+-                    self.cache.remove(tok);
++                    self.forget_freed_bo(tok);
+                 } else {
+                     self.queue_failed_bo_free(tok);
+                 }
+@@ -3433,11 +3432,7 @@
+         g.note_lrz_bo_freed(tok);
+         if g.backend.free_bo(tok).is_ok() {
+             g.pending_bo_free_retries.remove(pos);
+-            g.tiled_sample_counts.remove(&token_id);
+-            g.root_cpu_write_gen.remove(&token_id);
+-            g.root_cleaned_cpu_gen.remove(&token_id);
+-            g.root_dirty_byte_range.remove(&token_id);
+-            g.cache.remove(tok);
++            g.forget_freed_bo(tok);
+             if track_ex_status {
+                 g.pending_ex_roots.remove(&key);
+                 g.retired_freed_ex_roots.remove(&key);
+@@ -3500,11 +3495,7 @@
+                     } else if g.pending_ex_roots.remove(&key) {
+                         g.retired_freed_ex_roots.insert(key);
+                     }
+-                    g.tiled_sample_counts.remove(&token_id);
+-                    g.root_cpu_write_gen.remove(&token_id);
+-            g.root_cleaned_cpu_gen.remove(&token_id);
+-            g.root_dirty_byte_range.remove(&token_id);
+-                    g.cache.remove(tok);
++                    g.forget_freed_bo(tok);
+                     (NM_V2_OK, NM_V2_DESTROY_FREED)
+                 }
+             }
+@@ -3527,11 +3518,7 @@
+                     } else if g.pending_ex_roots.remove(&key) {
+                         g.retired_freed_ex_roots.insert(key);
+                     }
+-                    g.tiled_sample_counts.remove(&token_id);
+-                    g.root_cpu_write_gen.remove(&token_id);
+-            g.root_cleaned_cpu_gen.remove(&token_id);
+-            g.root_dirty_byte_range.remove(&token_id);
+-                    g.cache.remove(tok);
++                    g.forget_freed_bo(tok);
+                     return (NM_V2_OK, NM_V2_DESTROY_FREED);
+                 }
+                 g.queue_failed_bo_free(tok);
+@@ -19564,6 +19551,83 @@
+         assert_eq!(nm_v2_device_memory_stats(dev, &mut stats_end), NM_V2_OK);
+         assert_eq!(stats_end.active_resources, 0);
+ 
++        nm_v2_device_destroy(dev);
++    }
++
++    /// A BO destroyed while a submission runs is freed when that fence retires; nothing is kept for it afterwards.
++    #[test]
++    fn bo_freed_after_a_busy_fence_leaves_no_bookkeeping() {
++        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
++        mock.params_flags |= backend_xnu_adreno::abi::params_flags::STATUS_PAGE;
++        mock.auto_retire_status_page = false;
++        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
++        let dev = device_create_with_backend(backend);
++        assert!(!dev.is_null());
++        let alloc = || {
++            let mut r = NmV2ResourceInfo::default();
++            assert_eq!(
++                nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut r),
++                NM_V2_OK
++            );
++            r
++        };
++        let kept = |g: &DeviceInner| {
++            (
++                g.root_cpu_write_gen.len(),
++                g.root_cleaned_cpu_gen.len(),
++                g.root_dirty_byte_range.len(),
++                g.tiled_sample_counts.len(),
++            )
++        };
++        let target = alloc();
++        let d = unsafe { &*dev };
++        let before = kept(&d.inner.lock().unwrap());
++        let mut last = 0u64;
++        for _ in 0..8 {
++            let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
++            assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
++            assert_eq!(
++                nm_v2_batch_blit_fill_buffer(
++                    batch,
++                    target.token_id,
++                    target.token_generation,
++                    target.token_kind,
++                    target.token_flags,
++                    0,
++                    64,
++                    0,
++                ),
++                NM_V2_OK
++            );
++            assert_eq!(nm_v2_batch_commit(dev, batch, &mut last), NM_V2_OK);
++            nm_v2_batch_destroy(batch);
++            // An upload buffer the CPU wrote and nobody used on the GPU, destroyed while the fill still runs.
++            let b = alloc();
++            assert_eq!(
++                nm_v2_resource_mark_cpu_written(dev, b.token_id, b.token_generation, b.token_kind, b.token_flags),
++                NM_V2_OK
++            );
++            d.drain_pending_cpu_writes(&mut d.inner.lock().unwrap());
++            assert_eq!(
++                nm_v2_resource_destroy(dev, b.token_id, b.token_generation, b.token_kind, b.token_flags),
++                NM_V2_OK
++            );
++            assert!(!d.inner.lock().unwrap().pending_fence_bo_frees.is_empty());
++        }
++        d.inner.lock().unwrap().backend.transport_mut().publish_mock_status_page(
++            backend_xnu_adreno::abi::status_page::FLAG_IRQ_RETIRE,
++            last as u32,
++            last as u32,
++            [last as u32, 0],
++            0,
++            0,
++        );
++        assert_eq!(nm_v2_wait_fence(dev, last, 1_000_000_000), NM_V2_OK);
++        {
++            let g = d.inner.lock().unwrap();
++            assert!(g.pending_fence_bo_frees.is_empty());
++            assert_eq!(kept(&g), before);
++        }
+         nm_v2_device_destroy(dev);
+     }
+ 

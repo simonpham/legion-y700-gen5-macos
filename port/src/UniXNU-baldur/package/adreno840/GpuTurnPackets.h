@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
-// The command buffer with which the Adreno 840's 2D engine turns the picture by a quarter onto the panel's buffer: one CP_BLIT over the whole
-// panel. No IOKit, no hardware: tests/gpu_turn_packets.cpp compares it word by word with what NativeMetal's writer and Mesa's register headers make.
+// The command buffer with which the Adreno 840's 2D engine turns the picture by a quarter onto the panel's buffer, or copies it as it is into the
+// monitor's: one CP_BLIT over the whole panel. No IOKit, no hardware: tests/gpu_turn_packets.cpp compares it word by word with what NativeMetal's writer and Mesa's register headers make.
 //
 // Registers and their meaning: Mesa's a6xx.xml (MIT); the order of the packets: Turnip's r2d_* functions (tu_clear_blit.cc, MIT), which use this
 // engine for VK_QCOM_rotated_copy_commands on every generation. Picture and panel have the same format and byte order here (8_8_8_8, no swap), so
-// that every byte arrives as it is.
+// that every byte arrives as it is. A compressed picture (PackedPicture.h) is unpacked on the way; its tiles hold red first, as the chip likes it, and
+// the panel's rows blue first like every plain picture of macOS's: that is the destination's swap WXYZ.
 #pragma once
 #include <stdint.h>
 #include "GpuTurnPreamble.h"
@@ -16,9 +17,11 @@ struct Blit {
     uint64_t panel;
     uint32_t pictureStride;     // bytes, multiples of 64
     uint32_t panelStride;
-    uint32_t width, height;     // of the picture; the panel is height wide and width high
-    uint32_t turn;              // 90 or 270, as in PanelTurn.h
+    uint32_t width, height;     // of the picture; the panel is height wide and width high, the monitor (turn 0) as the picture
+    uint32_t turn;              // 90 or 270, as in PanelTurn.h; 0: not turned
     uint64_t times;             // where the GPU's clock is written: two 64-bit values, before and after
+    uint64_t flags = 0;         // of a compressed picture: where its flag bytes are. picture and pictureStride are those of its tiles then
+    uint32_t flagPitch = 0;     // PackedPicture.h's
 };
 
 constexpr uint32_t kMost = 16384;                                       // pixels either way: what the engine's fields hold
@@ -27,13 +30,14 @@ constexpr uint32_t kWords = sizeof kPreamble / 4 + 80;                  // more 
 inline bool usable(const Blit &b)
 {
     return b.picture && b.panel && b.times && !((b.picture | b.panel | b.pictureStride | b.panelStride) & 63) && !(b.times & 7) && b.width > 1 && b.height > 1 &&
-           b.width <= kMost && b.height <= kMost && b.pictureStride >= b.width * 4 && b.panelStride >= b.height * 4 && b.pictureStride < (1u << 20) &&
-           b.panelStride < (1u << 20) && (b.turn == 90 || b.turn == 270);
+           b.width <= kMost && b.height <= kMost && b.pictureStride >= b.width * 4 && b.panelStride >= (b.turn ? b.height : b.width) * 4 && b.pictureStride < (1u << 20) &&
+           b.panelStride < (1u << 20) && (!b.turn || b.turn == 90 || b.turn == 270) &&
+           (!b.flags || (!((b.flags | b.picture) & 4095) && b.width >= 16 && !(b.pictureStride & 255) && b.flagPitch));
 }
 
 // The ways a 2D copy can go; the numbers of enum a6xx_rotation. Clockwise by 90: picture (x, y) -> (height - 1 - y, x), which is PanelTurn's 270.
-enum : uint32_t {kClockwise = 1, kCounterClockwise = 3};
-inline uint32_t rotation(uint32_t turn) { return turn == 270 ? kClockwise : kCounterClockwise; }
+enum : uint32_t {kAsItIs = 0, kClockwise = 1, kCounterClockwise = 3};
+inline uint32_t rotation(uint32_t turn) { return !turn ? kAsItIs : turn == 270 ? kClockwise : kCounterClockwise; }
 
 namespace detail {
 constexpr uint32_t odd(uint32_t v) { return (0x9669u >> (0xf & (v ^ v >> 4 ^ v >> 8 ^ v >> 12 ^ v >> 16 ^ v >> 20 ^ v >> 24 ^ v >> 28))) & 1; }
@@ -43,6 +47,8 @@ enum : uint32_t {
     kWaitForIdle = 0x26, kWaitMemWrites = 0x12, kSetDrawState = 0x43, kSetMarker = 0x65, kEventWrite = 0x46, kBlit = 0x2c, kRegToMem = 0x3e,
     kColourClean = 0x21, kDepthClean = 0x20, kCacheClean = 0x31, kResolveClean = 0x1a,
     kFormat = 0x30,                                                     // FMT6_8_8_8_8_UNORM
+    kCompressed = 3u << 8 | 1u << 12,                                   // TILE6_3, with flags
+    kBlueFirst = 1u << 10,                                              // WXYZ
     kClock = 0x08e7,                                                    // CP_ALWAYS_ON_COUNTER, 19.2 MHz
 };
 }  // namespace detail
@@ -71,12 +77,12 @@ inline uint32_t build(const Blit &b, uint32_t *out)
     set(0xb2d2, 1u << 29);                                              // TPL1_A2D_BLT_CNTL: a 2D texture
     set(0xa9bf, kFormat << 3 | 0xfu << 12);                             // SP_A2D_OUTPUT_INFO
     word(type4(0xb2c0, 5));                                             // TPL1_A2D_SRC_TEXTURE_INFO, SIZE, BASE, PITCH
-    word(kFormat | 1u << 20 | 1u << 22), word(b.width | b.height << 15), address(b.picture), word(b.pictureStride << 3);
-    word(type4(0xb2ca, 3)), word(0), address(0);                        // no compression
+    word(kFormat | (b.flags ? kCompressed : 0) | 1u << 20 | 1u << 22), word(b.width | b.height << 15), address(b.picture), word(b.pictureStride << 3);
+    word(type4(0xb2ca, 3)), address(b.flags), word(b.flags ? b.flagPitch : 0);     // TPL1_A2D_SRC_TEXTURE_FLAG_BASE, PITCH
     word(type4(0x8c17, 4));                                             // RB_A2D_DEST_BUFFER_INFO, BASE, PITCH
-    word(kFormat), address(b.panel), word(b.panelStride >> 6);
+    word(kFormat | (b.flags ? kBlueFirst : 0)), address(b.panel), word(b.panelStride >> 6);
     word(type4(0x8c20, 3)), word(0), address(0);
-    const uint32_t last = (b.height - 1) | (b.width - 1) << 16;
+    const uint32_t last = b.turn ? (b.height - 1) | (b.width - 1) << 16 : (b.width - 1) | (b.height - 1) << 16;
     word(type4(0x8505, 2)), word(0), word(last);                        // GRAS_A2D_DEST_TL, BR
     word(type4(0x8501, 4)), word(0), word((b.width - 1) << 8), word(0), word((b.height - 1) << 8);      // GRAS_A2D_SRC_XMIN, XMAX, YMIN, YMAX
     word(type4(0x8507, 2)), word(0), word(last);                        // GRAS_A2D_SCISSOR_TL, BR

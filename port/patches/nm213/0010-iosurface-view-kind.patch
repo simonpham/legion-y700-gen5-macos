@@ -1,0 +1,100 @@
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 8e09524..52df52c 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -2923,7 +2923,11 @@ fn resource_create_view_impl(
+     let view_tok = NmResourceToken {
+         id: VIEW_TOKEN_TAG | seq,
+         generation: parent_desc.token.generation,
+-        kind: if view_kind == 0 {
++        // A view of an IOSurface stays one: the cache rules clean any other import from the CPU cache on every commit
++        // that reads it, and the kernel already does that for surfaces.
++        kind: if root_tok.kind == ResourceKind::ExternalIoSurface as u16 {
++            ResourceKind::ExternalIoSurface as u16
++        } else if view_kind == 0 {
+             ResourceKind::Texture2D as u16
+         } else {
+             view_kind
+@@ -14654,6 +14658,82 @@ mod tests {
+         nm_v2_device_destroy(dev);
+     }
+ 
++    /// A texture view of a surface the GPU may write is still that surface: a commit that reads it does not clean the
++    /// whole import from the CPU cache, exactly as for the texture the view was made from (the kernel does that).
++    #[test]
++    fn a_view_of_a_writable_iosurface_is_not_cleaned_on_every_commit() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let mut surface = vec![0u8; 64 * 1024];
++        let base = (surface.as_mut_ptr() as usize + 4095) & !4095;
++        let mut root = NmV2ResourceInfo::default();
++        let mut mask = 0u32;
++        let (bgra, srgb) = (PixelFormat::Bgra8Unorm as u16, PixelFormat::Bgra8UnormSrgb as u16);
++        let external = ResourceKind::ExternalIoSurface as u16;
++        assert_eq!(
++            nm_v2_resource_alloc_ex(
++                dev, external, 16384, 4096, bgra, ImageLayout::Linear as u16, 64, 64, 256, base as u64, 3, &mut mask, &mut root,
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(mask, 3);
++        assert_eq!(root.coherency_mode, CoherencyMode::HostImportExplicitMaint as u32);
++        let view_of = |parent: &NmV2ResourceInfo, kind: u16, fmt: u16| {
++            let mut v = NmV2ResourceInfo::default();
++            assert_eq!(
++                nm_v2_resource_create_view(
++                    dev, parent.token_id, parent.token_generation, parent.token_kind, parent.token_flags, kind, 0, 16384, fmt, 64,
++                    64, 256, &mut v,
++                ),
++                NM_V2_OK
++            );
++            v
++        };
++        let texture = view_of(&root, external, bgra);
++        let srgb_view = view_of(&texture, ResourceKind::TextureView as u16, srgb);
++        assert_eq!(srgb_view.token_kind, external);
++
++        let mut dst = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 16384, 4096, 0, 0, 0, 0, 0, &mut dst),
++            NM_V2_OK
++        );
++        let cleans_of_a_read = |src: &NmV2ResourceInfo| {
++            let mut before = NmV2TelemetrySnapshot::default();
++            assert_eq!(nm_v2_device_get_telemetry(dev, &mut before), NM_V2_OK);
++            let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
++            assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
++            assert_eq!(
++                nm_v2_batch_blit_copy_buffer(
++                    b, src.token_id, src.token_generation, src.token_kind, src.token_flags, 0, dst.token_id,
++                    dst.token_generation, dst.token_kind, dst.token_flags, 0, 16384,
++                ),
++                NM_V2_OK
++            );
++            let mut fence = 0u64;
++            assert_eq!(nm_v2_batch_commit(dev, b, &mut fence), NM_V2_OK);
++            assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
++            nm_v2_batch_destroy(b);
++            let mut after = NmV2TelemetrySnapshot::default();
++            assert_eq!(nm_v2_device_get_telemetry(dev, &mut after), NM_V2_OK);
++            after.cache_clean_calls - before.cache_clean_calls
++        };
++        // The first use cleans a new import once.
++        let _ = cleans_of_a_read(&texture);
++        assert_eq!(cleans_of_a_read(&texture), 0);
++        assert_eq!(cleans_of_a_read(&srgb_view), 0);
++        // A CPU write through the driver is still cleaned, once.
++        assert_eq!(
++            nm_v2_resource_mark_cpu_written(
++                dev, srgb_view.token_id, srgb_view.token_generation, srgb_view.token_kind, srgb_view.token_flags,
++            ),
++            NM_V2_OK
++        );
++        assert_ne!(cleans_of_a_read(&srgb_view), 0);
++        assert_eq!(cleans_of_a_read(&srgb_view), 0);
++        nm_v2_device_destroy(dev);
++    }
++
+     #[test]
+     fn phase5_import_ro_ffi_and_deferred_retire_drain_retry() {
+         let mut dev: *mut NmV2Device = core::ptr::null_mut();

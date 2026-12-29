@@ -1,0 +1,118 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -61,6 +61,7 @@
+ #include "../../cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h"
+ #include "nm_ws_capture_skip.h"
+ #include "nm_shcache_files.h"
++#include "nm_import_budget.h"
+ #include "nm_surface_use_count.h"
+ #include "nm_xr10.h"
+ #include "PackedPicture.h"  // the kernel's, src/UniXNU-baldur/package/adreno840
+@@ -4369,7 +4370,7 @@
+ // frame and drops it again, so at release time the only reference left in the process is the import root's own (no
+ // "external owner"), and the old rule destroyed the root at once and imported again next frame (BO_IMPORT + BO_MAP +
+ // invalidates, the window-drag cost). An orphaned root is now kept idle like an owned one for up to 2 s (the idle TTL in
+-// WindowServer becomes 2 s; the idle budget stays WindowServer's 160 MiB / 128 entries) and hits when the same surface
++// WindowServer becomes 2 s; the idle budget stays WindowServer's own, nm_import_budget.h, and 128 entries) and hits when the same surface
+ // id, base and size come back. Our own retain keeps the IOSurface (and so its id) alive meanwhile, so no id can be
+ // recycled under a cached root; a volatile surface is still never cached. WindowServer only. Built in (1); off: boot word
+ // nm-impkeep=0 or NATIVE_METAL_DISABLE_IMPKEEP=1.
+@@ -4377,8 +4378,16 @@
+     static const bool on = nm_v2_is_window_server_proc() && nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_IMPKEEP", "nm-impkeep=0");
+     return on;
+ }
++static uint64_t nm_v2_ws_import_budget(void) {
++    static const uint64_t budget = [] {
++        uint64_t memory = 0;
++        size_t len = sizeof(memory);
++        return nm_ws_import_budget(sysctlbyname("hw.memsize", &memory, &len, nullptr, 0) == 0 ? memory : 0ULL);
++    }();
++    return budget;
++}
+ static inline uint64_t nm_v2_iosurface_idle_max_bytes(void) {
+-    return nm_v2_is_window_server_proc() ? (160ULL * 1024ULL * 1024ULL)
++    return nm_v2_is_window_server_proc() ? nm_v2_ws_import_budget()
+                                          : (nm_v2_impcache_big() ? (128ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL));
+ }
+ static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
+--- a/objc/NativeAdrenoMetalV2/nm_import_budget.h
++++ b/objc/NativeAdrenoMetalV2/nm_import_budget.h
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: MIT
++// How many bytes of shared pictures (IOSurfaces) that nobody draws with at the moment WindowServer keeps imported.
++//
++// WindowServer looks every program's picture up again for each picture of the screen, so an import that is gone costs a new one: its pages wired,
++// mapped for the GPU and cleaned from the caches. The pictures come round in turns (two to four of each window, three of each display), and the
++// oldest one leaves first; when one round does not fit, every import misses. 160 MiB held one round of a tablet's own screen. With a 4K monitor a
++// window over all of it takes 3 x 32 MB and the monitor's own pictures 3 x 33 MB: 256 imports for 256 submissions and 50 to 70 % of a processor at 30
++// pictures a second, measured on 28 December 2026. Eight pictures over all of the tablet's own screen take 415 MB and the screen's three 69 MB more: with
++// a limit of 512 MiB for them and everything else they missed again, 1300 imports for 256 submissions.
++//
++// The memory belongs to the pictures' owners, who hold it anyway; an import nobody asks for goes after two seconds and all of them under memory
++// pressure. The limit is for a window whose size is being changed, which has another picture every time, two seconds of them; so it follows the memory.
++#pragma once
++#include <cstdint>
++
++constexpr uint64_t kNmImportBudgetLeast = 160ULL << 20;
++constexpr uint64_t kNmImportBudgetMost = 1536ULL << 20;
++
++constexpr uint64_t nm_ws_import_budget(uint64_t memoryBytes) {
++    const uint64_t share = memoryBytes / 12u;  // 1 GiB of 12 GiB
++    return share < kNmImportBudgetLeast ? kNmImportBudgetLeast : share > kNmImportBudgetMost ? kNmImportBudgetMost : share;
++}
+--- a/objc/NativeAdrenoMetalV2/tests/nm_import_budget_test.cpp
++++ b/objc/NativeAdrenoMetalV2/tests/nm_import_budget_test.cpp
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: MIT
++// Host test of nm_import_budget.h: WindowServer's idle imports as the driver keeps them (oldest out first until the next one fits), with the pictures
++// of a tablet and a 4K monitor coming round in turns.
++//   c++ -std=c++20 -Wall -Wextra -Werror nm_import_budget_test.cpp -o t && ./t
++#include <cstdio>
++#include <deque>
++#include <vector>
++#include "../nm_import_budget.h"
++
++static int g_fail = 0;
++static void check(bool ok, const char *what) {
++    if (!ok) std::printf("FAIL: %s\n", what), ++g_fail;
++}
++struct Layer { uint32_t width, height, pictures; };  // each has so many pictures that take turns
++
++// Imports for each picture of the screen once everything has come round.
++static double misses(uint64_t budget, const std::vector<Layer> &layers) {
++    struct Entry { unsigned layer, turn; uint64_t bytes; };
++    std::deque<Entry> idle;
++    uint64_t held = 0;
++    unsigned missed = 0;
++    for (unsigned frame = 0; frame < 400; ++frame)
++        for (unsigned l = 0; l < layers.size(); ++l) {
++            const uint64_t bytes = (uint64_t(layers[l].width) * 4 * layers[l].height + 16383) & ~16383ULL;
++            const unsigned turn = frame % layers[l].pictures;
++            bool hit = false;
++            for (auto e = idle.begin(); e != idle.end(); ++e)
++                if (e->layer == l && e->turn == turn) {
++                    held -= e->bytes, idle.erase(e), hit = true;
++                    break;
++                }
++            missed += frame >= 100 && !hit;
++            while (!idle.empty() && held > budget - bytes) held -= idle.front().bytes, idle.pop_front();
++            idle.push_back({l, turn, bytes}), held += bytes;
++        }
++    return missed / 300.0;
++}
++
++int main() {
++    const Layer panel{3040, 1904, 3}, monitor{3840, 2160, 3}, wide{3800, 2100, 3}, tall{3040, 1800, 3}, small{2000, 1400, 3};
++    constexpr uint64_t old = 160ULL << 20, now = nm_ws_import_budget(12ULL << 30);
++    check(misses(old, {small, monitor}) == 0 && misses(old, {wide, monitor}) == 2, "the model shows what was measured: a small window fits, a large one never does");
++    check(misses(now, {wide, monitor}) == 0, "a window over all of a 4K monitor");
++    check(misses(now, {wide, monitor, tall, panel}) == 0, "both screens at once, full of windows");
++    check(misses(now, {{3840, 2160, 4}, {3840, 2160, 4}, monitor}) == 0, "two pictures over all of the monitor, four of each");
++    const Layer whole{3040, 1512, 3};
++    const std::vector<Layer> eight{whole, whole, whole, whole, whole, whole, whole, whole, {3040, 1800, 3}, panel};
++    check(misses(512ULL << 20, eight) == 10 && misses(now, eight) == 0, "eight large pictures in a window over all of the tablet's screen");
++    check(nm_ws_import_budget(0) == old && nm_ws_import_budget(1ULL << 30) == old, "never less than before");
++    check(nm_ws_import_budget(64ULL << 30) == 1536ULL << 20 && nm_ws_import_budget(12ULL << 30) == 1ULL << 30, "a share of the memory, with an end");
++    std::puts(g_fail ? "nm_import_budget_test: FAILED" : "nm_import_budget_test: ok");
++    return g_fail != 0;
++}

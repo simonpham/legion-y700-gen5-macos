@@ -29,7 +29,7 @@ enum bgr_mode {
 struct bgr_dump {
     uint32_t rbbm_status, rbbm_status1, rbbm_gfx_status, rbbm_misc, rbbm_int0;
     uint32_t cp_global, cp_pipe, cp_hw_fault, cp_protect, cp_sqe_status, cp_sqe_cntl;
-    uint32_t rptr, wptr, rb_base_lo, rb_base_hi, ib1_lo, ib1_hi, ib1_size, ib2_lo, ib2_hi, ib2_size;
+    uint32_t rptr, wptr, rb_base_lo, rb_base_hi, ib1_lo, ib1_hi, ib1_size, ib1_all, ib2_lo, ib2_hi, ib2_size, ib2_all;
     uint32_t gmu_pwr_clk, gmu_rpmh, gmu_fw_init, gmu_hfi, gmu_ao_status, gmu_cx_busy, gmu_cx_busy2;
     uint32_t gmu_fence_ctrl, gmu_fence_status;
     uint32_t gmu_tick0, gmu_tick1;         // the always-on counter twice: a GMU whose heartbeat stopped reads equal
@@ -42,7 +42,8 @@ enum {
     BGR_RBBM_STATUS = 0x012, BGR_RBBM_STATUS1 = 0x013, BGR_RBBM_GFX_STATUS = 0x015, BGR_RBBM_MISC_STATUS = 0x01e,
     BGR_RBBM_INT_0_STATUS = 0x06a, BGR_RBBM_SW_RESET_CMD = 0x073,
     BGR_CP_RB_BASE = 0x800, BGR_CP_RB_RPTR = 0x806, BGR_CP_RB_WPTR = 0x807, BGR_CP_SQE_CNTL = 0x815,
-    BGR_CP_IB1_BASE = 0x900, BGR_CP_IB1_REM_SIZE = 0x902, BGR_CP_IB2_BASE = 0x903, BGR_CP_IB2_REM_SIZE = 0x905,
+    BGR_CP_IB1_BASE = 0x900, BGR_CP_IB1_REM_SIZE = 0x902, BGR_CP_IB1_INIT_SIZE = 0x903,      // A8xx has the whole size after each,
+    BGR_CP_IB2_BASE = 0x904, BGR_CP_IB2_REM_SIZE = 0x906, BGR_CP_IB2_INIT_SIZE = 0x907,      // A6xx and A7xx have not
     BGR_CP_PROTECT_STATUS_PIPE = 0x84f, BGR_CP_HW_FAULT_STATUS_PIPE = 0x8b3,
     BGR_CP_INTERRUPT_STATUS_GLOBAL = 0x8b5, BGR_CP_INTERRUPT_STATUS_PIPE = 0x8b7, BGR_CP_SQE_STATUS_PIPE = 0x8bb,
     BGR_RBBM_MISC_STALL = 1u << 0,      // the CP is stalled on a fence or a stream: not a hang by itself
@@ -75,11 +76,15 @@ struct bgr_ops {
     int (*gmu_restart)(void *cookie);              // the deeper way back: the GMU stopped and started again
 };
 struct bgr_limits {
-    unsigned min_gap_ms;     // never two restarts closer than this
-    unsigned per_minute;     // at most this many in any minute
-    unsigned per_boot;       // and this many in the whole boot, then the GPU is given up
+    unsigned min_gap_ms;     // never two restarts closer than this. A refused restart is the end of the GPU for this boot, and the hang
+                             // thread, which looks every 500 ms, may rightly find the next job of the replay hung at its first look:
+                             // so this must be less than one of its periods, and only stops a caller that does not wait at all
+    unsigned per_minute;     // so many in a minute may follow one another at once,
+    unsigned slow_gap_ms;    // and every further one of that minute only so long after the one before. macOS ends a session whose picture
+                             // stands still for about 40 s, so this must stay well below
+    unsigned per_boot;       // this many in the whole boot, then the GPU is given up
 };
-static const struct bgr_limits bgr_limits_default = {1000u, 5u, 32u};
+static const struct bgr_limits bgr_limits_default = {400u, 5u, 10000u, 32u};
 struct bgr_state {
     unsigned mode;
     unsigned attempts, done, failed, refused;
@@ -88,6 +93,11 @@ struct bgr_state {
     unsigned last_step, last_path;     // 1 warm, 2 warm after a failed one, 3 the GMU way
     int given_up;
 };
+// Does the next restart have to wait? A refused one is the end of the GPU, so whoever looks for hangs asks this first and looks later.
+static inline int bgr_waits(const struct bgr_state *st, const struct bgr_limits *lim, uint64_t now_us) {
+    return st->in_minute >= lim->per_minute && now_us - st->minute_us < 60ull * 1000ull * 1000ull &&
+           now_us - st->last_us < (uint64_t)lim->slow_gap_ms * 1000ull;
+}
 // May a restart be tried now? 0 no (and why is counted), 1 yes.
 static inline int bgr_allowed(struct bgr_state *st, const struct bgr_limits *lim, uint64_t now_us) {
     if (st->given_up || st->mode < BGR_RECOVER_WARM) return 0;
@@ -97,7 +107,7 @@ static inline int bgr_allowed(struct bgr_state *st, const struct bgr_limits *lim
         st->minute_us = now_us;
         st->in_minute = 0;
     }
-    if (st->in_minute >= lim->per_minute) {++st->refused; return 0;}
+    if (bgr_waits(st, lim, now_us)) {++st->refused; return 0;}
     return 1;
 }
 // Everything worth having before the reset writes over it. Pipe registers need the vote: with GX gone they are
@@ -155,9 +165,11 @@ static inline void bgr_collect(const struct bgr_io *io, struct bgr_dump *d, int 
     BGR_GX(ib1_lo, BGR_CP_IB1_BASE);
     BGR_GX(ib1_hi, BGR_CP_IB1_BASE + 1);
     BGR_GX(ib1_size, BGR_CP_IB1_REM_SIZE);
+    BGR_GX(ib1_all, BGR_CP_IB1_INIT_SIZE);
     BGR_GX(ib2_lo, BGR_CP_IB2_BASE);
     BGR_GX(ib2_hi, BGR_CP_IB2_BASE + 1);
     BGR_GX(ib2_size, BGR_CP_IB2_REM_SIZE);
+    BGR_GX(ib2_all, BGR_CP_IB2_INIT_SIZE);
     if (io->pipe) io->pipe(io->cookie, 0);
 #undef BGR_GX
 }
@@ -168,8 +180,8 @@ static inline int bgr_stalled_not_hung(const struct bgr_dump *d) {
 }
 // The restart itself. Returns 0 when the core runs again, else the step it stopped at:
 //   1 quiesce  2 no GX  3 halt  4 reset  5 hw_init  6 ring  7 CP init  8 secure mode  9 post  10 GMU restart
-// A failure leaves everybody else locked out (the caller poisons the submit side and falls back to software
-// drawing); success lets them back in. Never loops: each ops call is tried once per path.
+// A failure leaves the GPU to nobody but the clock thread, which still watches the heat (the caller poisons the submit side and falls back
+// to software drawing); success lets everybody back in. Never loops: each ops call is tried once per path.
 static inline unsigned bgr_restart(const struct bgr_ops *ops, struct bgr_state *st, uint32_t completed,
                                    uint64_t now_us) {
     unsigned step = 0;
@@ -177,7 +189,13 @@ static inline unsigned bgr_restart(const struct bgr_ops *ops, struct bgr_state *
     ++st->attempts;
     ++st->in_minute;
     st->last_us = now_us;
-    if (!ops->quiesce || ops->quiesce(ops->cookie, 1)) {st->last_step = 1; ++st->failed; return 1;}
+    if (!ops->quiesce) {st->last_step = 1; ++st->failed; return 1;}
+    if (ops->quiesce(ops->cookie, 1)) {             // somebody is still at it: nothing was touched, but nobody may stay locked out
+        (void)ops->quiesce(ops->cookie, 2);
+        st->last_step = 1;
+        ++st->failed;
+        return 1;
+    }
     for (;;) {
         step = 0;
         if (!ops->gx_hold || ops->gx_hold(ops->cookie)) step = 2;

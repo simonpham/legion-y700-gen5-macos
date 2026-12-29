@@ -51,6 +51,7 @@ enum {IGM_WIN_GMU = 0, IGM_WIN_RSCC = 1, IGM_WIN_GPU = 2, IGM_WIN_CXMISC = 3, IG
 #define IGM_AO_GPU_CX_BUSY_MASK 0x23b0e
 #define IGM_POWER_COUNTER_ENABLE 0x1fc10
 #define IGM_POWER_COUNTER_SELECT_XO0 0x1fc40
+#define IGM_BCL_COUNTERS 0x19171300u         // counters 1 to 3 of it: throttled by 25, 58 and 75 % (KGSL gen8_gmu_register_config); counter 0 is the busy time
 #define IGM_POWER_COUNTER_XO0_L 0x1fca0
 #define IGM_POWER_COUNTER_XO0_H 0x1fca1
 #define IGM_GBIF_CX_CONFIG (0x3c00 * 4)
@@ -58,6 +59,9 @@ enum {IGM_WIN_GMU = 0, IGM_WIN_RSCC = 1, IGM_WIN_GPU = 2, IGM_WIN_CXMISC = 3, IG
 #define IGM_RSC_STATUS0 (0x004 * 4)
 #define IGM_RSCC_SEQ_BUSY (0x101 * 4)
 #define IGM_CX_TCM_RET_CNTL (0x39 * 4)
+// How long an access to the GPU's registers may take: from its always-on part, the GMU, the CP, the bus and SMMU, and the processors.
+#define IGM_CX_AHB_CNTL(i) ((0x10 + (i)) * 4)
+#define IGM_AHB_PORTS 5
 
 #define IGM_GMU_CHIPID 0x08020100u
 #define IGM_FENCE_RANGE (0x80000000u | (0x32u << 18) | 0x8c0u)
@@ -82,7 +86,22 @@ struct igm_config {
     struct igm_memory icache, dummy, debug, log, hfi;
     int (*hfi_init)(void *cookie, volatile uint32_t *shared, uint32_t bytes, uint32_t iova);
     void *hfi_cookie;
+    uint32_t access_limit;      // for IGM_CX_AHB_CNTL, from igm_access_limit; 0: they stay as they are, without a limit
+    uint32_t throttles;         // 1: count what the battery's current limit throttles (IGM_BCL_COUNTERS), before the GMU runs
 };
+
+// An access that has not ended after 2^(field + 1) cycles of the hub's clock is let go, answered with an error, and remembered. Without that the bus of the
+// configuration registers waits until its own limit, and that ends in the state that only a long press of the power key leaves. The longest that is shorter than
+// the bus's, and at least 1 ms (KGSL: adreno_get_ahb_timeout_val, gen8_enable_ahb_timeout_detection, noc_timeout_us of gen8_2). 0: there is none.
+static inline uint32_t igm_access_limit(uint32_t hub_mhz, uint32_t bus_us) {
+    const uint64_t cycles = (uint64_t)hub_mhz * bus_us;
+    uint32_t power = 0;
+    while (power < 63 && (2ull << power) < cycles) ++power;
+    if (cycles < 2 || power < 1 || power > 31 || (1ull << power) < 1000ull * hub_mhz) return 0;
+    return 1u << 12 | 1u << 11 | 1u << 9 | 1u << 8 | (power - 1);
+}
+#define IGM_HUB_MHZ 150u
+#define IGM_BUS_LIMIT_US 3410u
 
 enum {IGM_DEST_ITCM = 1, IGM_DEST_DTCM = 2, IGM_DEST_ICACHE = 3, IGM_DEST_DUMMY = 4};
 struct igm_block {uint32_t address, bytes, payload_offset, dest;};
@@ -100,6 +119,7 @@ struct igm_result {
     uint32_t version, mask, ready;
     uint32_t fw_init, hfi_status, ao_status, gmu2host, pwr_clk;
     unsigned fw_polls, hfi_polls;
+    unsigned limits;            // a bit for each port that has taken the access limit
     uint32_t mismatch_dword, mismatch_got, mismatch_want;
 };
 enum igm_status igm_cold_start(const struct igm_io *io, const struct igm_config *c, struct igm_result *r);

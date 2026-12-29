@@ -1,0 +1,348 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2988,6 +2988,7 @@
+     BOOL captureSkipped = NO;            // nm-capskip: capture-shaped write inside a WindowServer frame update, no wait
+     uint8_t capKeepBits = 0;             // nm-capskip: why a capture write kept its wait (nm_ws_capture_keep_bit)
+     IOSurfaceRef useSurface = nullptr;   // nm-usecount: the IOSurface a WindowServer read of this texture holds in use
++    BOOL lockableWrite = NO;             // write to an IOSurface the CPU may lock next (nm_v2_is_lockable_iosurface_write)
+ };
+ 
+ @interface NMV2ShadowSyncEntry : NSObject {
+@@ -11134,7 +11135,7 @@
+     BOOL _isImmutableGpuRo; // #912 P0-1: inherited from immutable-RO parent buffer (blocks BOTH GPU & CPU writes)
+     BOOL _aliasable;
+     BOOL _iosurfaceUseCounted;
+-    BOOL _iosurfaceMetalDrawable;  // nm-usecount: _iosurface is a CAMetalLayer drawable (read once, WindowServer only)
++    BOOL _iosurfaceMetalDrawable;  // _iosurface is a CAMetalLayer drawable (read once, nm_v2_uc_metal_drawable)
+     BOOL _isBufferShadow;
+     NSUInteger _bufShadowOrigBpr;
+     NSUInteger _bufShadowLastRowBytes;
+@@ -12488,6 +12489,7 @@
+     uint64_t _finishedSubmitSeq;                         // Highest seq whose _executeCommitOnSubmitQueue returned
+     uint32_t _pendingSubmitCount;                        // Ready + running CB count (protected by _queueCond)
+     uint32_t _pendingEventWaitSubmitCount;               // Ready + running CBs with _waitFlagAtCommit (protected by _queueCond)
++    uint32_t _openLockableWrites;                        // Committed, not retired CBs with _hasLockableWrite (protected by _queueCond)
+     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
+     NSUInteger _maxCommandBufferCount;
+     NSUInteger _gpuPriority;
+@@ -12786,6 +12788,9 @@
+     std::vector<uint32_t> _scheduledPresentTokens;  // S18 F172: drawable token ids this CB registered as in flight (scheduled present)
+     BOOL _hasDirectCaptureWrite;                    // S18 F160: this CB writes a linear capture IOSurface (WindowServer / replayd)
+     BOOL _hasSkippedCaptureWrite;                   // nm-capskip: such a write inside a frame update, not waited for
++    BOOL _hasLockableWrite;                         // this CB writes an IOSurface the CPU may lock next (not WindowServer / replayd)
++    BOOL _countedLockableWrite;                     // it is in the queue's _openLockableWrites (guarded by _queueCond)
++    BOOL _scheduledAtRetire;                        // it, or an earlier CB of its queue, has such a write: scheduled = GPU done
+     uint8_t _capKeepBits;                           // nm-capskip: reasons the capture writes kept their wait
+     NmUcState _ucState;                             // nm-usecount: open / raised / done (nm_surface_use_count.h)
+     std::vector<NmUcEntry> _ucEntries;              // nm-usecount: CFRetained IOSurfaces this buffer reads
+@@ -13433,10 +13438,11 @@
+     }
+     return nullptr;
+ }
+-// nm-usecount, read once when WindowServer makes a texture of an IOSurface: true when its name is the one QuartzCore
+-// gives a CAMetalLayer drawable. No name, another name, or an error reading it: false, the surface is held as before.
++// Read once when a texture is made of an IOSurface: true when its name is the one QuartzCore gives a CAMetalLayer
++// drawable. No name, another name, or an error reading it: false. Used by nm-usecount (WindowServer holds the surface
++// as before when false) and by nm_v2_is_lockable_iosurface_write (every other process).
+ static bool nm_v2_uc_metal_drawable(IOSurfaceRef s) {
+-    if (!s || !nm_v2_usecount_on()) return false;
++    if (!s) return false;
+     CFTypeRef v = IOSurfaceCopyValue(s, kIOSurfaceName);
+     if (!v) return false;
+     bool drawable = false;
+@@ -13481,17 +13487,31 @@
+ static std::atomic<uint64_t> gNmWsCapKeptOff{0};          // word off, no hook, or replayd
+ static std::atomic<uint64_t> gNmWsCapWaitMaxNs{0};        // longest capture wait
+ static std::atomic<uint64_t> gNmWsCapWaitFailed{0};       // waits that timed out or failed (nm_v2_wait_fence != OK)
++static bool nm_v2_capsync_on(void) {
++    static const bool on = []() {
++        const char *old = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
++        if (old && old[0] != '\0' && old[0] != '0') return false;
++        return nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CAPSYNC", "nm-capsync=0");
++    }();
++    return on;
++}
++// The same missing IOSurfaceLock fence in every other process. CoreGraphics draws into an IOSurface with Metal, commits,
++// calls -waitUntilScheduled and then reads the surface under IOSurfaceLock, which on stock macOS waits for the GPU writes
++// of scheduled command buffers. Here the lock does not wait, so WebKit's GPU process could copy a half-drawn ImageBitmap
++// into a WebGL texture. A command buffer with such a write therefore reports scheduled when the GPU has finished it
++// (_scheduledAtRetire). A CAMetalLayer drawable and a compressed surface are not read by the CPU and stay out.
++// Off with nm-capsync, as above.
++static inline BOOL nm_v2_is_lockable_iosurface_write(NMV2Texture *tex) {
++    if (nm_v2_is_window_server_proc() || nm_v2_is_replayd_proc() || !tex) return NO;
++    while (tex->_parentTexture) tex = tex->_parentTexture;
++    return tex->_iosurface && !tex->_iosurfaceMetalDrawable && tex->_layout != NM_LAYOUT_UBWC_4 && nm_v2_capsync_on();
++}
+ static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex, BOOL *outSkipped = nullptr,
+                                                       uint8_t *outKeepBits = nullptr) {
+     if (outSkipped) *outSkipped = NO;
+     if (outKeepBits) *outKeepBits = 0;
+     if (__builtin_expect(!nm_v2_is_window_server_proc() && !nm_v2_is_replayd_proc(), 1)) return NO;
+-    static const bool sCapSyncOn = []() {
+-        const char *old = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
+-        if (old && old[0] != '\0' && old[0] != '0') return false;
+-        return nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CAPSYNC", "nm-capsync=0");
+-    }();
+-    if (!sCapSyncOn || !tex) return NO;
++    if (!nm_v2_capsync_on() || !tex) return NO;
+     NMV2Texture *base = tex;
+     while (base->_parentTexture) base = base->_parentTexture;
+     if (!base->_iosurface || base->_iosurfaceShadowRoot || !base->_iosurfaceRoot) return NO;
+@@ -13557,6 +13577,8 @@
+     BOOL capSkipped = NO;
+     uint8_t capKeepBits = 0;
+     const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex, &capSkipped, &capKeepBits);
++    const BOOL lockable = isWrite && nm_v2_is_lockable_iosurface_write(tex);
++    const size_t firstAccess = out.size();
+     // nm-usecount: a WindowServer read of an IOSurface-backed texture holds the surface in use (plane 0 carries it)
+     IOSurfaceRef useSurf = (!isWrite && __builtin_expect(nm_v2_usecount_on(), 0)) ? nm_v2_texture_use_surface(tex)
+                                                                                   : nullptr;
+@@ -13582,6 +13604,7 @@
+             out.push_back(NMV2CmdPhysAccess{nil, p1Pr, tex->_plane1Res, isWrite, syncDirect, capSkipped, capKeepBits});
+         }
+     }
++    for (size_t i = firstAccess; i < out.size(); ++i) out[i].lockableWrite = lockable;
+ }
+ 
+ static inline void nm_v2_append_buffer_subrange_access(std::vector<NMV2CmdPhysAccess> &out,
+@@ -22810,6 +22833,13 @@
+                 }
+             }
+             cb->_hasShadowAtCommit = hasShadow;
++            // Scheduled implies the queue's earlier command buffers are scheduled too, so this one also reports scheduled
++            // at its retirement while an earlier lockable write is still open.
++            if (cb->_hasLockableWrite) {
++                cb->_countedLockableWrite = YES;
++                _openLockableWrites += 1u;
++            }
++            cb->_scheduledAtRetire = (_openLockableWrites > 0u);
+         }
+         cb->_committedFlag = YES;
+         newlyCommitted = YES;
+@@ -23602,7 +23632,30 @@
+         [self _dispatchHandlerBlock:runBlock onQueue:cbQ];
+     } else {
+         runBlock();
++    }
++}
++// The command buffer is scheduled: run its scheduled handlers and wake -waitUntilScheduled.
++- (void)_publishScheduledOnQueue:(dispatch_queue_t)cbQ {
++    BOOL needSchedDrainer = NO;
++    NMV2_LOCK(self) {
++        _resolvedCallbackQueue = cbQ;
++        if (_scheduledHandlers.count == 0) {
++            _schedHandlersSealed = YES;
++            _schedDrainerActive = NO;
++            _schedDispatchInFlight = NO;
++        } else {
++            _schedDrainerActive = YES;
++            _schedDispatchInFlight = YES;
++            needSchedDrainer = YES;
++        }
+     }
++    if (needSchedDrainer) {
++        [self _markSubmitDoneWithQueue:cbQ];
++        [self _runScheduledDrainerOnQueue:cbQ];
++    } else {
++        // Fast path (99.9% of WindowServer/CA frames): zero scheduledHandlers -> mark done inline!
++        [self _markScheduledHandlersDoneWithQueue:cbQ];
++    }
+ }
+ - (void)addScheduledHandler:(MTLCommandBufferHandler)block {
+     if (!block) return;
+@@ -23850,12 +23903,14 @@
+     BOOL anySyncDirect = NO;
+     BOOL anyCapSkipped = NO;
+     BOOL anyUseSurface = NO;
++    BOOL anyLockable = NO;
+     uint8_t capKeepBits = 0;
+     for (const NMV2CmdPhysAccess &a : accesses) {
+         if (a.shadowRoot != nil) anyShadow = YES;
+         if (a.syncDirectWrite) anySyncDirect = YES;
+         if (a.captureSkipped) anyCapSkipped = YES;
+         if (a.useSurface) anyUseSurface = YES;
++        if (a.lockableWrite) anyLockable = YES;
+         capKeepBits |= a.capKeepBits;
+     }
+     if (__builtin_expect(anyUseSurface, 0)) {
+@@ -23873,8 +23928,9 @@
+         }
+         nm_v2_uc_note_prohibited(prohibited);
+     }
+-    if (__builtin_expect(anySyncDirect || anyCapSkipped, 0)) {
++    if (__builtin_expect(anySyncDirect || anyCapSkipped || anyLockable, 0)) {
+         NMV2_LOCK(self) {
++            if (anyLockable) _hasLockableWrite = YES;
+             if (anySyncDirect) _hasDirectCaptureWrite = YES;   // S18 F160
+             if (anyCapSkipped) _hasSkippedCaptureWrite = YES;  // nm-capskip
+             _capKeepBits |= capKeepBits;
+@@ -24826,6 +24882,13 @@
+         if (_waitCondWaiters > 0u) [_waitCond broadcast];
+         [_waitCond unlock];
+     }
++    if (_countedLockableWrite && _queue) {
++        [_queue->_queueCond lock];
++        _countedLockableWrite = NO;
++        _queue->_openLockableWrites -= 1u;
++        [_queue->_queueCond unlock];
++    }
++    if (_scheduledAtRetire) [self _publishScheduledOnQueue:_resolvedCallbackQueue];
+     // S16 K9 NMG-08: a failed command buffer presents nothing here (shouldPresent is NO); count the drawables dropped.
+     if (!shouldPresent && presents.count > 0 && nm_v2_present_gate_on()) {
+         nm_v2_note_present_skip("completion", (uint32_t)presents.count);
+@@ -25645,25 +25708,14 @@
+     // Fix one immutable callback queue per CB for both scheduled and completed phases so
+     // concurrent/switched completionQueues still strictly order scheduled BEFORE completed!
+     dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
+-    BOOL needSchedDrainer = NO;
+-    NMV2_LOCK(self) {
+-        _resolvedCallbackQueue = cbQ;
+-        if (_scheduledHandlers.count == 0) {
+-            _schedHandlersSealed = YES;
+-            _schedDrainerActive = NO;
+-            _schedDispatchInFlight = NO;
+-        } else {
+-            _schedDrainerActive = YES;
+-            _schedDispatchInFlight = YES;
+-            needSchedDrainer = YES;
++    if (__builtin_expect(_scheduledAtRetire, 0)) {
++        // The CPU may lock an IOSurface this CB writes: submitted now, scheduled in _completeWithWaitCode:.
++        NMV2_LOCK(self) {
++            _resolvedCallbackQueue = cbQ;
+         }
+-    }
+-    if (needSchedDrainer) {
+         [self _markSubmitDoneWithQueue:cbQ];
+-        [self _runScheduledDrainerOnQueue:cbQ];
+     } else {
+-        // Fast path (99.9% of WindowServer/CA frames): zero scheduledHandlers -> mark done inline!
+-        [self _markScheduledHandlersDoneWithQueue:cbQ];
++        [self _publishScheduledOnQueue:cbQ];
+     }
+ 
+     // #510 P0 #1 / P1 #2 / P1 #3 / P1 #7:
+@@ -26271,7 +26323,8 @@
+     [_waitCond lock];
+     for (;;) {
+         const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
+-        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
++        // On a thread the handlers need, wait for what comes before them: the submission, or the retired fence.
++        if ((reentrant || onPresentQ) ? (_scheduledAtRetire ? _gpuFenceRetired : _submitDone) : _scheduledHandlersDone) {
+             break;
+         }
+         _waitCondWaiters += 1u;
+@@ -42939,6 +42992,13 @@
+     if (outDirect) *outDirect = g_nmv2SignalFifoDirect.load(std::memory_order_relaxed);
+     if (outOn) *outOn = nm_v2_signal_fifo_enabled() ? YES : NO;
+ }
++// The GPU "is still working" while held: no command buffer of the device is seen to retire.
++extern "C" void nm_v2_host_test_hold_retirement(id<MTLDevice> device, BOOL hold) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    static dispatch_semaphore_t gate = dispatch_semaphore_create(0);
++    if (hold) [st _dispatchCompletion:^{ dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER); }];
++    else dispatch_semaphore_signal(gate);
++}
+ // iceland SCHED (0057): scheduled-present decision for a chip id, env override included.
+ extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(uint32_t chip_id) {
+     return nm_v2_scheduled_present_enabled(chip_id);
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -188,6 +188,7 @@
+                                                   BOOL *outOn);
+ extern "C" void nm_v2_host_test_signal_fifo_stats(uint64_t *outRouted, uint64_t *outDirect, BOOL *outOn);
+ extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(uint32_t chip_id);
++extern "C" void nm_v2_host_test_hold_retirement(id<MTLDevice> device, BOOL hold);
+ extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
+                                                                              uint32_t *outMissing,
+                                                                              uint64_t *outHashXor);
+@@ -3917,6 +3918,80 @@
+     printf("PASS: test_a7w_mid_cb_signal_fifo (%s: routed %llu, direct %llu, handlers after signal %u/16)\n",
+            off ? "NATIVE_METAL_DISABLE_SIGNAL_FIFO=1" : "built-in", (unsigned long long)dr, (unsigned long long)dd,
+            __atomic_load_n(&handlerSawSignal, __ATOMIC_RELAXED));
++}
++
++// A program that draws into an IOSurface, commits and waits until scheduled may lock the surface next (CoreGraphics does:
++// CGContextFlush, IOSurfaceLock). No lock fence exists here, so scheduled must not be reported before the GPU has
++// finished that command buffer, nor for a later one of the queue. A private texture, a CAMetalLayer drawable, and
++// NATIVE_METAL_DISABLE_CAPSYNC=1 keep scheduled = submitted. The mock's GPU is held with nm_v2_host_test_hold_retirement.
++static id<MTLTexture> make_iosurface_bgra8_64(id<MTLDevice> dev, NSString *name) {
++    NSDictionary *props = @{
++        (id)kIOSurfaceWidth : @64, (id)kIOSurfaceHeight : @64, (id)kIOSurfaceBytesPerElement : @4,
++        (id)kIOSurfaceBytesPerRow : @256, (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA'), (id)kIOSurfaceName : name
++    };
++    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
++    assert(surf != nullptr);
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                                  width:64 height:64 mipmapped:NO];
++    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++    id<MTLTexture> t = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
++    CFRelease(surf);
++    assert(t != nil);
++    return t;
++}
++static void test_iosurface_write_scheduled_at_retirement(id<MTLDevice> dev) {
++    const char *offEnv = getenv("NATIVE_METAL_DISABLE_CAPSYNC");
++    const bool off = (offEnv != nullptr && offEnv[0] == '1');
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    id<MTLTexture> bitmap = make_iosurface_bgra8_64(dev, @"WebKit ImageBuffer");
++    id<MTLTexture> drawable = make_iosurface_bgra8_64(dev, @"CAMetalLayer Display Drawable");
++    id<MTLTexture> priv = make_private_rgba8_64(dev);
++    // draws `target`, commits, then (after another command buffer that writes only `priv`, if `later`) waits until
++    // scheduled on a second thread: did it return, and did the scheduled handler run, while the GPU was still working?
++    auto scheduledBeforeRetired = [&](id<MTLTexture> target, bool later) {
++        auto draw = [&](id<MTLTexture> t) {
++            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++            rp.colorAttachments[0].texture = t;
++            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++            id<MTLCommandBuffer> cb = [q commandBuffer];
++            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++            assert(enc != nil);
++            [enc endEncoding];
++            return cb;
++        };
++        dispatch_semaphore_t waited = dispatch_semaphore_create(0), handled = dispatch_semaphore_create(0);
++        nm_v2_host_test_hold_retirement(dev, YES);
++        id<MTLCommandBuffer> cb = draw(target);
++        if (later) {
++            [cb commit];
++            cb = draw(priv);
++        }
++        [cb addScheduledHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(handled); }];
++        [cb commit];
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++            [cb waitUntilScheduled];
++            dispatch_semaphore_signal(waited);
++        });
++        const dispatch_time_t soon = dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC);
++        const bool waitEarly = dispatch_semaphore_wait(waited, soon) == 0;
++        const bool handlerEarly = dispatch_semaphore_wait(handled, soon) == 0;
++        nm_v2_host_test_hold_retirement(dev, NO);
++        const dispatch_time_t late = dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC);
++        assert(waitEarly || dispatch_semaphore_wait(waited, late) == 0);
++        assert(handlerEarly || dispatch_semaphore_wait(handled, late) == 0);
++        [cb waitUntilCompleted];
++        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++        assert(waitEarly == handlerEarly);
++        return waitEarly;
++    };
++    const bool own = scheduledBeforeRetired(bitmap, false), next = scheduledBeforeRetired(bitmap, true);
++    const bool drawableEarly = scheduledBeforeRetired(drawable, false), privEarly = scheduledBeforeRetired(priv, false);
++    printf("iosurface write: scheduled before the GPU is done: own %d, later command buffer %d, drawable %d, private %d\n",
++           own, next, drawableEarly, privEarly);
++    assert(drawableEarly && privEarly);
++    assert(own == off && next == off);
++    printf("PASS: test_iosurface_write_scheduled_at_retirement (%s)\n", off ? "NATIVE_METAL_DISABLE_CAPSYNC=1" : "built-in");
+ }
+ 
+ // iceland SCHED (0057, from upstream PR #71, MIT): the scheduled-present decision. The host
+@@ -6158,6 +6233,7 @@
+         NMV2_RUN_TEST(test_nmx_seal_writes_before_render_pass, dev);
+         NMV2_RUN_TEST(test_a7w_mid_cb_signal_fifo, dev);
+         NMV2_RUN_TEST(test_sched_scheduled_present_defaults, dev);
++        NMV2_RUN_TEST(test_iosurface_write_scheduled_at_retirement, dev);
+         NMV2_RUN_TEST(test_ubwc_mip_default_linear, dev);
+         NMV2_RUN_TEST(test_we1_u2_refusing_render_encoder, dev);
+         NMV2_RUN_TEST(test_t1_r3a_commit_waits_for_open_encoder, dev);

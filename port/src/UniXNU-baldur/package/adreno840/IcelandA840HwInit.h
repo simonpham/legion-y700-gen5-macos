@@ -45,6 +45,8 @@
 #define A840_CP_SQE_CNTL 0x00815
 #define A840_RB_GC_GMEM_PROTECT 0x08e09
 #define A840_GBIF_CX_CONFIG 0x03c00
+#define A840_GBIF_SCACHE_CNTL0 0x03c01
+#define A840_GBIF_SCACHE_CNTL1 0x03c02
 #define A840_CP_RB_RPTR 0x00806
 #define A840_CP_RB_WPTR 0x00807
 #define A840_CP_RB_RPTR_BV 0x0080a
@@ -100,6 +102,8 @@ static const uint32_t IcelandA840Protect[] = {
     0x8ca5f930, 0xfffdfd80, 0x81fe7800, 0x0e167880, 0x80267882, 0x80027c06,
 };
 #define ICELAND_A840_PROTECT_COUNT 54
+// As Linux has it since 10 November 2026 (3b986216fc, 6e0bbda7b9): 0ae03 and 0ae09 were those of the A829; 08e01 and 08e04 switch off optimizations of the
+// drawing unit that Qualcomm does not use on this chip; bit 25 of 0b602 makes the filtering of 1 and 2 bit alpha exact. tools/gpu-values.py compares.
 static const uint32_t IcelandA840Nonctxt[][3] = {
     {0x00814, 0x00000101, 0x01},   /* A8XX_CP_SMMU_STREAM_ID_LPAC */
     {0x08702, 0x00000800, 0x06},   /* A8XX_GRAS_DBG_ECO_CNTL */
@@ -111,7 +115,8 @@ static const uint32_t IcelandA840Nonctxt[][3] = {
     {0x09f20, 0x00000200, 0x06},   /* A8XX_PC_CHICKEN_BITS_2 */
     {0x09e22, 0x00500000, 0x06},   /* A8XX_PC_CHICKEN_BITS_3 */
     {0x09e23, 0x00500050, 0x06},   /* A8XX_PC_CHICKEN_BITS_4 */
-    {0x08e01, 0x00000020, 0x06},   /* A6XX_RB_RBP_CNTL */
+    {0x08e01, 0x00000060, 0x06},   /* A6XX_RB_RBP_CNTL */
+    {0x08e04, 0x00020000, 0x06},   /* A6XX_RB_DBG_ECO_CNTL */
     {0x08e07, 0x00000068, 0x02},   /* A7XX_RB_CCU_CNTL */
     {0x08e06, 0x00002200, 0x02},   /* A7XX_RB_CCU_DBG_ECO_CNTL */
     {0x08e09, 0x12000000, 0x02},   /* A8XX_RB_GC_GMEM_PROTECT */
@@ -126,9 +131,9 @@ static const uint32_t IcelandA840Nonctxt[][3] = {
     {0x0002f, 0x0fffffff, 0x01},   /* A8XX_RBBM_INTERFACE_HANG_INT_CNTL */
     {0x00008, 0x22122212, 0x01},   /* A8XX_RBBM_GBIF_CLIENT_QOS_CNTL */
     {0x0009d, 0x00000040, 0x01},   /* A8XX_RBBM_CGC_P2S_CNTL */
-    {0x0ae03, 0x05000000, 0x01},   /* A6XX_SP_CHICKEN_BITS */
+    {0x0ae03, 0x04000000, 0x01},   /* A6XX_SP_CHICKEN_BITS */
     {0x0ae05, 0x00000008, 0x01},   /* A8XX_SP_SS_CHICKEN_BITS_0 */
-    {0x0ae09, 0x00c21800, 0x01},   /* A7XX_SP_CHICKEN_BITS_2 */
+    {0x0ae09, 0x00c20800, 0x01},   /* A7XX_SP_CHICKEN_BITS_2 */
     {0x0ae0a, 0x00300000, 0x01},   /* A7XX_SP_CHICKEN_BITS_3 */
     {0x0ae0b, 0x00000002, 0x01},   /* A8XX_SP_CHICKEN_BITS_4 */
     {0x0ae0f, 0x0000003f, 0x01},   /* A6XX_SP_PERFCTR_SHADER_MASK */
@@ -139,7 +144,7 @@ static const uint32_t IcelandA840Nonctxt[][3] = {
     {0x0ae6b, 0x00000080, 0x01},   /* A7XX_SP_HLSQ_TIMEOUT_THRESHOLD_DP */
     {0x0ae6d, 0x0001ff00, 0x01},   /* A7XX_SP_READ_SEL */
     {0x0b600, 0x10100000, 0x01},   /* A6XX_TPL1_DBG_ECO_CNTL */
-    {0x0b602, 0x04000720, 0x01},   /* A6XX_TPL1_DBG_ECO_CNTL1 */
+    {0x0b602, 0x06000720, 0x01},   /* A6XX_TPL1_DBG_ECO_CNTL1 */
     {0x00e01, 0x80080000, 0x01},   /* A6XX_UCHE_MODE_CNTL */
     {0x00f01, 0x00001000, 0x01},   /* A8XX_UCHE_CCHE_MODE_CNTL */
     {0x00f02, 0x00000800, 0x01},   /* A8XX_UCHE_CCHE_CACHE_WAYS */
@@ -152,5 +157,5 @@ static const uint32_t IcelandA840Nonctxt[][3] = {
     {0x0a63c, 0x00000020, 0x06},   /* A8XX_VFD_CB_LP_REQ_CNT */
     {0x09741, 0x00000001, 0x06},   /* A8XX_VPC_FLATSHADE_MODE_CNTL */
 };
-#define ICELAND_A840_NONCTXT_COUNT 50
+#define ICELAND_A840_NONCTXT_COUNT 51
 #endif

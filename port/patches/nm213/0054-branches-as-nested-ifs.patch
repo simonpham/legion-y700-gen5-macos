@@ -1,0 +1,683 @@
+Metal: programs with run-time branches run only the ways they take
+
+Our compiler wrote a program with several blocks as one `if (pc == n)` behind the other. That folds away when the conditions are constants. When they are
+known at run time only, every pixel walks through the tests of all blocks. QuartzCore's generic program (fixed_frag_lph_cpf with fc_generic), with which
+WindowServer draws until a small special one is ready, has 754 of them: 35 to 42 ms for one full screen on this tablet, 0.1 to 0.2 ms with a special one.
+structured_cfg.hpp lays such a program out as nested ifs: a block with one way in is written at that way's end, one with several ways in once, behind the
+block that all ways pass, and with a test only when a thread may be bound for somewhere else. Loops keep their nir_loop, with the same layout inside.
+All threads that pass a block still run it together.
+Mesa now recognizes more loops and unrolls them. A program that is too large for ir3 with its loops unrolled is compiled with its loops.
+Numbers on the Mac, for the Adreno 840: the generic program 48 -> 32 registers, branch stack 64 -> 26, 4 -> 8 waves, 10.0 -> 2.8 s to compile;
+1148 programs of macOS: 1107140 -> 836415 instructions, private memory 82432 -> 36352 bytes, 125 -> 82 s.
+Test: tests/test_structured_cfg.cpp (random graphs, against their edges); tools/branchtest and tools/cageneric in the notes repository, on the tablet.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -3,6 +3,7 @@
+ #include "air_to_nir/bindless_safe.h"
+ #include "air_to_nir/cs_simd32.h"
+ #include "nm_words.hpp"
++#include "structured_cfg.hpp"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -10655,10 +10656,8 @@
+         }
+ 
+         // Check reachability from BB0 & run Kahn's topological sort to detect acyclic DAGs!
+-        // Acyclic DAGs (including 754-block QuartzCore uber-shaders!) emit as a flat, depth-1
+-        // sequence of `if (pc == bi)` with NO nir_loop, so nir_lower_vars_to_ssa + nir_opt_dead_cf
+-        // collapses dead FC branches in milliseconds!
+-        std::vector<std::vector<uint32_t>> cfg_succs(nbb);
++        // cfg_edges names every edge (a switch may lead to one block several times), cfg_succs every target once.
++        std::vector<std::vector<uint32_t>> cfg_succs(nbb), cfg_edges(nbb);
+         for (uint32_t bi = 0; bi < nbb; ++bi) {
+             if (fn.blocks[bi].insts.empty()) continue;
+             if (sccp_converged && !sccp_bb_exec[bi]) continue;
+@@ -10666,6 +10665,7 @@
+             auto add_s = [&](uint32_t s) {
+                 if (s >= nbb) return;
+                 if (sccp_converged && !sccp_exec_edges.count({bi, s})) return;
++                cfg_edges[bi].push_back(s);
+                 if (std::find(cfg_succs[bi].begin(), cfg_succs[bi].end(), s) == cfg_succs[bi].end()) {
+                     cfg_succs[bi].push_back(s);
+                 }
+@@ -10706,10 +10706,8 @@
+         const bool is_dag = (topo.size() == bfs.size());
+         cur_fn_is_dag_ = is_dag;
+         cur_fn_live_bbs_ = static_cast<uint32_t>(bfs.size());
+-        std::vector<uint8_t> live_bb(nbb, 0);
+         std::vector<uint8_t> bb_is_dynamic(nbb, 0);
+         if (nbb > 0) {
+-            live_bb[0] = 1;
+             bb_is_dynamic[0] = (dynamic_cf_depth_ > 0) ? 1u : 0u;
+         }
+ 
+@@ -10718,11 +10716,15 @@
+         //  - loop_hdr != UINT32_MAX: structured natural loop L(loop_hdr) with members *loop_members
+         //    (backedge -> loop_hdr emits continue; exit outside *loop_members emits break!)
+         //  - irr_loop_mode == true: localized irreducible PC-dispatch nir_loop (exit breaks loop)
++        //  - follow(target): called at the end of every edge that breaks no loop (nbb: the function's end); it may write
++        //    the target right there. broke: takes the targets of the edges that do.
+         auto emit_block = [&](uint32_t bi,
+                               bool dag_mode,
+                               uint32_t loop_hdr,
+                               const std::unordered_set<uint32_t> *loop_members,
+-                              bool irr_loop_mode) -> bool {
++                              bool irr_loop_mode,
++                              const StructuredCfg::Follow &follow,
++                              std::set<uint32_t> &broke) -> bool {
+             // Start block local value map from root args + hoisted allocas + ONLY live spills/PHIs for `bi`.
+             std::unordered_map<uint32_t, AirVal> bb_vals = vals;
+             if (dag_mode) {
+@@ -10780,22 +10782,27 @@
+                 if (load_from_slot(vid, cross_bb_spills[vid], av)) bb_vals[vid] = std::move(av);
+             }
+ 
+-            auto emit_exit = [&]() {
++            auto emit_exit = [&]() -> bool {
+                 nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(nbb)), 1);
+                 if (loop_hdr != UINT32_MAX || irr_loop_mode) {
+                     nir_jump(&b_, nir_jump_break);
++                    broke.insert(nbb);
++                    return true;
+                 }
++                return follow(nbb);
+             };
+             auto emit_edge_transition = [&](uint32_t target, bool track_const) -> bool {
+                 if (!emit_edge_copies(bi, target, bb_vals, track_const)) return false;
+                 nir_store_var(&b_, pc_var, nir_imm_int(&b_, static_cast<int>(target)), 1);
+                 // Note: backedges (target == loop_hdr) intentionally fall through without nir_jump_continue
+-                // (Mesa NIR requires an explicit continue_construct for nir_jump_continue!); every subsequent
+-                // supernode in L(loop_hdr) checks pc == sn.entry != loop_hdr, and the loop tail loops back!
++                // (Mesa NIR requires an explicit continue_construct for nir_jump_continue!); whatever follows in
++                // L(loop_hdr) then checks pc == its entry != loop_hdr, and the loop tail loops back!
+                 if ((loop_hdr != UINT32_MAX || irr_loop_mode) && loop_members && !loop_members->count(target)) {
+                     nir_jump(&b_, nir_jump_break);
++                    broke.insert(target);
++                    return true;
+                 }
+-                return true;
++                return follow(target);
+             };
+ 
+             bool terminated = false;
+@@ -10812,21 +10819,18 @@
+                             out_ret = std::move(rv);
+                         }
+                     }
+-                    emit_exit();
++                    if (!emit_exit()) return false;
+                     terminated = true;
+                     break;
+                 }
+                 if (inst.kind == InstKind::Unreachable) {
+-                    emit_exit();
++                    if (!emit_exit()) return false;
+                     terminated = true;
+                     break;
+                 }
+                 if (inst.kind == InstKind::Br) {
+                     if (!inst.br_is_cond) {
+-                        if (inst.br_true_bb < nbb) {
+-                            live_bb[inst.br_true_bb] = 1;
+-                            if (bb_is_dynamic[bi]) bb_is_dynamic[inst.br_true_bb] = 1;
+-                        }
++                        if (inst.br_true_bb < nbb && bb_is_dynamic[bi]) bb_is_dynamic[inst.br_true_bb] = 1;
+                         if (!emit_edge_transition(inst.br_true_bb, dag_mode)) return false;
+                     } else {
+                         AirVal cond = get_val(fn, bb_vals, inst.br_cond_val);
+@@ -10842,20 +10846,11 @@
+                         }
+                         if (have_const_cond) {
+                             const uint32_t target = const_cond ? inst.br_true_bb : inst.br_false_bb;
+-                            if (target < nbb) {
+-                                live_bb[target] = 1;
+-                                if (bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
+-                            }
++                            if (target < nbb && bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
+                             if (!emit_edge_transition(target, dag_mode)) return false;
+                         } else {
+-                            if (inst.br_true_bb < nbb) {
+-                                live_bb[inst.br_true_bb] = 1;
+-                                bb_is_dynamic[inst.br_true_bb] = 1;
+-                            }
+-                            if (inst.br_false_bb < nbb) {
+-                                live_bb[inst.br_false_bb] = 1;
+-                                bb_is_dynamic[inst.br_false_bb] = 1;
+-                            }
++                            if (inst.br_true_bb < nbb) bb_is_dynamic[inst.br_true_bb] = 1;
++                            if (inst.br_false_bb < nbb) bb_is_dynamic[inst.br_false_bb] = 1;
+                             nir_if *bif = nir_push_if(&b_, c1);
+                             bool ok = emit_edge_transition(inst.br_true_bb, dag_mode);
+                             nir_push_else(&b_, bif);
+@@ -10888,28 +10883,19 @@
+                                 break;
+                             }
+                         }
+-                        if (target < nbb) {
+-                            live_bb[target] = 1;
+-                            if (bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
+-                        }
++                        if (target < nbb && bb_is_dynamic[bi]) bb_is_dynamic[target] = 1;
+                         if (!emit_edge_transition(target, dag_mode)) return false;
+                     } else {
+                         std::vector<nir_if *> sw_ifs;
+                         bool ok = true;
+                         for (const auto &sc : inst.sw_cases) {
+-                            if (sc.bb_idx < nbb) {
+-                                live_bb[sc.bb_idx] = 1;
+-                                bb_is_dynamic[sc.bb_idx] = 1;
+-                            }
++                            if (sc.bb_idx < nbb) bb_is_dynamic[sc.bb_idx] = 1;
+                             nir_if *sif = nir_push_if(&b_, nir_ieq_imm(&b_, sval, static_cast<int64_t>(sc.val)));
+                             sw_ifs.push_back(sif);
+                             if (ok) ok = emit_edge_transition(sc.bb_idx, dag_mode);
+                             nir_push_else(&b_, sif);
+                         }
+-                        if (inst.br_false_bb < nbb) {
+-                            live_bb[inst.br_false_bb] = 1;
+-                            bb_is_dynamic[inst.br_false_bb] = 1;
+-                        }
++                        if (inst.br_false_bb < nbb) bb_is_dynamic[inst.br_false_bb] = 1;
+                         if (ok) ok = emit_edge_transition(inst.br_false_bb, dag_mode);
+                         for (auto it = sw_ifs.rbegin(); it != sw_ifs.rend(); ++it) {
+                             nir_pop_if(&b_, *it);
+@@ -10941,28 +10927,34 @@
+                     }
+                 }
+             }
+-            if (!terminated) {
+-                emit_exit();
++            return terminated || emit_exit();
++        };
++
++        // What StructuredCfg writes with: node() writes a block or a whole loop, the rest is NIR's `if (pc == n)`.
++        struct CfgWriter {
++            nir_builder *b;
++            nir_variable *pc;
++            std::function<bool(uint32_t, const StructuredCfg::Follow &)> node;
++            std::vector<nir_if *> ifs{};
++            void begin_if(uint32_t n) {
++                ifs.push_back(nir_push_if(b, nir_ieq_imm(b, nir_load_var(b, pc), static_cast<int>(n))));
+             }
+-            return true;
++            void end_if() {
++                nir_pop_if(b, ifs.back());
++                ifs.pop_back();
++            }
+         };
+ 
+         if (is_dag) {
+-            for (uint32_t bi : topo) {
+-                if (!live_bb[bi]) continue;
++            std::set<uint32_t> left;
++            CfgWriter writer{&b_, pc_var, [&](uint32_t bi, const StructuredCfg::Follow &follow) {
+                 const bool dyn = bb_is_dynamic[bi] != 0;
+                 if (dyn) ++dynamic_cf_depth_;
+-                bool ok = true;
+-                if (bi == 0) {
+-                    ok = emit_block(0, true, UINT32_MAX, nullptr, false);
+-                } else {
+-                    nir_if *nif = nir_push_if(&b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(bi)));
+-                    ok = emit_block(bi, true, UINT32_MAX, nullptr, false);
+-                    nir_pop_if(&b_, nif);
+-                }
++                const bool ok = emit_block(bi, true, UINT32_MAX, nullptr, false, follow, left);
+                 if (dyn) --dynamic_cf_depth_;
+-                if (!ok) return false;
+-            }
++                return ok;
++            }};
++            if (!StructuredCfg(cfg_edges, std::vector<uint8_t>(nbb, 0), topo).write(writer, left)) return false;
+         } else {
+             // Cyclic CFG: compute dominators + natural loops over reachable blocks so reducible
+             // loops emit as nested structured nir_loops with guaranteed lane reconvergence at every
+@@ -11146,10 +11138,31 @@
+                 return true;
+             };
+ 
+-            std::function<bool(const std::unordered_set<uint32_t> &, uint32_t, uint32_t)> emit_region =
+-                [&](const std::unordered_set<uint32_t> &region_set,
+-                    uint32_t loop_hdr,
+-                    uint32_t region_entry) -> bool {
++            // left: takes the targets outside region_set, and loop_hdr, where threads may be bound for behind it.
++            std::function<bool(const std::unordered_set<uint32_t> &, uint32_t, uint32_t, std::set<uint32_t> &)> emit_region;
++            // A loop with one entry, as a nir_loop that is left as soon as pc is no longer its header.
++            auto emit_loop = [&](const std::unordered_set<uint32_t> &body, uint32_t hdr, const StructuredCfg::Follow &follow) -> bool {
++                std::set<uint32_t> left;
++                nir_loop *cloop = nir_push_loop(&b_);
++                const bool ok = emit_region(body, hdr, hdr, left);
++                if (ok && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
++                    nir_if *ex_if = nir_push_if(
++                        &b_, nir_ine_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(hdr)));
++                    nir_jump(&b_, nir_jump_break);
++                    nir_pop_if(&b_, ex_if);
++                }
++                nir_pop_loop(&b_, cloop);
++                if (!ok) return false;
++                left.erase(hdr);
++                for (uint32_t t : left) {
++                    if (!follow(t)) return false;
++                }
++                return true;
++            };
++            emit_region = [&](const std::unordered_set<uint32_t> &region_set,
++                              uint32_t loop_hdr,
++                              uint32_t region_entry,
++                              std::set<uint32_t> &left) -> bool {
+                 // 1. Identify child natural loops strictly inside region_set and check laminar nesting.
+                 bool irreducible = false;
+                 std::vector<uint32_t> child_hdrs;
+@@ -11264,7 +11277,7 @@
+                     }
+ 
+                     if (!irreducible) {
+-                        // Emit reducible region in topological order — every child loop reconverges at
++                        // Emit reducible region as StructuredCfg lays it out — every child loop reconverges at
+                         // its nir_pop_loop before any subsequent supernode (including barriers/sam)!
+                         // Because backedges to loop_hdr are excluded from sn_succs, sn_topo is a strict
+                         // DAG starting at region_entry BOTH at top level and inside every reducible loop:
+@@ -11272,46 +11285,32 @@
+                         // supernodes/loops inside loops too (prevents 4000+ dead FC blocks inside
+                         // VTMTSComputeFunction's tile loops from exploding IR3 size and PVT_MEM spills).
+                         const bool top_level_dag = (loop_hdr == UINT32_MAX);
+-                        live_bb[region_entry] = 1;
+-                        for (size_t idx = 0; idx < sn_topo.size(); ++idx) {
+-                            const SuperNode &sn = snodes[sn_topo[idx]];
+-                            if (!live_bb[sn.entry]) continue;
+-                            const bool uncond_first = (idx == 0 && sn.entry == region_entry);
++                        std::vector<std::vector<uint32_t>> edges(nbb);
++                        std::vector<uint8_t> is_loop(nbb, 0);
++                        std::vector<uint32_t> order;
++                        for (uint32_t sni : sn_topo) {
++                            const SuperNode &sn = snodes[sni];
++                            order.push_back(sn.entry);
++                            is_loop[sn.entry] = sn.is_loop ? 1u : 0u;
+                             if (!sn.is_loop) {
+-                                if (uncond_first) {
+-                                    if (!emit_block(sn.entry, top_level_dag, loop_hdr,
+-                                                    (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false)) {
+-                                        return false;
+-                                    }
+-                                } else {
+-                                    nir_if *nif = nir_push_if(
+-                                        &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(sn.entry)));
+-                                    const bool ok = emit_block(sn.entry, top_level_dag, loop_hdr,
+-                                                               (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false);
+-                                    nir_pop_if(&b_, nif);
+-                                    if (!ok) return false;
++                                edges[sn.entry] = cfg_edges[sn.entry];
++                                continue;
++                            }
++                            const auto &body = nat_loops[sn.entry];
++                            std::set<uint32_t> outs;
++                            for (uint32_t u : body) {
++                                for (uint32_t v : cfg_succs[u]) {
++                                    if (!body.count(v)) outs.insert(v);
+                                 }
+-                            } else {
+-                                const uint32_t ch = sn.entry;
+-                                nir_if *guard_if = nullptr;
+-                                if (!uncond_first) {
+-                                    guard_if = nir_push_if(
+-                                        &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(ch)));
+-                                }
+-                                nir_loop *cloop = nir_push_loop(&b_);
+-                                const bool ok = emit_region(nat_loops[ch], ch, ch);
+-                                if (ok && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
+-                                    nir_if *ex_if = nir_push_if(
+-                                        &b_, nir_ine_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(ch)));
+-                                    nir_jump(&b_, nir_jump_break);
+-                                    nir_pop_if(&b_, ex_if);
+-                                }
+-                                nir_pop_loop(&b_, cloop);
+-                                if (guard_if) nir_pop_if(&b_, guard_if);
+-                                if (!ok) return false;
+                             }
++                            edges[sn.entry].assign(outs.begin(), outs.end());
+                         }
+-                        return true;
++                        CfgWriter writer{&b_, pc_var, [&](uint32_t bi, const StructuredCfg::Follow &follow) {
++                            if (is_loop[bi]) return emit_loop(nat_loops[bi], bi, follow);
++                            return emit_block(bi, top_level_dag, loop_hdr,
++                                              (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false, follow, left);
++                        }};
++                        return StructuredCfg(std::move(edges), is_loop, order).write(writer, left);
+                     }
+                 }
+ 
+@@ -11320,6 +11319,10 @@
+                 // lanes reconverge before post-SCC barriers/subgroups/derivatives; single-entry cyclic
+                 // SCCs recurse as nested structured loops; only multi-entry irreducible SCCs run in a
+                 // localized pc_var nir_loop (and reject convergent ops honestly under Contract 7).
++                const StructuredCfg::Follow note = [&](uint32_t t) {
++                    left.insert(t);
++                    return true;
++                };
+                 std::vector<uint32_t> reg_bbs(region_set.begin(), region_set.end());
+                 std::sort(reg_bbs.begin(), reg_bbs.end());
+                 const size_t rn = reg_bbs.size();
+@@ -11425,14 +11428,14 @@
+                         const bool uncond_first = (idx == 0 && u == region_entry);
+                         if (uncond_first) {
+                             if (!emit_block(u, false, loop_hdr,
+-                                            (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false)) {
++                                            (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false, note, left)) {
+                                 return false;
+                             }
+                         } else {
+                             nir_if *nif = nir_push_if(
+                                 &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(u)));
+                             const bool ok = emit_block(u, false, loop_hdr,
+-                                                       (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false);
++                                                       (loop_hdr != UINT32_MAX) ? &region_set : nullptr, false, note, left);
+                             nir_pop_if(&b_, nif);
+                             if (!ok) return false;
+                         }
+@@ -11464,15 +11467,7 @@
+                             guard_if = nir_push_if(
+                                 &b_, nir_ieq_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(eh)));
+                         }
+-                        nir_loop *cloop = nir_push_loop(&b_);
+-                        const bool ok = emit_region(scc_set, eh, eh);
+-                        if (ok && !nir_block_ends_in_jump(nir_cursor_current_block(b_.cursor))) {
+-                            nir_if *ex_if = nir_push_if(
+-                                &b_, nir_ine_imm(&b_, nir_load_var(&b_, pc_var), static_cast<int>(eh)));
+-                            nir_jump(&b_, nir_jump_break);
+-                            nir_pop_if(&b_, ex_if);
+-                        }
+-                        nir_pop_loop(&b_, cloop);
++                        const bool ok = emit_loop(scc_set, eh, note);
+                         if (guard_if) nir_pop_if(&b_, guard_if);
+                         if (!ok) return false;
+                         continue;
+@@ -11506,7 +11501,7 @@
+                         if (lo + 1 == hi) {
+                             const uint32_t bbi = scc_bbs[lo];
+                             nir_if *eif = nir_push_if(&b_, nir_ieq_imm(&b_, cur_pc, static_cast<int>(bbi)));
+-                            const bool ok = emit_block(bbi, false, UINT32_MAX, &scc_set, true);
++                            const bool ok = emit_block(bbi, false, UINT32_MAX, &scc_set, true, note, left);
+                             nir_push_else(&b_, eif);
+                             nir_jump(&b_, nir_jump_break);
+                             nir_pop_if(&b_, eif);
+@@ -11525,12 +11520,16 @@
+                     if (guard_if) nir_pop_if(&b_, guard_if);
+                     if (!irr_ok) return false;
+                 }
++                for (uint32_t bi : region_set) {
++                    if (bi != loop_hdr) left.erase(bi); // Written above, behind all that lead there.
++                }
+                 return true;
+             };
+ 
+             std::unordered_set<uint32_t> all_reach(bfs.begin(), bfs.end());
+             ++dynamic_cf_depth_;
+-            const bool cfg_ok = emit_region(all_reach, UINT32_MAX, 0u);
++            std::set<uint32_t> left;
++            const bool cfg_ok = emit_region(all_reach, UINT32_MAX, 0u, left);
+             --dynamic_cf_depth_;
+             if (!cfg_ok) return false;
+         }
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -437,7 +437,10 @@
+     return any_progress;
+ }
+ 
+-bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
++bool nm_shader_has_loop(nir_shader *nir);
++bool optimize_frontend_nir(nir_shader *nir, bool unroll, std::string &budget_err);
++
++bool run_frontend_nir_passes(nir_shader *&nir, std::string &budget_err) {
+     promote_readonly_ssbo_can_reorder(nir);
+     mark_readonly_global_loads(nir);
+     nir_lower_global_vars_to_local(nir);
+@@ -462,6 +465,22 @@
+         nir_lower_compute_system_values(nir, &cs_opts);
+     }
+ 
++    // Unrolled loops can make a program too large for ir3, above all with arrays that are indexed at run time. It is
++    // slower with its loops, but it runs.
++    nir_shader *with_loops = nm_shader_has_loop(nir) ? nir_shader_clone(nullptr, nir) : nullptr;
++    bool ok = optimize_frontend_nir(nir, true, budget_err);
++    if (!ok && with_loops) {
++        ralloc_free(nir);
++        nir = with_loops;
++        with_loops = nullptr;
++        budget_err.clear();
++        ok = optimize_frontend_nir(nir, false, budget_err);
++    }
++    if (with_loops) ralloc_free(with_loops);
++    return ok;
++}
++
++bool optimize_frontend_nir(nir_shader *nir, bool unroll, std::string &budget_err) {
+     nir_opt_peephole_select_options peephole_opts{};
+     peephole_opts.limit = 16;
+     peephole_opts.indirect_load_ok = true;
+@@ -470,7 +489,7 @@
+     // Force unrolling of loops with indirect accesses to function-local arrays so nested tile
+     // loops promote to SSA rather than lowering to relative GPR loads (`mov r_full, r<a0.x + K>`),
+     // which suffer a +4-cycle MERGEDREGS half-register read-after-write hazard on Adreno 740/750.
+-    if (nir->options && (nir->options->force_indirect_unrolling & nir_var_function_temp) == 0) {
++    if (unroll && nir->options && (nir->options->force_indirect_unrolling & nir_var_function_temp) == 0) {
+         nir_shader_compiler_options *custom_opts = ralloc(nir, nir_shader_compiler_options);
+         if (custom_opts) {
+             *custom_opts = *nir->options;
+@@ -497,7 +516,7 @@
+             nir_opt_copy_prop(nir);
+             nir_opt_dce(nir);
+         }
+-        if (nir_opt_loop_unroll(nir)) {
++        if (unroll && nir_opt_loop_unroll(nir)) {
+             progress = true;
+             nir_opt_constant_folding(nir);
+             nir_opt_deref(nir);
+--- /dev/null
++++ b/cpp/air-to-nir/src/structured_cfg.hpp
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <functional>
++#include <set>
++#include <vector>
++
++namespace nm::air {
++
++// Writes an acyclic control-flow graph as nested ifs, so that a thread only passes the tests on its own way.
++//
++// The simple form, one `if (pc == n)` after the other for every node, is right too, and costs nothing as long as the
++// conditions are constants: it folds away. With conditions known at run time only, every thread walks through the tests
++// of every node. QuartzCore's generic program has 754 of them.
++//
++// Every node belongs to the node that all ways to it pass last (its immediate dominator). A node with one way in is
++// written right there, at the end of that edge. One with several ways in is written once, behind the node it belongs to;
++// it needs its `if (pc == n)` only when a thread may arrive there on its way to somewhere else. So all threads that go
++// through a node still run it together, as derivatives, implicit LODs and barriers want it.
++//
++// A node may stand for a whole loop. Its ways out end inside the loop, so whatever follows is written behind it.
++class StructuredCfg {
++public:
++    // edges[n]: where node n leads to, each target as often as it is named. A target that is no node of `order`, and
++    // the entry itself (the way back in a loop's body), leaves the graph. A node where the program ends leads out too.
++    // order: the nodes, each behind all that lead to it, the entry first.
++    StructuredCfg(std::vector<std::vector<uint32_t>> edges, std::vector<uint8_t> is_loop, const std::vector<uint32_t> &order)
++        : edges_(std::move(edges)), is_loop_(std::move(is_loop)), place_(edges_.size(), kOutside), ways_in_(edges_.size(), 0),
++          owned_(edges_.size()) {
++        if (order.empty()) return;
++        entry_ = order[0];
++        for (uint32_t i = 0; i < order.size(); ++i) place_[order[i]] = i;
++        std::vector<uint32_t> owner(edges_.size(), kOutside);
++        for (uint32_t n : order) {
++            for (uint32_t t : edges_[n]) {
++                if (!inside(t)) continue;
++                ++ways_in_[t];
++                // The nearest common owner of all nodes that lead here; they are all known, as `order` is topological.
++                uint32_t a = owner[t] == kOutside ? n : owner[t], b = n;
++                while (a != b) {
++                    if (place_[a] < place_[b]) std::swap(a, b);
++                    a = owner[a];
++                }
++                owner[t] = a;
++            }
++        }
++        for (uint32_t n : order) {
++            if (owner[n] != kOutside && !at_its_edge(owner[n], n)) owned_[owner[n]].push_back(n);
++        }
++    }
++
++    // Writes everything from the entry on, and adds to `left` where the threads may be bound for at the end.
++    //   bool Writer::node(uint32_t n, const Follow &follow)  writes node n and calls follow(target) at the end of every
++    //       edge; for a loop, behind the loop. pc is set to the target before that.
++    //   void Writer::begin_if(uint32_t n), end_if()          `if (pc == n) { ... }`
++    using Follow = std::function<bool(uint32_t)>;
++    template <class Writer> bool write(Writer &w, std::set<uint32_t> &left) const { return write(entry_, w, left); }
++
++private:
++    static constexpr uint32_t kOutside = UINT32_MAX;
++
++    bool inside(uint32_t t) const { return t < place_.size() && place_[t] != kOutside && t != entry_; }
++    bool at_its_edge(uint32_t from, uint32_t t) const { return inside(t) && ways_in_[t] == 1 && !is_loop_[from]; }
++
++    template <class Writer> bool write(uint32_t n, Writer &w, std::set<uint32_t> &left) const {
++        std::set<uint32_t> bound_for;
++        const Follow follow = [&](uint32_t t) {
++            // An edge the graph does not know would lose its threads.
++            if (inside(t) && std::find(edges_[n].begin(), edges_[n].end(), t) == edges_[n].end()) return false;
++            if (at_its_edge(n, t)) return write(t, w, bound_for);
++            bound_for.insert(t);
++            return true;
++        };
++        if (!w.node(n, follow)) return false;
++        for (uint32_t t : owned_[n]) {
++            if (!bound_for.erase(t)) continue; // The writer found every way there dead.
++            const bool all = bound_for.empty();
++            if (!all) w.begin_if(t);
++            const bool ok = write(t, w, bound_for);
++            if (!all) w.end_if();
++            if (!ok) return false;
++        }
++        left.insert(bound_for.begin(), bound_for.end());
++        return true;
++    }
++
++    std::vector<std::vector<uint32_t>> edges_;
++    std::vector<uint8_t> is_loop_;
++    std::vector<uint32_t> place_, ways_in_;
++    std::vector<std::vector<uint32_t>> owned_;
++    uint32_t entry_ = kOutside;
++};
++
++} // namespace nm::air
+--- /dev/null
++++ b/cpp/air-to-nir/tests/test_structured_cfg.cpp
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: MIT
++// Runs random graphs both ways, along their edges and as the nested ifs that StructuredCfg writes, and compares the ways.
++//   clang++ -std=c++20 -O2 -fsanitize=address,undefined -I../src test_structured_cfg.cpp -o t && ./t
++#include "structured_cfg.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++#include <memory>
++#include <random>
++
++using nm::air::StructuredCfg;
++using Edges = std::vector<std::vector<uint32_t>>;
++
++namespace {
++int g_failed = 0;
++#define CHECK(x) do { if (!(x)) { std::printf("line %d: %s\n", __LINE__, #x); ++g_failed; } } while (0)
++
++struct Op { enum Kind { Node, If, Goto } kind; uint32_t n = 0; std::vector<std::vector<Op>> body; }; // Node: one body for each edge; If: one body
++
++struct Tree { // Keeps what is written, as the compiler's builder would.
++    const Edges &edges; const std::vector<uint8_t> &loop; std::vector<Op> root; std::vector<Op> *at = &root; std::vector<uint32_t> times; uint32_t ifs = 0;
++    std::vector<std::vector<Op> *> up; uint32_t skip_edge_of = UINT32_MAX;
++    Tree(const Edges &e, const std::vector<uint8_t> &l) : edges(e), loop(l), times(e.size(), 0) {}
++    bool node(uint32_t n, const StructuredCfg::Follow &follow) {
++        ++times[n]; at->push_back(Op{Op::Node, n, {}}); const size_t me = at->size() - 1; std::vector<Op> *home = at;
++        (*home)[me].body.resize(edges[n].size());
++        for (size_t i = 0; i < edges[n].size(); ++i) {
++            if (n == skip_edge_of && i == 0) continue;
++            // An edge out of a loop: the threads break, and go on behind it.
++            std::vector<Op> into; at = &into; at->push_back(Op{Op::Goto, edges[n][i], {}});
++            if (loop[n]) at = home;
++            const bool ok = follow(edges[n][i]); at = home; (*home)[me].body[i] = std::move(into); if (!ok) return false;
++        }
++        return true;
++    }
++    void begin_if(uint32_t n) { ++ifs; up.push_back(at); at->push_back(Op{Op::If, n, {{}}}); bodies.push_back(std::make_unique<std::vector<Op>>()); at = bodies.back().get(); }
++    void end_if() { std::vector<Op> *b = at; at = up.back(); up.pop_back(); at->back().body[0] = std::move(*b); }
++    std::vector<std::unique_ptr<std::vector<Op>>> bodies;
++};
++
++struct Thread { uint32_t seed = 0, pc = 0, tests = 0; std::vector<uint32_t> way = {}; };
++size_t choose(const Thread &t, uint32_t n, size_t of) { return ((t.seed * 2654435761u) ^ (n * 40503u + 77u) * (t.seed + 13u)) % of; }
++
++void run(const std::vector<Op> &ops, Thread &t) {
++    for (const Op &o : ops) {
++        if (o.kind == Op::Goto) t.pc = o.n;
++        else if (o.kind == Op::If) { ++t.tests; if (t.pc == o.n) run(o.body[0], t); }
++        else { t.way.push_back(o.n); run(o.body[choose(t, o.n, o.body.size())], t); }
++    }
++}
++
++std::vector<uint32_t> topological(const Edges &e) { // The nodes that can be reached from 0; every edge leads to a higher number or out.
++    std::vector<uint8_t> seen(e.size(), 0); seen[0] = 1; std::vector<uint32_t> o;
++    for (uint32_t n = 0; n < e.size(); ++n) { if (!seen[n]) continue; o.push_back(n); for (uint32_t t : e[n]) if (t < e.size() && t) seen[t] = 1; }
++    return o;
++}
++
++struct Result { uint32_t ifs = 0, most_tests = 0; std::set<uint32_t> left; };
++Result compare(const Edges &e, const std::vector<uint8_t> &loop, uint32_t threads) {
++    Result r; const auto order = topological(e); StructuredCfg g(e, loop, order); Tree w(e, loop); CHECK(g.write(w, r.left)); r.ifs = w.ifs;
++    std::vector<uint8_t> in(e.size(), 0); for (uint32_t n : order) in[n] = 1;
++    for (uint32_t n = 0; n < e.size(); ++n) CHECK(w.times[n] == in[n]); // Once each: all threads that pass it run it together.
++    for (uint32_t s = 0; s < threads; ++s) {
++        Thread a{s}, b{s}; uint32_t n = 0;
++        while (true) { a.way.push_back(n); const uint32_t t = e[n][choose(a, n, e[n].size())]; a.pc = t; if (t >= e.size() || t == 0) break; n = t; }
++        run(w.root, b); CHECK(a.way == b.way); CHECK(a.pc == b.pc); CHECK(r.left.count(b.pc) == 1); r.most_tests = std::max(r.most_tests, b.tests);
++    }
++    return r;
++}
++Result compare(const Edges &e) { return compare(e, std::vector<uint8_t>(e.size(), 0), 64); }
++} // namespace
++
++int main() {
++    // No test at all where every way comes together again: if, if/else, one behind the other, a switch, a switch in an if.
++    CHECK(compare({{1, 2}, {2}, {9}}).ifs == 0);
++    CHECK(compare({{1, 2}, {3}, {3}, {4, 5}, {6}, {6}, {9}}).ifs == 0);
++    CHECK(compare({{1, 2, 3, 4, 4}, {5}, {5}, {5}, {5}, {9}}).ifs == 1); // Two cases share one node: only that one is asked for.
++    CHECK(compare({{1, 5}, {2, 3, 4}, {5}, {5}, {5}, {9}}).ifs == 0);
++    CHECK(compare({{1, 3}, {2, 3}, {4}, {4}, {9}}).ifs == 1); // if (a && b) x else y
++    CHECK(compare({{1, 9}, {2, 9}, {9}}).left == std::set<uint32_t>{9}); // An early return needs none either.
++    CHECK(compare({{1, 2}, {0}, {9, 0}}).left == (std::set<uint32_t>{0, 9})); // A loop's body: the way back and the way out.
++    { // Behind a loop the threads sort themselves by where they left it to.
++        const Result r = compare({{1}, {2, 3}, {4}, {4}, {9}}, {0, 1, 0, 0, 0}, 64); CHECK(r.ifs == 2);
++        CHECK(compare({{1}, {2}, {9}}, {0, 1, 0}, 8).ifs == 0);
++    }
++    { // 250 questions one behind the other, as in a program for everything: the old form asked every thread 750 times.
++        Edges e; for (uint32_t i = 0; i < 250; ++i) { const uint32_t n = i * 3; e.push_back({n + 1, n + 2}); e.push_back({n + 3}); e.push_back({n + 3}); } e.push_back({9999});
++        CHECK(compare(e).most_tests == 0);
++    }
++    { // An edge that the writer finds dead, and one that nobody told the graph about.
++        const Edges e = {{1, 2}, {3}, {3}, {9}}; const std::vector<uint8_t> loop(4, 0); std::set<uint32_t> left; StructuredCfg g(e, loop, topological(e));
++        Tree w(e, loop); w.skip_edge_of = 0; CHECK(g.write(w, left)); CHECK(w.times == (std::vector<uint32_t>{1, 0, 1, 1}));
++        struct Wrong { bool node(uint32_t n, const StructuredCfg::Follow &f) { return n != 0 || f(3); } void begin_if(uint32_t) {} void end_if() {} } bad; CHECK(!g.write(bad, left));
++    }
++    std::mt19937 rnd(7); uint32_t graphs = 0; uint64_t tests = 0, nodes = 0;
++    for (uint32_t round = 0; round < 20000; ++round, ++graphs) {
++        const uint32_t n = 1 + rnd() % (round % 50 == 0 ? 120 : 14), far = 1 + rnd() % 8; Edges e(n); std::vector<uint8_t> loop(n, 0);
++        for (uint32_t i = 0; i < n; ++i) {
++            const uint32_t k = rnd() % 8, c = k < 4 ? 1 : k < 7 ? 2 : 3 + rnd() % 4; loop[i] = rnd() % 6 == 0;
++            for (uint32_t j = 0; j < c; ++j) { const uint32_t t = i + 1 + rnd() % far; e[i].push_back(rnd() % 20 == 0 ? 0 : t >= n ? n + rnd() % 3 : t); }
++        }
++        const Result r = compare(e, loop, 24); tests += r.most_tests; nodes += topological(e).size(); if (g_failed > 5) break;
++    }
++    std::printf("%u random graphs, %llu nodes, at most %llu tests on one way together: %s\n", graphs, (unsigned long long)nodes, (unsigned long long)tests, g_failed ? "FAILED" : "passed");
++    return g_failed ? 1 : 0;
++}

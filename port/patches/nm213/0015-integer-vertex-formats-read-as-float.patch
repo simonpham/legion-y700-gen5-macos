@@ -1,0 +1,282 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
+index 6c6c108..fcda403 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_cache_cabi.h
+@@ -10,7 +10,7 @@
+ extern "C" {
+ #endif
+ 
+-#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(12) /* v12: an entry ends with the description of its program (nm_air_request_describe) */
++#define NM_AIR_CACHE_FORMAT_VERSION UINT32_C(13) /* v13: NmAirIoSlot.float_input */
+ #define NM_AIR_CACHE_KEY_BYTES      UINT32_C(32)
+ #define NM_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
+ 
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index 6c80d1e..2e01ea1 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -114,6 +114,7 @@ struct LoweredReflectionMeta {
+     std::unordered_map<uint32_t, std::string> input_name_by_slot;
+     std::unordered_map<uint32_t, std::string> output_name_by_slot;
+     std::unordered_map<uint32_t, uint32_t> input_interp_by_slot;
++    std::unordered_map<uint32_t, bool> vertex_input_is_float_by_slot;
+     uint32_t local_size[3] = {0, 0, 0};
+     uint32_t fb_fetch_mask = 0;
+     bool uses_bindless = false;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 7786776..8601c5a 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -17,7 +17,7 @@ extern "C" {
+ #define NM_AIR_CHIP_ADRENO_830      UINT32_C(0x44050000)
+ #define NM_AIR_CHIP_ADRENO_830_KGSL UINT32_C(0x44050001)
+ #define NM_AIR_CHIP_ADRENO_840      UINT32_C(0x44050a31) /* a8xx_gen2, Mesa 0xffff44050A31 */
+-#define NM_AIR_CABI_VERSION         UINT32_C(5) /* v5: NmAirFuncConstValue 32-byte data[32] for 64-bit/bfloat FCs */
++#define NM_AIR_CABI_VERSION         UINT32_C(6) /* v6: NmAirIoSlot.float_input */
+ #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
+ #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
+ 
+@@ -266,6 +266,7 @@ typedef struct NmAirIoSlot {
+     uint32_t bary;               /* FS input: 1 if fetched varying via bary.f */
+     uint32_t flat;               /* FS input: 1 if flat varying */
+     uint32_t aliased_components; /* FS output: aliased component mask */
++    uint32_t float_input;        /* VS input: 1 if the shader reads a float or half, whatever the vertex format holds */
+     char     name[64];
+ } NmAirIoSlot;
+ 
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index cd23495..b44c6ff 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -1000,6 +1000,7 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
+         put_u32(payload, x.bary);
+         put_u32(payload, x.flat);
+         put_u32(payload, x.aliased_components);
++        put_u32(payload, x.float_input);
+         put_fixed_str(payload, x.name, sizeof(x.name));
+     }
+     for (uint32_t i = 0; i < r.output_count; ++i) {
+@@ -1015,6 +1016,7 @@ NmAirCacheStatus nm_air_cache_store_ex(const char *cache_dir,
+         put_u32(payload, x.bary);
+         put_u32(payload, x.flat);
+         put_u32(payload, x.aliased_components);
++        put_u32(payload, x.float_input);
+         put_fixed_str(payload, x.name, sizeof(x.name));
+     }
+     for (uint32_t i = 0; i < r.func_constant_count; ++i) {
+@@ -1246,7 +1248,7 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
+         if (!(rd.get_u32(x.location) && rd.get_u32(x.slot) && rd.get_u32(x.regid) &&
+               rd.get_u32(x.inloc) && rd.get_u32(x.compmask) && rd.get_u32(x.half) &&
+               rd.get_u32(x.sysval) && rd.get_u32(x.interp_mode) && rd.get_u32(x.bary) &&
+-              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) &&
++              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) && rd.get_u32(x.float_input) &&
+               rd.get_fixed_str(x.name, sizeof(x.name)))) {
+             return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+         }
+@@ -1259,7 +1261,7 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
+         if (!(rd.get_u32(x.location) && rd.get_u32(x.slot) && rd.get_u32(x.regid) &&
+               rd.get_u32(x.inloc) && rd.get_u32(x.compmask) && rd.get_u32(x.half) &&
+               rd.get_u32(x.sysval) && rd.get_u32(x.interp_mode) && rd.get_u32(x.bary) &&
+-              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) &&
++              rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) && rd.get_u32(x.float_input) &&
+               rd.get_fixed_str(x.name, sizeof(x.name)))) {
+             return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+         }
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 0d26a5d..99ea926 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -2068,6 +2068,7 @@ private:
+                     av.ssa = raw;
+                 }
+                 b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1);
++                meta_.vertex_input_is_float_by_slot[VERT_ATTRIB_GENERIC0 + loc] = fp;
+                 if (!arg.arg_name.empty()) {
+                     meta_.input_name_by_slot[VERT_ATTRIB_GENERIC0 + loc] = arg.arg_name;
+                 }
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 0ea73c2..faa2e68 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1717,6 +1717,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         if (auto iit = res.meta.input_interp_by_slot.find(slot.slot); iit != res.meta.input_interp_by_slot.end()) {
+             slot.interp_mode = iit->second;
+         }
++        if (auto fit = res.meta.vertex_input_is_float_by_slot.find(slot.slot);
++            fit != res.meta.vertex_input_is_float_by_slot.end()) {
++            slot.float_input = fit->second ? 1u : 0u;
++        }
+         if (auto nit = res.meta.input_name_by_slot.find(slot.slot); nit != res.meta.input_name_by_slot.end()) {
+             format_io_tag(nit->second, slot.name);
+         }
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index 825ec6b..cdfbeef 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -939,6 +939,52 @@ bool test_p2_unknown_atomic_reject(struct ir3_compiler *ir3) {
+     return true;
+ }
+ 
++// The reflection says which vertex inputs the shader reads as floats, so that the fetch converts an integer format for them.
++bool test_vertex_input_numeric_class(struct ir3_compiler *ir3) {
++    ModBuilder mb;
++    const uint32_t types[4] = {mb.t_vec(mb.t_float(), 4), mb.t_vec(mb.t_half(), 4), mb.t_vec(mb.t_int(32), 4),
++                               mb.t_vec(mb.t_int(32), 4)};
++    const char *names[4] = {"float4", "half4", "uint4", "int4"};
++    const uint32_t tret = mb.t_struct({types[0], types[1], types[2], types[3]}, "ClassOut");
++    const uint32_t fidx = mb.add_func("vertex_class_vs", mb.t_fn(tret, {types[0], types[1], types[2], types[3]}), false);
++    uint32_t acc = mb.add_const_undef(tret);
++    mb.begin_func_body(fidx, 1);
++    const auto &args = mb.mod.functions[fidx].arg_value_ids;
++    AirEntryPointMeta ep;
++    ep.stage = AirStage::Vertex;
++    ep.func_val_id = mb.mod.functions[fidx].value_id;
++    ep.func_name = "vertex_class_vs";
++    for (uint32_t i = 0; i < 4; ++i) {
++        AirInst iv{}; iv.kind = InstKind::InsertValue; iv.type_id = tret; iv.operands = {acc, args[i]}; iv.indices = {i};
++        acc = mb.emit(fidx, 0, iv);
++        AirArgMeta in{}; in.arg_index = i; in.kind = AirArgKind::VertexInput; in.location_index = i; in.has_location_index = true;
++        in.type_name = names[i];
++        ep.inputs.push_back(in);
++        AirOutputMeta out{}; out.struct_elem_index = i; out.type_name = names[i];
++        out.kind = i == 0 ? AirOutputKind::Position : AirOutputKind::VertexOutput;
++        if (i != 0) out.stage_io_tag = std::string("generated(class") + names[i] + ")";
++        ep.outputs.push_back(out);
++    }
++    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tret; ret.operands = {acc};
++    mb.emit(fidx, 0, ret, false);
++    LoweringOptions opts;
++    opts.allow_fp16 = true;
++    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++    uint32_t seen = 0u;
++    bool ok = res.status == NM_AIR_OK;
++    for (const auto &in : res.meta.inputs) {
++        if (in.sysval || in.location >= 4u) continue;
++        seen |= 1u << in.location;
++        ok = ok && in.float_input == (in.location < 2u ? 1u : 0u);
++    }
++    if (!ok || seen != 0xFu) {
++        std::fprintf(stderr, "[FAIL] vertex input class: st=%d seen=0x%x err=%s\n", res.status, seen, res.error_detail.c_str());
++        return false;
++    }
++    std::printf("[PASS] vertex inputs: float and half are reported as floats, uint and int are not\n");
++    return true;
++}
++
+ // 10. v8 (#403): half4 VS input & output widened to 32-bit full regs (zero half==1, zero gl_Position collision),
+ //     flat half4 FS input loads 32-bit flat.b + cov.f32f16, and unmatched generated(...) tag fails link!
+ bool test_v8_half_vs_io_and_flat_fs(struct ir3_compiler *ir3) {
+@@ -5888,6 +5934,7 @@ int main() {
+     if (!test_b2_p0_2_cs_dp_no_wgid(ir3)) ++failures;
+     if (!test_p2_unknown_atomic_reject(ir3)) ++failures;
+     if (!test_v8_half_vs_io_and_flat_fs(ir3)) ++failures;
++    if (!test_vertex_input_numeric_class(ir3)) ++failures;
+     if (!test_v8_sample_lod_bias_and_inline_smp_dedup(ir3)) ++failures;
+     if (!test_v8_branch_local_ptr_and_cond_ctor_fc(ir3)) ++failures;
+     if (!test_v9_ssbo_no8bit_and_unaligned(ir3)) ++failures;
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 45128b2..af1ce80 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -3774,7 +3774,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
+         const auto &a = pl.attrs[i];
+         const uint32_t dst_reg = a.dst_regid & 0xFFu;
+         const uint32_t shader_wrmask = (a.dst_regid >> 8u) & 0xFu;
+-        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0xFFFu) != 0u) {
++        if (a.buffer_index >= pl.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~(0xFFFu | NM_VTX_DST_FLOAT_INPUT)) != 0u) {
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+         }
+         bool is_float = true;
+@@ -3784,6 +3784,8 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
+         if (hw_vfmt == FMT6_NONE) {
+             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+         }
++        // FLOAT with an integer format is Mesa's *_USCALED / *_SSCALED (fd6_format_table.c): the fetch converts the number.
++        if ((a.dst_regid & NM_VTX_DST_FLOAT_INPUT) != 0u) is_float = true;
+         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
+         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches
+         // (Mesa tu_pipeline.cc:1985) and emits all VFD regs via PKT4 (never CRB).
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index 7f7b808..63a6419 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -7944,10 +7944,35 @@ void test_vfd_dest_cntl_shader_compmask() {
+         static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(1, .writemask = 0x3u, .regid = 4u).value),
+         static_cast<uint32_t>(A6XX_VFD_DEST_CNTL_INSTR(2, .writemask = 0x7u, .regid = 8u).value));
+ 
+-    // Negative: bits above [11:8] must still be rejected.
++    // Negative: bits above the float bit must still be rejected.
+     NmVertexInputPayload bad_vi = vi;
+-    bad_vi.attrs[0].dst_regid = 0x1000u;
++    bad_vi.attrs[0].dst_regid = 0x2000u;
+     emit_vfd(bad_vi, NM_EMIT_ERR_INVALID_ARGUMENT, 0u, 0u, 0u);
++
++    // An integer format read as a float is converted to one, read as an integer it is not; format, sign and components stay.
++    for (const uint32_t fmt : {NM_VTX_FMT_UCHAR4, NM_VTX_FMT_CHAR4, NM_VTX_FMT_USHORT2, NM_VTX_FMT_SHORT4, NM_VTX_FMT_UINT2,
++                               NM_VTX_FMT_INT4}) {
++        uint32_t instr[2] = {}, dest[2] = {};
++        for (const uint32_t as_float : {0u, 1u}) {
++            NmVertexInputPayload one = vi;
++            one.attr_count = 1;
++            one.attrs[0] = {0u, 0u, fmt, (as_float ? NM_VTX_DST_FLOAT_INPUT : 0u) | (0xFu << 8u) | 4u};
++            nm::pm4::IbWriter w(nm::pm4::IbLimits{});
++            assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
++            assert(w.begin_pass(1, true) == NM_EMIT_OK);
++            assert(nm::pm4::emit_vertex_input_state(w, one) == NM_EMIT_OK);
++            assert(w.end_pass(1) == NM_EMIT_OK);
++            nm::pm4::SegmentedBatch batch{};
++            assert(w.finish(batch) == NM_EMIT_OK);
++            for (const auto &[reg, val] : extract_reg_writes(batch.words.data(), static_cast<uint32_t>(batch.words.size()))) {
++                if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(0)) instr[as_float] = val;
++                if (reg == REG_A6XX_VFD_DEST_CNTL_INSTR(0)) dest[as_float] = val;
++            }
++        }
++        assert((instr[0] & A6XX_VFD_FETCH_INSTR_INSTR_FLOAT) == 0u);
++        assert(instr[1] == (instr[0] | A6XX_VFD_FETCH_INSTR_INSTR_FLOAT));
++        assert(dest[0] == dest[1] && dest[0] != 0u);
++    }
+ }
+ 
+ void test_mesa_tu6_emit_flushes_barrier_and_gmem_epilogue_order() {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index ac21ae1..9f35372 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -40831,7 +40831,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+                 for (uint32_t k = 0; k < vr.input_count && vr.inputs != nullptr; ++k) {
+                     if (!vr.inputs[k].sysval && vr.inputs[k].location == (uint32_t)a) {
+                         const uint32_t cmask = vr.inputs[k].compmask & 0xFu;
+-                        attrDstRegid = (vr.inputs[k].regid & 0xFFu) | (cmask << 8u);
++                        attrDstRegid = (vr.inputs[k].regid & 0xFFu) | (cmask << 8u) |
++                                       (vr.inputs[k].float_input ? NM_VTX_DST_FLOAT_INPUT : 0u);
+                         foundAttr = YES;
+                         break;
+                     }
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 0baeec9..9d222b2 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -457,7 +457,7 @@ typedef struct NmV2VertexAttrDesc {
+     uint32_t buffer_index;
+     uint32_t offset;
+     uint32_t vertex_format;
+-    uint32_t dst_regid;
++    uint32_t dst_regid; /* as NmVertexAttributeDesc.dst_regid */
+ } NmV2VertexAttrDesc;
+ 
+ typedef struct NmV2ViewportScissorEntry {
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+index 0d743c9..1264b7b 100644
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -440,6 +440,10 @@ typedef struct NmVertexBufferBinding {
+     uint32_t step_function;
+ } NmVertexBufferBinding;
+ 
++/* dst_regid: register in bits 0..7, components the shader reads in 8..11 (0: those of the format), and this bit when the
++ * shader reads a float: then an integer format is converted to one (5 is 5.0), as Metal does. */
++#define NM_VTX_DST_FLOAT_INPUT UINT32_C(0x1000)
++
+ typedef struct NmVertexAttributeDesc {
+     uint32_t buffer_index;
+     uint32_t offset;

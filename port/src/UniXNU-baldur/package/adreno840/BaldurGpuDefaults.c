@@ -10,3 +10,4 @@ STAND_IN int32_t iceland_battery_temp_deci(void) { return 250; }            // t
 STAND_IN int32_t iceland_soc_max_temp_deci(void) { return 0; }              // as above, "no CPU temperature"
 STAND_IN void iceland_gpu_activity_notify(uint32_t busy) { (void)busy; }    // CPU boost while the GPU is busy
 STAND_IN void sheng_sched_note_gpu_client_thread(void) {}
+STAND_IN uint32_t baldur_llcc_gpu_slice(void) { return 0; }                 // the system cache: no slice for the GPU

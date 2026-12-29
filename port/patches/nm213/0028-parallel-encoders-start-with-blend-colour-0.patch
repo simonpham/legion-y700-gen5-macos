@@ -1,0 +1,43 @@
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 20:29:57
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-26 20:30:57
+@@ -34349,6 +34349,7 @@
+     _primitiveRestartEnabled = YES;
+     _hasCustomPrimitiveRestartIndex = NO;
+     _primitiveRestartIndex = 0u;
++    [self setBlendColorRed:0.0f green:0.0f blue:0.0f alpha:0.0f];
+     [self _flushViewportsAndScissors];
+ }
+ 
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-26 20:14:55
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-26 20:34:35
+@@ -6307,6 +6307,7 @@
+             id<MTLRenderCommandEncoder> sub1 = [penc renderCommandEncoder];
+             [sub1 setRenderPipelineState:p];
+             [sub1 setVisibilityResultMode:MTLVisibilityResultModeCounting offset:16];
++            [sub1 setBlendColorRed:0.25f green:0.5f blue:0.75f alpha:1.0f];
+             [sub1 drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                             indexBuffer:ib indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+             [sub1 endEncoding];
+@@ -6329,6 +6330,22 @@
+             };
+             const uint64_t offs[4] = {16ULL, 0ULL, 24ULL, 0ULL};
+             checkBatchOq(4u, modes, offs, 2u, YES, expectedAccum);
++
++            // Every encoder of the pass starts with blend colour 0: the second draw does not take the first one's.
++            std::vector<uint8_t> batch(262144);
++            size_t batchLen = 0;
++            uint64_t batchGen = 0;
++            assert(nm_v2_host_test_copy_last_frozen_batch(rawDev, batch.data(), batch.size(), &batchLen, &batchGen) ==
++                   NM_V2_OK);
++            const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(batch.data());
++            const auto *cmds = reinterpret_cast<const NmCommandRecord *>(batch.data() + hdr->commands_offset);
++            uint64_t redGreen[2] = {~0ULL, ~0ULL}, now = 0ULL;
++            uint32_t draws = 0u;
++            for (uint32_t ci = 0; ci < hdr->command_count; ++ci) {
++                if (cmds[ci].opcode == NM_CMD_SET_BLEND_COLOR) now = cmds[ci].inline_args[0];
++                if (cmds[ci].opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES && draws < 2u) redGreen[draws++] = now;
++            }
++            assert(draws == 2u && redGreen[0] == 0x3F0000003E800000ULL && redGreen[1] == 0ULL);
+         }
+ 
+         printf("PASS: test_occlusion_query_validation_dedup_batching_and_lazy_scratch\n");

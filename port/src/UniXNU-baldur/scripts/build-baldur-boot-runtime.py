@@ -30,11 +30,12 @@ runtime.build_session_restorer_runtime = lambda addon, *args, **kwargs: (addon, 
 
 
 def desktop_files(work):
-    """tune.sh, lab.sh and their launchd jobs. The still wallpaper is set by Y700.app: WallpaperAgent writes its own store over a file put there."""
+    """tune.sh, login-note.sh, lab.sh and their launchd jobs. The still wallpaper is set by Y700.app: WallpaperAgent writes its own store over a file put there."""
     support, jobs = work / 'baldur-desktop', work / 'baldur-desktop-jobs'
     for directory in (support, jobs):
         directory.mkdir(parents=True, exist_ok=True)
-    for name, label, extra in (('tune.sh', 'org.unixnu.baldur-desktop', {}), ('lab.sh', 'org.unixnu.baldur-lab', {'Nice': 5})):
+    for name, label, extra in (('tune.sh', 'org.unixnu.baldur-desktop', {}), ('lab.sh', 'org.unixnu.baldur-lab', {'Nice': 5}),
+                               ('login-note.sh', 'org.unixnu.baldur-login-note', {'WatchPaths': ['/Library/Preferences/com.apple.loginwindow.plist']})):
         (support / name).write_bytes((DEVICE / 'package/BaldurDesktop' / name).read_bytes())
         (jobs / f'{label}.plist').write_bytes(plistlib.dumps({
             'Label': label, 'RunAtLoad': True, 'ProgramArguments': ['/bin/sh', f'/Library/Application Support/UniXNU/Desktop/{name}'], **extra}))
@@ -72,11 +73,13 @@ def build_boot_shims(work, *args, **kwargs):
     camera = work / 'baldur-camera'
     subprocess.run([sys.executable, str(DEVICE / 'scripts/build-baldur-camera.py'), str(camera), 'arm64e-apple-macos27.0'], check=True)
     shutil.copy(camera / 'jobs/org.baldur.camera.extension.plist', work / 'baldur-desktop-jobs')
+    video = work / 'baldur-video-service'       # hardware decoding for programs in a sandbox; the kernel shows it (patches/xnu-12377/0134)
+    subprocess.run([sys.executable, str(DEVICE / 'package/BaldurVideo/userland/build-service.py'), '--out', str(video)], check=True)
     candidate = work / 'softmetal-addon.bin'
     runtime.script('addon-add-dir.py', addon, candidate, 'GPUBundles', bundles, 'Library/Managed Preferences', prefs,
                    'Library/Application Support/UniXNU/Desktop', work / 'baldur-desktop', 'Library/LaunchDaemons', work / 'baldur-desktop-jobs',
                    'Library/Audio/Plug-Ins/HAL/ShengAudio.driver', audio / 'ShengAudio.driver',
-                   'Library/Application Support/UniXNU/Camera', camera / 'files',
+                   'Library/Application Support/UniXNU/Camera', camera / 'files', 'video', video,
                    *(word for name in ('bin', 'Library', 'Applications') for word in (name, tools / name)))
     account = os.environ.get('BALDUR_AUTOLOGIN', '')
     if not account:

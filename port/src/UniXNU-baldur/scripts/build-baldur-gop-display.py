@@ -283,7 +283,7 @@ def transform_display(source):
     if text.count(request_include) != 1:
         raise SystemExit('NativeLegacyDisplay.cpp request include changed')
     text = text.replace(request_include,
-                        request_include + '#include "GopDisplayLayout.h"\n', 1)
+                        request_include + '#include "SwapKind.h"\n#include "GopDisplayLayout.h"\n', 1)
     macro = 'OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)'
     if text.count(macro) != 1:
         raise SystemExit('NativeLegacyDisplay.cpp metaclass macro changed')
@@ -456,19 +456,6 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            attached?"attached":"not attached",(int)loaded,(void *)object,(void *)display,\n'
          '            display && display->getMetaClass()?display->getMetaClass()->getClassName():"none",\n'
          '            (int)abstractBase,(int)inited,(int)attached,(int)(edid!=nullptr));\n'),
-        ('        IOReturn status=native_legacy_parent_set_power_state(this,ordinal,device);\n'
-         '        if(status==kIOReturnSuccess) {\n'
-         '            if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(true);}\n'
-         '            else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(false);}\n'
-         '        }\n'
-         '        native_legacy_pm_observed(4,status,ordinal);return status;\n',
-         '        IOReturn status=native_legacy_parent_set_power_state(this,ordinal,device);\n'
-         '        if(status==kIOReturnSuccess) {\n'
-         '            if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}\n'
-         '            else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);}\n'
-         '            native_legacy_power_transition(ordinal!=0);\n'
-         '        }\n'
-         '        native_legacy_pm_observed(4,status,ordinal);return status;\n'),
         ('    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
          '        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;\n'
          '        uint32_t width=0,height=0;getDisplayDimensions(&width,&height);\n'
@@ -503,23 +490,30 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
     layout_patches = (
         ('extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n',
          'extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);\n'
-         'extern "C" uint64_t native_legacy_surface_base_offset(OSObject *);\n'),
+         '#include "PackedPicture.h"\n'
+         'extern "C" bool native_legacy_surface_picture(OSObject *,baldur_packed::Picture *);   // GopDisplaySupport.cpp\n'
+         'extern "C" uint32_t native_legacy_panel_packs(IOService *);\n'),
+        # Half floats also in a surface that macOS made for a compressed picture of them: they are rows in there as well.
+        ('static inline bool nativeHalf(uint32_t format,uint32_t planes) {return format==0x52476841 && !planes;}\n',
+         'static inline bool nativeHalf(uint32_t format,uint32_t planes) {return (format==0x52476841 && !planes) || (format==0x26526841 && planes<=1);}\n'),
         ('        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
          '        uint64_t allocation=native_legacy_surface_allocation(surface);\n',
-         '        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
-         '        uint64_t sourceBaseOffset=native_legacy_surface_base_offset(surface);\n'
+         '        baldur_packed::Picture laid={};   // compressed: tiles, which only the GPU can read\n'
+         '        const bool shows=native_legacy_surface_picture(surface,&laid);\n'
+         '        uint64_t sourceStride=laid.stride;\n'
+         '        uint64_t sourceBaseOffset=laid.pixels;\n'
          '        uint64_t allocation=native_legacy_surface_allocation(surface);\n'),
         ('        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||\n'
          '           !nativeScanoutFormat(format,planes) ||\n'
          '           !native_legacy_rect_in_bounds(srcRect,surfW,surfH) ||\n'
          '           !native_legacy_rect_in_bounds(dstRect,width,height) ||\n'
          '           !native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,sourceStride,allocation,memory->getLength()) ||\n',
-         '        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||\n'
+         '        if(!memory || !memory->metaCast("IOMemoryDescriptor") || !shows ||\n'
          '           !nativeScanoutFormat(format,planes) ||\n'
          '           !native_legacy_rect_in_bounds(srcRect,surfW,surfH) ||\n'
          '           !native_legacy_rect_in_bounds(dstRect,width,height) ||\n'
          '           !native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,sourceStride,allocation,memory->getLength()) ||\n'
-         '           !baldur_gop_plane_span(sourceBaseOffset,sourceStride,height,memory->getLength(),nullptr,nullptr) ||\n'),
+         '           !baldur_gop_plane_span(sourceBaseOffset,sourceStride,srcRect[1]+srcRect[3],memory->getLength(),nullptr,nullptr) ||\n'),
         ('                if(descriptor && offset+8<=descriptor->getLength() && descriptor->readBytes(offset,pixel,8)==8) {\n',
          '                if(descriptor && sourceBaseOffset<=descriptor->getLength() && offset+8<=descriptor->getLength()-sourceBaseOffset &&\n'
          '                   descriptor->readBytes(sourceBaseOffset+offset,pixel,8)==8) {\n'),
@@ -545,7 +539,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        }\n'
          '        uint64_t sourceOffset=0,sourceBytes=0;\n'
          '        const uintptr_t sourceAddress=(uintptr_t)source->getVirtualAddress();\n'
-         '        if(!baldur_gop_plane_span(sourceBaseOffset,sourceStride,height,source->getLength(),&sourceOffset,&sourceBytes) ||\n'
+         '        if(!baldur_gop_plane_span(sourceBaseOffset,sourceStride,srcRect[1]+srcRect[3],source->getLength(),&sourceOffset,&sourceBytes) ||\n'
          '           sourceOffset>UINTPTR_MAX-sourceAddress) {\n'
          '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
          '        }\n'
@@ -572,11 +566,18 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('                       native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,\n'
          '                           native_legacy_surface_stride(surface),\n'
          '                           native_legacy_surface_allocation(surface),memory->getLength())) {\n',
+         '                       native_legacy_surface_picture(surface,&laid) &&\n'
          '                       native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,\n'
-         '                           native_legacy_surface_stride(surface),\n'
-         '                           native_legacy_surface_allocation(surface),memory->getLength()) &&\n'
-         '                       baldur_gop_plane_span(native_legacy_surface_base_offset(surface),\n'
-         '                           native_legacy_surface_stride(surface),height,memory->getLength(),nullptr,nullptr)) {\n'),
+         '                           laid.stride,native_legacy_surface_allocation(surface),memory->getLength()) &&\n'
+         '                       baldur_gop_plane_span(laid.pixels,laid.stride,srcRect[1]+srcRect[3],memory->getLength(),nullptr,nullptr)) {\n'),
+        ('                    const uint32_t bpp=nativeHalf(format,planes)?8u:4u;\n'
+         '                    if(native_legacy_rect_in_bounds(srcRect,surfW,surfH) &&\n',
+         '                    const uint32_t bpp=nativeHalf(format,planes)?8u:4u;\n'
+         '                    baldur_packed::Picture laid={};\n'
+         '                    if(native_legacy_rect_in_bounds(srcRect,surfW,surfH) &&\n'),
+        ("// 32-bit BGRA, plain ('BGRA') or in Apple's lossless-compressed spelling ('&BGA', one plane): the GPU that renders the surface here writes plain rows\n"
+         '// either way (no compression is implemented), so the bytes are the same.\n',
+         "// 32-bit BGRA, plain ('BGRA') or in a surface that macOS made for a compressed picture ('&BGA', one plane): what is in that one, PackedPicture.h says.\n"),
     )
     for before, after in layout_patches:
         if text.count(before) != 1:
@@ -737,7 +738,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '               !putPoint(chromaticity,"Blue",own?kBlue.x:9830,own?kBlue.y:3932) || !putNumber(white,"Gamma",144179))break;'),
         ('!putNumber(source,"IOMFBMaxCompressedSizeInBytes",0)',
          '!putNumber(source,"IOMFBMaxCompressedSizeInBytes",0) ||\n'
-         '               !putNumber(source,"IOMFBCompressionSupport",0) ||\n'
+         '               !putNumber(source,"IOMFBCompressionSupport",baldur_panel_turn()?native_legacy_panel_packs(this):0) ||\n'
          '               !putNumber(source,"IOMFBAsyncRGBCompressionSupport",0)'),
         ('setProperty("TimingElements",timings) && ',
          'setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",timings) && '
@@ -962,15 +963,44 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            IOTimerEventSource *timer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;\n'
          '            if(timer && loop->addEventSource(timer)==kIOReturnSuccess)fenceTimer=timer;\n'
          '            else OSSafeReleaseNULL(timer);\n'
+         '            if(fenceTimer)startFenceWake(loop);\n'
          '        }\n'
          '        return true;\n'),
+        # The GPU's interrupt ends the wait for a picture's fence. Only startDirect() asked for it, and that is not for a panel that is turned: there
+        # the fence was asked every 200 us, ten times a picture.
+        ('        unsigned irqMode=1;PE_parse_boot_argn("gop-fence-irq",&irqMode,sizeof(irqMode));\n'
+         '        gopFenceIrq=(irqMode!=0);\n'
+         '        if(gopFenceIrq && &native_adreno_register_display_wake) {\n'
+         '            fenceWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::fenceWakeFired);\n'
+         '            if(fenceWakeSource) {\n'
+         '                if(loop->addEventSource(fenceWakeSource)==kIOReturnSuccess) {\n'
+         '                    fenceWakeSource->enable();\n'
+         '                    native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);\n'
+         '                } else {\n'
+         '                    OSSafeReleaseNULL(fenceWakeSource);\n'
+         '                }\n'
+         '            }\n'
+         '        }\n',
+         '        startFenceWake(loop);\n'),
+        ('    void startDirect() {\n',
+         '    void startFenceWake(IOWorkLoop *loop) {\n'
+         '        unsigned irqMode=1;PE_parse_boot_argn("gop-fence-irq",&irqMode,sizeof(irqMode));\n'
+         '        gopFenceIrq=(irqMode!=0);\n'
+         '        if(!gopFenceIrq || !&native_adreno_register_display_wake)return;\n'
+         '        fenceWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::fenceWakeFired);\n'
+         '        if(!fenceWakeSource)return;\n'
+         '        if(loop->addEventSource(fenceWakeSource)!=kIOReturnSuccess) {OSSafeReleaseNULL(fenceWakeSource);return;}\n'
+         '        fenceWakeSource->enable();\n'
+         '        native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);\n'
+         '    }\n'
+         '    void startDirect() {\n'),
         ('        IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);\n'
          '        if(!source || !source->getVirtualAddress() || source->getLength()<allocation) {\n'
          '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;\n'
          '        }\n'
          '        uint64_t sourceOffset=0,sourceBytes=0;\n'
          '        const uintptr_t sourceAddress=(uintptr_t)source->getVirtualAddress();\n'
-         '        if(!baldur_gop_plane_span(sourceBaseOffset,sourceStride,height,source->getLength(),&sourceOffset,&sourceBytes) ||\n'
+         '        if(!baldur_gop_plane_span(sourceBaseOffset,sourceStride,srcRect[1]+srcRect[3],source->getLength(),&sourceOffset,&sourceBytes) ||\n'
          '           sourceOffset>UINTPTR_MAX-sourceAddress) {\n'
          '            OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
          '        }\n'
@@ -983,7 +1013,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        }\n'
          '        uint64_t sourceOffset=0,sourceBytes=0;\n'
          '        const uintptr_t sourceAddress=(uintptr_t)source->getVirtualAddress();\n'
-         '        if(!baldur_gop_plane_span(sourceBaseOffset,sourceStride,height,source->getLength(),&sourceOffset,&sourceBytes) ||\n'
+         '        if(!baldur_gop_plane_span(sourceBaseOffset,sourceStride,srcRect[1]+srcRect[3],source->getLength(),&sourceOffset,&sourceBytes) ||\n'
          '           sourceOffset>UINTPTR_MAX-sourceAddress) {\n'
          '            native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
          '        }\n'
@@ -1143,8 +1173,25 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('            bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;\n'
          '            if(!none[0] && !none[1] && !none[2] && !none[3] && width && height && options &&\n'
          '               word(kRequestDims)==width && word(kRequestDims+4)==height && native_legacy_blank_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {\n',
-         '            if(!none[0] && !none[1] && !none[2] && !none[3] && width && height &&\n'
-         '               native_legacy_blank_state(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8))) {\n'),
+         '            const baldur_swap_kind kind=baldur_swap_without_picture(word(kRequestMasks),word(kRequestMasks+4),word(kRequestMasks+8));\n'
+         '            if(!none[0] && !none[1] && !none[2] && !none[3] && width && height && kind==kSwapQuiet) {\n'
+         '                reason=6;accepted=true;\n'
+         '            } else if(!none[0] && !none[1] && !none[2] && !none[3] && width && height && kind==kSwapBlack) {\n'),
+        # SwapKind.h: what the screen shows stays. Remembered from the check: the family changes the masks before the request is shown.
+        ('            addValidated(request);stat(0);', '            addValidated(request);markQuiet(request,reason==6);stat(0);'),
+        ('    void removeValidated(const OriginalLegacySwapRequest *request) {',
+         '    uint32_t quietSwaps;   // no initializer (see validatedAt): bit i: validated[i] changes nothing on the screen\n'
+         '    void markQuiet(const OriginalLegacySwapRequest *request,bool quiet) {\n'
+         '        for(unsigned i=0;i<8;++i)if(validated[i]==request)quietSwaps=quiet?quietSwaps|1u<<i:quietSwaps&~(1u<<i);\n'
+         '    }\n'
+         '    bool isQuiet(const OriginalLegacySwapRequest *request) const {\n'
+         '        for(unsigned i=0;i<8;++i)if(validated[i]==request)return quietSwaps>>i&1;\n'
+         '        return false;\n'
+         '    }\n'
+         '    void removeValidated(const OriginalLegacySwapRequest *request) {'),
+        ('        if(!surface) {\n            // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.\n',
+         '        if(isQuiet(request)){finishTransfer(request,true);return;}\n'
+         '        if(!surface) {\n            // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.\n'),
         ('        if(!request || !isValidated(request)){stat(4);return;}\n'
          '        if(presentNotDue(request))return;\n',
          '        if(!request){stat(4);return;}\n'
@@ -1197,8 +1244,9 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          'extern "C" uint32_t baldur_panel_large(void);\n'
          'extern "C" void *baldur_panel_canvas(uint64_t);\n'
          'extern "C" bool baldur_panel_turn_copy(volatile void *,uint64_t,uint64_t,const void *,uint64_t,uint64_t,uint32_t,uint32_t,bool);\n'
-         'extern "C" void baldur_panel_turn_ahead(const void *,uint64_t,void *,uint64_t,uint64_t,uint32_t,uint32_t,bool,bool);\n'
-         'extern "C" void baldur_panel_turn_forget(void);\n'
+         'extern "C" void baldur_panel_turn_ahead(const void *,uint64_t,void *,const baldur_packed::Picture *,uint32_t,uint32_t,bool,bool);\n'
+         'extern "C" const void *baldur_panel_plain(void *,const baldur_packed::Picture *,uint32_t,uint32_t,uint32_t *);\n'
+         'extern "C" bool baldur_panel_black(volatile void *,uint64_t);\n'
          'typedef void (*baldur_turn_ended)(OSObject *,const void *,bool);\n'
          'extern "C" bool baldur_panel_turn_later(baldur_turn_ended,OSObject *,const void *,OSObject *,volatile void *,uint64_t,uint64_t,OSObject *,const void *,\n'
          '    uint64_t,uint64_t,uint32_t,uint32_t);\n'
@@ -1208,27 +1256,43 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '               !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,',
          '               !panelIs(blank,bw,bh) || blank.v_depth!=32 || blank.v_rotate ||\n'
          '               !native_legacy_surface_bounds(panelWidth(bw,bh),panelHeight(bw,bh),blank.v_rowBytes,'),
-        ('                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {\n',
-         '                bootMapping->getLength(),blank.v_rowBytes,panelWidth(bw,bh),panelHeight(bw,bh),0xff000000U)) {\n'),
+        # PanelTurn.cpp owns the panel's buffers, so a black picture is its business like any other. Filling the boot loader's buffer here left the
+        # last picture on the panel, unless that buffer was the one being shown.
+        ('            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
+         '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {\n',
+         '            volatile void *const boot=reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress());\n'
+         '            if(!(panelTurn?baldur_panel_black(boot,(uint64_t)blank.v_rowBytes*panelHeight(bw,bh)):\n'
+         '                native_legacy_fill_pixels(boot,bootMapping->getLength(),blank.v_rowBytes,panelWidth(bw,bh),panelHeight(bw,bh),0xff000000U)!=0)) {\n'),
+        # Black is the display's sleep only while nothing newer was accepted: "on" is told when a picture is accepted, so a black that was
+        # still queued then would say "off" after it, and with its display awake macOS never says "on" again. Both hold the work loop.
+        ('            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);\n'
+         '            return;\n',
+         '            if(gPanelBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(true);\n'
+         '            return;\n'),
         ('           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||\n'
          '           !native_legacy_surface_bounds(width,height,video.v_rowBytes,',
          '           !panelIs(video,width,height) || video.v_depth!=32 || video.v_rotate ||\n'
          '           !native_legacy_surface_bounds(panelWidth(width,height),panelHeight(width,height),video.v_rowBytes,'),
         ('        if(nativeFull && !gpuBypass && native_legacy_gpu_offer(', '        if(nativeFull && !gpuBypass && !panelTurn && native_legacy_gpu_offer('),
-        # A black picture goes to the boot loader's buffer behind PanelTurn.cpp's back.
-        ('            __asm__ volatile("dsb sy" ::: "memory");\n            shadowValid=false;\n            transferred=true;\n            native_legacy_frame_observed(1,0,0,0,0,0);\n',
-         '            __asm__ volatile("dsb sy" ::: "memory");\n            shadowValid=false;if(panelTurn)baldur_panel_turn_forget();\n            transferred=true;\n            native_legacy_frame_observed(1,0,0,0,0,0);\n'),
         # baldur-gpu-turn=2: the GPU is told to turn the picture before its fences are read, so the wait below covers that too. 0x228 bit 0:
         # the swap names the part that has changed (IOMobileFramebufferSwapDirtyRegion).
         ('        if(fenceTimer && tbGopFenceWaitEnabled() && !gpuWrote(request)){transferred=true;return;}\n',
-         '        if(panelTurn && nativeFull && !half && !gpuBypass && !tbGopConsoleKeep())\n'
-         '            baldur_panel_turn_ahead(request,validatedMachAt(request),memory,sourceBaseOffset,sourceStride,width,height,\n'
+         '        const bool told=panelTurn && nativeFull && !half && !gpuBypass && !tbGopConsoleKeep();\n'
+         '        if(told)\n'
+         '            baldur_panel_turn_ahead(request,validatedMachAt(request),memory,&laid,width,height,\n'
          '                fenceTimer && tbGopFenceWaitEnabled() && __atomic_load_n(&baldur_gpu_draws,__ATOMIC_ACQUIRE),\n'
          '                (reinterpret_cast<const unsigned char *>(request)[0x228]&1)!=0);\n'
          '        if(fenceTimer && tbGopFenceWaitEnabled() && !gpuWrote(request)){transferred=true;return;}\n'),
         ('        flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);\n        if(!nativeFull) {\n',
          '        const bool wholeFrame=panelTurn && nativeFull && !half;   // the threads that turn it flush it, each its part\n'
-         '        if(!wholeFrame)flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);\n'
+         '        if(laid.compressed && told)sourcePixels=nullptr;          // PanelTurn.cpp has been told of it, and the GPU reads it\n'
+         '        else if(laid.compressed) {\n'
+         '            // To be scaled or letterboxed: as rows. Nobody can read it: the last picture stays and macOS does not wait for this one.\n'
+         '            uint32_t rows=0;\n'
+         '            sourcePixels=baldur_panel_plain(memory,&laid,uint32_t(surfW),uint32_t(surfH),&rows);\n'
+         '            if(!sourcePixels){finishTransfer(request,true);return;}\n'
+         '            sourceStride=rows;sourceBytes=uint64_t(rows)*(srcRect[1]+srcRect[3]);\n'
+         '        } else if(!wholeFrame)flush_dcache64((addr64_t)sourcePixels,(unsigned)sourceBytes,false);\n'
          '        if(panelTurn) {\n'
          '            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
          '            uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
@@ -1339,26 +1403,31 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            }\n'),
         ('setProperty("PreferredTimingElements",timings)', 'setProperty("PreferredTimingElements",preferredTiming?preferredTiming:timings)'),
         ('        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);', '        OSSafeReleaseNULL(preferredTiming);OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);'),
+        ('    void hwVblankTick() {\n', '    void hwVblankTick() {\n        followRate();\n'),
         # At exactly 60 the family's own shortest interval is right and its longest is 1/24 s: vsync-fixed=1 has to hold there too.
         ('        if(hz<=60 || hz>240)return true;\n', '        if(hz<60 || hz>240)return true;\n'),
         ('    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
          '        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID){',
          '    // The panel runs at another rate: the refresh clock\'s numbers change on the work loop that uses them, then macOS is told the new interval.\n'
+         '    // Looked at with every refresh as well: a panel that slept may find on waking up that the rate chosen meanwhile does not run.\n'
+         '    void followRate() {\n'
+         '        const unsigned hz=native_legacy_refresh_hz();\n'
+         '        if(!hz || hz>240 || hz==vsyncHz)return;\n'
+         '        nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);\n'
+         '        nanoseconds_to_absolutetime(500000ull,&vsyncPllMaxSlew);\n'
+         '        if(vsyncPllMaxSlew>vsyncInterval/4)vsyncPllMaxSlew=vsyncInterval/4;\n'
+         '        vsyncHz=hz;vsyncPllAnchor=0;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;\n'
+         '        native_legacy_set_refresh_properties(this);\n'
+         '    }\n'
          '    void rateChanged() {\n'
          '        IOWorkLoop *loop=getWorkLoop();\n'
          '        if(loop && vsyncTimer)loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {\n'
-         '            auto *d=static_cast<NativeLegacyDisplay *>(owner);const unsigned hz=native_legacy_refresh_hz();\n'
-         '            if(!hz || hz>240)return kIOReturnUnsupported;\n'
-         '            nanoseconds_to_absolutetime(1000000000ull/hz,&d->vsyncInterval);\n'
-         '            nanoseconds_to_absolutetime(500000ull,&d->vsyncPllMaxSlew);\n'
-         '            if(d->vsyncPllMaxSlew>d->vsyncInterval/4)d->vsyncPllMaxSlew=d->vsyncInterval/4;\n'
-         '            d->vsyncHz=hz;d->vsyncPllAnchor=0;d->periodEst.reset();d->measuredPeriod=0;d->lastConfirmedLatchAbs=0;\n'
-         '            return kIOReturnSuccess;\n'
+         '            static_cast<NativeLegacyDisplay *>(owner)->followRate();return kIOReturnSuccess;\n'
          '        },this);\n'
-         '        native_legacy_set_refresh_properties(this);\n'
          '    }\n'
          '    // Called on the caller\'s own thread, WindowServer\'s, outside the command gate: it may wait for the panel. The size stays the same, so nothing\n'
-         '    // else of the display changes; the picture, touches and the turn do not know about it.\n'
+         '    // else of the display changes; the picture, touches and the turn do not know about it. A rate that does not run is no error: CoreAnimation ends\n'
+         '    // the window server for one (update_framebuffer_locked, "failed to set internal panel mode"). It asks which mode is on afterwards, and is told.\n'
          '    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
          '        if(colorID==kDisplayColorID && timingID>=kDisplayTimingID && timingID-kDisplayTimingID<baldur_scan_modes(nullptr,0) &&\n'
          '           timingID-kDisplayTimingID!=baldur_scan_mode()) {\n'
@@ -1366,7 +1435,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '            rateChanged();\n'
          '            static uint32_t told;\n'
          '            if(told<60){++told;IOLog("BALDUR Modes: macOS sets timing %u: %s, frame clock %u Hz\\n",timingID,taken?"done":"NOT taken",vsyncHz);}\n'
-         '            if(!taken)return kIOReturnNotResponding;\n'
+         '            return kIOReturnSuccess;\n'
          '        } else if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID+baldur_scan_mode()){'),
     )
     for before, after in mode_patches:
@@ -1425,8 +1494,8 @@ def main():
     gen_display = output / DISPLAY_SOURCE
     gen_display.write_text(transform_display(gop_dir / DISPLAY_SOURCE))
 
-    includes = [output, gop_dir, device / 'package/BaldurGopDisplay', device / 'package/BaldurQcom', tree / '.cache/xnu-work/osfmk',
-                tree / '.cache/xnu-work/libkern']
+    includes = [output, gop_dir, device / 'package/BaldurGopDisplay', device / 'package/BaldurQcom', device / 'package/adreno840',
+                tree / '.cache/xnu-work/osfmk', tree / '.cache/xnu-work/libkern']
     objects = []
     for path, extra_flags in ((gen_display, ['-DNATIVE_LEGACY_MACOS=1']),):
         obj = output / (path.stem + '.o')
@@ -1508,6 +1577,7 @@ def main():
     # GopDisplaySupport.cpp owns the fallback fence/trace stubs.
     stage_flags = []
     for source in (device / 'package/BaldurGopDisplay/GopDisplayStart.cpp', device / 'package/BaldurGopDisplay/GopDisplaySupport.cpp',
+                   device / 'package/BaldurGopDisplay/MacDisplayPower.cpp',
                    device / 'package/BaldurGopDisplay/PanelTurn.cpp', device / 'package/BaldurGopDisplay/PanelScan.cpp',
                    device / 'package/BaldurGopDisplay/PanelPace.cpp',
                    device / 'package/BaldurGopDisplay/PanelHold.cpp',

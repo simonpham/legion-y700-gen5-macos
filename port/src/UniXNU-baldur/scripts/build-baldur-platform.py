@@ -31,8 +31,12 @@ SOURCES = (
     ("BaldurSmartBattery.cpp", True),
     ("BaldurSmc.cpp", True),
     ("BaldurButtons.cpp", False),
+    ("BaldurHang.cpp", False),
+    ("BaldurBell.cpp", False),
     ("BaldurStartCounter.cpp", False),
+    ("BaldurPowerLab.cpp", False),
     ("BaldurScreen.cpp", False),
+    ("BaldurLid.cpp", False),
     ("BaldurSysCfg.cpp", True),
     ("BaldurThermalLevel.cpp", True),
     ("acm/MinimalAppleACMRegistry.c", False),
@@ -47,7 +51,7 @@ def compile_objects(device: Path, tree: Path, framework: Path, output: Path) -> 
     c = load_compile_record(tree, "bsd/DEVELOPMENT/bsd_init.o.json")
     output.mkdir(parents=True, exist_ok=True)
     source = device / "package/BaldurPlatform"
-    includes = [output, source, source / "acm", device / "package/BaldurQcom", device / "package/BaldurTouch",
+    includes = [output, source, source / "acm", device / "package/BaldurQcom", device / "package/BaldurTouch", device / "package/BaldurWifi",
                 tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
     c_flags = ["-Os", "-Wno-sign-conversion", "-Wno-shorten-64-to-32", "-Wno-unused-function"]
     cxx_flags = ["-Os", "-Dconstinit=", "-Wno-sign-conversion", "-Wno-shorten-64-to-32", "-Wno-missing-field-initializers"]

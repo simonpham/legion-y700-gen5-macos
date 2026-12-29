@@ -27,7 +27,7 @@ template <class Gate, class Owner> class Work {
     // Threads that ask wait for a free place among the first kJobs - kKept. A request that comes out of finish(), so from the slot's own thread,
     // may not wait; it takes the place of the one just ended, or a kept one.
     static constexpr unsigned kJobs = 64, kKept = 16;
-    static constexpr uint32_t kPollMs = 200, kSettleMs = 300;
+    static constexpr uint32_t kPollMs = 200, kSeldomMs = 1000, kSettleMs = 300;
     enum class State : uint8_t {Empty, Here, Useless, Ejected};
 
     Slot &slot_;
@@ -219,6 +219,10 @@ template <class Gate, class Owner> class Work {
         }
     }
 
+    // How long to sleep between two looks at the switch. That a card comes may be noticed a second later. That one goes may not: another one put in
+    // before the next look would pass for the first, with the first one's contents still in macOS's memory.
+    uint32_t pollMs() const {return state_ == State::Empty ? kSeldomMs : kPollMs;}
+
     // Under the gate. false: no card, or no place for a thread that may not wait.
     bool enter(const Job &job)
     {
@@ -252,7 +256,7 @@ public:
             Job job;
             bool have = false;
             gate_.lock();
-            if (!count_ && !closing_) gate_.sleep(&state_, kPollMs);
+            if (!count_ && !closing_) gate_.sleep(&state_, pollMs());
             if (count_) {
                 job = jobs_[first_];
                 first_ = (first_ + 1) % kJobs;

@@ -11,6 +11,7 @@
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
 #include "BootTime.h"
+#include "LogStall.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void source_storage_base_init(void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
@@ -33,6 +34,7 @@ extern "C" __attribute__((weak)) void boot_progress_poll(void) {}
 extern "C" void boot_log_tick(unsigned now);
 extern "C" void boot_log_checkpoint(const char *);
 extern "C" volatile uint32_t boot_log_state, boot_log_rounds, boot_log_errors;
+extern "C" uint32_t native_ufs_repairs(void) __attribute__((weak_import));
 extern "C" const char *volatile boot_log_open_refusal;
 static uint32_t startup_probe_enabled;
 
@@ -64,13 +66,11 @@ static void boot_log_check(void *, wait_result_t)
     if (!boot_log_rounds)
         panic("SourceStorage: log has no log (state %u, rounds %u, errors %u, open: %s)", boot_log_state,
               boot_log_rounds, boot_log_errors, boot_log_open_refusal ? boot_log_open_refusal : "no refusal");
-    uint32_t last = boot_log_rounds;
-    for (unsigned still = 0; boot_log_state == 2; IOSleep(1000)) {
+    LogStall stall(boot_log_rounds);
+    for (; boot_log_state == 2; IOSleep(1000)) {
         const uint32_t now = boot_log_rounds;
-        still = now == last ? still + 1 : 0;
-        last = now;
-        if (still >= 20)
-            panic("SourceStorage: log writer stalled for 20 s after %u rounds (errors %u)", now, boot_log_errors);
+        if (stall.look(now, native_ufs_repairs ? native_ufs_repairs() : 0))
+            panic("SourceStorage: log writer stalled for %u s after %u rounds (errors %u)", LogStall::kSeconds, now, boot_log_errors);
     }
 }
 

@@ -51,9 +51,9 @@ SHIP_MODE = "FALSE"
 BUILDID_STRING = "baldur-m0"
 
 [userdata]
-# TB323FU LUN 0 (sda), live sysfs 2026-12-21: userdata = sda14, start 45,291,840 x 512 B, 945,677,976 x 512 B.
-# 4096-byte LBAs: 118,209,747 blocks = 484,187,123,712 B (450.94 GiB).
-first_lba = 5661480
+# This tablet (international ZUI 18.0.12.187), live sysfs 2026-12-26: userdata = sda16, start 47,372,608 x 512 B, 943,597,208 x 512 B.
+# 4096-byte LBAs: 117,949,651 blocks = 483,121,770,496 B (449.94 GiB). The author's tablet had first_lba = 5661480.
+first_lba = 5921576
 last_lba = 123871226
 lba_bytes = 4096
 
@@ -148,6 +148,9 @@ kernel-ctrr-to-be-enabled = 0
 
 [adt.product.string]
 model = "J820AP"
+# "Chip" in About This Mac, and machdep.cpu.brand_string; empty without it. A name only: hw.cpufamily stays unknown, so nothing takes this for an
+# Apple chip with Apple's instructions. As UniXNU-sheng.
+product-soc-name = "Snapdragon 8 Elite Gen 5"
 artwork-display-gamut = "sRGB"
 
 [adt.product.u32]
@@ -355,20 +358,29 @@ size_mib = 192
 # SkyLight's software compositor aborts on 'RGhA' (seen 2026-12-22). As sheng, iceland and y700-gen3.
 # CA::OGL::prepare_layers_roi+320: skip a backdrop layer whose invalidations are not final instead of asserting (ogl-layer.cpp:7151,
 # WindowServer abort seen 2026-12-22); the software renderer never finalizes them. As iceland.
+# CA::WindowServer::AppleDisplay::compressed_pixel_format+0xfc: whether the screens' pictures are compressed is the display's business alone
+# (IOMFBCompressionSupport, debug.baldur_dp_fbc and debug.baldur_panel_fbc). Otherwise "a virtual machine" (vmm-present) rules it out for a display
+# that can: 0x18defb1f0, cbz w0 -> nop.
+# CA::WindowServer::IOMFBDisplay::update_framebuffer_locked: after every change of the mode (the refresh rate) "a virtual machine" takes over the display's
+# brightness capabilities once more, with the highest headroom at once; a real Mac jumps over that call. Suspected of the light that jumps to 400 nits
+# (200, macOS's default, times 2): 0x18e202b18, tbnz w8, #0 -> nop, so the jump over it is always taken.
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
   "dyld_shared_cache_arm64e.03,5b6ce84,8a782036,2a062036",
+  "dyld_shared_cache_arm64e.03,5afb1f0,a0000034,1f2003d5",
+  "dyld_shared_cache_arm64e.03,5e02b18,08290037,1f2003d5",
 ]
 # M1 (first XNU boot on TB323FU): verbose text console on the GOP framebuffer, one CPU, no root device yet.
 # timebase-hz scales the 19.2 MHz Qualcomm counter (live DT arch_timer 0x124f800) to Apple's 24 MHz, as iceland (SM8850P) does.
 kernel_args = [
-  "-v", "serial=3", "debug=0x14e", "vc-text=1", "boot-progress=2", "kt_fixed_zones=120", "-no_slto_panic",
+  "-v", "serial=1", "debug=0x14e", "vc-text=1", "boot-progress=2", "kt_fixed_zones=120", "-no_slto_panic",
   "timebase-hz=24000000", "smp=1", "smp-gic=1", "armcpu-self-ipi=1", "armcpu-edge=1", "cpus=8", "acm_fastsim=1", "use_contiguous_hint=0",
   "interrupt-masked-debug-mode=0", "sched_preemption_disable_debug_mode=0",
   "native-source-storage=1", "native-ufs-root=1", "native-ufs-diagnostics=1",
   # The Data store and log windows lie inside the pinned file /data/local/tmp/macos-root.img in Android's F2FS userdata, and ShengUfs
   # (PinnedMap.h) refuses any write outside its blocks. native-ufs-coherent and native-ufs-wb are in the second line below.
   "data-persist=2", "log=1",
+  # FIRST START ONLY: makes the store for the user's volume. Take it out afterwards, or every start throws away what macOS saved.
   "panic-hold=1",
   # As wuji on the same SoC: no watchdog backend (watchdogd job off).
   "disable-watchdogd=1",
@@ -400,6 +412,8 @@ kernel_args = [
   "baldur-gop-sample=1",
   # The loader takes exactly owned_memory_size (payload.adt below).
   "window-auto=0",
+  # The Metal driver: argument buffers of tier 2, and the waits between steps that use pointers (patches/nm213/0056).
+  "nm-argbuf=1",
 ]
 
 # The second boot argument line (patches/xnu-12377/0112): only the board's own kernel drivers read it. The line above is almost full
@@ -409,9 +423,11 @@ kernel_args = [
 # native-ufs-coherent=0: cache maintenance around every transfer; 1 or absent: the controller uses the processors' caches, once it has proved at the
 # start that it does (tests/ufs). native-ufs-wb=0: the flash's fast write buffer stays as Android left it; 1 or absent: on.
 [os_overrides."macos-27.3-26C5035r".adt.chosen.string]
-# iceland-gpu-perf=14: starts at 902 MHz; iceland-gpu-dcvs-max=18: up to 1200 MHz while cool (the same chip runs so in UniXNU-iceland and in
+# iceland-gpu-perf=14: starts at 902 MHz; without iceland-gpu-dcvs-max: up to 1200 MHz while cool (the same chip runs so in UniXNU-iceland and in
 # MiaM1ku's port, also without Android's adaptive clock distribution). The driver steps down from 82 C.
-baldur-boot-args = "baldur-gpu=2 iceland-gpu-perf=14 iceland-gpu-dcvs-min=5 iceland-gpu-dcvs-max=18 baldur-clock=2 baldur-backlight=2 baldur-battery=2 baldur-buttons=2 baldur-poweroff=2 baldur-syscfg=2 baldur-thermal=2 baldur-usb=2 baldur-bt=2 vmm-hide=adid,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,bluetoothd,BlueTool,AppleIDSettings,accountsd,appleaccountd,cdpd baldur-wifi=2 baldur-awdl=1 awdl=1 baldur-audio=2 baldur-sensors=2 baldur-dp=2 baldur-haptics=2 baldur-charge=2 baldur-sd=1 baldur-light=2 baldur-portrait=1 baldur-video=2 baldur-mic=2 baldur-gpurecover=2 baldur-drivers=8 baldur-drivers-gap=2 baldur-camera=2 baldur-shots=0"
+# FIRST START on this tablet: the careful line of docs/from-zero.md, step 11. The author's own line, to go back to one driver at a time:
+# baldur-boot-args = "baldur-gpu=2 iceland-gpu-perf=14 iceland-gpu-dcvs-min=5 iceland-gpu-dcvs-max=18 baldur-clock=2 baldur-backlight=2 baldur-battery=2 baldur-buttons=2 baldur-poweroff=2 baldur-syscfg=2 baldur-thermal=2 baldur-usb=2 baldur-bt=2 vmm-hide=adid,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,bluetoothd,BlueTool,AppleIDSettings,accountsd,appleaccountd,cdpd baldur-wifi=2 baldur-awdl=1 awdl=1 baldur-audio=2 baldur-sensors=2 baldur-dp=2 baldur-haptics=2 baldur-charge=2 baldur-sd=1 baldur-light=2 baldur-portrait=1 baldur-video=2 baldur-mic=2 baldur-gpurecover=2 baldur-drivers=8 baldur-drivers-gap=2 baldur-camera=2 baldur-shots=0"
+baldur-boot-args = "baldur-gpu=2 iceland-gpu-perf=14 iceland-gpu-dcvs-min=5 baldur-clock=2 baldur-backlight=2 vmm-hide=adid,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,bluetoothd,BlueTool,AppleIDSettings,accountsd,appleaccountd,cdpd baldur-battery=2 baldur-buttons=2 baldur-poweroff=2 baldur-syscfg=2 baldur-thermal=2 baldur-cpuidle=3 baldur-gpuidle=1 baldur-cpu-load=2 baldur-usb=2 baldur-bt=2 baldur-wifi=2 baldur-wifi-ps=1 baldur-awdl=1 baldur-awdl-xfer=2 awdl=1 baldur-audio=2 baldur-sensors=2 baldur-dp=2 baldur-haptics=2 baldur-charge=2 baldur-sd=1 baldur-light=2 baldur-portrait=1 baldur-video=2 baldur-video-step=5 baldur-mic=2 baldur-gpurecover=2 baldur-drivers=8 baldur-drivers-gap=2 baldur-camera=2 baldur-shots=0 baldur-gpu-turn=2 baldur-cpu-floors=1 baldur-modes=1 baldur-fbc=3 baldur-gpupower=2 baldur-panelsleep=6 baldur-panel-start=1 baldur-mem=2 baldur-mem-base=1 baldur-gpu-dark=1 native-ufs-ah8=10 baldur-hang=2 baldur-video-fix=1 baldur-gpu-floors=1 baldur-gpu-limits=1 baldur-gpu-guard=7 baldur-more-memory=3 baldur-touch-chunk=4096 baldur-lid=2"
 
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 chip_id = "6050"
@@ -420,6 +436,8 @@ chip_id = "6050"
 owned_memory_size = "0x33ee00000"
 owned_memory_floor = "0x8c0000000"
 owned_memory_excluded_ranges = 64
+# What the firmware calls free elsewhere is only written down here; baldur-more-memory (patch 0135) decides whether anything of it is used.
+owned_memory_outside_ranges = 16
 loader_inputs = true
 
 [os_overrides."macos-27.3-26C5035r".bootimg.image]

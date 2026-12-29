@@ -41,12 +41,15 @@ struct Caller {
   bool locked = false;
 };
 
-inline void lock(Caller &c, uint32_t options)
+// With baldur-video-fix=1 false when IOSurface refused the lock: then nothing is read, written or unlocked. Without it always true, as before.
+inline bool lock(Caller &c, uint32_t options)
 {
-  if (!c.surface || c.locked) return;
-  deviceLockSurface(c.surface, options);
+  if (!c.surface) return !baldurvideo::gFix;
+  if (c.locked) return true;
+  if (deviceLockSurface(c.surface, options) != kIOReturnSuccess && baldurvideo::gFix) return false;
   c.lockOptions = options;
   c.locked = true;
+  return true;
 }
 
 inline void unlock(Caller &c)
@@ -105,14 +108,18 @@ inline void releaseSurfaceRoot()
   OSSafeReleaseNULL(old);
 }
 
-// False with nothing held when IOSurface refuses the task or the allocation lies outside its memory.
-inline bool resolve(task_t task, uint32_t id, Caller &c)
+// False with nothing held when IOSurface refuses the task or the allocation lies outside its memory; why: what it was.
+inline bool resolve(task_t task, uint32_t id, Caller &c, const char **why = nullptr)
 {
+  const char *unused;
+  if (!why) why = &unused;
+  *why = "none";
   c = Caller();
-  if (!task || !id) return false;
+  if (!task || !id) return *why = "no number", false;
   IOService *root = cachedSurfaceRoot();
-  OSObject *surface = root ? rootLookupSurface(root, id, task) : nullptr;
-  if (!surface) return false;
+  if (!root) return *why = "no IOSurfaceRoot", false;
+  OSObject *surface = rootLookupSurface(root, id, task);
+  if (!surface) return *why = "unknown to the program", false;
   c.surface = surface;
   c.memory = surfaceMemory(surface);
   c.offset = surfaceAllocOffset(surface);
@@ -125,9 +132,21 @@ inline bool resolve(task_t task, uint32_t id, Caller &c)
     v.plane[p] = {surfacePlaneWidth(surface, p), surfacePlaneHeight(surface, p), surfacePlaneOffset(surface, p),
                   surfacePlaneBytesPerRow(surface, p), surfacePlaneCompression(surface, p)};
   if (c.memory && c.offset <= c.memory->getLength() && v.size <= c.memory->getLength() - c.offset) return true;
+  *why = c.memory ? "outside its memory" : "without memory";
   release(c);
   return false;
 }
+
+// One hold on a surface, handed on or let go at the end of its block.
+struct Held {
+  Caller caller;
+  Held() = default;
+  Held(const Held &) = delete;
+  Held &operator=(const Held &) = delete;
+  ~Held() { release(caller); }
+  void swap(Caller &other) { const Caller mine = caller; caller = other; other = mine; }
+  Caller take() { const Caller mine = caller; caller = Caller(); return mine; }
+};
 
 } // namespace vtsurface
 } // namespace sm8750video

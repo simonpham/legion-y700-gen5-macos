@@ -30,6 +30,7 @@ struct Buffer {
   int extSlot = -1;
   uint32_t base = kArenaBase;
   bool queued = false, pendingRelease = false, readonly = false, released = false;
+  volatile uint8_t *cpu = nullptr;   // the processor's view, only for a buffer it reads or writes
   uint32_t iova() const { return extIova ? extIova : base + off; }
 };
 struct Layout {
@@ -42,14 +43,23 @@ struct Layout {
   unsigned rawCount = kMaxN;
   CodecGeometry geo;
   CodecGeometry initGeo;
-  // Where the session's arena sits: its IOVA in the shared bank and the CPU's view of it.
+  // Where the session's arena sits in the shared bank.
   uint32_t iovaBase = kArenaBase;
-  volatile uint8_t *cpu = nullptr;
-  void place(uint32_t iova, volatile uint8_t *arena)
+  // The processor handles the raw pictures too: an encoder's input and the built-in test picture, not a film's.
+  bool rawView = true;
+  void place(uint32_t iova)
   {
     iovaBase = iova;
-    cpu = arena;
-    for (unsigned i = 0; i < used; ++i) buf[i].base = iova;
+    for (unsigned i = 0; i < used; ++i) {
+      buf[i].base = iova;
+      buf[i].cpu = nullptr;
+    }
+  }
+  bool viewed(const Buffer &b) const { return b.type == Bitstream || (b.type == Raw && rawView); }
+  // One view of the whole arena, for the models of the tests.
+  void view(volatile uint8_t *arena)
+  {
+    for (unsigned i = 0; i < used; ++i) buf[i].cpu = arena + buf[i].off;
   }
   uint32_t arenaLimit() const { return kArenaBytes; }
   uint32_t arenaBytes() const {
@@ -90,6 +100,7 @@ struct Layout {
   bool init()
   {
     general = false;
+    rawView = true;
     codec = caps::CodecId::Avc;
     dpbCount = rawCount = kMaxN;
     geo = CodecGeometry{};
@@ -109,6 +120,7 @@ struct Layout {
       return false;
     }
     general = true;
+    rawView = false;
 
     // Determine target DPB/RAW capacities matching Linux iris_vpu_buffer.c:
     // - AV1: fixed 11 DPB (iris_vpu_dpb_count:2585-2586), 4 linear RAW (output_min_count:2379-2382)

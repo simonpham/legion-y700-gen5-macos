@@ -8,6 +8,7 @@
 #include "../VideoFixture.h"
 #include "../VideoZeroCopy.h"
 #include "Sm8750VideoCodec.h"
+#include "../support/BaldurVideoFix.h"
 namespace sm8750video { namespace vtcontract {
 constexpr uint32_t kMaxAuBytes = 8u << 20;
 // Bound snapshots independently of the native AU limit. Rejected frames still
@@ -65,8 +66,12 @@ inline int pixelBufferAttributes(vtwire::Plist &p, uint32_t width, uint32_t heig
   const zerocopy::DirectAttributes a = zerocopy::directAttributes(width, height, codedWidth, codedHeight, depth);
   int keys[8] = {p.string("Width"), p.string("Height"), p.string("PixelFormatType"),
                  p.string("BytesPerRowAlignment"), p.string("PlaneAlignment"), p.string("IOSurfaceProperties"), 0, 0};
+  // CoreVideo allocates the larger of this and the size it computes from the planes, and puts the first plane a plane alignment behind the start. A
+  // picture that ends within a page (854x480) came out half a page too short for the VPU to write into, and every picture was copied.
+  const int allocKey = p.string("IOSurfaceAllocSize"), allocSize = p.integer(int64_t(a.planeAlignment) + a.allocationBytes);
+  const int iosurface = p.dict(&allocKey, &allocSize, 1);
   int values[8] = {p.integer(width), p.integer(height), p.array(&fmt, 1),
-                   p.integer(a.bytesPerRowAlignment), p.integer(a.planeAlignment), p.dict(nullptr, nullptr, 0), 0, 0};
+                   p.integer(a.bytesPerRowAlignment), p.integer(a.planeAlignment), iosurface, 0, 0};
   unsigned count = 6;
   if (a.extendedPixelsBottom) { keys[count] = p.string("ExtendedPixelsBottom"); values[count] = p.integer(a.extendedPixelsBottom); ++count; }
   if (a.extendedPixelsRight) { keys[count] = p.string("ExtendedPixelsRight"); values[count] = p.integer(a.extendedPixelsRight); ++count; }
@@ -95,6 +100,13 @@ inline int tileRequirements(vtwire::Plist &p, const caps::CodecCaps &c) {
                         p.integer(c.maxWidth), p.integer(c.maxHeight), p.integer(caps::kMinWidth), p.integer(caps::kMinHeight),
                         p.boolean(true), p.integer(kMaxCanvasSide), p.integer(kMaxCanvasSide), p.integer(kMaxCanvasSide * 2)};
   return p.dict(keys, values, sizeof(keys) / sizeof(keys[0]));
+}
+// The answer to StartTileSession takes 1256 bytes. The buffer had 1024, so every picture made of tiles (HEIC) went to the processors.
+constexpr uint32_t kTileStartBytes = 2048, kTileStartBytesBefore = 1024;
+inline bool tileStart(vtwire::Writer &w, const uint8_t *uuid, uint32_t pixelFormat, const caps::CodecCaps &c, vtwire::Plist &p) {
+  const int cba = canvasAttributes(p, pixelFormat), tdr = tileRequirements(p, c);
+  w.header(vtwire::cc("TDsr"), 0, uuid, 0); w.plist(vtwire::cc(",cba"), p, cba); w.plist(vtwire::cc(",tdr"), p, tdr);
+  return w.ok();
 }
 inline bool atoms(const uint8_t *p, uint32_t n) {
   const uint8_t *at = p, *end = p + n;
@@ -231,14 +243,18 @@ inline bool unwrapDatv(const uint8_t *p,uint32_t n,const uint8_t *&bytes,uint32_
   if (n >= 8 && !memcmp(p,"bplist00",8)) return plistData(p,n,bytes,count);
   bytes=p;count=n;return true;
 }
+// baldur-video-fix=1: the size of an H.264 or HEVC picture is the parameter sets', whatever the container says; for the others it is part of
+// the configuration. Before, a film whose container says 1088 lines and whose stream says 1080 started and then lost every sample.
 inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg) {
   using namespace vtwire; Atom media,codec,dimensions,extensions,dictionary,description,configuration;
   auto le32=[](const uint8_t *p){uint32_t v;memcpy(&v,p,4);return v;};
   const caps::CodecCaps *info = caps::findById(cfg.codec());
   if (!info || !unique(fdsc.body,fdsc.size,cc("mdia"),media) || media.size!=4 || le32(media.body)!=cc("vide") ||
       !unique(fdsc.body,fdsc.size,cc("codc"),codec) || codec.size!=4 || le32(codec.body)!=cfg.format() ||
-      !unique(fdsc.body,fdsc.size,cc("vdim"),dimensions) || dimensions.size!=8 || le32(dimensions.body)!=cfg.s.width || le32(dimensions.body+4)!=cfg.s.height ||
+      !unique(fdsc.body,fdsc.size,cc("vdim"),dimensions) || dimensions.size!=8 ||
       !unique(fdsc.body,fdsc.size,cc("extn"),extensions) || !unique(extensions.body,extensions.size,cc("dict"),dictionary))return false;
+  const uint32_t width=le32(dimensions.body),height=le32(dimensions.body+4);
+  if (!baldurvideo::gFix && (width!=cfg.s.width || height!=cfg.s.height)) return false;
   Atom protection; bool protectedData=false;
   dictionaryEntry(dictionary.body,dictionary.size,101,"CommonEncryptionProtected",protection,&protectedData);
   dictionaryEntry(dictionary.body,dictionary.size,102,"CommonEncryptionTrackEncryptionBox",protection,&protectedData);
@@ -259,7 +275,7 @@ inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg) {
     if (!unwrapDatv(configuration.body,configuration.size,p,n)) return false;
     codec::Config *incoming = new codec::Config();
     if (!incoming) return false;
-    const bool ok = codec::parseConfig(cfg.format(),p,n,cfg.s.width,cfg.s.height,*incoming) && cfg.same(*incoming);
+    const bool ok = codec::parseConfig(cfg.format(),p,n,width,height,*incoming) && cfg.same(*incoming);
     delete incoming;
     return ok;
   }
@@ -280,7 +296,7 @@ inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg) {
     if (idx == 105 || idx == 109 || idx == 112) continue;
     const uint8_t *p = nullptr; uint32_t n = 0;
     if (unwrapDatv(val.body, val.size, p, n) &&
-        codec::parseConfig(cfg.format(), p, n, cfg.s.width, cfg.s.height, *incoming) &&
+        codec::parseConfig(cfg.format(), p, n, width, height, *incoming) &&
         cfg.same(*incoming)) {
       if (matched) { delete incoming; return false; }
       matched = true;

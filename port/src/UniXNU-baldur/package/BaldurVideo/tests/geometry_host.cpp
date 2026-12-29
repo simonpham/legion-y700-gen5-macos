@@ -272,7 +272,6 @@ static void vpu4GeometryTests() {
   //   VP9 18190080 (0x1158f00, 2x COMV + 6400 frame info).
   // - Line: HEVC & VP9 10-bit OPB doubling (TB-323FU patches 0087 + 0111) strictly exceeds 8-bit line size.
   // - HEVC 3840x2160 COMV & 10-bit QC10C DPB align height to 32 (matching 3840x2176 initCodec & Linux iris).
-  // - AV1 <=4K COMV adds +3 headroom matching stock Iris 4.0.
   {
     CodecGeometry gAvc4, gHevc8, gHevc10, gHevc10Aligned, gVp98, gVp910, gAv1_35, gAv1_40;
     CHECK(gAvc4.configure(caps::CodecId::Avc, 1920, 1088, 8, true));
@@ -281,7 +280,7 @@ static void vpu4GeometryTests() {
     CHECK(gHevc10.configure(caps::CodecId::Hevc, 3840, 2160, 10, true));
     CHECK(gHevc10Aligned.configure(caps::CodecId::Hevc, 3840, 2176, 10, true));
     CHECK(gHevc8.persist == 0xb3100u && gHevc10.persist == 0xb3100u);
-    CHECK(gHevc10.line > gHevc8.line); // TB-323FU patch 0111: 10-bit OPB doubled on VPU 4.0
+    CHECK(gHevc10.line >= gHevc8.line); // the maker's table knows no bit depth: at this size it decides for both
     CHECK(gHevc10.dpb == gHevc10Aligned.dpb && gHevc10.comvPerPicture == gHevc10Aligned.comvPerPicture);
     CHECK(gHevc10.line <= gHevc10Aligned.line);
     CHECK(gVp98.configure(caps::CodecId::Vp9, 3840, 2160, 8, true));
@@ -291,8 +290,47 @@ static void vpu4GeometryTests() {
     CHECK(gAv1_35.configure(caps::CodecId::Av1, 3840, 2160, 10, false));
     CHECK(gAv1_40.configure(caps::CodecId::Av1, 3840, 2160, 10, true));
     CHECK(gAv1_40.persist == 0x1ed800u && gAv1_40.persist == gAv1_35.persist + 16u * 9728u); // TB-323FU patch 0085
-    CHECK(gAv1_40.scratchBytes(1, 11) == gAv1_40.comvPerPicture * 14u); // <=4K Iris 4.0 +3 COMV headroom
-    CHECK(gAv1_40.line > 0u && gAv1_40.line < gAv1_35.line); // 2 pipes vs 4 pipes
+    CHECK(gAv1_35.scratchBytes(1, 11) == gAv1_35.comvPerPicture * 11u); // the older chip: one a picture
+    CHECK(gAv1_40.line > 0u);
+  }
+  // AV1's motion buffers for a film of 10 pictures: HFI_BUFFER_COMV_AV1D of the maker's hfi_buffer_iris4.h, compiled on a computer, with the maker's count
+  // (msm_vidc_buffer_iris4.c: 7 more than pictures up to 4096x2176, 3 more above).
+  {
+    const struct { uint32_t w, h, bytes; } motion[] = {
+      {1280, 720, 5744640u},   {1920, 1080, 12925440u}, {1080, 1920, 12925440u}, {2560, 1440, 22978560u},
+      {3840, 2160, 48829440u}, {2160, 3840, 48829440u}, {4096, 2176, 52084736u}, {7680, 4320, 149360640u},
+    };
+    for (const auto &m : motion) {
+      CodecGeometry g;
+      if (!g.configure(caps::CodecId::Av1, m.w, m.h, 8, true)) { CHECK(m.w > 4096u); continue; }
+      CHECK(g.scratchBytes(1, 10) == m.bytes);
+    }
+  }
+  // The line data must never be smaller than what the maker's driver gives the same firmware. The numbers are HFI_BUFFER_LINE_*_IRIS4
+  // of qualcomm-linux/video-driver (driver/variant/iris4/inc/hfi_buffer_iris4.h), compiled on a computer: 2 pipes, isOPB = 1, up to 256.
+  {
+    const struct { caps::CodecId id; uint32_t w, h, line; } maker[] = {
+      {caps::CodecId::Avc, 1280, 720, 2110464u},   {caps::CodecId::Avc, 1920, 1088, 2248192u},
+      {caps::CodecId::Avc, 1088, 1920, 3078400u},  {caps::CodecId::Avc, 720, 1280, 2110464u},
+      {caps::CodecId::Avc, 3840, 2160, 6904320u},  {caps::CodecId::Avc, 2160, 3840, 6904320u},
+      {caps::CodecId::Hevc, 1280, 720, 2089472u},  {caps::CodecId::Hevc, 1920, 1088, 2212352u},
+      {caps::CodecId::Hevc, 1088, 1920, 3060992u}, {caps::CodecId::Hevc, 2560, 1440, 3502080u},
+      {caps::CodecId::Hevc, 3840, 2160, 6831104u}, {caps::CodecId::Hevc, 2160, 3840, 6831104u},
+      {caps::CodecId::Vp9, 1280, 720, 1249536u},   {caps::CodecId::Vp9, 1920, 1088, 1809920u},
+      {caps::CodecId::Vp9, 1088, 1920, 2701824u},  {caps::CodecId::Vp9, 720, 1280, 1798400u},
+      {caps::CodecId::Vp9, 3840, 2160, 3809536u},  {caps::CodecId::Vp9, 2160, 3840, 5867520u},
+      {caps::CodecId::Av1, 1280, 720, 2241024u},   {caps::CodecId::Av1, 1920, 1088, 2494208u},
+      {caps::CodecId::Av1, 1088, 1920, 3143680u},  {caps::CodecId::Av1, 2560, 1440, 4448768u},
+      {caps::CodecId::Av1, 3840, 2160, 7516672u},  {caps::CodecId::Av1, 2160, 3840, 7516672u},
+    };
+    for (const auto &m : maker)
+      for (uint32_t depth : {8u, 10u}) {
+        CodecGeometry g, old;
+        if (!g.configure(m.id, m.w, m.h, depth, true)) { CHECK(m.id == caps::CodecId::Avc && depth == 10u); continue; }
+        CHECK(g.line >= m.line);
+        CHECK((CodecGeometry::leastVpu4Line(m.id, m.w, m.h) + 255u) / 256u * 256u == m.line);
+        CHECK(old.configure(m.id, m.w, m.h, depth, false)); // the older chip keeps its own rule
+      }
   }
   // Full guard-paged arena layouts + SMMU walks for VPU 4.0 across all 4 codecs (8-bit and 10-bit).
   const struct { caps::CodecId id; uint32_t w, h, d; } specs[] = {

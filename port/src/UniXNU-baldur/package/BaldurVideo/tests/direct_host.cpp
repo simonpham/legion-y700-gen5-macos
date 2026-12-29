@@ -34,6 +34,17 @@ static bool containsBytes(const uint8_t *hay, uint32_t hayLen, const char *needl
   return false;
 }
 
+static bool containsBplistInteger(const uint8_t *hay, uint32_t hayLen, uint64_t value)
+{
+  uint8_t needle[9] = {0x13};
+  for (unsigned i = 0; i < 8; ++i)
+    needle[1 + i] = uint8_t(value >> (56u - 8u * i));
+  if (hayLen < sizeof needle) return false;
+  for (uint32_t i = 0; i <= hayLen - sizeof needle; ++i)
+    if (std::memcmp(hay + i, needle, sizeof needle) == 0) return true;
+  return false;
+}
+
 static uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1u) & ~(a - 1u); }
 
 static native::Layout makeLinearLayout(uint32_t w, uint32_t h, uint32_t codedW, uint32_t codedH,
@@ -81,6 +92,9 @@ static void attributeTests()
   };
   const Case cases[] = {
       {320, 240, 320, 240, 8, 128, 16, 0},
+      {640, 480, 640, 480, 8, 128, 0, 0},
+      {854, 480, 864, 480, 8, 128, 0, 0},
+      {1600, 900, 1600, 912, 8, 128, 28, 0},
       {1280, 720, 1280, 720, 8, 128, 16, 0},
       {1920, 1080, 1920, 1088, 8, 128, 8, 0},
       {1920, 1080, 1920, 1088, 10, 256, 8, 0},
@@ -97,6 +111,9 @@ static void attributeTests()
     CHECK(a.planeAlignment == 4096u);
     CHECK(a.extendedPixelsBottom == c.extB);
     CHECK(a.extendedPixelsRight == c.extR);
+    session::CodecGeometry vpu;
+    CHECK(vpu.configure(c.depth == 10 ? caps::CodecId::Hevc : caps::CodecId::Avc, c.cw, c.ch, c.depth));
+    CHECK(a.allocationBytes == vpu.raw);
   }
 
   vtwire::Plist plist;
@@ -108,6 +125,28 @@ static void attributeTests()
   CHECK(containsBytes(plistBuf, plistLen, "PlaneAlignment"));
   CHECK(containsBytes(plistBuf, plistLen, "ExtendedPixelsBottom"));
   CHECK(containsBytes(plistBuf, plistLen, "ExtendedPixelsRight"));
+
+  // 854x480 and 1920x1090 end half way into their last 4 KiB page, and CoreVideo puts the first plane 4096 bytes behind the start.
+  const native::Layout l480 = makeLinearLayout(854, 480, 864, 480, 8, vtwire::cc("avc1"));
+  CHECK(l480.stride * l480.scanlines * 3u / 2u == 645120u && l480.bytes == 647168u);
+  vtwire::Plist plist480;
+  const int root480 = vt::pixelBufferAttributes(plist480, 854, 480, 864, 480, vtwire::cc("420v"), 8);
+  uint8_t plistBuf480[512] = {};
+  const uint32_t plistLen480 = root480 >= 0 ? plist480.write(root480, plistBuf480, sizeof plistBuf480) : 0;
+  CHECK(root480 >= 0 && plist480.ok() && containsBytes(plistBuf480, plistLen480, "IOSurfaceAllocSize"));
+  CHECK(containsBplistInteger(plistBuf480, plistLen480, 4096u + l480.bytes));
+  const vt::Surface s480 = makeMatchingSurface(l480, 4096u, 4096u + l480.bytes);
+  CHECK(vt::zeroCopyPlan(l480, s480, 0, vsmmu::kZeroCopyBytes).ok());
+
+  const native::Layout l1090 = makeLinearLayout(1920, 1090, 1920, 1104, 8, vtwire::cc("vp09"));
+  CHECK(l1090.stride * l1090.scanlines * 3u / 2u == 3225600u && l1090.bytes == 3227648u);
+  vtwire::Plist plist1090;
+  const int root1090 = vt::pixelBufferAttributes(plist1090, 1920, 1090, 1920, 1104, vtwire::cc("420v"), 8);
+  uint8_t plistBuf1090[512] = {};
+  const uint32_t plistLen1090 = root1090 >= 0 ? plist1090.write(root1090, plistBuf1090, sizeof plistBuf1090) : 0;
+  CHECK(root1090 >= 0 && plist1090.ok() && containsBplistInteger(plistBuf1090, plistLen1090, 4096u + l1090.bytes));
+  const vt::Surface s1090 = makeMatchingSurface(l1090, 4096u, 4096u + l1090.bytes);
+  CHECK(vt::zeroCopyPlan(l1090, s1090, 0, vsmmu::kZeroCopyBytes).ok());
 
   vtwire::Plist plistNoExt;
   const int root2 = vt::pixelBufferAttributes(plistNoExt, 2560, 1440, 2560, 1440, vtwire::cc("x420"), 10);

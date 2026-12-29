@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The core's shared budget, as Linux iris keeps it: sessions are admitted by their summed macroblock load (iris_utils.c:110-145,
-// iris_vidc.c:62-77) and the clock is the lowest operating point covering every session's cycles (iris_power.c:78-119,
-// iris_vpu_common.c:466-506, devfreq_recommended_opp in iris_resources.c:80-89).
+// The core's shared budget: sessions are admitted by their summed frames, as in Linux iris (iris_utils.c:110-145, iris_vidc.c:62-77), and the clock is the
+// lowest operating point covering every session's cycles (iris_power.c:78-119, iris_vpu_common.c:466-506, devfreq_recommended_opp in iris_resources.c:80-89).
+// BALDUR: the rate is judged as in Qualcomm's own driver for this chip (msm_vidc_check_core_mbps): it refuses an encoder that is too much for the core beside the
+// other encoders, and never a decoder. iris refuses those too, by the pictures handed over in the last second. A player that fills its buffer hands over several times
+// what it shows: while one film did that, the next was refused and decoded by the processor, Chrome's second 4K film at three cores (log 45).
 #pragma once
 #include <stdint.h>
 #include "VideoHw.h"
@@ -27,7 +29,7 @@ struct Demand {
   uint32_t mbpf = 0, fps = 0, stage = 2;
   uint32_t maxInput = 0;      // the largest input queued: iris_scale_clocks' data_size
   uint32_t pipes = kPipes;    // BALDUR: 2 on SM8850
-  bool decoder = false, measured = false;
+  bool decoder = false;
   uint32_t counted = 0;
   uint64_t windowUs = 0;
   void queued(uint64_t nowUs, uint32_t bytes)
@@ -38,12 +40,9 @@ struct Demand {
     ++counted;
     if (nowUs - windowUs < kOneSecondUs) return;
     fps = counted < kDefaultFps ? kDefaultFps : counted > kMaximumFps ? kMaximumFps : counted;
-    measured = true;
     counted = 0;
   }
-  // iris checks only a decoder's frames at its start (iris_vb2.c:52-80); per second, a decoder not yet measured counts at
-  // DEFAULT_FPS, the rate an encoder starts at, so its provisional MAXIMUM_FPS clock demand does not refuse other sessions.
-  uint64_t admittedMbps() const { return uint64_t(mbpf) * (decoder && !measured ? kDefaultFps : fps); }
+  uint64_t encoderMbps() const { return decoder ? 0 : uint64_t(mbpf) * fps; }
   // iris_vpu3x_vpu4x_calculate_frequency, in Hz.
   uint64_t cycles() const
   {
@@ -63,6 +62,16 @@ struct Demand {
 };
 
 enum class Admit { Ok, Sessions, Kind, Mbpf, Mbps };
+inline const char *admitName(Admit a)
+{
+  switch (a) {
+  case Admit::Sessions: return "too many sessions";
+  case Admit::Kind: return "too many of this codec";
+  case Admit::Mbpf: return "too many pixels in all frames";
+  case Admit::Mbps: return "too many pixels a second for the encoders";
+  default: return "no free entry";
+  }
+}
 struct Budget {
   const Demand *sessions[kMaxSessions] = {};
   unsigned count = 0;
@@ -70,15 +79,15 @@ struct Budget {
   {
     if (count >= kMaxSessions) return Admit::Sessions;
     unsigned sameKind = 0;
-    uint64_t frames = d.mbpf, rate = d.admittedMbps();
+    uint64_t frames = d.mbpf, rate = d.encoderMbps();
     for (unsigned i = 0; i < count; ++i) {
       frames += sessions[i]->mbpf;
-      rate += sessions[i]->admittedMbps();
+      rate += sessions[i]->encoderMbps();
       if (sessions[i]->kind == d.kind) ++sameKind;
     }
     if (sameKind >= d.kindLimit) return Admit::Kind;
     if (frames > kMaxCoreMbpf) return Admit::Mbpf;
-    if (rate > kMaxCoreMbps) return Admit::Mbps;
+    if (!d.decoder && rate > kMaxCoreMbps) return Admit::Mbps;
     return Admit::Ok;
   }
   bool add(const Demand *d)
@@ -104,7 +113,7 @@ struct Budget {
   }
 };
 
-// The open sessions (iris core->instances), each with an ID no other session had this boot.
+// The open sessions (iris core->instances), each with an ID that none of the last 65,000 had.
 struct Sessions {
   enum Phase : uint8_t { Idle, Reserved, Running, Closing, Poisoned };
   struct Entry {
@@ -117,13 +126,21 @@ struct Sessions {
   {
     if (!s) return -22;
     for (auto &e : entries)
-      if (e.phase == Idle && serial < 0xffff) {
-        e.id = 0x56360000u | ++serial;
+      if (e.phase == Idle) {
+        do serial = serial % 0xffff + 1;                // never 0, and round again
+        while (inUse(0x56360000u | serial));
+        e.id = 0x56360000u | serial;
         e.phase = Reserved;
         *s = e.id;
         return 0;
       }
     return -16;
+  }
+  bool inUse(uint32_t s) const
+  {
+    for (const auto &e : entries)
+      if (e.phase != Idle && e.id == s) return true;
+    return false;
   }
   int index(uint32_t s) const
   {

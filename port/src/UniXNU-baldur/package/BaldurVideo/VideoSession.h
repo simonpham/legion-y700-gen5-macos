@@ -305,7 +305,7 @@ public:
       r.errorPort = port;
       r.errorId = id;
       r.errorHeader = header;
-      if(code==kErrHfiTimeout && streaming && !cleanup && timeoutObserver)
+      if((code==kErrHfiTimeout || code==kErrStalled) && streaming && !cleanup && timeoutObserver)
         timeoutObserver(observerContext,*this);
       o.hw.note("V4 first-error %d stage %u session %08x header %u type %08x flags %08x port %u packet %u", code, r.stage, sessionId,
                 header, type, flags, port, id);
@@ -827,7 +827,7 @@ public:
     }
     o.hw.barrier();
     char hash[65];
-    o.hw.hashActive(layout.cpu + b->off, hash);
+    o.hw.hashActive(b->cpu, hash);
     o.hw.note("V4 active SHA256 %s", hash);
     r.checksum = sameText(hash, kGolden);
     o.hw.note("V4 RAW FBD decoded %u active 115200 checksum %s readonly %u", r.decoded, r.checksum ? "PASS" : "FAIL",
@@ -888,8 +888,10 @@ public:
       ledger.ack = r.drainAck; ledger.last = r.last;
       if (!ledger.pending && !ledger.draining && ledger.inputsEmpty()) deadline = UINT64_MAX;
     }
+    // A film without its next picture says nothing about the firmware: it may lack a buffer and wait as we do. Whether the firmware lives shows when this film is
+    // closed: no answer to that within a second, and the core goes. Once every film went with the one that waited (28 December, eight at once).
     if (o.hw.nowUs() >= deadline && !cleanup)
-      rc = fail(kErrHfiTimeout);
+      rc = fail(streaming && baldurvideo::gFix ? kErrStalled : kErrHfiTimeout);
     return rc;
   }
   template <class Done> int wait(Done done, unsigned ms = 1000)
@@ -1007,7 +1009,7 @@ public:
     } else if (!openSent || r.stage != Input) return kErrArgument;
     deadline = o.hw.nowUs() + 5000000;
     Buffer &input = *layout.find(Bitstream, 0);
-    memcpy(const_cast<uint8_t *>(layout.cpu) + input.off, accessUnit, accessUnitBytes);
+    memcpy(const_cast<uint8_t *>(input.cpu), accessUnit, accessUnitBytes);
     o.hw.barrier();
     if (streaming && (!ledger.accept(token, inputExpectNoShow ? (1u | stream::kFlagNoShow) : 1u) || !ledger.submit(token, 0))) return fail(kErrHfi);
     ++r.etb;
@@ -1053,10 +1055,10 @@ public:
       Buffer &b = *layout.find(Raw, i);
       if (streaming && layout.general) { o.hw.barrier(); if (buffer(b)) return r.error; continue; }
       for (unsigned j = 0; j < layout.rawBytes(); ++j)
-        layout.cpu[b.off + j] = 0xa5;
+        b.cpu[j] = 0xa5;
       char hash[65];
       if(layout.general){o.hw.barrier();if(buffer(b))return r.error;continue;}
-      o.hw.hashActive(layout.cpu + b.off, hash);
+      o.hw.hashActive(b.cpu, hash);
       if (sameText(hash, kGolden))
         return fail(kErrHfi);
       o.hw.note("V4 sentinel RAW index %u active SHA256 %s differs-golden 1", i, hash);
@@ -1100,7 +1102,7 @@ public:
     if(!ledger.accept(t, expectNoShow ? (1u | stream::kFlagNoShow) : 1u) || !ledger.submit(t, unsigned(index)))return fail(kErrHfi);
     Buffer &b=*layout.find(Bitstream,unsigned(index));
     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
-    memcpy(const_cast<uint8_t *>(layout.cpu) + b.off, bytes, size);
+    memcpy(const_cast<uint8_t *>(b.cpu), bytes, size);
     o.hw.barrier();token=t;++r.etb;deadline=o.hw.nowUs()+5000000;
     return buffer(b,false,size);
   }
@@ -1172,6 +1174,7 @@ public:
     };
     if (recoverCleanup) {
       if (!sessionRecoverable()) return abortCleanup(r.error ? r.error : kErrHfi);
+      if (baldurvideo::gFix) routedError = 0;   // else the first pump() below returns it again and the whole core restarts
     } else if (failClosed && r.error) {
       return abortCleanup(r.error);
     }

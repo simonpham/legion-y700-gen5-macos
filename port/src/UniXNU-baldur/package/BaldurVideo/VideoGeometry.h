@@ -125,6 +125,48 @@ struct CodecGeometry {
     return align(max64(ibc8, ibc10), 256u);
   }
 
+  // The least that VPU4x's firmware is given for its line data by its maker (qualcomm-linux/video-driver, driver/variant/iris4/inc/
+  // hfi_buffer_iris4.h, HFI_BUFFER_LINE_*_IRIS4 with isOPB = 1): by class of width and height, not by the exact size, and with no word on the bit
+  // depth. The formulas below, after Linux, give AV1 14 to 32 % less than this at a class's largest size and upright H.264 27 to 45 %. With
+  // too little the firmware refuses to start or fails while decoding (AV1 with 10 bits and blocks of 128: joonhoekim/tb323fu-linux, 0256).
+  static uint64_t leastVpu4Line(caps::CodecId id, uint64_t w, uint64_t h) {
+    const uint64_t pipes = kVpu4NumVppPipes;
+    const auto of = [](uint64_t side) { return side <= 1280u ? 0u : side <= 1920u ? 1u : side <= 4096u ? 2u : 3u; };
+    const unsigned x = of(w), y = of(h);
+    const uint64_t qp = align(ceilDiv(w, 64u) * ceilDiv(h, 64u) * 128u, 256u);
+    static constexpr uint32_t feLeft[] = {880640u, 1320960u, 2818048u, 5636096u}, dpbOpb[] = {494592u, 740352u, 1575936u, 3148800u};
+    switch (id) {
+    case caps::CodecId::Avc: {
+      static constexpr uint32_t seLeft[] = {1280u, 1920u, 4096u, 8192u}, top[] = {207360u, 310528u, 665080u, 1320192u};
+      return feLeft[y] + (align(dpbOpb[y], 256u) + align(seLeft[y], 256u)) * pipes + align(top[x], 256u) + qp;
+    }
+    case caps::CodecId::Hevc: {
+      static constexpr uint32_t seLeft[] = {2672u, 3952u, 8304u, 16496u}, vspLeft[] = {2560u, 3840u, 8192u, 16384u},
+                                top[] = {178176u, 266496u, 566784u, 1132032u};
+      return feLeft[y] + (align(dpbOpb[y], 256u) + align(seLeft[y], 256u) + align(vspLeft[y], 256u)) * pipes + align(top[x], 256u) + qp;
+    }
+    case caps::CodecId::Vp9: {
+      // Classes of a lying picture: 1280x736, 1920x1088, 4096x2176; of an upright one the same turned.
+      const bool up = h > w;
+      const auto longSide = [](uint64_t v) { return v <= 1280u ? 0u : v <= 1920u ? 1u : v <= 4096u ? 2u : 3u; };
+      const auto shortSide = [](uint64_t v) { return v <= 736u ? 0u : v <= 1088u ? 1u : v <= 2176u ? 2u : 3u; };
+      const unsigned a = up ? shortSide(w) : longSide(w), b = up ? longSide(h) : shortSide(h), both = a > b ? a : b;
+      static constexpr uint32_t top[2][4] = {{243456u, 365056u, 778496u, 1556736u}, {146176u, 207104u, 413696u, 827136u}},
+                                fe[2][4] = {{377856u, 535296u, 1070592u, 2141184u}, {629760u, 944640u, 2015232u, 4030464u}},
+                                se[2][4] = {{768u, 1280u, 2304u, 4352u}, {1280u, 2048u, 4096u, 8192u}},
+                                dpb[2][4] = {{148992u, 210432u, 419328u, 837120u}, {247296u, 370176u, 787968u, 1574400u}},
+                                quant[4] = {30720u, 65280u, 278528u, 1114112u};
+      return top[up][a] + fe[up][b] + (se[up][b] + 2ull * dpb[up][b]) * pipes + quant[both];
+    }
+    case caps::CodecId::Av1: {
+      static constexpr uint32_t left[] = {905472u, 1356800u, 2890752u, 5778432u}, top[] = {430080u, 683264u, 1735168u, 4518400u};
+      return left[y] * pipes + top[x];
+    }
+    default:
+      return 0u;
+    }
+  }
+
   bool configure(caps::CodecId id, uint32_t w, uint32_t h, uint32_t depth = 8, bool vpu4 = false) {
     *this = CodecGeometry{};
     if (!w || !h || (w & 1u) || (h & 1u) || !caps::codedDimensionsSupported(w, h) ||
@@ -287,8 +329,11 @@ struct CodecGeometry {
       // hfi_buffer_bin_av1d, comv_av1d, line_av1d, ibc_av1d (no NON_COMV; TB-323FU patch 0085)
       binSize = (align((binYuv * 2u) / pipes, 256u) * 2u) * pipes;
       comvUnit = 2u * align(max64(numLcu(w, h, 64u) * 512u, numLcu(w, h, 128u) * 2816u), 256u);
-      if (vpu4 && align(w, 32u) * align(h, 32u) <= 4096ull * 2176ull)
-        comvAdd = 3u * comvUnit; // stock Iris 4.0 <=4K AV1 COMV +3 headroom
+      // More motion buffers than pictures, for speed: 7 up to 4K, 3 above (msm_vidc_decoder_comv_size_iris4 of qualcomm-linux/video-driver, res_is_greater_than).
+      if (vpu4) {
+        const bool above4K = ceilDiv(w, 16u) * ceilDiv(h, 16u) > 4096u / 16u * (2176u / 16u) || max64(w, h) > 4096u;
+        comvAdd = (above4K ? 3u : 7u) * comvUnit;
+      }
       const uint64_t w128 = align(w, 128u), h128 = align(h, 128u);
       const uint64_t feTopData = w128 * 20u + (w128 / 2u) * 12u * 2u;
       const uint64_t feLeftData =
@@ -316,6 +361,7 @@ struct CodecGeometry {
       lineSize = align((lineCore + sizeVpssLb(w, h)) * 2u, 256u);
       partialSize = calcAv1Ibc(w, h);
     }
+    if (vpu4) lineSize = max64(lineSize, align(leastVpu4Line(id, w, h), 256u));
     // Linux iris SM8550+ queues BUF_PARTIAL sized by hfi_buffer_ibc_av1d for every decoder codec
     // (iris_hfi_gen2.c:2045 sm8550_dec_ip_int_buf_tbl, iris_vpu_buffer.c:1291,2413,2620).
     partialSize = calcAv1Ibc(w, h);

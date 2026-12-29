@@ -19,7 +19,8 @@
 // nowUs/note/stage, VideoRpmh.h's drv2Take/drv2Give, VideoFirmware.h's firmware, carveout and secure-call members, and:
 //   const uint8_t *cmdDb(uint32_t *bytes)   the AOP command database (a snapshot, kCmdDbBytes; nullptr when not readable)
 //   bool dmaAlloc(Dma &d) / void dmaFree(Dma &d)   V3's memory (below); zeroed, the tables cleaned by cleanToPoc
-//   bool dmaAllocArena(const Dma &d, Arena &a, uint32_t bytes) / void dmaFreeArena(Arena &a)   one session's arena (below)
+//   bool dmaAllocArena(const Dma &d, Arena &a, uint32_t bytes) / void dmaFreeArena(Arena &a)   one session's arena (below), zeroed
+//   volatile uint8_t *dmaMapArena(Arena &a, uint32_t offset, uint32_t bytes)   the processor's view of a part of it, until it is freed
 // The includer declares snprintf (libkern/libkern.h in the kernel, <stdio.h> on the host).
 #pragma once
 #include <stdint.h>
@@ -59,11 +60,11 @@ struct Dma {
   bool session = false;    // the table covers the session ranges, not only the UC region
 };
 
-// One session's arena: the Hw's allocation, its 4 KiB physical pages and the CPU's cacheable view.
+// One session's arena: the Hw's allocation and its 4 KiB physical pages. It has no addresses in the kernel: Bringup::cpuView maps the
+// few buffers the processor touches.
 struct Arena {
   void *owner = nullptr;
   uint32_t bytes = 0;
-  volatile uint8_t *cpu = nullptr;
   uint64_t *pages = nullptr;   // CPU metadata owned with the prepared buffers, not KC static __DATA
 };
 
@@ -632,27 +633,42 @@ class Bringup {
   bool mapArena(Lease &l)
   {
     const uint32_t span = l.layout.arenaBytes();
-    if (!span || l.arena.cpu) return false;
+    if (!span || l.arena.owner) return false;
     const uint32_t iova = arenaIova.take(span);
     if (!iova) return false;
     if (!hw.dmaAllocArena(dma, l.arena, span)) {
       arenaIova.give(iova, span);
       return false;
     }
-    l.layout.place(iova, l.arena.cpu);
-    if (!session::buildArena(tables, l.layout, l.arena.pages, l.arena.bytes)) {
+    l.layout.place(iova);
+    uint32_t views = 0;
+    bool ok = session::buildArena(tables, l.layout, l.arena.pages, l.arena.bytes);
+    for (unsigned i = 0; ok && i < l.layout.used; ++i) {
+      session::Buffer &b = l.layout.buf[i];
+      if (!l.layout.viewed(b)) continue;
+      ok = cpuView(l, b) != nullptr;
+      views += b.capacity;
+    }
+    if (!ok) {
       (void)unmapArena(l, false);   // never mapped for the firmware: no TLB entry to drop
       return false;
     }
     unsigned mapped = 0;
     for (unsigned i = 0; i < span / 4096; ++i) mapped += l.layout.mapped(i);
-    hw.note("V4 mapping arena [%08x,%08x) reserved %u pages mapped %u guards-invalid %u tables %u full-walk PASS",
-            iova, iova + span, l.layout.bytes, mapped, span / 4096 - mapped, tables.usedPages);
+    hw.note("V4 mapping arena [%08x,%08x) reserved %u pages mapped %u guards-invalid %u tables %u full-walk PASS, in the kernel %u",
+            iova, iova + span, l.layout.bytes, mapped, span / 4096 - mapped, tables.usedPages, views);
     return true;
+  }
+  // The processor's view of one buffer. An arena has none of its own: the kernel has 1.8 GB of addresses for all its shared buffers, and
+  // three films took what was left of them (docs/baldur-video.md, "Three films at once").
+  volatile uint8_t *cpuView(Lease &l, session::Buffer &b)
+  {
+    if (!b.cpu) b.cpu = hw.dmaMapArena(l.arena, b.off, b.capacity);
+    return b.cpu;
   }
   int unmapArena(Lease &l, bool synchronize)
   {
-    if (!l.arena.cpu) return kOk;
+    if (!l.arena.owner) return kOk;
     session::clearArena(tables, l.layout, l.arena.bytes);
     hw.barrier();
     if (synchronize && !vsmmu::tlbSync(ops, plan.cb())) {
@@ -662,7 +678,7 @@ class Bringup {
     arenaIova.give(l.layout.iovaBase, l.arena.bytes);
     hw.dmaFreeArena(l.arena);
     l.arena = Arena{};
-    l.layout.place(session::kArenaBase, nullptr);
+    l.layout.place(session::kArenaBase);
     return kOk;
   }
   // The session's zero-copy window: a slot for every frame it can hold at once, the RAW buffers queued to the firmware and the

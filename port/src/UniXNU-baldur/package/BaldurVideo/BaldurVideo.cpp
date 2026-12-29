@@ -10,6 +10,7 @@
 //   baldur-video-step=2..5 (with baldur-video=2)  first, once: 2 power on and off, 3 + the firmware, 4 + its handshake, the SMMU
 //                   bank, collapse and resume, 5 one built-in H.264 picture with its SHA-256. Each ends powered off. A failure is
 //                   logged and the service is not published.
+//   baldur-video-fix=1  yzddmr6's corrections of 26 and 27 December 2026 (UPSTREAM, "Corrections"); absent: everything as before them
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -30,11 +31,12 @@
 extern "C" {
 #include "Sm8750Scm.h"
 #include "Sm8750MmVotes.h"
+#include "Trail.h"
+#include "VideoSwitch.h"
+#include <libkern/OSDebug.h>
+extern volatile uint32_t sm8750_rpmh_drv2_owner, sm8750_mm_votes_owner, sm8750_mm_votes[SM8750_MM_WORDS];     // BaldurQcom/RpmhTurn.c
 // The last stage reached, negative when it failed there (for a reader of the kernel's memory; also in the log).
 volatile int32_t baldur_video_stage = 0;
-// Upstream's names, for the camera driver too (Sm8750MmVotes.h): who wants how much of MXC, MMCX and the multimedia bus. For RPMh both
-// drivers are one voter, so one's "off" would switch the other's off as well.
-volatile uint32_t sm8750_rpmh_drv2_owner = 0, sm8750_mm_votes_owner = 0, sm8750_mm_votes[SM8750_MM_WORDS] = {};
 // The owner's vpu40_2v.mbn, put in by scripts/build-baldur-video.py when it has the file (length 0 when not).
 extern const uint32_t baldur_video_fw_len;
 extern const uint8_t baldur_video_fw[];
@@ -67,8 +69,14 @@ struct Args {
   uint32_t level = 0;   // of this moment: 1 the survey, 2-5 the steps, 6 VideoToolbox
   uint32_t cc, smmu, carveout, delay, repeat, samples;
   uint32_t cycles, holdMs, idleMs, resumes, unload, stop, mmcxFloor, step, vt, enc;
+  uint32_t turn[BALDUR_VIDEO_SWITCHES] = {};
 };
 Args gArgs;
+}  // namespace
+bool baldurvideo::gFix = false;
+// baldur-video-watch and debug.baldur_video_watch.
+extern "C" uint32_t baldur_video_switch(uint32_t which) { return __atomic_load_n(&gArgs.turn[which], __ATOMIC_RELAXED); }
+namespace {
 extern "C" int baldur_video_vt_attach(bool publishNow);
 
 // baldur-video-NAME=, or upstream's spelling sm8750-video-NAME=.
@@ -94,6 +102,7 @@ void readArgs(uint32_t level)
   gArgs.step = bootArg("step", 0, 5);
   gArgs.vt = bootArg("vt", 1, 1);
   gArgs.enc = bootArg("enc", 0, 1);
+  baldurvideo::gFix = bootArg("fix", 0, 1) != 0;
   gArgs.cc = bootArg("cc", 1, 1);
   gArgs.smmu = bootArg("smmu", 2, 2);
   gArgs.carveout = bootArg("carveout", 0, 1);
@@ -108,6 +117,7 @@ void readArgs(uint32_t level)
   gArgs.resumes = bootArg("resumes", 3, 1000);
   gArgs.unload = 1;   // a step never leaves the core's firmware behind
   gArgs.stop = bootArg("stop", 0, kStepDone);
+  gArgs.turn[BALDUR_VIDEO_WATCH] = bootArg("watch", 0, 1);
   gArgs.mmcxFloor = bootArg("mmcx-floor", kDisplayFloor, 0x1a0);
   if (gArgs.mmcxFloor < kDisplayFloor) gArgs.mmcxFloor = kDisplayFloor;
 }
@@ -143,7 +153,7 @@ LogBudget gTalk = {1100, 0, 0}, gTrouble = {300, 0, 0};
 
 bool trouble(const char *format)
 {
-  static const char *const words[] = {"FAIL", "fail", "FAULT", "quarantine", "timed out", "timeout", "refused", "first-error stage"};
+  static const char *const words[] = {"FAIL", "fail", "FAULT", "quarantine", "timed out", "timeout", "refused", "first-error"};
   for (const char *word : words)
     if (strnstr(format, word, 400)) return true;
   return false;
@@ -182,6 +192,7 @@ void flushLog()
 void stage(int32_t value, const char *what)
 {
   baldur_video_stage = value;
+  baldur_trail("video stage", uint32_t(value), 0);
   if (value == sm8750video::kStepCtrlStatus) return;
   if (value == sm8750video::kStepHwMode) {
     gHurry = 2;
@@ -240,7 +251,10 @@ uint32_t load(uint64_t pa)
     return 0xffffffffu;
   }
   ++gLoads;
-  return rd32(va + uintptr_t(pa & 0xfff));
+  baldur_register *const mark = baldur_register_in("video", pa);
+  const uint32_t v = rd32(va + uintptr_t(pa & 0xfff));
+  baldur_register_out(mark, pa);
+  return v;
 }
 
 void store(uint64_t pa, uint32_t v)
@@ -251,7 +265,9 @@ void store(uint64_t pa, uint32_t v)
     return;
   }
   ++gStores;
+  baldur_register *const mark = baldur_register_in("video", pa);
   wr32(va + uintptr_t(pa & 0xfff), v);
+  baldur_register_out(mark, pa);
   dsb();
 }
 
@@ -667,6 +683,8 @@ struct KernelHw {
     uint64_t *pagesBuf = nullptr;
     uint64_t pagesBytes = 0;
     bool arenaPrepared = false;
+    IOMemoryMap *views[session::kSlots] = {};
+    unsigned viewCount = 0;
   };
   void dmaOwners(const char *stage)
   {
@@ -727,16 +745,17 @@ struct KernelHw {
   bool dmaAlloc(Dma &d) { return dmaAllocCore(d); }
   bool dmaAllocArena(const Dma &d, Arena &a, uint32_t arenaBytes)
   {
-    if (a.owner || a.cpu || !arenaBytes || (arenaBytes & 4095u) || !d.uc || !d.tablesPa) return false;
+    if (a.owner || !arenaBytes || (arenaBytes & 4095u) || !d.uc || !d.tablesPa) return false;
     auto *o = new ArenaOwner;
     if (!o) return false;
     a.owner = o;
-    static constexpr uint64_t arenaPhysicalMask = 0x0000000ffffff000ull;
     const unsigned arenaPages = arenaBytes / 4096;
     const uint64_t pagesBytes = uint64_t(arenaPages) * sizeof(uint64_t);
     o->pagesBuf = static_cast<uint64_t *>(IOMalloc(pagesBytes));
     o->pagesBytes = o->pagesBuf ? pagesBytes : 0;
-    o->arenaMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), arenaBytes, arenaPhysicalMask);
+    // Without a task the memory gets no addresses in the kernel. The kernel's own zeroed pages, wired by prepare().
+    o->arenaMem = IOBufferMemoryDescriptor::inTaskWithOptions(nullptr, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPageable),
+                                                              arenaBytes, PAGE_SIZE);
     if (!o->pagesBuf || !o->arenaMem) {
       ::note("V11 arena allocation refused bytes %u ledger %llu owners ledger %u arena %u",
              arenaBytes, (unsigned long long)pagesBytes, unsigned(o->pagesBuf != nullptr), unsigned(o->arenaMem != nullptr));
@@ -744,20 +763,18 @@ struct KernelHw {
       return false;
     }
     o->arenaPrepared = o->arenaMem->prepare() == kIOReturnSuccess;
-    uint8_t *arenaCached = o->arenaPrepared ? static_cast<uint8_t *>(o->arenaMem->getBytesNoCopy()) : nullptr;
-    if (!arenaCached) {
+    if (!o->arenaPrepared) {
       dmaFreeArena(a);
       return false;
     }
     bzero(o->pagesBuf, pagesBytes);
-    bzero(arenaCached, arenaBytes);
     a.pages = o->pagesBuf;
     a.bytes = arenaBytes;
     bool ok = true;
     for (unsigned i = 0; ok && i < arenaPages;) {
       IOByteCount segment = 0;
       const uint64_t pa = o->arenaMem->getPhysicalSegment(4096ull * i, &segment, kIOMemoryMapperNone);
-      if (segment < 4096 || (pa & 4095ull)) {
+      if (segment < 4096 || (pa & 4095ull) || (pa + segment - 1) >> 36) {   // the core's bus has 36 bits
         ok = false;
         break;
       }
@@ -766,8 +783,7 @@ struct KernelHw {
       for (unsigned k = 0; k < run; ++k) a.pages[i + k] = pa + 4096ull * k;
       i += run;
     }
-    a.cpu = ok ? reinterpret_cast<volatile uint8_t *>(arenaCached) : nullptr;
-    if (!ok || !a.cpu) {
+    if (!ok) {
       dmaFreeArena(a);
       return false;
     }
@@ -775,10 +791,23 @@ struct KernelHw {
     ::note("V11 session arena allocated %u bytes (%u pages)", arenaBytes, arenaPages);
     return true;
   }
+  volatile uint8_t *dmaMapArena(Arena &a, uint32_t offset, uint32_t bytes)
+  {
+    auto *o = static_cast<ArenaOwner *>(a.owner);
+    if (!o || !o->arenaPrepared || o->viewCount == session::kSlots || offset >= a.bytes || bytes > a.bytes - offset) return nullptr;
+    IOMemoryMap *view = o->arenaMem->createMappingInTask(kernel_task, 0, kIOMapAnywhere, offset, bytes);
+    if (!view) {
+      ::note("no view of %u bytes of the arena", bytes);
+      return nullptr;
+    }
+    o->views[o->viewCount++] = view;
+    return reinterpret_cast<volatile uint8_t *>(view->getVirtualAddress());
+  }
   void dmaFreeArena(Arena &a)
   {
     auto *o = static_cast<ArenaOwner *>(a.owner);
     if (o) {
+      while (o->viewCount) o->views[--o->viewCount]->release();
       if (o->arenaMem) { if (o->arenaPrepared) o->arenaMem->complete(); o->arenaMem->release(); }
       if (o->pagesBuf) IOFree(o->pagesBuf, o->pagesBytes);
       delete o;
@@ -856,7 +885,9 @@ void irisPrimaryIrq(void *)
     __atomic_sub_fetch(&q.inFlight, 1u, __ATOMIC_SEQ_CST);
     return;
   }
+  baldur_register *const mark = baldur_register_in("video irq", kWrapperIntrStatus);
   const uint32_t status = rd32(q.statusVa);
+  baldur_register_out(mark, kWrapperIntrStatus);
   const uint32_t wd = status & kWrapperIntrA2hWd;
   if (wd) {
     // Mirror Linux iris_hfi_isr_handler / iris_vpu_watchdog: keep IRQ masked and
@@ -1216,6 +1247,8 @@ int bringUp(Lease &lease, uint32_t sid)
   auto &core = gBringup;
   if (core.quarantineReason) return core.quarantineReason;
   int rc = core.admit(lease);
+  if (rc)
+    note("V11 session %08x refused, %u open: %s", sid, core.leaseCount(), vload::admitName(core.budget.admit(lease.demand)));
   const bool resident = core.firstHfi;
   if (!rc && !resident) {
     Options options;
@@ -1224,10 +1257,15 @@ int bringUp(Lease &lease, uint32_t sid)
     options.idleMs = gArgs.idleMs;
     options.mmcxFloor = gArgs.mmcxFloor;
     options.mxcFloor = kDisplayFloor;
+    // The start itself needs more than 10 KiB below here (docs/baldur-video.md); a kernel stack has 16.
+    const uint32_t stackLeft = uint32_t(OSKernelStackRemaining());
+    baldur_trail("video first start, bytes of stack left", stackLeft, sid);
+    note("core: starting for session %08x with %u bytes of stack left", sid, stackLeft);
     rc = core.run(options);
     note("core up for the first session: %s", core.rep.summary);
   }
-  if (!rc) rc = core.prepareResidentSession(lease);
+  if (!rc && (rc = core.prepareResidentSession(lease)) == kErrBusy)
+    note("V11 session %08x refused, %u open: no room for its memory (%u bytes)", sid, core.leaseCount(), lease.layout.arenaBytes());
   if (!rc) irisIrqEnable();
   nativeStartTrace(core, sid, resident, rc);
   idleKick();
@@ -1260,6 +1298,30 @@ void coreRestart()   // under gCoreLock
   if (!core.dmaHeld) core.quarantineReason = kErrNoMemory;
   note("core: new start %u of 3 after %d (%s): %s", gRestarts, was, errorName(was), core.dmaHeld ? "ready" : "FAILED, no memory");
 }
+// With baldur-video-fix=1 work runs on a kernel thread of its own and the caller waits for the result. A cold start under the system call that
+// opens a session shares its 16 KiB stack with everything above it; upstream saw "Invalid kernel stack pointer" there.
+template <typename Work> int onOwnStack(const Work &work)
+{
+  if (!baldurvideo::gFix) return work();
+  struct Call { const Work &work; int rc; bool done; } call{work, 0, false};
+  const thread_continue_t body = [](void *argument, wait_result_t) {
+    auto &c = *static_cast<Call *>(argument);
+    const int rc = c.work();
+    IOLockLock(gCoreLock);
+    c.rc = rc;
+    c.done = true;
+    IOLockWakeup(gCoreLock, &c, true);
+    IOLockUnlock(gCoreLock);
+    thread_terminate(current_thread());
+  };
+  thread_t thread = nullptr;
+  if (kernel_thread_start(body, &call, &thread) != KERN_SUCCESS) return kErrNoMemory;
+  thread_deallocate(thread);
+  IOLockLock(gCoreLock);
+  while (!call.done) IOLockSleep(gCoreLock, &call, THREAD_UNINT);
+  IOLockUnlock(gCoreLock);
+  return call.rc;
+}
 bool cleanReject(int rc)
 {
   const auto &core = gBringup;
@@ -1290,11 +1352,11 @@ extern "C" int baldur_video_native_open(uint32_t *sessionId)
   return rc;
 }
 
-extern "C" int baldur_video_native_prepare(uint32_t sid, const codec::Config *format)
+static int prepareDecoder(uint32_t sid, const codec::Config *format)
 {
   // All work here depends on the validated format, not an access unit. VT's
   // synchronous StartSession must finish it before item/window eligibility.
-  if (!baldur_video_native_ready() || !format || !codec::nativeAdmitted(*format)) return -22;
+  if (!format || !codec::nativeAdmitted(*format)) return -22;
   CoreHold hold;
   const int index = gSessions.index(sid);
   if (index < 0 || gDecoders[index] || gEncoders[index]) return -22;
@@ -1362,6 +1424,11 @@ extern "C" int baldur_video_native_prepare(uint32_t sid, const codec::Config *fo
   note("V9j eager-session input-ready session %08x status %d elapsed-us %llu before-dsta-reply 1 ETB %u",
        sid,rc,(unsigned long long)(nowUs()-prepareUs),owner->tx.r.etb);
   return nativeStatus(rc);
+}
+
+extern "C" int baldur_video_native_prepare(uint32_t sid, const codec::Config *format)
+{
+  return baldur_video_native_ready() ? onOwnStack([&] { return prepareDecoder(sid, format); }) : -22;
 }
 
 extern "C" int baldur_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token,
@@ -1440,12 +1507,13 @@ extern "C" int baldur_video_native_poll(uint32_t sid,native::Frame *frame)
   if(!b||b->queued||b->pendingRelease||b->readonly||o.loanActive[f.index])return kErrHfi;
   IOMemoryDescriptor *loan = nullptr;
   if (f.zeroCopySlot < 0) {
+    if(!gBringup.cpuView(o.lease,*b))return kErrNoMemory;   // the picture goes to the program as a copy
     loan=IOSubMemoryDescriptor::withSubRange(gHw.arenaMemory(o.lease.arena),b->off,b->size,kIODirectionInOut);
     if(!loan)return kErrNoMemory;
   }
   o.loans[f.index]=loan;
   o.loanActive[f.index]=true;
-  frame->memory=loan;frame->cpu=loan ? (o.lease.layout.cpu+b->off) : nullptr;frame->length=b->size;
+  frame->memory=loan;frame->cpu=loan ? b->cpu : nullptr;frame->length=b->size;
   frame->iova=b->iova();frame->token=f.token;frame->index=f.index;frame->zeroCopySlot=f.zeroCopySlot;
   const auto &l=o.lease.layout;const auto &psc=o.tx.psc;
   const uint32_t pixelBytes=o.config.depth==10?2:1;
@@ -1824,10 +1892,7 @@ extern "C" int baldur_video_native_enc_prepare(uint32_t sid, const session::EncP
 {
   if (!baldur_video_native_ready() || !params) return -22;
   session::EncGeometry geom;
-  if (!geom.configure(params->width, params->height, params->stage1,
-                      params->rateControl == 2 || params->rateControl == 3, params->hevc, params->bitDepth,
-                      gArgs.soc == SocProfile::Sm8850))
-    return -22;
+  if (!session::encGeometry(geom, *params, gArgs.soc == SocProfile::Sm8850)) return -22;
   CoreHold hold;
   const int index = gSessions.index(sid);
   if (index < 0 || gDecoders[index] || gEncoders[index]) return -22;
@@ -1903,7 +1968,7 @@ extern "C" int baldur_video_native_enc_poll(uint32_t sid, native::EncOutput *out
   if (!o.tx.popOutput(f)) return 1;
   const auto *b = o.lease.layout.find(session::Bitstream, f.index);
   if (!b || f.offset > b->capacity || f.bytes > b->capacity - f.offset) return kErrHfi;
-  out->cpu = o.lease.layout.cpu + b->off + f.offset;
+  out->cpu = b->cpu + f.offset;
   out->bytes = f.bytes;
   out->index = f.index;
   out->flags = f.flags;
@@ -2093,8 +2158,8 @@ void driverThread(void *, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "baldur-video");
   const uint32_t asked = gArgs.level;
-  note("start: baldur-video=%u step=%u idle-ms=%u floor=%#x firmware-in-kernel %u bytes; Iris %#llx VIDEO_CC %#llx INTID %u streams "
-       "%#x/%#x/%#x/%#x carveout %#llx", asked, gArgs.step, gArgs.idleMs, gArgs.mmcxFloor, baldur_video_fw_len,
+  note("start: baldur-video=%u fix=%u step=%u idle-ms=%u floor=%#x firmware-in-kernel %u bytes; Iris %#llx VIDEO_CC %#llx INTID %u streams "
+       "%#x/%#x/%#x/%#x carveout %#llx", asked, unsigned(baldurvideo::gFix), gArgs.step, gArgs.idleMs, gArgs.mmcxFloor, baldur_video_fw_len,
        (unsigned long long)sm8850::kIris, (unsigned long long)sm8850::kVideoCc, kIrisIntid, sm8850::kStreams[0], sm8850::kStreams[1],
        sm8850::kStreams[2], sm8850::kStreams[3], (unsigned long long)sm8850::kCarveout);
   flushLog();
@@ -2149,12 +2214,41 @@ extern "C" void baldur_video_log(const char *format, ...)
   va_end(ap);
 }
 
+// The queues between us and the decoder's firmware, and the first words of what it says when it fails: memory, no register. For VideoWatch.cpp.
+extern "C" unsigned baldur_video_queues(uint32_t *out, unsigned room)
+{
+  unsigned n = 0;
+  const auto &mem = gBringup.mem;
+  if (!mem.uc) return 0;
+  for (unsigned q = 0; q < 3 && n + 2 <= room; ++q) {
+    out[n++] = mem.ld(hfi::qhdr(q) + hfi::kQRead);
+    out[n++] = mem.ld(hfi::qhdr(q) + hfi::kQWrite);
+  }
+  for (uint32_t at = 4; at < 28 && n < room; at += 4) out[n++] = mem.ld(kSfrOffset + at);
+  return n;
+}
+
+// The bank of the address translation that the decoder uses, its offset in the translation's registers; 0 while it has none.
+extern "C" uint32_t baldur_video_bank(void)
+{
+  const auto &plan = gBringup.plan;
+  return plan.bank == ~0u || !plan.pages ? 0 : plan.cb();
+}
+
+extern "C" void baldur_video_switch_set(uint32_t which, uint32_t value)
+{
+  __atomic_store_n(&gArgs.turn[which], value, __ATOMIC_RELAXED);
+  if (which == BALDUR_VIDEO_WATCH) baldur_video_watch(value);
+}
+
 extern "C" void baldur_video_start(void)
 {
   static volatile uint32_t once;
   uint32_t level = 0;
   if (!PE_parse_boot_argn("baldur-video", &level, sizeof level) || !level || __atomic_exchange_n(&once, 1u, __ATOMIC_ACQ_REL)) return;
   readArgs(level > 2 ? 2 : level);
+  baldur_video_switches();
+  baldur_video_watch(baldur_video_switch(BALDUR_VIDEO_WATCH));
   thread_t t = nullptr;
   if (kernel_thread_start(driverThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
   else note("FAILED: no thread");

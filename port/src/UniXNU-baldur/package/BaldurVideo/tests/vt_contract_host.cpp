@@ -264,6 +264,16 @@ static void hevcContractTests() {
       auto request=frameRequest(sample,0,1,0,72,&body);vtcontract::InputReport report;
       CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&cfg)&&!strcmp(report.decision,"sample-format-change"));
     }
+    // baldur-video-fix=1: a sample whose container gives another size than the stream is taken; the codec still has to match.
+    for(uint32_t height:{1072u,1088u}){
+      auto body=sampleFormatBody(fixture.hvcc,false,false,cc("hvc1"),1920,height);Atom at{cc("fdsc"),body.data(),uint32_t(body.size())};
+      CHECK(!vtcontract::sampleFormat(at,cfg));
+      baldurvideo::gFix=true;CHECK(vtcontract::sampleFormat(at,cfg));
+      auto request=frameRequest(sample,0,1,0,72,&body);vtcontract::InputReport taken;
+      CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),taken,&cfg)&&taken.picture.idr);
+      auto wrong=sampleFormatBody(fixture.hvcc,false,false,cc("avc1"),1920,height);Atom bad{cc("fdsc"),wrong.data(),uint32_t(wrong.size())};
+      CHECK(!vtcontract::sampleFormat(bad,cfg));baldurvideo::gFix=false;
+    }
     hevcfixture::Fixture other(depth==8?10:8);auto changed=sampleFormatBody(other.hvcc,false,false,cc("hvc1"),1920,1080);
     Atom fdsc{cc("fdsc"),changed.data(),uint32_t(changed.size())};CHECK(!vtcontract::sampleFormat(fdsc,cfg));
     std::vector<uint8_t> extensions;appendAtom(extensions,cc("hvcC"),fixture.hvcc.data(),uint32_t(fixture.hvcc.size()));extensions.resize(extensions.size()+4);
@@ -364,6 +374,12 @@ static void vp9AndAv1ContractTests() {
     sf.push_back(marker); sf.push_back(sizeof kf0); sf.push_back(sizeof vf1); sf.push_back(marker);
     CHECK(codec::accessUnit(sf.data(), uint32_t(sf.size()), vp9Cfg));
     CHECK(codec::normalized(sf.data(), uint32_t(sf.size()), vp9Cfg));
+    // What a session can begin with: the two together, but not a later one alone.
+    codec::Picture key, inter;
+    CHECK(codec::accessUnit(sf.data(), uint32_t(sf.size()), vp9Cfg, &key) && !codec::needsKey(vp9Cfg, key));
+    CHECK(codec::accessUnit(vf1, sizeof vf1, vp9Cfg, &inter) && codec::needsKey(vp9Cfg, inter));
+    CHECK(codec::waitsForKey(vp9Cfg, inter, 0) && codec::waitsForKey(vp9Cfg, inter, 5 * 60) && !codec::waitsForKey(vp9Cfg, key, 0));
+    CHECK(!codec::waitsForKey(vp9Cfg, inter, codec::kKeyPatience));                         // a stream without key pictures: an error, not black for ever
 
     // fdsc check with unknown idxk 115 + strk="vpcC"
     for (bool sk : {false, true}) {
@@ -399,6 +415,8 @@ static void vp9AndAv1ContractTests() {
       }();
       Atom fdsc{cc("fdsc"), sampleBody.data(), uint32_t(sampleBody.size())};
       CHECK(vtcontract::sampleFormat(fdsc, vp9Cfg));
+      { baldurvideo::gFix = true; codec::Config smaller; CHECK(codec::parseVp9(vpcc, sizeof vpcc, 1920, 1080, smaller));
+        CHECK(vtcontract::sampleFormat(fdsc, vp9Cfg) && !vtcontract::sampleFormat(fdsc, smaller)); baldurvideo::gFix = false; }
     }
   }
   // AV1 av1C + configOBUs prepend check + OBU walker.
@@ -414,11 +432,26 @@ static void vp9AndAv1ContractTests() {
     const uint32_t w1 = codec::normalize(frameObu, sizeof frameObu, out, sizeof out, av1Cfg, true);
     CHECK(w1 == sizeof seqObu + sizeof frameObu && !memcmp(out, seqObu, sizeof seqObu));
     CHECK(codec::normalized(out, w1, av1Cfg));
+    const uint8_t interObu[4] = {0x32, 0x02, 0x30, 0x01}, againObu[3] = {0x1a, 0x01, 0x80};      // an inter frame, shown; "show that one again"
+    codec::Picture key, inter, again;
+    CHECK(codec::accessUnit(frameObu, sizeof frameObu, av1Cfg, &key) && !codec::needsKey(av1Cfg, key));
+    CHECK(codec::accessUnit(interObu, sizeof interObu, av1Cfg, &inter) && inter.showFrame && codec::needsKey(av1Cfg, inter));
+    CHECK(codec::accessUnit(againObu, sizeof againObu, av1Cfg, &again) && codec::needsKey(av1Cfg, again));
     // Reject Main > level 17 (6.1) or 12-bit.
     uint8_t badAv1c[4] = {0x81, 18, 0x0c, 0x00};
     codec::Config bad; CHECK(!codec::parseAv1(badAv1c, 4, 1920, 1080, bad));
     badAv1c[1] = 13; badAv1c[2] = 0x6c; // 12-bit
     CHECK(!codec::parseAv1(badAv1c, 4, 1920, 1080, bad));
+  }
+}
+static void beginTests() {
+  codec::Config hevc, avc;
+  hevc.kind = caps::CodecId::Hevc;
+  avc.kind = caps::CodecId::Avc;
+  for (uint32_t nal = 0; nal < 32; ++nal) {
+    codec::Picture p;
+    p.nalType = nal, p.idr = nal == 19 || nal == 20;
+    CHECK(codec::needsKey(hevc, p) == (nal <= 9) && !codec::needsKey(avc, p));      // CRA and BLA are a beginning too
   }
 }
 static void chromiumAndSafariSampleTests() {
@@ -690,6 +723,12 @@ static void tileTests() {
     for(const char *key:{"PixelFormatType","IOSurfaceProperties","TileWidthPixelAlignment","TileHeightPixelAlignment","TileByteAlignment",
                          "MinimumTileWidth","MaximumTileHeight","MinimumDecodableWidth","DecoderCanClipEdges","MaximumCanvasWidth",
                          "MaximumCanvasRowBytes"})CHECK(text.find(key)!=std::string::npos);
+    // The driver's own message: it fits the buffer of baldur-video-fix=1 and not the one before.
+    const uint8_t uuid[16]={};uint8_t message[vtcontract::kTileStartBytes];
+    for(uint32_t room:{vtcontract::kTileStartBytes,vtcontract::kTileStartBytesBefore}){
+      Writer w(message,room);Plist own;
+      CHECK(vtcontract::tileStart(w,uuid,format,*caps::findById(codec::CodecId::Hevc),own)==(room==vtcontract::kTileStartBytes));
+    }
   }
 }
 static void codecLimitTests()
@@ -712,7 +751,7 @@ int main() {
   avcGapTests();tileTests();
   chromaTests();
   multiSetTests();
-  streamTests();hevcContractTests();chromiumAndSafariSampleTests();capabilitiesTests();vp9AndAv1ContractTests();
+  streamTests();hevcContractTests();chromiumAndSafariSampleTests();capabilitiesTests();vp9AndAv1ContractTests();beginTests();
   uint8_t sample[252], au[287];
   vtwire::put32(sample,248); memcpy(sample+4,session::kAccessUnit+38,248);
   CHECK(vtcontract::sample(sample,sizeof sample));

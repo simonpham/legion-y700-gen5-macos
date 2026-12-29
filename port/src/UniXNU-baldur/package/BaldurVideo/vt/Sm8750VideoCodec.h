@@ -241,6 +241,21 @@ inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *p
   return true;
 }
 
+// A picture that no decoder can begin with, because it is made from pictures before it. A player that opens a new session in the middle of a stream
+// (WebKit after any error) sends these until the next key picture comes, up to some seconds. The firmware answers one with an error that ends the
+// session, and an error makes the player open the next one: 55 in 5.8 s on 2026-12-26. H.264 is left out, it may begin at a recovery point.
+inline bool needsKey(const Config &c, const Picture &p) {
+  switch (c.kind) {
+  case CodecId::Vp9: case CodecId::Av1: return !p.idr;
+  case CodecId::Hevc: return p.nalType <= 9;
+  default: return false;
+  }
+}
+// before: how many have waited already. Films have a key picture every few seconds; a stream that refreshes its picture bit by bit has none at all. That
+// one gets its error after a quarter of a minute (60 a second), so that the player can take its own decoder instead of staying black for good.
+constexpr uint32_t kKeyPatience = 900;
+inline bool waitsForKey(const Config &c, const Picture &p, uint32_t before) { return before < kKeyPatience && needsKey(c, p); }
+
 inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
   Picture out;
   switch (c.kind) {

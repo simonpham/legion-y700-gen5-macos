@@ -34,22 +34,34 @@ static void admissionTests()
   b.remove(&k8b);
   CHECK(b.count == 1 && b.admit(small) == vload::Admit::Ok);
   b.remove(&k8a);
-  // Two 8K30 decoders take the whole 8K60 rate.
+  // Two 8K films and a small one: their frames fit.
   vload::Demand d8a = decoder(7680, 4320), d8b = decoder(7680, 4320), d8c = decoder(320, 240);
-  CHECK(b.add(&d8a) && b.admit(d8b) == vload::Admit::Ok && b.add(&d8b) && b.admit(d8c) == vload::Admit::Mbps);
+  CHECK(b.add(&d8a) && b.admit(d8b) == vload::Admit::Ok && b.add(&d8b) && b.admit(d8c) == vload::Admit::Ok);
   b.remove(&d8a);
   b.remove(&d8b);
 
-  // Per second: an unmeasured decoder counts at 30 fps, a measured one at its rate; 8K60 is the core's.
-  vload::Demand fast = decoder(7680, 4320);
-  fast.measured = true;
-  fast.fps = 60;
-  CHECK(b.admit(fast) == vload::Admit::Ok && b.add(&fast));
-  vload::Demand more = decoder(1920, 1088);
-  CHECK(b.admit(more) == vload::Admit::Mbps);
-  fast.fps = 30;
-  CHECK(b.admit(more) == vload::Admit::Ok);
-  b.remove(&fast);
+  // As Chrome does it: a 4K60 film plays, a second one starts at 1080p, fills its buffer as fast as the core decodes, and goes on in 4K. No film is
+  // refused for what another is handed ahead, only the clock follows.
+  vload::Demand first = decoder(3840, 2160), start = decoder(1920, 1080), second = decoder(3840, 2160);
+  uint64_t now = 1000000;
+  for (unsigned i = 0; i < 150; ++i, now += 8000) first.queued(now, 1000);
+  for (unsigned i = 0; i < 480; ++i, now += 2200) start.queued(now, 1000);
+  CHECK(first.fps == 126 && start.fps == 456 && b.add(&first) && b.add(&start));
+  const uint64_t before = b.cycles();
+  CHECK(b.admit(second) == vload::Admit::Ok && b.add(&second) && b.cycles() > before);
+  // An encoder beside them has the core's rate to itself and the other encoders: 8K60.
+  vload::Demand live, screen;
+  live.mbpf = vload::mbpf(3840, 2160);
+  live.fps = 120;
+  screen.mbpf = live.mbpf;
+  screen.fps = 121;
+  CHECK(b.admit(live) == vload::Admit::Ok && b.add(&live) && b.admit(screen) == vload::Admit::Mbps);
+  screen.fps = 120;
+  CHECK(b.admit(screen) == vload::Admit::Ok);
+  b.remove(&first);
+  b.remove(&start);
+  b.remove(&second);
+  b.remove(&live);
 
   // Sixteen sessions at most; VP9 six of them.
   vload::Demand many[17];
@@ -73,9 +85,9 @@ static void rateTests()
   vload::Demand d = decoder(1920, 1088);
   uint64_t now = 1000000;
   for (unsigned i = 0; i < 60; ++i, now += 16000) d.queued(now, 1000);
-  CHECK(!d.measured && d.fps == vload::kMaximumFps);
+  CHECK(d.fps == vload::kMaximumFps);
   d.queued(now + 100000, 2000);
-  CHECK(d.measured && d.fps == 61 && d.maxInput == 2000 && d.counted == 0);
+  CHECK(d.fps == 61 && d.maxInput == 2000 && d.counted == 0);
   for (unsigned i = 0; i < 3; ++i, now += 500000) d.queued(now + 2000000, 10);
   CHECK(d.fps == vload::kDefaultFps);
 }

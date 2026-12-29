@@ -5,12 +5,15 @@ yzddmr6/onepluspad-2pro-macos 1668881, drivers/soc/video (BSD-2-Clause-Patent, L
 MiaM1ku/Y700-5th-Gen-macOS eccb301, xnu-kit/drivers/soc/video (BSD-2-Clause-Patent)
     SM8850 / VPU 4.0: addresses, clocks, power sequence, streams, firmware ranges, buffer sizes for two pipes (namespace sm8850 in VideoHw.h
     and every isSm8850() branch). Merged three-way; common ancestor yzddmr6 44d293a. Where both had changed a place, yzddmr6's newer text won.
-yzddmr6's shared support files (BSD-2-Clause-Patent): support/LogLine.h; support/Sm8750MmVotes.h (originally unixnu-research's PianoMmVotes.h; the
-    same file as in package/BaldurCamera)
+yzddmr6's shared support files (BSD-2-Clause-Patent): support/LogLine.h; Sm8750MmVotes.h, now in package/BaldurQcom
 Adreno830, NativeAdreno contributors (MIT, notice in LICENSE): support/Sm8750Scm.h, support/Sm8750Scm.c; symbols renamed to BaldurVideoScm*
 Qualcomm, Linux drivers/media/platform/qcom/iris (GPL-2.0-only by its header): VideoGeometry.h, the decoder's buffer sizes. A kernel with this
     archive in it is therefore a combined work with GPL-2.0-only code; that matters when somebody passes binaries on, not for the owner's own use.
-New here: userland/, tests/clip_host.mm, support/BaldurVideo*.h, scripts/build-baldur-video.py
+ht94911/UniXNU-nezha, NezhaIrisVpu4EncHfi.c (BSD-2-Clause-Patent; SM8850, encodes there): the encoder's buffer sizes for VPU 4 with two pipes
+    (VideoEncGeometry.h) and the order of its start (VideoEncSession.h); every such place says BALDUR.
+yzddmr6/onepluspad-2pro-macos userland/video-service and olivezane/UniXNU-caihong 0953c30, ef9ea1e (BSD-2-Clause-Patent): userland/service with
+    build-service.py and tests/service_host.py; the movie layer's test in userland/baldur-film-test.m
+New here: the rest of userland/, tests/clip_host.mm, support/BaldurVideo*.h, scripts/build-baldur-video.py
 
 Changed for this board and kernel (the frame around the hardware sequences; the sequences themselves are the two sources'):
   - a static archive in the kernel instead of a kext; started once by baldur_video_start() when baldur-video says so; levels 1 and 2, and
@@ -22,9 +25,29 @@ Changed for this board and kernel (the frame around the hardware sequences; the 
   - the interrupt through the framework's armcpu_spi_attach/armcpu_spi_mask
   - the core sleeps with sessions open (1.5 s after the last picture) and wakes for the next one; a failure that ended with everything off may be
     tried again up to three times a boot; a core out of service answers "not available now", so VideoToolbox decodes in software
-  - the encoders are there and not offered (baldur-video-enc=1)
+  - the encoders are there and not offered (baldur-video-enc=1); on VPU 4 rates go to the RAW port and both starts are waited for one by one
+  - tests/enc_host.cpp: the encoder's sizes and commands against lists that do not come from this code
   - log lines "BALDUR Video:", held to 1100 lines and then one a second; each stage of the first bring-ups is written to flash before it starts
   - tests: this tablet's RSC, a busy and a silent slot, the four-stream SMMU routes, the owner's firmware file
+
+Corrections of yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent; dev branch, 26 and 27 December 2026; aad0393 and a75cb5c by cyq1017). All of them behind
+baldur-video-fix=1 (support/BaldurVideoFix.h), because none has run on this tablet; without the word the code does what it did:
+  - b9aef62: a session that is invalidated completes every frame first and then answers; a completion that could not be sent is owed again at
+    the end. Without it a program waits for ever: in Chrome every video stops when one is closed. New: tests/vt_dec_host_session.cpp
+  - 613ea53: the tile decoder's first message has 2048 bytes (its property list needs more than 1024): HEIC pictures made of tiles
+  - a476929: a decoder is prepared on a kernel thread of its own, not on the rest of the caller's 16 KiB stack
+  - ae66101: a sample's size is the container's; only its codec must match the session's
+  - 8a9d8e9: the option for a key frame is called EncoderForceKeyframe (VideoToolbox's own spelling)
+  - cc27f7d: every level of HEVC's table A.8 is accepted as a profile's name, and the property list says no type for it
+  - a75cb5c: a surface that IOSurface would not lock is neither read nor written, and not unlocked
+  - aad0393: a session that ended with a routed error can be closed and the core goes on
+  - 4c19514 and c346785: IOSurfaceAllocSize, a picture that ends within a page (854x480) gets the whole page; not behind the switch, it only asks for more
+Ours, on top of b9aef62, after a review by a second model (GPT-6.3 Astra): each answer of the guest is matched to its own request, dinv is answered
+after ten seconds even if the guest stays silent, once, and also when the session is dropped meanwhile; what a session still has to say when it ends
+is tried again for two seconds if the queue is full; a tile session whose first message cannot be sent does not start.
+Not taken from the same days: 7434912 (a refused encoder session no longer restarts the core and with it every film), e91190e (the driver judges
+less of a stream and leaves the rest to the firmware), 6664aae (a line buffer for VPU 3.3; VPU 4 has its own sizes here), 0d74c15 (the core starts
+again after a failure; here it already does, three times a boot), 28042d8 (low-latency rate control), bbeef22 (encoding up to 8K).
 
 Upstream's own notes follow (names, paths and checksums are those of their trees). vt/UPSTREAM is unchanged.
 -------------------------------------------------------------------------------------------------------------------------------------------------

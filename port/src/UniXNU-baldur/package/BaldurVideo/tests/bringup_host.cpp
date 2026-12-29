@@ -755,12 +755,16 @@ struct Model {
   struct ModelArena {
     std::vector<uint64_t> pa;
     std::vector<uint8_t> bytes;
+    uint64_t viewed = 0;
   };
+  // The kernel's addresses for views: IOKit's own map, 16 times 96 MiB, one view at most 96 MiB (IOLib.cpp, kIOPageableMapSize).
+  static constexpr uint64_t kViewMost = 96ull << 20, kViewsMost = 16 * kViewMost;
+  uint64_t viewsLeft = kViewsMost, viewed = 0;
   std::vector<std::unique_ptr<ModelArena>> arenas;
   uint64_t nextArenaPa = 0x900000000ull;
   bool dmaAllocArena(const Dma &, Arena &a, uint32_t arenaBytes)
   {
-    if (f.dmaFail || a.cpu || !arenaBytes || arenaBytes > session::kArenaBytes) return false;
+    if (f.dmaFail || a.owner || !arenaBytes || arenaBytes > session::kArenaBytes) return false;
     if (arenas.empty()) nextArenaPa = 0x900000000ull;
     auto m = std::make_unique<ModelArena>();
     const unsigned arenaPages = arenaBytes / 4096;
@@ -772,17 +776,25 @@ struct Model {
     }
     nextArenaPa += arenaBytes;
     a.owner = m.get();
-    a.cpu = m->bytes.data();
     a.pages = m->pa.data();
     a.bytes = arenaBytes;
     arenas.push_back(std::move(m));
     return true;
+  }
+  volatile uint8_t *dmaMapArena(Arena &a, uint32_t offset, uint32_t bytes)
+  {
+    auto *m = static_cast<ModelArena *>(a.owner);
+    if (!m || uint64_t(offset) + bytes > a.bytes || bytes > kViewMost || bytes > viewsLeft - viewed) return nullptr;
+    m->viewed += bytes;
+    viewed += bytes;
+    return m->bytes.data() + offset;
   }
   void dmaFreeArena(Arena &a)
   {
     for (auto it = arenas.begin(); it != arenas.end(); ++it)
       if (it->get() == a.owner) {
         for (uint64_t pa : (*it)->pa) phys.erase(pa);
+        viewed -= (*it)->viewed;
         arenas.erase(it);
         break;
       }
@@ -1741,8 +1753,8 @@ static void testV4Lifetime()
     const uint8_t *db=x.m->cmdDb(&bytes);
     x.b->opt=x.o; x.b->res=rpmh::resources(db,bytes);
     CHECK(x.b->smmuSetup()==0 && x.b->on()==0 && x.b->smmuApply()==0 && x.b->firmware.load()==0 && x.b->bootCore()==0);
-    CHECK(x.b->tables.pageCount==vsmmu::kMaxSessionTablePages && x.b->ladder.arena.cpu);
-    CHECK(x.b->ladder.layout.iovaBase==session::kArenaBase && x.b->ladder.layout.cpu==x.b->ladder.arena.cpu);
+    CHECK(x.b->tables.pageCount==vsmmu::kMaxSessionTablePages && x.b->ladder.arena.owner);
+    CHECK(x.b->ladder.layout.iovaBase==session::kArenaBase && x.b->ladder.layout.find(session::Raw,0)->cpu);   // the built-in picture is checked
     for (unsigned i=0;i<session::kArenaPages;++i) if (x.b->ladder.layout.mapped(i)) {
       uint64_t pa=0;
       CHECK(x.m->translate(kStreamFirst,session::kArenaBase+4096*i,&pa) && pa==x.b->ladder.arena.pages[i]);
@@ -1784,17 +1796,50 @@ static void testV5DemandLifetime()
     CHECK(x.go() == kOk && x.b->firstHfi);
     const unsigned globalSyncsAfterBoot = x.m->count("smmu global-sync");
     Lease lease;
-    CHECK(x.b->releaseResidentSession(lease) == kOk && lease.arena.cpu == nullptr);
+    CHECK(x.b->releaseResidentSession(lease) == kOk && !lease.arena.owner);
     CHECK(lease.layout.initCodec(caps::CodecId::Vp9, 1920, 1088, 8));
     lease.demand.mbpf = vload::mbpf(1920, 1088);
     CHECK(x.b->prepareResidentSession(lease) == kErrHfi);   // only an admitted session maps an arena
-    CHECK(x.b->admit(lease) == kOk && x.b->prepareResidentSession(lease) == kOk && lease.arena.cpu != nullptr);
+    CHECK(x.b->admit(lease) == kOk && x.b->prepareResidentSession(lease) == kOk && lease.arena.owner);
     CHECK(x.m->count("smmu global-sync") == globalSyncsAfterBoot);
     x.m->f.tlbStuck = true;
-    CHECK(x.b->releaseResidentSession(lease) == kErrSmmu && lease.arena.cpu != nullptr && x.b->quarantineReason == kErrSmmu);
+    CHECK(x.b->releaseResidentSession(lease) == kErrSmmu && lease.arena.owner && x.b->quarantineReason == kErrSmmu);
     x.m->f.tlbStuck = false;
-    CHECK(x.b->releaseResidentSession(lease) == kOk && lease.arena.cpu == nullptr && !x.b->leaseCount());
+    CHECK(x.b->releaseResidentSession(lease) == kOk && !lease.arena.owner && !x.b->leaseCount());
     CHECK(x.m->count("smmu global-sync") == globalSyncsAfterBoot);
+  }
+  // Four 4K films at once. The kernel sees their input buffers and a picture that is copied, not the 312 MiB each of them has.
+  {
+    Run x(6);
+    CHECK(x.go() == kOk && x.b->firstHfi);
+    Lease film[4];
+    uint64_t inputs = 0;
+    for (auto &l : film) {
+      CHECK(l.layout.initCodec(caps::CodecId::Av1, 3840, 2176, 8, 0, true));
+      l.demand.mbpf = vload::mbpf(3840, 2160);
+      l.demand.pipes = 2;
+      CHECK(x.b->admit(l) == kOk && x.b->prepareResidentSession(l) == kOk);
+      for (unsigned i = 0; i < l.layout.used; ++i) {
+        const auto &b = l.layout.buf[i];
+        CHECK((b.cpu != nullptr) == (b.type == session::Bitstream));
+        if (b.type == session::Bitstream) inputs += b.capacity;
+      }
+    }
+    CHECK(x.b->leaseCount() == 4 && x.m->viewed == inputs && inputs < 4 * uint64_t(film[0].layout.arenaBytes()) / 4);
+    // A picture that has to be copied gets its view when it is needed, once.
+    auto *raw = film[1].layout.find(session::Raw, 0);
+    volatile uint8_t *seen = x.b->cpuView(film[1], *raw);
+    CHECK(seen && seen == raw->cpu && x.b->cpuView(film[1], *raw) == seen && x.m->viewed == inputs + raw->capacity);
+    // No view to be had for the next film's input: refused as busy, with nothing left behind.
+    x.m->viewsLeft = x.m->viewed;
+    Lease late;
+    CHECK(late.layout.initCodec(caps::CodecId::Avc, 1280, 720, 8, 4, true));
+    late.demand.mbpf = vload::mbpf(1280, 720);
+    const uint64_t before = x.m->viewed;
+    CHECK(x.b->admit(late) == kOk && x.b->prepareResidentSession(late) == kErrBusy && !late.arena.owner && x.m->arenas.size() == 4);
+    CHECK(x.b->releaseResidentSession(late) == kOk && x.m->viewed == before && x.b->leaseCount() == 4);
+    for (auto &l : film) CHECK(x.b->releaseResidentSession(l) == kOk && !l.layout.find(session::Bitstream, 0)->cpu);
+    CHECK(!x.m->viewed && x.m->arenas.empty() && !x.b->leaseCount());
   }
 }
 
@@ -2208,7 +2253,7 @@ static void testResidentSleepResume()
     CHECK(x.m->count("scm remote0") == remote0 + 1);
     CHECK(x.b->suspendResident() == kOk && x.b->rep.collapses == collapses0 + 1);
     CHECK(lease.layout.initCodec(caps::CodecId::Avc, 1920, 1088, 8));
-    CHECK(x.b->prepareResidentSession(lease) == kOk && !x.b->residentCollapsed && x.b->pst.on && lease.arena.cpu != nullptr);
+    CHECK(x.b->prepareResidentSession(lease) == kOk && !x.b->residentCollapsed && x.b->pst.on && lease.arena.owner);
     CHECK(x.m->count("scm remote1") == remote1 + 1);
     CHECK(x.b->releaseResidentSession(lease) == kOk && x.b->teardown() == kOk && x.m->allOff());
   }
@@ -2522,7 +2567,30 @@ struct Sm8850Model {
       if (l.find(text) != std::string::npos) return true;
     return false;
   }
-  void delayUs(uint32_t us) { now += us; }
+  // The bridges between the decoder and the memory's network come out of their reset whole only after all four resets stood together for 400 us (the
+  // manufacturer's driver). Let go earlier they stop the network at the next film: it did so on the tablet, once in some fifty power-ups.
+  uint32_t waysHeldUs = 0;
+  unsigned waysReset = 0;
+  uint32_t &aresReg(unsigned i)
+  {
+    const uint64_t pa[4] = {kGcc + sm8850::kGccVideoAxi0, kGcc + sm8850::kGccVideoAxi1, sm8850::kVideoCc + sm8850::kCcMvs0cFreerun,
+                            sm8850::kVideoCc + sm8850::kCcMvs0Freerun};
+    return R(pa[i]);
+  }
+  unsigned waysInReset() { unsigned n = 0; for (unsigned i = 0; i < 4; ++i) n += (aresReg(i) & kCbcrAres) != 0; return n; }
+  void aresChange(uint32_t from, uint32_t to)       // before the register changes
+  {
+    if (!(from & kCbcrAres) && (to & kCbcrAres) && !waysInReset()) waysHeldUs = 0;
+    if ((from & kCbcrAres) && !(to & kCbcrAres)) {
+      if (waysHeldUs < 400) violation("a reset is let go after %u us with all four held", waysHeldUs);
+      if (waysInReset() == 1) ++waysReset;
+    }
+  }
+  void delayUs(uint32_t us)
+  {
+    now += us;
+    if (waysInReset() == 4) waysHeldUs += us;
+  }
   void sleepMs(uint32_t ms) { now += uint64_t(ms) * 1000; }
   uint64_t nowUs() { return now; }
   void barrier() {}
@@ -2681,6 +2749,7 @@ struct Sm8850Model {
       event(o == sm8850::kGccVideoAxi0 ? "reset axi0" : "reset axi1");
       if (mvs0cOn()) violation("SM8850 GCC ARES while MVS0C GDSC on");
     }
+    if (o == sm8850::kGccVideoAxi0 || o == sm8850::kGccVideoAxi1) aresChange(old, v);
     R(kGcc + o) = v;
   }
 
@@ -2771,6 +2840,7 @@ struct Sm8850Model {
       event(o == sm8850::kCcMvs0cFreerun ? "reset core" : "reset vcodec0");
       if (mvs0cOn()) violation("SM8850 VIDEO_CC ARES with MVS0C on");
     }
+    if (o == sm8850::kCcMvs0cFreerun || o == sm8850::kCcMvs0Freerun) aresChange(R(sm8850::kVideoCc + o), v);
     const int ri = rcgIndex(o);
     if (ri >= 0 && o == rcgBase(ri) && (v & kRcgUpdate)) rcgs[ri].pending = true;
     const uint32_t prev = R(sm8850::kVideoCc + o);
@@ -2934,7 +3004,6 @@ struct Sm8850Model {
     d.owner = this;
     d.pages = sessionPa.data();
     sessionArena.assign(arenaBytes, 0);
-    d.cpu = sessionArena.data();
     d.bytes = arenaBytes;
     for (unsigned i = 0; i < arenaPages; ++i) {
       d.pages[i] = 0x900000000ull + uint64_t(i) * 4096;
@@ -2942,6 +3011,7 @@ struct Sm8850Model {
     }
     return true;
   }
+  volatile uint8_t *dmaMapArena(Arena &, uint32_t offset, uint32_t) { return sessionArena.data() + offset; }
   void dmaFreeArena(Arena &d) { sessionPa.clear(); sessionArena.clear(); d = Arena{}; }
   void dmaFree(Dma &d) { ++dmaFrees; phys.clear(); d.uc = nullptr; d.tables = nullptr; }
   bool dmaRd(uint16_t sid, uint32_t iova, uint32_t *v)
@@ -3203,6 +3273,22 @@ static void testSm8850Bringup()
     CHECK(m->first("pll3 latch 25") >= 0 && m->first("vote mxc 3") > m->first("pll3 latch 25"));
     CHECK(b->teardown() == kOk && m->allOff() && m->violations.empty());
   }
+  // BALDUR: every power-off, the sleep between two films as well, resets the ways to the memory once, and long enough (the model watches).
+  {
+    auto m = std::make_unique<Sm8850Model>();
+    auto b = std::make_unique<Bringup<Sm8850Model>>(*m);
+    b->firmware.pinBytes = 0;
+    b->firmware.pinSha = nullptr;
+    Options o;
+    o.soc = SocProfile::Sm8850;
+    o.level = 6;
+    CHECK(b->run(o) == kOk && b->firstHfi && b->pst.on && !m->waysReset);
+    for (unsigned film = 1; film <= 3; ++film) {
+      CHECK(b->idleCollapse() == kOk && !b->pst.on && m->waysReset == film && !m->waysInReset());
+      CHECK(b->resumeResident() == kOk && b->pst.on && m->waysReset == film);
+    }
+    CHECK(b->teardown() == kOk && m->allOff() && m->waysReset == 4 && m->violations.empty());
+  }
   // F. Boot #2 regression: SM8850 cmd-db with >16 ARC entries (20 active levels, 32- and 40-entry padded aux tables)
   //    and an empty slave header slot 0 before ARC/BCM slots + zero-address placeholder entry.
   {
@@ -3268,7 +3354,7 @@ static void testSm8850Bringup()
     Lease lease;
     lease.demand.mbpf = vload::mbpf(1920, 1088); lease.demand.pipes = 2;
     CHECK(b->admit(lease) == kOk && lease.layout.initCodec(caps::CodecId::Avc, 1920, 1088, 8, 6, true));
-    CHECK(b->prepareResidentSession(lease) == kOk && lease.arena.cpu);
+    CHECK(b->prepareResidentSession(lease) == kOk && lease.arena.owner);
     const uint32_t iova = lease.layout.iovaBase;
     const uint64_t page = vsmmu::walk(b->tables, iova);
     CHECK(page && b->configureExternalBuffers(lease, 8 * 4096u, 4));
@@ -3286,7 +3372,7 @@ static void testSm8850Bringup()
     CHECK(b->teardown() == kOk && !b->dmaHeld && !m->fw.authed);
     b->quarantineReason = kErrHfi;
     CHECK(b->unbindAllExternalBuffers(lease, rel, true) == kOk && released == 1);
-    CHECK(b->releaseResidentSession(lease) == kOk && !lease.arena.cpu && !b->leaseCount());
+    CHECK(b->releaseResidentSession(lease) == kOk && !lease.arena.owner && !b->leaseCount());
     CHECK(m->mm1 != kBcmMm1On && m->violations.empty());
   }
   // BALDUR 3: another driver changes the SMMU between our plan and our routes: look again, twice at most here.

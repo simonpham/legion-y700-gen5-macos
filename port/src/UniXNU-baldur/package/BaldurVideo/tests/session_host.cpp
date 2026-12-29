@@ -320,7 +320,7 @@ static void happy(unsigned n)
   p.readonly = true;
   Layout l;
   CHECK(l.init());
-  l.cpu=p.arena.data();SelfTest<Peer> s(p,l);
+  l.view(p.arena.data());SelfTest<Peer> s(p,l);
   CHECK(s.run() == 0);
   CHECK(!s.r.error && !s.r.close && s.r.closed && s.r.checksum && s.r.decoded == 1);
   CHECK(s.r.etb == 1 && s.r.ebd == 1 && s.r.psc == 1 && s.r.releases == 5 && s.r.last && s.r.drainAck);
@@ -393,7 +393,7 @@ static void negative(unsigned kind)
     p.dropDrainAck = true;
     break;
   }
-  l.cpu=p.arena.data();SelfTest<Peer> s(p,l);
+  l.view(p.arena.data());SelfTest<Peer> s(p,l);
   CHECK(s.run() != 0);
   CHECK(s.r.error && p.hw.clock <= 8000000);
   CHECK(!s.r.checksum || kind == 5 || kind == 6 || kind == 7 || kind == 14 || kind == 16);
@@ -415,7 +415,7 @@ static void malformed()
   Peer p;
   Layout l;
   CHECK(l.init());
-  l.cpu=p.arena.data();SelfTest<Peer> s(p,l);
+  l.view(p.arena.data());SelfTest<Peer> s(p,l);
   s.deadline = 100000;
   auto pkt = Peer::packet(0x03000162, 0, 2, 1, {1});
   std::vector<uint32_t> b = {68, kSessionId, 0, 0, 0, 0, 0, 1};
@@ -440,7 +440,7 @@ static void malformed()
   CHECK(s.receive(bad.data(), 68) != 0);
   // Wrong bank/offset/session, duplicate buffer return and unsanctioned release cannot mutate a live entry.
   Peer q;
-  l.cpu=q.arena.data();SelfTest<Peer> u(q,l);
+  l.view(q.arena.data());SelfTest<Peer> u(q,l);
   u.deadline = 100000;
   u.rawStarted = true;
   auto &raw = *l.find(Raw, 0);
@@ -462,7 +462,7 @@ static void nativeTests()
     vtwire::put32(sample, 248); memcpy(sample + 4, kAccessUnit + 38, 248);
     CHECK(vtcontract::normalize(sample, sizeof sample, normalized, sizeof normalized) == sizeof normalized);
     p.expectedInput.assign(normalized, normalized + sizeof normalized); p.expectedToken = token;
-    Layout l; CHECK(l.init()); l.cpu=p.arena.data();SelfTest<Peer> tx(p,l);
+    Layout l; CHECK(l.init()); l.view(p.arena.data());SelfTest<Peer> tx(p,l);
     CHECK(tx.nativeInput(0x56351234, normalized, sizeof normalized, token));
     CHECK(tx.transaction() == 0 && tx.r.decoded == 1 && tx.r.drainAck && tx.r.last);
     CHECK(p.activeSid == 0x56351234 && p.stops == 0 && p.closes == 0);
@@ -479,8 +479,8 @@ static void routingTests()
   Peer p;
   Layout la, lb;
   CHECK(la.init() && lb.init());
-  la.cpu = p.arena.data();
-  lb.cpu = p.arena.data();
+  la.view(p.arena.data());
+  lb.view(p.arena.data());
   SelfTest<Peer> a(p, la), b(p, lb);
   a.streaming = b.streaming = true;
   a.sessionId = 0x56360001;
@@ -506,6 +506,21 @@ static void routingTests()
   }
   p.reply({Peer::packet(Stop, 4, 1, 0)}, 0x56360004);
   CHECK(a.pump() == 0 && p.router.dropped == 2 && p.router.delivered == 2);
+  // baldur-video-fix=1: a routed session error handled by shutdown(true, true) without a pump of its own closes by STOP and CLOSE.
+  {
+    baldurvideo::gFix = true;
+    b.openSent = b.inputStarted = true;
+    p.opened = true;
+    p.activeSid = b.sessionId;
+    const unsigned stopsBefore = p.stops, closesBefore = p.closes;
+    p.reply({Peer::packet(0x04000001, 4, 1, 0)}, b.sessionId);
+    CHECK(a.pump() == 0 && b.r.error == kErrHfi && b.routedError == kErrHfi && !b.coreFatal);
+    CHECK(b.sessionRecoverable());
+    CHECK(b.shutdown(true, true) == 0 && b.r.closed && p.stops == stopsBefore + 1 && p.closes == closesBefore + 1);
+    b.openSent = b.inputStarted = b.r.closed = false;
+    b.r.error = 0;
+    baldurvideo::gFix = false;
+  }
   // At most one route per session the core admits.
   std::vector<std::unique_ptr<SelfTest<Peer>>> more;
   for (unsigned i = 2; i < vload::kMaxSessions; ++i) {
@@ -524,7 +539,7 @@ static void routingTests()
   CHECK(!a.sessionRecoverable() && !b.sessionRecoverable());
 }
 static void generalGeometryTests() {
-  Peer p;Layout layout;CHECK(layout.initCodec(caps::CodecId::Avc,1920,1088,8));layout.cpu=p.arena.data();SelfTest<Peer> tx(p,layout);
+  Peer p;Layout layout;CHECK(layout.initCodec(caps::CodecId::Avc,1920,1088,8));layout.view(p.arena.data());SelfTest<Peer> tx(p,layout);
   tx.streaming=true;tx.activeWidth=1920;tx.activeHeight=1080;
   tx.expectedProfile=4;tx.expectedLevel=11;
   tx.psc.resolution=0x07800440;tx.psc.crop[0]=0;tx.psc.crop[1]=8;
@@ -553,7 +568,7 @@ static void generalGeometryTests() {
   // refs=16 H.264 stream (minDpb=16) reserves 20 DPB slots so firmware PSC N=18 passes cleanly.
   {
     Peer p16;Layout l16;CHECK(l16.initCodec(caps::CodecId::Avc,1920,1088,8,16));
-    l16.cpu=p16.arena.data();SelfTest<Peer> tx16(p16,l16);
+    l16.view(p16.arena.data());SelfTest<Peer> tx16(p16,l16);
     tx16.streaming=true;tx16.activeWidth=1920;tx16.activeHeight=1080;
     tx16.expectedProfile=4;tx16.expectedLevel=15;
     tx16.psc.resolution=0x07800440;tx16.psc.crop[0]=0;tx16.psc.crop[1]=8;
@@ -568,7 +583,7 @@ static void hevcProtocolTests() {
   for(uint32_t depth : {8u,10u})for(uint32_t kind : {1u,0x10u,0x20u,0x40u}) {
     Peer p;p.hevc=true;p.depth=depth;p.hevcPicture=kind;p.firmwareMinimum=6;
     CHECK(p.hg.configure(caps::CodecId::Hevc,320,256,depth));
-    Layout layout;CHECK(layout.initCodec(caps::CodecId::Hevc,320,256,depth));p.expectedInputCap=layout.inputBytes();layout.cpu=p.arena.data();SelfTest<Peer> tx(p,layout);
+    Layout layout;CHECK(layout.initCodec(caps::CodecId::Hevc,320,256,depth));p.expectedInputCap=layout.inputBytes();layout.view(p.arena.data());SelfTest<Peer> tx(p,layout);
     for(unsigned i=0;i<layout.rawCount;++i) {
       const auto &raw=*layout.find(Raw,i);
       std::fill(p.arena.begin()+raw.off,p.arena.begin()+raw.off+raw.capacity,0x5c);
@@ -610,7 +625,7 @@ static void hevcProtocolTests() {
   // A 4K10 returned PSC may shrink coded2176 to2160 only if all capacities
   // still fit. Only buffer/format-sizing fields (resolution, crop, depth, N)
   // are required; profile/level/tier are adopted like Linux iris.
-  Peer p;Layout layout;CHECK(layout.initCodec(caps::CodecId::Hevc,3840,2176,10));layout.cpu=p.arena.data();SelfTest<Peer> tx(p,layout);
+  Peer p;Layout layout;CHECK(layout.initCodec(caps::CodecId::Hevc,3840,2176,10));layout.view(p.arena.data());SelfTest<Peer> tx(p,layout);
   tx.streaming=true;tx.activeWidth=3840;tx.activeHeight=2160;tx.expectedDepth=10;tx.expectedProfile=2;tx.expectedLevel=11;tx.expectedTier=1;
   tx.psc.resolution=(3840u<<16)|2160;tx.psc.depth=0x000a000a;tx.psc.profile=2;tx.psc.level=11;tx.psc.tier=1;tx.psc.n=layout.maxN();tx.psc.returned=0x7ae;
   CHECK(tx.pscSupported());
@@ -622,7 +637,7 @@ static void hevcProtocolTests() {
   CHECK(tx.adoptPscGeometry() && tx.rawPixelStride()==3840 && tx.rawStride()==7680 && layout.rawBytes()==25067520);
   // Rejected PSC still preserves both crop words and the full returned mask
   // before the first-error line; this is the evidence needed on the first boot.
-  Peer bad;Layout small;CHECK(small.initCodec(caps::CodecId::Hevc,320,256,8));small.cpu=bad.arena.data();SelfTest<Peer> rejected(bad,small);
+  Peer bad;Layout small;CHECK(small.initCodec(caps::CodecId::Hevc,320,256,8));small.view(bad.arena.data());SelfTest<Peer> rejected(bad,small);
   rejected.streaming=true;rejected.activeWidth=320;rejected.activeHeight=256;
   rejected.r.stage=FirstPsc;rejected.deadline=UINT64_MAX;
   bad.reply({Peer::packet(Settings,0,1,0),Peer::packet(0x03000103,0,1,1,{0x01400100}),
@@ -640,7 +655,7 @@ static void vp9AndAv1SessionTests() {
     Peer p; p.generalArena = true; p.expectedReleases = 3;
     Layout layout; CHECK(layout.initCodec(caps::CodecId::Vp9, 1280, 540, 8));
     p.hg = layout.geo;
-    layout.cpu=p.arena.data();SelfTest<Peer> tx(p,layout);
+    layout.view(p.arena.data());SelfTest<Peer> tx(p,layout);
     tx.streaming = true; tx.activeWidth = 1280; tx.activeHeight = 540; tx.expectedDepth = 8;
     tx.expectedProfile = 0; tx.expectedLevel = 8; tx.checkGolden = false;
     tx.psc.resolution = (1280u << 16) | 540u; tx.psc.depth = 0x00080008; tx.psc.n = 9;
@@ -697,7 +712,7 @@ static void vp9AndAv1SessionTests() {
   {
     Peer p; p.generalArena = true;
     Layout layout; CHECK(layout.initCodec(caps::CodecId::Vp9, 3840, 2160, 8, 9));
-    layout.cpu=p.arena.data();SelfTest<Peer> tx(p,layout);
+    layout.view(p.arena.data());SelfTest<Peer> tx(p,layout);
     tx.streaming = true; tx.activeWidth = 3840; tx.activeHeight = 2160; tx.expectedDepth = 8;
     tx.expectedProfile = 0; tx.expectedLevel = 8; tx.expectedTier = 0; tx.checkGolden = false;
     tx.r.stage = FirstPsc; tx.deadline = UINT64_MAX;
@@ -714,7 +729,7 @@ static void vp9AndAv1SessionTests() {
 
     Peer p1080; p1080.generalArena = true;
     Layout l1080; CHECK(l1080.initCodec(caps::CodecId::Vp9, 1920, 1088, 8, 9));
-    l1080.cpu=p1080.arena.data();SelfTest<Peer> tx1080(p1080,l1080);
+    l1080.view(p1080.arena.data());SelfTest<Peer> tx1080(p1080,l1080);
     tx1080.streaming = true; tx1080.activeWidth = 1920; tx1080.activeHeight = 1080; tx1080.expectedDepth = 8;
     tx1080.expectedProfile = 0; tx1080.expectedLevel = 6; tx1080.expectedTier = 0; tx1080.checkGolden = false;
     tx1080.initialPsc.crop[0] = 0; tx1080.initialPsc.crop[1] = 8; // stale coded-height padding from prepare
@@ -735,7 +750,7 @@ static void vp9AndAv1SessionTests() {
     Peer p; p.generalArena = true; p.expectedReleases = 4;
     Layout layout; CHECK(layout.initCodec(caps::CodecId::Av1, 640, 480, 10));
     p.hg = layout.geo;
-    layout.cpu=p.arena.data();SelfTest<Peer> tx(p,layout);
+    layout.view(p.arena.data());SelfTest<Peer> tx(p,layout);
     tx.streaming = true; tx.activeWidth = 640; tx.activeHeight = 480; tx.expectedDepth = 10;
     tx.expectedProfile = 0; tx.expectedLevel = 8; tx.expectedTier = 0; tx.checkGolden = false;
     tx.psc.resolution = (640u << 16) | 480u; tx.psc.depth = 0x000a000a; tx.psc.n = 11; tx.initialPsc = tx.psc;
@@ -805,7 +820,7 @@ static void hevcSPictureAndEmptyRawTests() {
   CHECK(p.hg.configure(caps::CodecId::Hevc, 320, 256, 8));
   Layout layout; CHECK(layout.initCodec(caps::CodecId::Hevc, 320, 256, 8));
   p.expectedInputCap = layout.inputBytes();
-  layout.cpu=p.arena.data();SelfTest<Peer> tx(p,layout);
+  layout.view(p.arena.data());SelfTest<Peer> tx(p,layout);
   tx.streaming = true; tx.activeWidth = 320; tx.activeHeight = 256; tx.expectedDepth = 8;
   tx.expectedProfile = 0; tx.expectedLevel = 4; tx.expectedTier = 0;
   tx.psc.resolution = 0x01400100; tx.psc.depth = 0x00080008; tx.psc.profile = 0;
@@ -830,7 +845,7 @@ static void zeroCopySessionRoutingTests() {
   CHECK(p.hg.configure(caps::CodecId::Hevc, 320, 256, 8));
   Layout layout; CHECK(layout.initCodec(caps::CodecId::Hevc, 320, 256, 8));
   p.expectedInputCap = layout.inputBytes();
-  layout.cpu=p.arena.data();SelfTest<Peer> tx(p,layout);
+  layout.view(p.arena.data());SelfTest<Peer> tx(p,layout);
   tx.streaming = true; tx.initialRawCount = 2;
   tx.activeWidth = 320; tx.activeHeight = 256; tx.expectedDepth = 8;
   tx.expectedProfile = 0; tx.expectedLevel = 4; tx.expectedTier = 0;
@@ -888,7 +903,7 @@ static void directZeroWarmupTests() {
   CHECK(p.hg.configure(caps::CodecId::Hevc, 320, 256, 8));
   Layout layout; CHECK(layout.initCodec(caps::CodecId::Hevc, 320, 256, 8));
   p.expectedInputCap = layout.inputBytes();
-  layout.cpu=p.arena.data();SelfTest<Peer> tx(p,layout);
+  layout.view(p.arena.data());SelfTest<Peer> tx(p,layout);
   tx.streaming = true; tx.initialRawCount = 0;
   tx.activeWidth = 320; tx.activeHeight = 256; tx.expectedDepth = 8;
   tx.expectedProfile = 0; tx.expectedLevel = 4; tx.expectedTier = 0;
@@ -975,7 +990,7 @@ static void vpu4DecoderSessionTests()
   CHECK(layout.initCodec(caps::CodecId::Hevc, 320, 256, 10, 0, true));
   CHECK(layout.geo.vpu4x && layout.geo.numPipes == 2 && layout.persistBytes() == 733440u);
   p.expectedInputCap = layout.inputBytes();
-  layout.cpu = p.arena.data();
+  layout.view(p.arena.data());
   SelfTest<PeerSm8850> tx(p, layout);
   tx.streaming = true;
   tx.activeWidth = 320;
@@ -1025,7 +1040,7 @@ static void vpu4DecoderSessionTests()
     CHECK(l4k.initCodec(caps::CodecId::Hevc, 3840, 2176, 10, 6, true));
     CHECK(l4k.geo.vpu4x && l4k.geo.numPipes == 2 && l4k.dpbCount == 10u);
     p4k.expectedInputCap = l4k.inputBytes();
-    l4k.cpu = p4k.arena.data();
+    l4k.view(p4k.arena.data());
     SelfTest<PeerSm8850> t4k(p4k, l4k);
     t4k.streaming = true;
     t4k.activeWidth = 3840;
@@ -1061,7 +1076,7 @@ static void vpu4DecoderSessionTests()
     pw.hevc = true; pw.depth = 8; pw.firmwareMinimum = 4;
     CHECK(pw.hg.configure(caps::CodecId::Hevc, 320, 256, 8, true));
     Layout lw; CHECK(lw.initCodec(caps::CodecId::Hevc, 320, 256, 8, 0, true));
-    lw.cpu = pw.arena.data();
+    lw.view(pw.arena.data());
     SelfTest<PeerSm8850> tw(pw, lw);
     tw.streaming = true; tw.activeWidth = 320; tw.activeHeight = 256; tw.expectedDepth = 8;
     tw.psc.resolution = 0x01400100; tw.psc.depth = 0x00080008; tw.initialPsc = tw.psc;

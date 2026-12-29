@@ -354,6 +354,10 @@ constexpr uint32_t kCcSpare9f24 = 0x9f24;
 
 // Iris VPU 4.0 core register additions (offsets from sm8850::kIris).
 constexpr uint32_t kAonNocResetSync = 0x1f008;       // AON_WRAPPER_MVP_NOC_RESET_SYNCRST
+// How long the four resets at the end of a power-off are held, all together: 400 us, as the manufacturer's own driver for this chip does it
+// (msm_vidc_iris4.c, __power_off_iris4_controller). Linux holds each for 1 us, one after the other, and so did we: too short in a quiet chip. The bridges to
+// the memory's network came out of it half reset, and the first access of the next film stopped the network for good (docs/baldur-video.md, "The stops of 28 December").
+constexpr uint32_t kResetHoldUs = 400;
 constexpr uint32_t kApvBridgeSyncReset = 0xa0174;    // CPU_CS_APV_BRIDGE_SYNC_RESET
 constexpr uint32_t kWrapperEfuseMonitor = 0xb0008;   // WRAPPER_EFUSE_MONITOR
 constexpr uint32_t kEfuseDisableApv = 1u << 27;

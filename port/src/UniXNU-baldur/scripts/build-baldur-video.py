@@ -22,7 +22,7 @@ from baldur_archive_util import (  # noqa: E402
     resolve_context,
 )
 
-CXX = ("BaldurVideo.cpp", "vt/Sm8750VideoVTHost.cpp", "vt/Sm8750VideoVTParavirt.cpp", "vt/Sm8750VideoVTEncHost.cpp")
+CXX = ("BaldurVideo.cpp", "VideoSwitch.cpp", "VideoWatch.cpp", "vt/Sm8750VideoVTHost.cpp", "vt/Sm8750VideoVTParavirt.cpp", "vt/Sm8750VideoVTEncHost.cpp")
 FIRMWARE = "vpu40_2v.mbn"
 CARVEOUT = 8 << 20
 TESTED = "2e6f3df02d75c3a912cab1721395a198f6946877fab25fa635804dbc60b5ce44"  # the build other people's kernels have run

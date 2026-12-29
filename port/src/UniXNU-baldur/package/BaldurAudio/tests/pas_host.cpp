@@ -39,7 +39,7 @@ void *sim_physical(uint64_t pa, uint64_t n)
 }
 extern "C" volatile uint32_t *baldur_audio_map(uint64_t pa, uint64_t n)
 {
-    if (pa == BA_QMP_PA && n == BA_QMP_BYTES) return gMailbox;
+    if (pa == QCOM_AOP_RAM_PA && n == QCOM_AOP_RAM_BYTES) return gMailbox;
     wrong("unknown registers mapped", pa);
     return nullptr;
 }
@@ -48,6 +48,7 @@ extern "C" volatile uint32_t *baldur_audio_map(uint64_t pa, uint64_t n)
 static const QcomRscLayout kLayout = qcom_rsc_layout(0x00040000);
 static struct {bool triggered, stuck, foreign; uint64_t doneAt; int fail, count;} rsc;
 static bool gVoted, gLoaded;                    // the bus, the always-on processor
+static uint32_t gRails[2];                      // lcx, lmx as they stand
 static uint32_t &tcs(uint32_t offset) {return gRsc[(BA_RSC_TCS + offset) / 4];}
 static uint32_t &slot(uint32_t offset) {return tcs(kLayout.tcs_stride * BA_RSC_SLOT + offset);}
 static void vote()
@@ -68,6 +69,7 @@ static void vote()
         tell("%s=%#x", name, value);
         if (rsc.count == rsc.fail) rsc.stuck = true;
         else if (address == 0x50004) gVoted = value == 0x60003fffu;
+        else if (address == 0x30010 || address == 0x30020) gRails[address == 0x30020] = value;
     }
     if (!(control & 1u << 24)) rsc.triggered = false;
     if (rsc.triggered && !rsc.stuck && gTicks >= rsc.doneAt && !(slot(kLayout.status) & 1)) {
@@ -279,7 +281,7 @@ static void fresh()
 {
     gStory.clear();
     rsc = {}; aop = {}; tz = {};
-    gVoted = gLoaded = false;
+    gVoted = gLoaded = false; gRails[0] = gRails[1] = 0;
     memset(gRsc, 0, sizeof gRsc); memset(gIpcc, 0, sizeof gIpcc);
     gRsc[0] = 0x00040000;                       // version 4: the later register layout
     slot(kLayout.status) = 1;
@@ -292,7 +294,7 @@ static void fresh()
 static void takenBack(const char *when)
 {
     if (tz.runs[0] || tz.runs[1]) wrong(when, 1);
-    if (gVoted || (gLoaded && !aop.ignores)) wrong(when, 2);
+    if (gVoted || gRails[0] || gRails[1] || (gLoaded && !aop.ignores)) wrong(when, 2);
 }
 static int start(unsigned stop) {
     const long objects = sim_objects, bytes = gBytes, maps = sim_maps;
@@ -306,6 +308,9 @@ static int rails()
 {
     gRegion[0] = static_cast<uint8_t *>(malloc(BA_ADSP_BYTES));
     gRegion[1] = static_cast<uint8_t *>(malloc(BA_ADSP_DTB_BYTES));
+    fresh();
+    if (baldur_audio_rail("L15B_E0", 0, true) != -12 || rsc.count) wrong("a vote before the DSP's start");
+    (void)baldur_audio_dsp_look(0);             // no partitions here: it only gets the locks ready
     fresh();
     const long objects = sim_objects, bytes = gBytes, maps = sim_maps;
     if (baldur_audio_rail("L15B_E0", 0, true) || rsc.count) wrong("only asking votes");
@@ -342,6 +347,18 @@ int main(int argc, char **argv)
     int rc = start(0);
     printf("start: rc=%d, %.0f ms of waiting\n       %s\n", rc, static_cast<double>(gTicks - began) / 24000, gStory.c_str());
     if (rc || gStory != kGood || !tz.runs[0] || !tz.runs[1] || !gVoted || !gLoaded) wrong("not the expected start");
+
+    // The DSP takes over: its rails and its way to memory are given back, the crystal is not. On trial they are asked for again.
+    gStory.clear();
+    if (baldur_audio_dsp_votes(false) || gStory != "lcx=0 lmx=0 LP0=0x40000000" || gVoted || gRails[0] || gRails[1]) wrong("the start's requests are not given back");
+    printf("       %s\n", gStory.c_str());
+    gStory.clear();
+    if (baldur_audio_dsp_votes(true) || gStory != "LP0=0x60003fff lcx=0xb lmx=0x6") wrong("the start's requests are not made again");
+    for (int n = 1; n <= 3; ++n) {
+        fresh();
+        rsc.fail = n;
+        if (baldur_audio_dsp_votes(false) != -5) wrong("a missing answer is not reported", static_cast<uint64_t>(n));
+    }
 
     for (unsigned stop = 1; stop <= 2; ++stop) {
         fresh();

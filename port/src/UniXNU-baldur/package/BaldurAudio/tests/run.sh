@@ -23,19 +23,25 @@ clang -O2 -Wall -Wextra ${flags%% -O1*} -o "$out/effect" "$here/effect_host.c"
 "$out/effect"
 clang $flags -O2 -o "$out/effect" "$here/effect_host.c" && "$out/effect" > /dev/null
 clang $flags -o "$out/amp" "$here/amp_host.c"
+mkdir -p "$out/service/IOKit" "$out/service/kern" "$out/service/sys"
+for h in IOKit/IOService.h IOKit/IOUserClient.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOPlatformExpert.h IOKit/IOLib.h IOKit/IOLocks.h kern/task.h sys/proc.h; do
+    : > "$out/service/$h"                       # the test has what the file needs
+done
+clang++ -std=c++20 $flags -Wno-unused-parameter -Wno-deprecated-volatile -I"$out/service" -I"$package" -I"$packages" -o "$out/service_host" "$here/service_host.cpp"
+"$out/service_host"
 [ -f "$acf" ] || { echo "SKIPPED: everything that needs $acf"; exit 0; }
 echo "parameter file: $("$out/pure" acf "$acf" | wc -l | tr -d " ") registers for both amplifiers"
 "$out/amp" "$acf" | grep -v '^BALDUR'
 
 for h in IOKit/IOBufferMemoryDescriptor.h IOKit/IODeviceMemory.h IOKit/IOLib.h IOKit/IOLocks.h IOKit/IOMessage.h IOKit/IOService.h IOKit/pwr_mgt/RootDomain.h \
-         kern/clock.h kern/thread.h libkern/c++/OSMetaClass.h mach/kmod.h pexpert/pexpert.h; do
+         kern/clock.h kern/thread.h libkern/c++/OSMetaClass.h mach/kmod.h pexpert/pexpert.h IOKit/IOKitKeysPrivate.h IOKit/IOUserClient.h sys/sysctl.h; do
     mkdir -p "$out/kernel/$(dirname $h)"; echo '#include "mock_kernel.h"' > "$out/kernel/$h"
 done
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 clang $flags -fexceptions -I"$package" -c "$here/stream_chips.c" -o "$out/chips.o"
 clang $flags -fexceptions -I"$package" -c "$here/stream_codec.c" -o "$out/codec.o"
 clang $flags -Wno-unused-but-set-variable -fexceptions -isysroot "$sdk" -I"$packages" -c "$here/stream_hal.c" -o "$out/hal.o"
-for f in QcomSmem QcomSmp2p QcomGlink; do clang $flags -fexceptions -c "$qcom/$f.c" -o "$out/$f.o"; done
+for f in QcomSmem QcomSmp2p QcomGlink Trail; do clang $flags -fexceptions -c "$qcom/$f.c" -o "$out/$f.o"; done
 clang $flags -fexceptions -c "$package/BaldurAudioReach.c" -o "$out/reach.o"
 clang++ -std=c++20 $flags -Wno-unused-parameter -Wno-missing-field-initializers -Wno-deprecated-volatile -I"$out/kernel" -I"$here" -I"$package" -I"$qcom" \
     -I"$packages" -c "$here/stream_host.cpp" -o "$out/stream.o"
@@ -44,7 +50,7 @@ clang++ -std=c++20 $flags -Wno-unused-parameter -Wno-missing-field-initializers 
 clang++ -std=c++20 $flags -Wno-unused-parameter -Wno-missing-field-initializers -Wno-deprecated-volatile -I"$out/kernel" -I"$here" -I"$package" -I"$qcom" \
     -I"$packages" -c "$here/stream_dp.cpp" -o "$out/dp.o"
 clang++ $flags -framework CoreFoundation -framework IOKit -o "$out/stream" "$out/stream.o" "$out/mic.o" "$out/dp.o" "$out/codec.o" "$out/chips.o" "$out/hal.o" "$out/reach.o" \
-    "$out/QcomSmem.o" "$out/QcomSmp2p.o" "$out/QcomGlink.o"
+    "$out/QcomSmem.o" "$out/QcomSmp2p.o" "$out/QcomGlink.o" "$out/Trail.o"
 "$out/stream" "$acf"
 
 original=$lab/ref/ixame_wuji/package/WujiAudioReach
@@ -61,8 +67,8 @@ clang $flags -o "$out/reach_dp" "$here/reach_dp_host.c" "$package/BaldurAudioRea
 clang $flags -I"$qcom" -c "$package/BaldurAudioFirmware.c" -o "$out/firmware.o"
 clang++ -std=c++20 $flags -Wno-unused-parameter -Wno-missing-field-initializers -I"$out/kernel" -I"$here" -I"$package" -I"$qcom" \
     -c "$here/pas_host.cpp" -o "$out/pas.o"
-for f in QcomRpmh QcomQmp QcomMdt FatVolume; do clang $flags -c "$qcom/$f.c" -o "$out/$f.o"; done
-clang++ $flags -o "$out/boot" "$out/pas.o" "$out/firmware.o" "$out/QcomRpmh.o" "$out/QcomQmp.o" "$out/QcomMdt.o" "$out/FatVolume.o"
+for f in QcomRpmh QcomQmp QcomAop QcomMdt FatVolume; do clang $flags -c "$qcom/$f.c" -o "$out/$f.o"; done
+clang++ $flags -o "$out/boot" "$out/pas.o" "$out/firmware.o" "$out/QcomRpmh.o" "$out/QcomQmp.o" "$out/QcomAop.o" "$out/QcomMdt.o" "$out/FatVolume.o"
 "$out/boot" rails
 if [ -f "$private/modem_b.img" ]; then
     clang $flags -I"$qcom" -o "$out/firmware" "$here/firmware_host.c" "$qcom/FatVolume.c" "$qcom/QcomMdt.c"

@@ -39,6 +39,7 @@ static uint32_t simWrite(uint8_t *out, uint32_t capacity, uint32_t port, uint32_
 extern "C" void baldur_sensors_link(QcomGlink *, void (*)(void)) {}
 extern "C" void baldur_sensors_service(uint32_t) {}
 extern "C" uint32_t baldur_sensors_pace(uint32_t ms) {return ms;}
+extern "C" int cpu_number(void) {return 0;}   // Trail.c: which core waits for a register
 static uint32_t gTurned = 90;
 extern "C" uint32_t baldur_panel_turn(void) {return gTurned;}
 #undef baldur_audio_ar_write
@@ -51,6 +52,18 @@ void sheng_audio_service_start(void) {native_audio_service[0] = 1; sim_hal_servi
 int sim_service_there(void) {return native_audio_service[0] == 1;}
 }
 SimTask *const kernel_task = nullptr;
+
+// What the DSP's start asked for (BaldurAudioPas.cpp), and the switch for it.
+static struct {bool held = true; int asked = 0; sysctl_oid *oid = nullptr;} started;
+sysctl_oid_list sysctl__debug_children;
+void sysctl_register_oid(sysctl_oid *oid) {started.oid = oid;}
+int sysctl_io_number(sysctl_req *request, long long now, size_t, void *value, int *changed)
+{
+    request->out = now;
+    *changed = request->newptr;
+    if (request->newptr) *static_cast<uint32_t *>(value) = static_cast<uint32_t>(request->value);
+    return 0;
+}
 
 namespace sim {
 
@@ -105,6 +118,17 @@ double room(double t, int channel)
     return 0.25 * (x < 0.5 ? 4 * x - 1 : 3 - 4 * x);
 }
 
+// ---- the doorbell (BaldurPlatform/BaldurBell.cpp) --------------------------------------------------------------------------------------
+
+struct Bell {
+    bool there, broken;                         // the kernel has one; it does not ring any more
+    volatile uint32_t *news;
+    uint32_t rang;
+    void ring() {if (there && news && !broken) {++rang; baldur_news(news);}}
+} gChime;
+struct Rest {const void *event; uint64_t until; bool over;} gRest, gOtherRest[4];     // the driver's own thread, the others
+uint64_t gRests, gRestsAt, gRestsFor;           // of the driver's own thread
+
 // ---- the DSP ------------------------------------------------------------------------------------------------------------------------
 
 void screenReceive(uint32_t token, uint32_t op, const uint8_t *d, uint32_t bytes);      // stream_screen.h
@@ -116,6 +140,7 @@ struct Dsp {
     bool opened[4], prepared[4], running[4];    // 0 speaker, 1 stream, 2 microphones, 3 capture stream
     uint32_t configured, refuse, mapped, loseDone;
     uint64_t readyAt, frameworkAt, nextAt;
+    bool alone = false;                                                     // has taken over the requests of its start
     double slower = 1;
     // Capture.
     struct Read {uint32_t offset, token;};
@@ -324,16 +349,20 @@ struct Dsp {
             if (qcom_smem_partition(&sm, BA_ADSP_PID, 0, &part)) {wrong("no partition"); return;}
             qcom_smp2p_init_out(&state, reinterpret_cast<volatile uint32_t *>(item(BA_SMP2P_IN, QCOM_SMP2P_ITEM_BYTES)), BA_ADSP_PID, 0);
             entry = qcom_smp2p_add_entry(&state, "slave-kernel");
-            (void)qcom_smp2p_update(&state, entry, 6, 6);
+            (void)qcom_smp2p_update(&state, entry, 2, 2);
         }
         if (!up) return;
+        if (!alone && gTicks >= readyAt + 27 * kMs) {                       // m3-log63: ready, and 27 ms later it asks for itself
+            alone = true;
+            (void)qcom_smp2p_update(&state, entry, 4, 4);
+        }
         uint32_t at = 0, size = 0;
         if (!linked && gTicks >= readyAt + 60 * kMs && !qcom_smem_find(&sm, &part, BA_ITEM_GLINK, &at, &size)) {
             volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(gSmem + at);
             uint32_t txAt = 0, txSize = 0;
             if (qcom_smem_find(&sm, &part, BA_ITEM_GLINK_TX, &txAt, &txSize)) return;
             const QcomGlinkFifo ours = {&d[3], &d[2], item(BA_ITEM_GLINK_RX, 0x4000), 0x4000}, theirs = {&d[1], &d[0], gSmem + txAt, txSize};
-            qcom_glink_init(&g, ours, theirs, nullptr, nullptr);
+            qcom_glink_init(&g, ours, theirs, [](void *) {gChime.ring();}, nullptr);
             // Init clears the index the driver has already moved; put it back as a real DSP would find it.
             const QcomGlinkClient client = {[](void *, QcomGlinkChannel *, int) {}, [](void *s, QcomGlinkChannel *, const uint8_t *m, uint32_t n) {static_cast<Dsp *>(s)->receive(m, n);}};
             static uint8_t other[512];
@@ -773,6 +802,39 @@ int IOLockSleepDeadline(IOLock *l, void *event, AbsoluteTime until, UInt32)
     l->held = 1;
     return 0;
 }
+static Rest &restOfThis() {return !Other::current ? gRest : gOtherRest[Other::current == &other ? 0 : Other::current == &second ? 1 : Other::current == &third ? 2 : 3];}
+wait_result_t assert_wait_timeout(event_t event, int, uint32_t n, uint32_t scale)
+{
+    if (restOfThis().event) wrong("a thread rests twice");
+    restOfThis() = {event, gTicks + static_cast<uint64_t>(n) * scale * 3 / 125, false};
+    return 0;
+}
+kern_return_t thread_wakeup(event_t event)
+{
+    if (gRest.event == event) gRest.over = true;
+    for (Rest &r : gOtherRest) if (r.event == event) r.over = true;
+    return KERN_SUCCESS;
+}
+wait_result_t thread_block(thread_continue_t)
+{
+    Rest &r = restOfThis();
+    if (!r.event) wrong("a thread blocks without a reason to go on");
+    if (Other::current) {
+        if (!r.over && gTicks < r.until) Other::current->sleep(r.until - gTicks, &r.over);
+    } else {
+        ++gRests;
+        while (gTicks < r.until && !r.over) passTo(gTicks + kStep < r.until ? gTicks + kStep : r.until);
+    }
+    r = {};
+    return 0;
+}
+extern "C" bool baldur_bell_listen(uint32_t client, uint32_t signals, volatile uint32_t *news)
+{
+    if (client != 3 || signals != (1u << 0 | 1u << 2)) wrong("another doorbell", static_cast<int>(client));
+    if (gChime.there) gChime.news = news;
+    return gChime.there;
+}
+extern "C" uint32_t baldur_bell_rang(uint32_t) {return gChime.rang;}
 void *IOMallocZero(size_t n) {++gAllocations; return calloc(1, n);}
 void *IOMallocZeroData(size_t n) {++gAllocations; return calloc(1, n);}
 void IOFree(void *p, size_t) {free(p);}
@@ -841,6 +903,14 @@ volatile uint32_t *baldur_audio_map(uint64_t pa, uint64_t bytes)
     return nullptr;
 }
 int baldur_audio_dsp_look(unsigned) {return 0;}
+int baldur_audio_dsp_votes(bool held)
+{
+    if (held == started.held) wrong("asked for what stands already");
+    if (!held && !dsp.alone) wrong("the start's requests taken back before the DSP asks for itself");
+    started.held = held;
+    ++started.asked;
+    return 0;
+}
 int baldur_audio_dsp_start(unsigned stop, unsigned, volatile uint32_t *)
 {
     IOSleep(900);
@@ -874,6 +944,13 @@ static Result simulate(uint64_t seconds)
     return r;
 }
 
+// The switch debug.baldur_audio_votes, as the user at the screen turns it.
+static void votes(int to)
+{
+    sysctl_req r = {true, to, 0};
+    if (started.oid->oid_handler(started.oid, nullptr, 0, &r)) wrong("the switch refuses");
+}
+
 struct Scenario {const char *name; const char *what; uint64_t seconds; std::function<void()> prepare; std::function<const char *(const Result &)> expect;};
 #define EXPECT(condition) if (!(condition)) return "expected: " #condition
 static const std::vector<Scenario> scenarios = {
@@ -892,6 +969,24 @@ static const std::vector<Scenario> scenarios = {
         EXPECT(server.device && a->starts == 2 && watch.opened == 4 && r.compared > 2 * 48000 * 10 && !a->stalls && !a->broken && !native_audio_sync[0]);
         EXPECT(sim_chip_audible(0) && sim_chip_attenuation(0) == 224 && !a->page->out_late && !a->page->out_holes && !server.lost);
         EXPECT(word(gSmmu, 0x800) == 0x80801001u && word(gSmmu, 0x804) == 0x80201041u && word(gSmmu, 0xc00) == 0x4f); return nullptr;}},
+    {"bell", "the DSP rings a doorbell: the same sound with far fewer looks", 40, [] {
+        gArguments = {{"baldur-audio", 2}}; gChime.there = true;
+        at(42000, [] {server.start();}); at(50000, [] {gRestsAt = gRests;}); at(60000, [] {gRestsFor = gRests - gRestsAt;}); at(62000, [] {server.stop();}); at(75000, [] {server.start();});
+    }, [](const Result &r) -> const char * {
+        printf("    %llu looks a second while it plays\n", gRestsFor / 10);
+        EXPECT(server.device && a->starts == 2 && r.compared > 2 * 48000 * 10 && !a->stalls && !a->broken && !a->page->out_late && !a->page->out_holes && !server.lost);
+        EXPECT(gChime.rang > 1000 && gRestsFor && gRestsFor < 10 * 260); return nullptr;}},
+    {"crack", "the doorbell breaks while a sound plays: nothing is missing", 40, [] {
+        gArguments = {{"baldur-audio", 2}}; gChime.there = true;
+        at(42000, [] {server.start();}); at(50000, [] {gChime.broken = true;}); at(62000, [] {server.stop();}); at(75000, [] {server.start();});
+    }, [](const Result &r) -> const char * {
+        EXPECT(server.device && a->starts == 2 && r.compared > 2 * 48000 * 10 && !a->stalls && !a->broken && !a->page->out_late && !a->page->out_holes && !server.lost);
+        return nullptr;}},
+    {"held", "the requests of the DSP's start stay while nobody asks otherwise", 25, [] {gArguments = {{"baldur-audio", 2}};}, [](const Result &) -> const char * {
+        EXPECT(started.oid && !strcmp(started.oid->oid_name, "baldur_audio_votes") && started.held && !started.asked && dsp.alone); return nullptr;}},
+    {"votes", "taken back before the start and while a sound plays, asked for again and taken back once more", 40, [] {
+        gArguments = {{"baldur-audio", 2}}; at(1000, [] {votes(0);}); at(42000, [] {server.start();}); at(50000, [] {votes(1);}); at(54000, [] {votes(0);});},
+        [](const Result &r) -> const char * {EXPECT(!started.held && started.asked == 3 && r.compared > 48000 && !gBroken); return nullptr;}},
     {"onset", "nothing of a sound is lost at its beginning (stream idle, then start)", 30, [] {
         gArguments = {{"baldur-audio", 2}}; at(60000, [] {server.start();});
     }, [](const Result &r) -> const char * {
@@ -957,6 +1052,9 @@ static const std::vector<Scenario> scenarios = {
     {"onebad", "a single failed transfer changes nothing", 30, [] {
         gArguments = {{"baldur-audio", 2}}; at(42000, [] {server.start();}); at(60000, [] {sim_chips_bus(1, 60000);});
     }, [](const Result &) -> const char * {EXPECT(!a->broken && watch.opened == 2 && sim_chip_audible(0)); return nullptr;}},
+    {"badnote", "the bus hangs as the supply is read for the log: the amplifiers still go off in time", 30, [] {
+        gArguments = {{"baldur-audio", 2}}; at(42000, [] {server.start(); sim_chips_bus_at_note(4, 60000);});
+    }, [](const Result &) -> const char * {EXPECT(a->broken && sim_chip_reset(0) && sim_chip_reset(1)); return nullptr;}},
     {"stall", "the DSP plays nothing for a second: muted, then on again", 40, [] {
         gArguments = {{"baldur-audio", 2}}; at(42000, [] {server.start();}); at(60000, [] {dsp.stuck = true;}); at(61000, [] {dsp.stuck = false;});
     }, [](const Result &) -> const char * {EXPECT(a->stalls >= 1 && a->stalls < 3 && watch.opened == 4 && sim_chip_audible(0) && sim_chip_audible(1)); return nullptr;}},
@@ -966,6 +1064,10 @@ static const std::vector<Scenario> scenarios = {
     {"noclock", "the I2S clock vanishes", 40, [] {
         gArguments = {{"baldur-audio", 2}}; at(42000, [] {server.start();}); at(60000, [] {dsp.clockLost = true;}); at(60900, [] {dsp.clockLost = false;});
     }, [](const Result &) -> const char * {EXPECT(a->stalls == 1 && !a->broken && watch.opened == 4 && sim_chip_audible(0)); return nullptr;}},
+    {"hiccups", "the DSP plays nothing for a moment, three times in a quarter of an hour: the speakers stay", 760, [] {
+        gArguments = {{"baldur-audio", 2}}; at(42000, [] {server.start();});
+        for (uint64_t t = 60000; t < 750000; t += 320000) {at(t, [] {dsp.stuck = true;}); at(t + 400, [] {dsp.stuck = false;});}
+    }, [](const Result &) -> const char * {EXPECT(a->stalls == 1 && !a->dry && a->starts == 4 && sim_chip_audible(0) && sim_chip_audible(1)); return nullptr;}},
     {"crash", "the DSP crashes while playing", 40, [] {
         gArguments = {{"baldur-audio", 2}}; at(42000, [] {server.start();}); at(60000, [] {dsp.crash();}); at(60100, [] {watch.faulted = true;});
         at(65000, [] {server.stop();}); at(66000, [] {server.start();});
@@ -986,6 +1088,19 @@ static const std::vector<Scenario> scenarios = {
             watch.faulted = true;
         });});
     }, [](const Result &) -> const char * {EXPECT(sim_chip_reset(0) && sim_chip_reset(1)); return nullptr;}},
+    {"dozes", "macOS goes to sleep just when a sound starts, at any moment of that: nothing is given up, and it plays afterwards", 160, [] {
+        gArguments = {{"baldur-audio", 2}};
+        for (uint64_t n = 0; n < 9; ++n) {
+            at(42000 + 12000 * n, [] {server.start();});
+            at(42020 + 12040 * n, [] {other.start([] {
+                (void)gPower(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+                if (sim_chip_audible(0) || sim_chip_audible(1)) wrong("an amplifier is on while macOS sleeps");
+                IOSleep(1000);
+                (void)gPower(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+            });});
+            if (n < 8) at(45000 + 12000 * n, [] {server.stop();});
+        }
+    }, [](const Result &) -> const char * {EXPECT(!a->broken && !a->stalls && !a->dry && sim_chip_audible(0) && sim_chip_audible(1)); return nullptr;}},
     {"drift", "the DSP's clock is 0.05 % slow for five minutes", 330, [] {
         gArguments = {{"baldur-audio", 2}}; dsp.slower = 1.0005; at(42000, [] {server.start();});
     }, [](const Result &) -> const char * {EXPECT(native_audio_sync[0] >= 3 && !a->stalls && watch.opened == 2 && sim_chip_audible(0)); return nullptr;}},
@@ -1276,6 +1391,7 @@ static int fuzz(uint32_t seed)
 {
     gSeed = seed * 2654435761u + 12345;
     gArguments = {{"baldur-audio", 2}};
+    gChime.there = seed & 4;                    // half of them with a doorbell
     server.jitter = 1 + chance() % 12;
     dsp.keepsDone = chance() & 1;
     dsp.slower = 1 + (static_cast<double>(chance() % 401) - 200) * 1e-6;
@@ -1342,6 +1458,7 @@ static int fuzz(uint32_t seed)
 static int fuzzMonitor(uint32_t seed)
 {
     gSeed = seed * 2246822519u + 54321;
+    gChime.there = seed & 4;
     gArguments = {{"baldur-audio", 2}, {"baldur-dp-audio", 2}};
     const bool trouble = seed & 1;
     server.jitter = 1 + chance() % 12;
@@ -1407,7 +1524,7 @@ int main(int argc, char **argv)
             s.prepare();
             const Result r = simulate(s.seconds);
             const char *missing = s.expect(r);
-            if (!missing && server.erased && strcmp(s.name, "again") && strcmp(s.name, "races")) missing = "samples were thrown away at the end of a run";
+            if (!missing && server.erased && strcmp(s.name, "again") && strcmp(s.name, "races") && strcmp(s.name, "dozes")) missing = "samples were thrown away at the end of a run";
             if (missing) printf("    FAILED: %s\n", missing);
             if (recorder.recordings)
                 printf("    recorded: %u blocks compared, %u gaps, %u jumps; what is heard is %.1f to %.1f ms behind its time, off by %.4f of 0.25; first sound after %.0f ms\n",

@@ -76,13 +76,17 @@ static bool gResetMine[BA_AMPS];
 bool baldur_audio_brief;
 
 /* One retry each: a single disturbed transfer is not worth silence until the next boot, two in a row are. */
-static int rd(unsigned i, uint8_t reg, uint16_t *value)
+static int once(unsigned i, uint8_t reg, uint16_t *value)
 {
     uint8_t b[2] = {0, 0};
-    int error = baldur_audio_i2c(kAddress[i], &reg, 1, b, 2);
-    if (error) error = baldur_audio_i2c(kAddress[i], &reg, 1, b, 2);
+    const int error = baldur_audio_i2c(kAddress[i], &reg, 1, b, 2);
     *value = error ? 0 : (uint16_t)(b[0] << 8 | b[1]);
     return error;
+}
+static int rd(unsigned i, uint8_t reg, uint16_t *value)
+{
+    const int error = once(i, reg, value);
+    return error ? once(i, reg, value) : 0;
 }
 
 static int wr(unsigned i, uint8_t reg, uint16_t value)
@@ -387,12 +391,13 @@ unsigned baldur_audio_amp_check(void)
     return bad;
 }
 
+// For the log only, while sound plays. A hung bus takes 60 ms for a transfer, and the next check must not wait for more than one of them.
 void baldur_audio_amp_note(void)
 {
     for (unsigned i = 0; i < BA_AMPS; ++i) {
         if (gAmp[i].state < On) continue;
         uint16_t supply = 0, temperature = 0, boost = 0;
-        if (rd(i, VBAT, &supply) || rd(i, TEMP, &temperature) || rd(i, PVDD, &boost)) continue;
+        if (once(i, VBAT, &supply) || once(i, TEMP, &temperature) || once(i, PVDD, &boost)) return;
         BA_LOG("amp %#x: supply %u mV, temperature raw %#x, boost raw %#x", kAddress[i], (supply & 0x3ffu) * 6025u / 1023u, temperature, boost);
     }
 }

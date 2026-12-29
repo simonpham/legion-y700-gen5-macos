@@ -8,7 +8,7 @@
 // world. Constants of this tablet: BaldurAudioBoard.h.
 //
 // Shared with other drivers: the RPMh block (one command slot each: USB 0, this 1, Wi-Fi 2; the interrupt enable register all slots share
-// is not written here), the always-on processor's mailbox (nobody else uses it now), the secure monitor (the GPU driver calls it while it
+// is not written here), the always-on processor's mailbox (QcomAop.c: the GPU's driver speaks there too), the secure monitor (the GPU driver calls it while it
 // starts, long before BaldurDrivers.cpp starts this driver; "busy" is waited out).
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -21,7 +21,7 @@
 #include "BaldurAudioFirmware.h"
 extern "C" {
 #include "QcomMdt.h"
-#include "QcomQmp.h"
+#include "QcomAop.h"
 #include "QcomRpmh.h"
 }
 
@@ -69,7 +69,7 @@ Scm smcOnce(uint64_t call, uint64_t info, uint64_t a, uint64_t b, uint64_t c)
 }
 #endif
 
-IOLock *gScmLock;
+IOLock *gScmLock, *gVoteLock;                       // the secure world; the command slot
 
 bool busy(const Scm &r) {return static_cast<int32_t>(r.x0) == -12;}
 bool good(const Scm &r) {return !r.x0 && !r.x1;}
@@ -106,6 +106,7 @@ class Votes {
     volatile uint32_t *rsc_ = nullptr, *tcs_ = nullptr;
     uint8_t *database_ = nullptr;
     QcomRscLayout layout_ = {};
+    bool locked_ = false;
     uint32_t slot(uint32_t offset) const {return tcs_[(layout_.tcs_stride * BA_RSC_SLOT + offset) / 4];}
 
     bool send(const char *name, uint32_t address, uint32_t value)
@@ -146,12 +147,17 @@ class Votes {
 public:
     ~Votes()
     {
+        if (locked_) IOLockUnlock(gVoteLock);
         if (database_) IOFreeData(database_, BA_CMDDB_BYTES);
         if (map_) map_->release();
     }
 
+    // The slot is this one's until it goes: the microphones' thread has requests too.
     bool open()
     {
+        if (!gVoteLock) return false;                               // no DSP was ever started
+        IOLockLock(gVoteLock);
+        locked_ = true;
         IODeviceMemory *memory = IODeviceMemory::withRange(BA_CMDDB_PA, BA_CMDDB_BYTES);
         IOMemoryMap *db = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
         if (memory) memory->release();
@@ -197,6 +203,13 @@ public:
         return ok;
     }
 
+    // The DSP's own two rails: nobody else on this processor asks for them. 0 takes both back.
+    bool island(uint32_t level)
+    {
+        const bool logic = rail("lcx.lvl", level);
+        return (logic || !level) && rail("lmx.lvl", level) && logic;
+    }
+
     // The DSP's own way to memory. 0 takes it back.
     bool bus(uint32_t peak)
     {
@@ -228,47 +241,23 @@ public:
 
 // ---- the always-on processor's mailbox -----------------------------------------------------------------------------------------------
 
+// The line to the always-on processor: QcomAop.c has the mailbox, the GPU's driver speaks there too.
 struct Mailbox {
-    QcomQmp queue;
-    volatile uint32_t *ram, *doorbell;
-
-    static void kick(void *context)
-    {
-        barrier();
-        static_cast<Mailbox *>(context)->doorbell[0x0c / 4] = BA_IPCC_AOP << 16 | BA_SIGNAL_GLINK;
-        barrier();
-    }
-
-    int step(int until, unsigned ms)
-    {
-        int state = qcom_qmp_step(&queue);
-        for (; state != until && state >= 0 && ms; --ms) {
-            IOSleep(1);
-            state = qcom_qmp_step(&queue);
-        }
-        return state;
-    }
+    QcomAopWay way;
 
     bool loadState(bool on)
     {
-        if (queue.state != QcomQmpOpen) return false;
-        int state = qcom_qmp_send(&queue, on ? "{class: image, res: load_state, name: adsp, val: on}" :
-                                               "{class: image, res: load_state, name: adsp, val: off}");
-        if (state == QcomQmpSending) state = step(QcomQmpOpen, 1000);
-        if (state != QcomQmpOpen) qcom_qmp_abandon(&queue);
-        BA_LOG("load state %s: %s (%d)", on ? "on" : "off", state == QcomQmpOpen ? "taken" : "NOT TAKEN", state);
-        return state == QcomQmpOpen;
+        const int rc = qcom_aop_tell(&way, on ? "{class: image, res: load_state, name: adsp, val: on}" : "{class: image, res: load_state, name: adsp, val: off}");
+        BA_LOG("load state %s: %s (%d)", on ? "on" : "off", rc ? "NOT TAKEN" : "taken", rc);
+        return !rc;
     }
 
     bool open(volatile uint32_t *ipcc)
     {
-        doorbell = ipcc;
-        ram = baldur_audio_map(BA_QMP_PA, BA_QMP_BYTES);
-        if (!ram) return false;
-        qcom_qmp_init(&queue, ram, BA_QMP_BYTES, kick, this);
-        const int state = step(QcomQmpOpen, 3000);
-        BA_LOG("always-on processor's mailbox %s (%d)", state == QcomQmpOpen ? "open" : "NOT OPEN", state);
-        return state == QcomQmpOpen;
+        way = {baldur_audio_map(QCOM_AOP_RAM_PA, QCOM_AOP_RAM_BYTES), ipcc, [] { IOSleep(1); }};
+        const int rc = way.ram ? qcom_aop_open(&way) : -1;
+        BA_LOG("always-on processor's mailbox %s (%d)", rc ? "NOT OPEN" : "open", rc);
+        return !rc;
     }
 };
 
@@ -451,11 +440,10 @@ int run(Load *l, unsigned stop)
     }
     Votes votes;
     if (!votes.open()) return -19;
-    // Android's order: the bus, the message to the always-on processor, the rails. The rails are never voted back: nothing here knows
-    // who else on this processor relied on them.
+    // Android's order: the bus, the message to the always-on processor, the rails. Once the DSP runs, baldur_audio_dsp_votes takes them back.
     int rc = votes.bus(0x3fff) ? 0 : -16;
     if (!rc && !l->mailbox.loadState(true)) rc = -17;
-    if (!rc && (!votes.rail("lcx.lvl", BA_RAIL_LEVEL) || !votes.rail("lmx.lvl", BA_RAIL_LEVEL))) rc = -18;
+    if (!rc && !votes.island(BA_RAIL_LEVEL)) rc = -18;
     if (!rc) (void)votes.rail("xo.lvl", 0xffff);
     const bool voted = !rc;
     if (voted && stop == 1) rc = 1;
@@ -474,6 +462,7 @@ int run(Load *l, unsigned stop)
     if (!rc) return 0;                              // from here on the DSP is never stopped: on this tablet that takes the SoC down
 
     if (tree) shutDown(&l->tree);
+    (void)votes.island(0);
     (void)l->mailbox.loadState(false);
     (void)votes.bus(0);
     return rc;
@@ -483,7 +472,8 @@ Load *newLoad()
 {
     Load *l = static_cast<Load *>(IOMallocZero(sizeof(Load)));
     if (!gScmLock) gScmLock = IOLockAlloc();
-    if (l && gScmLock) return l;
+    if (!gVoteLock) gVoteLock = IOLockAlloc();
+    if (l && gScmLock && gVoteLock) return l;
     if (l) IOFree(l, sizeof(Load));
     return nullptr;
 }
@@ -512,7 +502,17 @@ extern "C" int baldur_audio_dsp_start(unsigned stop, unsigned slot, volatile uin
     return rc;
 }
 
-// For the microphones' thread, long after the DSP's start has finished with the command slot.
+// What the DSP got for its start: its rails at the highest level and all of its way to memory. It says itself when it takes over (Android's q6v5_handover_interrupt
+// then takes them back); until then, or for a comparison, they are held. The crystal stays: the Wi-Fi chip's start asks for it in the same name.
+extern "C" int baldur_audio_dsp_votes(bool held)
+{
+    Votes votes;
+    if (!votes.open()) return -12;
+    const bool bus = !held || votes.bus(0x3fff), rails = votes.island(held ? BA_RAIL_LEVEL : 0);
+    return bus && rails && (held || votes.bus(0)) ? 0 : -5;
+}
+
+// For the microphones' thread.
 extern "C" int baldur_audio_rail(const char *name, uint32_t millivolts, bool dry)
 {
     Votes votes;

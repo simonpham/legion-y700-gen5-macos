@@ -74,8 +74,10 @@ void baldur_audio_amp_reset_low(void);
 /* ---- BaldurAudioPas.cpp ---- */
 /* Votes and starts the audio DSP from the modem partition's firmware. stop: 0 all the way; 1 after the votes, 2 after the device tree
  * image. slot: 0 the active one, 1 a, 2 b. 0 when the main image was released from reset, 1 stopped as asked, negative on failure
- * (everything undone except the rail votes). */
+ * (everything undone except the crystal's vote). */
 int baldur_audio_dsp_start(unsigned stop, unsigned slot, volatile uint32_t *ipcc);
+/* The requests of that start, for a DSP that runs: held or taken back. 0 or negative. */
+int baldur_audio_dsp_votes(bool held);
 /* Level 1: finds the firmware and reads its headers. */
 int baldur_audio_dsp_look(unsigned slot);
 

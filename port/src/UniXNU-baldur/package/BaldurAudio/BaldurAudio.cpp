@@ -43,12 +43,15 @@
 
 extern "C" uint32_t baldur_panel_turn(void);                        // PanelTurn.cpp: 90 or 270
 #include "BaldurAudioReach.h"
+#include "../Nap.h"
+#include "BaldurPlatform/BaldurSwitch.h"
 #include "BaldurSensors/BaldurSensors.h"
 #include "ShengAudioAbi.h"
 extern "C" {
 #include "QcomGlink.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
+#include "Trail.h"
 extern kmod_info_t g_kernel_kmod_info;
 // ShengAudioService.cpp; its class constructors are taken out of the kernel's constructor list by the build and run below.
 void native_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_ShengAudioService.cpp");
@@ -77,6 +80,10 @@ volatile int32_t native_audio_passed;
 volatile uint64_t native_audio_pa;
 }
 
+// package/BaldurPlatform/BaldurBell.cpp
+extern "C" bool baldur_bell_listen(uint32_t client, uint32_t signals, volatile uint32_t *news) __attribute__((weak_import));
+extern "C" uint32_t baldur_bell_rang(uint32_t client) __attribute__((weak_import));
+
 namespace {
 
 constexpr uint32_t kRate = SHENG_AUDIO_RATE, kPeriod = SHENG_AUDIO_PERIOD_FRAMES, kRingFrames = SHENG_AUDIO_RING_FRAMES;
@@ -84,8 +91,8 @@ constexpr uint32_t kPeriodBytes = kPeriod * 4;                      // 16-bit st
 constexpr uint32_t kSlots = 16, kInFlight = 6, kLadder = 8;         // periods: buffers, queued while playing, queued while powering up
 constexpr uint32_t kLead = 30 * kPeriod, kLeadMost = 24000;         // frames the audio server has to be ahead
 constexpr uint32_t kPort = 0x2001, kIntentBytes = 512, kIntents = 20, kAnswers = 16;
-constexpr uint32_t kCheckMs = 50, kStallMs = 200, kWriteMs = 30, kKeepMs = 5000, kRetryMs = 1000, kMaxStalls = 3;
-constexpr uint32_t kFatal = 1, kReady = 2;                          // bits of the DSP's "slave-kernel" entry
+constexpr uint32_t kCheckMs = 50, kStallMs = 200, kWriteMs = 30, kKeepMs = 5000, kRetryMs = 1000, kMaxStalls = 3, kForgiveMs = 300000;
+constexpr uint32_t kFatal = 1, kReady = 2, kTakesOver = 4;          // bits of the DSP's "slave-kernel" entry
 // out_consumed while nobody takes samples (all of them are late then): the ring is clean and a request may open it, or not yet clean.
 constexpr uint64_t kNobody = ~0ull, kCleaning = kNobody - 1;
 constexpr uint32_t kTonePeriods = 100;
@@ -108,6 +115,7 @@ struct Audio {
     uint8_t *intents;
     uint64_t glinkAt;
     uint32_t slave, token, handle, answerHead, answerCount;
+    uint32_t votesHeld;                                             // baldur_audio_dsp_votes, as last asked
     bool agreed;
     WarAnswer answer[kAnswers];
 
@@ -125,7 +133,7 @@ struct Audio {
 
     // The stream; periods are numbered on the time line that starts at anchor.
     BaldurSpeaker filter[2];
-    uint64_t next, done, first, settled, mark, returnedAt, checkedAt, startedAt, stopAt, retryAt;
+    uint64_t next, done, first, settled, mark, returnedAt, checkedAt, startedAt, stopAt, retryAt, stalledAt;
     int64_t distance;
     volatile uint32_t powered;                                      // amplifiers that are on
     uint32_t written, inFlight, stalls, starts, failed, toneLeft, sent, checks, strays, silent;
@@ -134,8 +142,11 @@ struct Audio {
     const char *why;
 } *a;
 
-IOLock *gWaitLock;
-bool gWoken;
+volatile uint32_t gNews;                                            // this thread rests on it: a request, or the DSP's doorbell (baldur-bell=1)
+uint32_t gNoted;                                                    // as it stood before the last look
+bool gBell;
+constexpr uint32_t kRungMs = 20;                                    // with a doorbell: as long as this, two periods; a ring ends it
+uint32_t gVotesHeld = 1;                                            // debug.baldur_audio_votes: 0 takes the requests of the DSP's start back once it runs
 volatile uint32_t gEffect = 2;                                      // which sound (hal/SpeakerEffect.h): 0 as it is, 1 corrected, 2 music, 3 film
 
 uint64_t now()                                                      // milliseconds
@@ -146,22 +157,17 @@ uint64_t now()                                                      // milliseco
 }
 inline void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
 
-void wake()
-{
-    IOLockLock(gWaitLock);
-    gWoken = true;
-    IOLockWakeup(gWaitLock, &gWoken, true);
-    IOLockUnlock(gWaitLock);
-}
+void wake() {baldur_news(&gNews);}
 void nap(uint32_t ms)                                               // or until a request comes; shorter while the sensors talk to the DSP
 {
     ms = baldur_monitor_pace(baldur_mic_pace(baldur_sensors_pace(ms)));
-    AbsoluteTime until;
-    clock_interval_to_deadline(ms, kMillisecondScale, &until);
-    IOLockLock(gWaitLock);
-    if (!gWoken) (void)IOLockSleepDeadline(gWaitLock, &gWoken, until, THREAD_UNINT);
-    gWoken = false;
-    IOLockUnlock(gWaitLock);
+    if (ms < kRungMs && gBell && baldur_bell_rang(BA_IPCC_LPASS)) {
+        const uint64_t since = a->running ? now() - a->checkedAt : 0;
+        const uint32_t due = since < kCheckMs ? static_cast<uint32_t>(kCheckMs - since) : 0, longest = due < kRungMs ? due : kRungMs;
+        if (ms < longest) ms = longest;                             // not past the amplifiers' next check: nobody rings for that
+    }
+    baldur_nap(&gNews, gNoted, ms);
+    gNoted = __atomic_load_n(&gNews, __ATOMIC_ACQUIRE);             // before the next look
 }
 
 bool adspFailed(int step, int error)
@@ -281,6 +287,13 @@ void serviceState()
     native_adsp_stats[3] = static_cast<int32_t>(value);
     if (changed) BA_LOG("DSP state %#x (1 crashed, 2 ready, 4 takes over its votes)", value);
     if (changed & value & kFatal) crashReason();
+    // What its start asked for is held until the DSP asks for itself.
+    const uint32_t held = !(value & kTakesOver) || __atomic_load_n(&gVotesHeld, __ATOMIC_RELAXED);
+    if (native_adsp_stats[7] && !(value & kFatal) && held != a->votesHeld) {
+        a->votesHeld = held;
+        const int rc = baldur_audio_dsp_votes(held);
+        BA_LOG("the requests for the DSP's start: %s, rc=%d", held ? "held again" : "taken back, it asks for itself", rc);
+    }
 }
 
 void serviceGlink()
@@ -429,7 +442,7 @@ bool startDsp()
         return false;
     }
     if (started) return adspFailed(StStarted, started);
-    native_adsp_stats[7] = 1;
+    native_adsp_stats[7] = a->votesHeld = 1;
     native_adsp_stats[0] = StStarted;
     const bool came = waitUntil(6000, 1, [] {return (a->slave & (kReady | kFatal)) != 0;});
     native_adsp_stats[8] = static_cast<int32_t>(now() - began);
@@ -458,6 +471,8 @@ bool openLink()
     if (a->intents) a->channel = qcom_glink_channel(&a->glink, "adsp_apps", kIntentBytes, kIntents, a->intents, &client, nullptr, 0);
     if (!a->channel) return adspFailed(StGlink, -12);
     baldur_sensors_link(&a->glink, wake);                           // before the first poll: the DSP opens its channels at once
+    gBell = &baldur_bell_listen && baldur_bell_listen(BA_IPCC_LPASS, 1u << BA_SIGNAL_GLINK | 1u << BA_SIGNAL_SMP2P, &gNews);
+    BA_LOG("the DSP %s", gBell ? "rings a doorbell" : "has no doorbell here: looking again and again");
     native_adsp_stats[0] = StGlink;
     if (!waitUntil(60000, 1, [] {return a->channel->up || (a->slave & kFatal);}) || !a->channel->up) return adspFailed(StChannel, -60);
     native_adsp_stats[0] = StChannel;
@@ -804,7 +819,13 @@ bool healthy()
     if (a->slave & kFatal) {a->why = "the DSP crashed"; return false;}
     if (!a->powered) return true;
     const unsigned bad = baldur_audio_amp_check();
-    if (!bad) return true;
+    if (!bad) {
+        if (a->running && !a->noted && a->starts <= 3 && now() - a->startedAt > 3000) {
+            a->noted = true;
+            if (!a->dry) baldur_audio_amp_note();                   // here, where the next check is furthest away
+        }
+        return true;
+    }
     if (bad & BA_AMP_FAULTS) a->broken = true;
     a->why = bad & BA_AMP_FAULTS ? "an amplifier reports a fault" : "the I2S clock is gone";
     return false;
@@ -865,14 +886,16 @@ void halt(const char *how)
                native_audio_sync[0] - static_cast<int32_t>(a->before[3]), a->strays, a->page->lead_frames,
                gEffect, __atomic_load_n(&a->page->state, __ATOMIC_ACQUIRE) & ShengAudioOutputShaped ? " (by the plug-in)" : "");
 }
+void forgive() {if (a->stalls && now() - a->stalledAt > kForgiveMs) a->stalls = 0;}   // three in a short time are a fault, three in a day are not
 bool fail()
 {
     halt("ABORTED");
-    if (!a->broken) ++a->stalls;
+    forgive();
+    if (!a->broken) ++a->stalls, a->stalledAt = now();
     a->failed = a->generation;
     a->retryAt = !a->broken && a->stalls < kMaxStalls ? now() + kRetryMs : 0;
     if (a->broken) BA_LOG("speakers off until the next boot");
-    else if (a->stalls == kMaxStalls) BA_LOG("third abort: from now on without the amplifiers");
+    else if (a->stalls == kMaxStalls) BA_LOG("third abort: for the next five minutes without the amplifiers");
     return false;
 }
 
@@ -888,6 +911,7 @@ bool start()
 {
     a->startedAt = now();
     a->why = nullptr;
+    forgive();
     a->dry = a->level == 3 || a->loaded != 3 || a->broken || a->quiet || a->stalls >= kMaxStalls;
     ++a->starts;
     a->sent = a->checks = a->strays = 0;
@@ -941,7 +965,12 @@ bool start()
             return fail();
         }
         if (!healthy()) return fail();
-        if (a->quiet || baldur_audio_amp_power(BaAmpUnmute) != 3) {
+        if (__atomic_load_n(&a->quiet, __ATOMIC_ACQUIRE)) {         // macOS goes to sleep just now: no fault of anybody's, again when it is back
+            halt("gave way to macOS's sleep");
+            a->retryAt = now();
+            return false;
+        }
+        if (baldur_audio_amp_power(BaAmpUnmute) != 3) {
             a->broken = true;
             a->why = "an amplifier does not unmute";
             return fail();
@@ -951,6 +980,7 @@ bool start()
     a->warm = false;
     a->settled = a->next;
     native_audio_stats[0] = AuPlayed;
+    baldur_trail("sound plays, run", a->starts, 0);
     if (told())
         BA_LOG("run %u %s after %llu ms: period %llu, %llu came back", a->starts, a->dry ? "running WITHOUT amplifiers" : "playing",
                now() - a->startedAt, a->next, a->done - a->first);
@@ -1046,10 +1076,6 @@ void serve()
             continue;
         }
         if (!pump(20, kInFlight)) (void)fail();
-        if (a->running && !a->noted && a->starts <= 3 && now() - a->startedAt > 3000) {
-            a->noted = true;
-            if (!a->dry) baldur_audio_amp_note();
-        }
     }
     __atomic_store_n(&a->serving, 0u, __ATOMIC_RELEASE);
     baldur_mic_serving(false, false);
@@ -1158,6 +1184,19 @@ void run(void *, wait_result_t)
 
 }  // namespace
 
+static int votesSwitch SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+    uint32_t wanted;
+    int changed;
+    const int error = baldur_switch::number(oidp, req, __atomic_load_n(&gVotesHeld, __ATOMIC_RELAXED), 0, 1, &wanted, &changed);
+    if (error || !changed) return error;
+    __atomic_store_n(&gVotesHeld, wanted, __ATOMIC_RELAXED);
+    wake();                                                         // its thread is the one that asks
+    return 0;
+}
+static struct sysctl_oid gVotesOid;
+
 // The menu's switch (through the backlight's service, which takes the desktop's settings).
 extern "C" bool baldur_audio_effect(uint32_t which)
 {
@@ -1177,8 +1216,7 @@ extern "C" void baldur_audio_start(void)
         return;
     }
     Audio *s = static_cast<Audio *>(IOMallocZero(sizeof(Audio)));
-    gWaitLock = IOLockAlloc();
-    if (!s || !gWaitLock) return;
+    if (!s) return;
     s->level = level;
     (void)PE_parse_boot_argn("baldur-adsp", &s->stop, sizeof s->stop);
     (void)PE_parse_boot_argn("baldur-audio-fw", &s->slot, sizeof s->slot);
@@ -1190,6 +1228,8 @@ extern "C" void baldur_audio_start(void)
     if (s->slot > 2) s->slot = 0;
     s->failed = ~0u;
     a = s;
+    baldur_switch::publish(gVotesOid, "baldur_audio_votes", votesSwitch, "the requests for the audio DSP's start: 1 held for good, 0 taken back once it runs",
+                           baldur_switch::Who::Screen);
     baldur_mic_start(level, wake);
     baldur_monitor_start(level, wake);
     thread_t t = nullptr;

@@ -215,4 +215,31 @@ static inline int speaker_effect(SpeakerEffect *e, unsigned mode, const float *i
     }
     return e->mode >= SpeakerMusic;
 }
+
+/* The effect remembers what it heard, and the audio server may run several IO contexts at once, each in a thread of its own: one memory for each. It also
+ * takes a new thread for a later sound, so a memory belongs to a thread only while it plays: one that was not used for a while goes to whoever needs
+ * one. Taken for good, all four were gone after a few sounds, and the speakers stayed thin until the next start.
+ * owner: 0 nobody, else a number of the thread's own, even; odd while the thread is at work in it, then nobody else may have it. */
+#define FX_MEMORIES 4
+typedef struct {struct {uint64_t owner, used; SpeakerEffect effect;} at[FX_MEMORIES];} SpeakerEffects;
+
+/* For one write of thread `me` at time `now`; `idle`: from then on a memory counts as given up. NULL: more threads at once than memories. */
+static inline SpeakerEffect *speaker_effect_take(SpeakerEffects *p, uint64_t me, uint64_t now, uint64_t idle)
+{
+    for (unsigned pass = 0; pass < 3; ++pass) {             /* its own, a new one, one that was given up */
+        for (unsigned i = 0; i < FX_MEMORIES; ++i) {
+            uint64_t was = __atomic_load_n(&p->at[i].owner, __ATOMIC_ACQUIRE);
+            if (pass == 0 ? was != me : pass == 1 ? was != 0 : (was & 1) || (int64_t)(now - __atomic_load_n(&p->at[i].used, __ATOMIC_RELAXED)) < (int64_t)idle) continue;
+            if (!__atomic_compare_exchange_n(&p->at[i].owner, &was, me | 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+            __atomic_store_n(&p->at[i].used, now, __ATOMIC_RELAXED);
+            if (pass) memset(&p->at[i].effect, 0, sizeof p->at[i].effect);
+            return &p->at[i].effect;
+        }
+    }
+    return 0;
+}
+static inline void speaker_effect_give(SpeakerEffects *p, SpeakerEffect *e, uint64_t me)
+{
+    for (unsigned i = 0; e && i < FX_MEMORIES; ++i) if (e == &p->at[i].effect) __atomic_store_n(&p->at[i].owner, me, __ATOMIC_RELEASE);
+}
 #endif

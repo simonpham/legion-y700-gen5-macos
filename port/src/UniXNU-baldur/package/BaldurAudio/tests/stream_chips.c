@@ -15,6 +15,7 @@ void sim_chips_init(const uint8_t *file, size_t size)
 void sim_chips_clock(int runs) {clockRuns = runs;}
 void sim_chips_trouble(int amp, unsigned bits) {chip[amp].trouble = (uint16_t)bits;}
 void sim_chips_bus(long count, unsigned microseconds) {failAt = (int)transfers + 1; failFor = (int)count; failTime = microseconds;}
+void sim_chips_bus_at_note(long count, unsigned microseconds) {failAtNote = (int)count; failTime = microseconds;}
 void sim_chips_latched(int amp, unsigned bits) {latched[amp] = (uint16_t)bits;}
 int sim_chip_powered(int amp) {return chip[amp].powered && !(chip[amp].reg[SYSCTRL] & PWDN);}
 int sim_chip_audible(int amp) {return audible(&chip[amp]) && (chip[amp].reg[SYSCTRL2] & VOL_MUTE) < VOL_MUTE;}

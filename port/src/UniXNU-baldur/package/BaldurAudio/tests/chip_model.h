@@ -17,6 +17,7 @@ static Chip chip[2];
 static int clockRuns, verbose, mayPlay, failAt, failFor, failAmp, stuck[2] = {-1, -1};
 static unsigned failTime = 300;                 /* microseconds until a failed transfer is given up: 300 no acknowledge, 60000 a hung bus */
 static long transfers, broken, statusReads, lastFailure;
+static int failAtNote;                          /* so many transfers fail from the first reading of the supply on, which is for the log alone */
 static uint16_t latched[2];               /* events that are over: only the latched register shows them, once */
 static BaldurAcfList truth[2];
 
@@ -67,6 +68,7 @@ int baldur_audio_i2c(uint8_t address, const uint8_t *w, unsigned nw, uint8_t *r,
     if (i < 0) {complain("unknown address", -1); return -5;}
     Chip *c = &chip[i];
     if (!c->powered) {IODelay(300); return -5;}
+    if (failAtNote && nr && w[0] == VBAT) {failAt = (int)transfers; failFor = failAtNote; failAtNote = 0;}
     if (failAt && transfers >= failAt && transfers < (long)failAt + failFor && (failAmp < 0 || failAmp == i)) {
         lastFailure = transfers;
         for (unsigned us = 0; us < failTime; us += 100) IODelay(100);

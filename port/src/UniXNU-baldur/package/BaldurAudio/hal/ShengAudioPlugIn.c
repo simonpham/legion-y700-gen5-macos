@@ -607,18 +607,12 @@ static void noteThread(ShengAudioDiag *diag) {
     } else diag->io_tc = -1;
     mach_port_deallocate(mach_task_self(), self);
 }
-// The effect remembers what it heard, and the audio server may run several IO contexts: one memory per IO thread, taken for good. A fifth thread
-// goes without the effect.
-static SpeakerEffect gEffects[4];
-static _Atomic(uint64_t) gEffectOwner[4];
+static SpeakerEffects gEffects;
 static _Thread_local Float32 gShaped[2 * 512];
-static SpeakerEffect *effect(void) {
-    static _Thread_local SpeakerEffect *mine;
-    if (mine) return mine;
-    for (unsigned i = 0; i < 4 && !mine; ++i) {
-        uint64_t nobody = 0;
-        if (atomic_compare_exchange_strong(&gEffectOwner[i], &nobody, 1)) mine = &gEffects[i];
-    }
+static uint64_t threadNumber(void) {
+    static uint64_t given;
+    static _Thread_local uint64_t mine;
+    if (!mine) mine = __atomic_add_fetch(&given, 2, __ATOMIC_RELAXED);
     return mine;
 }
 // Quantization uses a deterministic per-frame seed; IO contexts share no PRNG state.
@@ -682,7 +676,8 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         const uint64_t consumed = __atomic_load_n(&gControl->out_consumed, __ATOMIC_ACQUIRE);
         uint32_t dropped = 0;
         const uint32_t mode = __atomic_load_n(&gControl->effects_mode, __ATOMIC_ACQUIRE);
-        SpeakerEffect *fx = mode >= SpeakerMusic || gEffectOwner[0] ? effect() : NULL;
+        SpeakerEffect *fx = mode >= SpeakerMusic || __atomic_load_n(&gEffects.at[0].owner, __ATOMIC_RELAXED)      // once in use, also on the way out
+            ? speaker_effect_take(&gEffects, threadNumber(), host, (uint64_t)(gHostTicksPerFrame * kRate)) : NULL;     // idle: a second
         int shaped = 0;
         for (UInt32 i = 0; i < frames; ++i, ++t) {
             if (fx && i % 512 == 0) {
@@ -698,6 +693,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             dst[0]=sheng_audio_quantize(dst[0]/32767.0f+src[2*i]*g,seed,src[2*i]!=0 && g>0);
             dst[1]=sheng_audio_quantize(dst[1]/32767.0f+src[2*i+1]*g,seed^0x9e3779b9u,src[2*i+1]!=0 && g>0);
         }
+        speaker_effect_give(&gEffects, fx, threadNumber());
         if (shaped) __atomic_or_fetch(&gControl->state, ShengAudioOutputShaped, __ATOMIC_ACQ_REL);
         else if (peak > 0) __atomic_and_fetch(&gControl->state, ~(uint32_t)ShengAudioOutputShaped, __ATOMIC_ACQ_REL);
         if (dropped) gControl->late_drops = gControl->late_drops + dropped;

@@ -2,6 +2,7 @@
 /* Host test of hal/SpeakerEffect.h: what it does to tones, noise and the worst inputs, and what it costs. */
 #include "../hal/SpeakerEffect.h"
 #include "../BaldurAudioFilter.h"
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -67,6 +68,68 @@ static void music(double top)
         most = fmax(most, fmax(fabs(in[2 * i]), fabs(in[2 * i + 1])));
     }
     for (int i = 0; i < 2 * N; ++i) in[i] *= (float)(top / most);
+}
+
+/* Who gets a memory. Times are in ms here, a memory counts as given up after 1000. */
+static SpeakerEffects memories;
+static int inside[FX_MEMORIES], twice;
+static void *crowd(void *number)                /* everybody wants one, and nobody's counts as in use for long: never two in the same */
+{
+    const uint64_t me = 2 * (uint64_t)(uintptr_t)number;
+    unsigned got = 0;
+    for (uint64_t n = 0; n < 200000; ++n) {
+        SpeakerEffect *e = speaker_effect_take(&memories, me, n, 0);
+        if (!e) continue;
+        for (unsigned i = 0; i < FX_MEMORIES; ++i) if (e == &memories.at[i].effect) {
+            if (__atomic_add_fetch(&inside[i], 1, __ATOMIC_ACQ_REL) != 1) __atomic_store_n(&twice, 1, __ATOMIC_RELAXED);
+            __atomic_sub_fetch(&inside[i], 1, __ATOMIC_ACQ_REL);
+        }
+        speaker_effect_give(&memories, e, me);
+        ++got;
+    }
+    return (void *)(uintptr_t)got;
+}
+static void threads(void)
+{
+    /* A day of sounds, each in a new thread, some seconds apart: all have the effect. Taken for good, only the first four had it. */
+    unsigned with = 0, forGood = 0;
+    for (uint64_t t = 1; t <= 500; ++t) {
+        for (uint64_t ms = 0; ms < 200; ms += 10) {
+            SpeakerEffect *e = speaker_effect_take(&memories, 2 * t, 3000 * t + ms, 1000);
+            if (!ms) {CHECK(e && !e->least); with += e != NULL;}
+            if (e) e->least = 1;                /* it has heard something */
+            speaker_effect_give(&memories, e, 2 * t);
+        }
+    }
+    memset(&memories, 0, sizeof memories);
+    for (uint64_t t = 1; t <= 500; ++t) {
+        SpeakerEffect *e = speaker_effect_take(&memories, 2 * t, 3000 * t, INT64_MAX);
+        forGood += e != NULL;
+        speaker_effect_give(&memories, e, 2 * t);
+    }
+    printf("500 sounds in 500 threads: %u with the effect (%u when a memory is taken for good)\n", with, forGood);
+    CHECK(with == 500 && forGood == FX_MEMORIES);
+    /* Four at once keep their own for as long as they play; a fifth has none until one of them has been silent for a second. */
+    memset(&memories, 0, sizeof memories);
+    SpeakerEffect *own[4] = {0};
+    for (uint64_t ms = 0; ms < 5000; ms += 10) {
+        for (uint64_t t = 0; t < 4; ++t) {
+            if (t == 2 && ms >= 3000) continue;
+            SpeakerEffect *e = speaker_effect_take(&memories, 2 * t + 2, ms, 1000);
+            if (!own[t]) own[t] = e;
+            CHECK(e && e == own[t]);
+            speaker_effect_give(&memories, e, 2 * t + 2);
+        }
+        SpeakerEffect *fifth = speaker_effect_take(&memories, 10, ms, 1000);
+        CHECK(ms < 3990 ? !fifth : fifth == own[2]);
+        speaker_effect_give(&memories, fifth, 10);
+    }
+    CHECK(own[0] != own[1] && own[1] != own[2] && own[2] != own[3] && own[0] != own[3]);
+    pthread_t t[8];
+    unsigned all = 0;
+    for (uintptr_t i = 0; i < 8; ++i) pthread_create(&t[i], NULL, crowd, (void *)(i + 1));
+    for (unsigned i = 0; i < 8; ++i) {void *got; pthread_join(t[i], &got); all += (unsigned)(uintptr_t)got;}
+    CHECK(!twice && all > 1000);
 }
 
 int main(void)
@@ -136,6 +199,7 @@ int main(void)
     const clock_t from = clock();
     run(SpeakerFilm);
     printf("cost: %.1f ms for each second of sound\n", 1000.0 * (clock() - from) / CLOCKS_PER_SEC / (N / 48000));
+    threads();
     puts(bad ? "FAILED" : "effect: all passed");
     return bad;
 }

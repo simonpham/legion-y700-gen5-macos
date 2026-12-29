@@ -9,8 +9,6 @@
 #define BA_SMEM_BYTES       0x00200000ull
 #define BA_SMEM_MUTEX_PA    0x01f43000ull   /* syscon@1f40000, hwlock 3, 0x1000 apart */
 #define BA_IPCC_PA          0x01106000ull   /* qcom,ipcc@1106000 */
-#define BA_QMP_PA           0x0c300000ull   /* power-controller@c300000 (AOSS QMP), 0x400 bytes */
-#define BA_QMP_BYTES        0x400u
 #define BA_CMDDB_PA         0x81c60000ull   /* aop_cmd_db_region@81c60000 */
 #define BA_CMDDB_BYTES      0x00020000u
 #define BA_RSC_PA           0x18920000ull   /* apps_rsc, drv 2 */
@@ -33,7 +31,6 @@
 #define BA_ITEM_GLINK_RX    480u
 #define BA_GLINK_FIFO       0x4000u
 #define BA_IPCC_LPASS       3u              /* mboxes <&ipcc 3 0> GLINK, <&ipcc 3 2> SMP2P */
-#define BA_IPCC_AOP         0u
 #define BA_SIGNAL_GLINK     0u              /* also the QMP doorbell of client 0 */
 #define BA_SIGNAL_SMP2P     2u
 #define BA_RAIL_LEVEL       384u            /* cx-uV-uA, mx-uV-uA <0x180 0>: what Android votes while the DSP starts */

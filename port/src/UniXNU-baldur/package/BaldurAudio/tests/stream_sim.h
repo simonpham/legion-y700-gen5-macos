@@ -13,6 +13,7 @@ void sim_chips_clock(int runs);
 void sim_chips_trouble(int amp, unsigned bits);     /* status bits that stay */
 void sim_chips_latched(int amp, unsigned bits);     /* an event that is over by the time the status is read */
 void sim_chips_bus(long count, unsigned microseconds);  /* the next transfers fail, each after that time */
+void sim_chips_bus_at_note(long count, unsigned microseconds);   /* the same from the reading for the log on */
 int sim_chip_powered(int amp), sim_chip_audible(int amp), sim_chip_idle(int amp), sim_chip_reset(int amp);
 int sim_chips_bus_failed(void);                     /* one of the last transfers did */
 unsigned sim_chip_attenuation(int amp);

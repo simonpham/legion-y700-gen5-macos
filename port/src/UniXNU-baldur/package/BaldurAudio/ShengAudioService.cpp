@@ -13,6 +13,8 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <kern/task.h>
+#include <sys/proc.h>
 #include "ShengAudioAbi.h"
 #include "ShengAudioClient.h"
 
@@ -62,6 +64,16 @@ class ShengAudioUserClient : public IOUserClient {
     ShengAudio *audio = nullptr;
     ShengAudioClient client = {};
 public:
+    // The microphones are open to whoever is in here, and macOS asks its question about them in the audio server. So only a program of macOS itself
+    // comes in: the audio server and the helper it runs drivers in.
+    bool initWithTask(task_t task, void *security, UInt32 type) override {
+        if (task && task_get_platform_binary(task)) return IOUserClient::initWithTask(task, security, type);
+        char name[32] = {};
+        proc_selfname(name, sizeof name);
+        static uint32_t told;                                            // whoever asks again and again must not fill the log
+        if (__atomic_fetch_add(&told, 1u, __ATOMIC_RELAXED) < 20) IOLog("BALDUR Audio: %s (%d) is no program of macOS: it may not open the speakers and microphones\n", name, proc_selfpid());
+        return false;
+    }
     bool start(IOService *provider) override {
         audio = OSDynamicCast(ShengAudio, provider);
         if (!audio || !IOUserClient::start(provider)) {audio = nullptr; return false;}

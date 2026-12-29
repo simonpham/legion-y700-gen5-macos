@@ -1,0 +1,18 @@
+# Never in Git: images hold Lenovo's and Apple's files and your login, logs hold addresses and serial numbers
+/images/
+/firmware/
+/logs/
+/local/
+/src/
+# Built here
+/tools/slot-a-once
+/start-macos/start-macos.zip
+tools/airpipe/airpipe
+tools/hdrtest/hdrtest
+tools/memfill/memfill
+tools/pingpairs/pingpairs
+tools/readback/readback
+tools/storetest/storetest
+.DS_Store
+__pycache__/
+*.pyc

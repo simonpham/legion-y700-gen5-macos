@@ -1,0 +1,30 @@
+<!doctype html><meta charset="utf-8"><title>ImageBitmap check</title>
+<pre id="o" style="font:20px monospace">running</pre>
+<script>
+// Draws an opaque picture into an ImageBitmap (WebKit: Metal into an IOSurface) and lets the CPU read it at once.
+// Every pixel must be opaque. On a driver whose GPU writes are not finished when IOSurfaceLock returns, some are not.
+(async () => {
+  const N = 2048, out = document.getElementById('o');
+  const src = document.createElement('canvas'); src.width = src.height = N;
+  const s = src.getContext('2d', { willReadFrequently: true }); s.fillStyle = '#c84'; s.fillRect(0, 0, N, N);
+  const cpu = document.createElement('canvas'); cpu.width = cpu.height = N;
+  const c = cpu.getContext('2d', { willReadFrequently: true });
+  const gl = document.createElement('canvas').getContext('webgl');
+  const missing = d => { let m = 0; for (let i = 3; i < d.length; i += 4) m += d[i] !== 255; return m; };
+  let badCpu = 0, badGl = 0, worst = 0;
+  for (let run = 0; run < 20; run++) {
+    const make = () => createImageBitmap(src, 0, 0, N, N, { resizeWidth: N - 1, resizeHeight: N - 1, resizeQuality: 'high' });
+    const a = await make(); c.clearRect(0, 0, N, N); c.drawImage(a, 0, 0);
+    const m1 = missing(c.getImageData(0, 0, N - 1, N - 1).data);
+    const b = await make(), t = gl.createTexture(), f = gl.createFramebuffer(), px = new Uint8Array((N - 1) * (N - 1) * 4);
+    gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, b);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    gl.readPixels(0, 0, N - 1, N - 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    const m2 = missing(px); gl.deleteFramebuffer(f); gl.deleteTexture(t); a.close(); b.close();
+    badCpu += m1 > 0; badGl += m2 > 0; worst = Math.max(worst, m1, m2);
+    out.textContent = `run ${run + 1}/20\nbitmap read by the CPU: ${badCpu} bad\nbitmap to WebGL texture: ${badGl} bad\nmost missing pixels: ${worst}`;
+  }
+  document.title = `done cpu=${badCpu} webgl=${badGl} worst=${worst} glerror=${gl.getError()}`;
+})().catch(e => { document.title = 'error ' + e; document.getElementById('o').textContent = e; });
+</script>

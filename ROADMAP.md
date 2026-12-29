@@ -4,7 +4,7 @@ What I'm working on, in order. What works today is in the [README](README.md#-wh
 
 ## Now
 
-- 😴 **Real sleep.** macOS itself goes to sleep, as on every Mac, and the chip goes to its deepest state. It already slept and woke dozens of times in tests. Next: longer sleeps, then the main supply off.
+- 😴 **Real sleep.** macOS itself goes to sleep, as on every Mac, for 15 minutes at a time. It still takes about 0.8 W. Next: the Wi-Fi radio off meanwhile, then the chip's main supply.
 - 🔋 **Less power with the screen on.** Every wake-up of a core now has a name. The biggest ones go first.
 
 ## Next

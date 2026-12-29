@@ -44,6 +44,8 @@ if wanted shared_cache_peek; then
     from=$SECONDS; python3 -I tests/shared_cache_peek.py >"$out/log" 2>&1; result shared_cache_peek $? $((SECONDS - from))
 fi
 one BaldurWifi/link_rest "$cpp package/BaldurWifi/tests/link_rest.cpp"
+one BaldurWifi/endpoint_state "$cpp package/BaldurWifi/tests/endpoint_state.cpp"
+one BaldurWifi/link_off "$cpp package/BaldurWifi/tests/link_off.cpp"
 one BaldurBacklight/backlight_host "$cpp package/BaldurBacklight/tests/backlight_host.cpp"
 one BaldurClock/clock_host "$c package/BaldurClock/tests/clock_host.c"
 for t in swap_kind panel_color panel_night panel_modes panel_timing quiet_bar panel_pace panel_tiles panel_turn panel_sleep; do one BaldurGopDisplay/$t "$cpp -I$panel $panel/tests/$t.cpp"; done
@@ -52,10 +54,12 @@ one BaldurGopDisplay/panel_scan "$cpp -O1 -Wno-bitwise-op-parentheses -Wno-missi
 one BaldurGopDisplay/panel_hold "$cpp -DBALDUR_HOLD_API -I$panel/tests/stub_hold $panel/tests/panel_hold.cpp"
 one BaldurGopDisplay/panel_hold_race "xcrun clang++ -std=c++20 -O2 -march=armv8.5-a -Wall -Wextra -DBALDUR_HOLD_API -I$panel/tests/stub_hold $panel/tests/panel_hold_race.cpp"
 one BaldurIdle/sleep_requests "$cpp -Ipackage/BaldurIdle -Ipackage/BaldurQcom package/BaldurIdle/tests/sleep_requests.cpp -x c++ package/BaldurQcom/QcomRpmh.c"
+one BaldurIdle/sleep_kept "$cpp package/BaldurIdle/tests/sleep_kept.cpp"
 one BaldurIdle/sleep_lists "$cpp -Ipackage/BaldurIdle -Ipackage/BaldurQcom package/BaldurIdle/tests/sleep_lists.cpp -x c++ package/BaldurQcom/QcomRpmh.c"
 one BaldurIdle/sleep_daily "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/sleep_daily.cpp"
 one BaldurIdle/sleep_weight "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/sleep_weight.cpp"
 one BaldurIdle/wakers "$cpp -pthread -Ipackage/BaldurIdle package/BaldurIdle/tests/wakers.cpp"
+one BaldurIdle/overslept "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/overslept.cpp"
 one BaldurIdle/woke "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/woke.cpp"
 one BaldurIdle/chip_depth "$cpp -Ipackage/BaldurIdle -Ipackage/BaldurQcom package/BaldurIdle/tests/chip_depth.cpp -x c++ -Wno-missing-field-initializers package/BaldurQcom/QcomSmem.c"
 one BaldurIdle/idle_policy "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/idle_policy.cpp"
@@ -64,6 +68,7 @@ if wanted BaldurIdle/sleep_wait; then
     from=$SECONDS; python3 -I package/BaldurIdle/tests/sleep_wait.py >"$out/log" 2>&1; result BaldurIdle/sleep_wait $? $((SECONDS - from))
 fi
 one BaldurPlatform/bells "$cpp package/BaldurPlatform/tests/bells.cpp"
+one BaldurPlatform/last_words "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/last_words.cpp"
 one BaldurPlatform/power_key "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/power_key.cpp"
 one BaldurPlatform/hang_restart "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/hang_restart.cpp"
 one BaldurPlatform/patience "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/patience.cpp"
@@ -101,6 +106,7 @@ one BaldurQcom/pmic_bus "$cpp -Ipackage/BaldurQcom package/BaldurQcom/tests/pmic
 one BaldurQcom/pmic_pin "$cpp -Ipackage/BaldurQcom package/BaldurQcom/tests/pmic_pin.cpp"
 one adreno840/hfi_tables "$cpp package/adreno840/tests/hfi_tables.cpp -x c++ package/adreno840/IcelandHfi.c"
 one adreno840/gmu_start "$cpp package/adreno840/tests/gmu_start.cpp -x c++ package/adreno840/IcelandGmu.c"
+one adreno840/gpu_kept "$cpp package/adreno840/tests/gpu_kept.cpp"
 one adreno840/gpu_recover "$cpp package/adreno840/tests/gpu_recover.cpp"
 one adreno840/gpu_clock "$cpp package/adreno840/tests/gpu_clock.cpp"
 one adreno840/gpu_turn_packets "$cpp package/adreno840/tests/gpu_turn_packets.cpp"

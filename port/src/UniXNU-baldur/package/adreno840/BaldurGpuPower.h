@@ -363,7 +363,18 @@ static inline unsigned bgp_slumber_down(const struct bgp_io *io, struct bgp_stat
     ++st->s.slumbers;
     return 0;
 }
-// Back up with CX never lost: wake the RSCC (a6xx_rpmh_start), start the GMU's firmware again, the HFI tables and
+// The slumber, now. 0: down. Else the step it stopped at, and back in a state that is certainly safe: the vote held, no more slumber this boot.
+static inline unsigned bgp_slumber(const struct bgp_io *io, struct bgp_state *st, const struct bgp_ops *ops) {
+    const unsigned step = bgp_slumber_down(io, st, ops);
+    if (!step) return 0;
+    ++st->s.slumber_fails;
+    st->s.slumber_step = step;
+    if (bgp_oob_take(io, st)) {st->phase = BGP_PHASE_LOST; st->lost_reason = 4;}
+    else {(void)bgp_fence_open(io); st->phase = BGP_PHASE_HELD;}
+    if (st->policy.level > BGP_IFPC) st->policy.level = BGP_IFPC;
+    return step;
+}
+// Back up with CX never lost, or brought back before (GpuKept.h): wake the RSCC (a6xx_rpmh_start), start the GMU's firmware again, the HFI tables and
 // the clock vote, take the GX vote, then the core's own registers, ring and CP. 0 on success, else the step.
 static inline unsigned bgp_slumber_up(const struct bgp_io *io, struct bgp_state *st, const struct bgp_ops *ops) {
     uint32_t status = 0, ack = 0, busy = 0;
@@ -429,18 +440,9 @@ static inline enum bgp_action bgp_tick(const struct bgp_io *io, struct bgp_state
     case BGP_ACT_ALLOW:
         if (bgp_oob_drop(io, st)) {st->phase = BGP_PHASE_LOST; st->lost_reason = 3; st->fail_step = 2;}
         break;
-    case BGP_ACT_SLUMBER: {
-        const unsigned step = bgp_slumber_down(io, st, ops);
-        if (step) {
-            ++st->s.slumber_fails;
-            st->s.slumber_step = step;
-            // Back to a state that is certainly safe: the vote held, no more slumber this boot.
-            if (bgp_oob_take(io, st)) {st->phase = BGP_PHASE_LOST; st->lost_reason = 4;}
-            else {(void)bgp_fence_open(io); st->phase = BGP_PHASE_HELD;}
-            if (st->policy.level > BGP_IFPC) st->policy.level = BGP_IFPC;
-        }
+    case BGP_ACT_SLUMBER:
+        (void)bgp_slumber(io, st, ops);
         break;
-    }
     default:
         break;
     }

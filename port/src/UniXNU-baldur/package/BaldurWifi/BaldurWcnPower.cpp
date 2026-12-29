@@ -246,6 +246,17 @@ const Rail kBluetoothRail = {"L6K_E1", 1800, 1800, 7};   // wcn786x qcom,bt-ant-
 bool gChipUp, gBluetoothRailUp, gPhyUp, gUsbUp;
 bool gBluetoothOwnsPin, gBluetoothPinHigh, gPinLoweredForWifi;
 
+// PCIe 0 -> memory: SN4 (qns_pcie_gemnoc, 16 bytes wide) for 8 GT/s x2. SH1, SH0, MC0 and CN0 on both paths are held by the CPUs.
+// Off is a word too: "commit" without "valid" (Linux tcs.h), or the controller would not take it.
+bool memoryPath(Rpmh &rpmh, bool on, uint32_t *address, uint32_t *vote)
+{
+    QcomRpmhResource bus;
+    if (!findResource("SN4", &bus)) return false;
+    *address = bus.address;
+    *vote = on ? busVote(bus, 1969000, 16) : 1u << 30;
+    return rpmh.send(bus.address, *vote);
+}
+
 int voteChip()
 {
     Rpmh rpmh;
@@ -262,14 +273,12 @@ int voteChip()
         IOSleep(2);
     }
     // The chip's 38.4 MHz reference: RPMH_RF_CLK1.
-    QcomRpmhResource clock, bus;
+    QcomRpmhResource clock;
     const bool clockFound = findResource("C1A_E0", &clock), clockOn = clockFound && rpmh.send(clock.address + 4, 1);
-    // PCIe 0 -> memory: SN4 (qns_pcie_gemnoc, 16 bytes wide) for 8 GT/s x2. SH1, SH0, MC0 and CN0 on both paths are held by the CPUs.
-    const bool busFound = findResource("SN4", &bus);
-    const uint32_t vote = busFound ? busVote(bus, 1969000, 16) : 0;
-    const bool busOn = busFound && rpmh.send(bus.address, vote);
+    uint32_t bus = 0, vote = 0;
+    const bool busOn = memoryPath(rpmh, true, &bus, &vote);
     plog("chip rails %02x of %02x%s, rf clock %08x %s, SN4 %08x=%08x %s; rpmh id %08x slot %u: %u ok, %u failed", good,
-         (1u << kChipRailCount) - 1, high == 1 ? " (high)" : "", clock.address, clockOn ? "on" : "FAILED", bus.address, vote,
+         (1u << kChipRailCount) - 1, high == 1 ? " (high)" : "", clock.address, clockOn ? "on" : "FAILED", bus, vote,
          busOn ? "ok" : "FAILED", rpmh.id, kTcs, rpmh.acknowledged, rpmh.failed);
     plog("rail addresses L2G %x L3G %x L3K %x S2J %x S1J %x S7F %x S8F %x", address[0], address[1], address[2], address[3], address[4],
          address[5], address[6]);
@@ -506,6 +515,18 @@ extern "C" int iceland_pcie0_phy_power_get(void)
          rpmh.acknowledged, rpmh.failed);
     gPhyUp = first && second;
     return gPhyUp ? 0 : -5;
+}
+
+extern "C" int iceland_pcie0_memory_path(bool on)
+{
+    Locked locked;
+    if (!locked) return -12;
+    Rpmh rpmh;
+    if (const int result = rpmh.open()) return result;
+    uint32_t address = 0, vote = 0;
+    if (memoryPath(rpmh, on, &address, &vote)) return 0;
+    plog("SN4 %08x=%08x FAILED", address, vote);
+    return -5;
 }
 
 // hsphy@88e3000 vdd/vdda12/vdd_refgen, ssphy@88e8000 vdd/core, repeater vdd18/vdd3.

@@ -8,6 +8,7 @@ namespace baldur_depth {
 struct Look {
     bool block, table;                      // which of the two sources answered
     Rest slept, place[kPlaces];             // the block by the shared memory; each place by the control processor's table
+    Sleep other[kOtherCount];               // the chip's other processors
 };
 
 void start();                               // once, by baldur_idle_start: opens the sources on a thread of its own, publishes debug.baldur_depth

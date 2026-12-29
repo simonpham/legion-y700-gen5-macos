@@ -94,10 +94,33 @@ public:
     }
 };
 
+struct MeterLook {
+    uint8_t config[baldur_meter::kConfigBytes], data[baldur_meter::kDataBytes];
+    // nullptr: read. The sums belong together when none came while they were read.
+    const char *read(PowerChips &chips, int setting, int sums)
+    {
+        using namespace baldur_meter;
+        if (!chips.read(setting, kFirst, config, kConfigBytes)) return "its setting cannot be read";
+        uint8_t count = 0, again = 1;
+        for (unsigned tries = 0; tries < 5 && count != again; ++tries)
+            if (!chips.read(sums, kFirst + 2, &count, 1) || !chips.read(sums, kFirst, data, kDataBytes) || !chips.read(sums, kFirst + 2, &again, 1))
+                return "its sums cannot be read";
+        return nullptr;
+    }
+};
+// The meter counts on while all cores stand still, macOS's clock does not: this one does.
+uint64_t awakeOrNotMs()
+{
+    uint64_t count, hz;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0\n\tmrs %1, cntfrq_el0" : "=r"(count), "=r"(hz));
+    return count / (hz / 1000);
+}
+
 void meter(const char *what)
 {
     using namespace baldur_meter;
-    static uint8_t config[kConfigBytes], before[kDataBytes], now[kDataBytes];
+    static MeterLook look;
+    static uint8_t before[kDataBytes];
     static uint64_t readAt;
     PowerChips chips;
     if (!chips.open()) return say("the arbiter cannot be mapped\n");
@@ -108,12 +131,9 @@ void meter(const char *what)
         readAt = 0;
         return say("meter %s: %s\n", what, done ? "asked" : "REFUSED");
     }
-    if (!chips.read(setting, kFirst, config, kConfigBytes)) return say("its setting cannot be read\n");
-    uint8_t count = 0, again = 1;
-    for (unsigned tries = 0; tries < 5 && count != again; ++tries)                      // the sums belong together when none came while they were read
-        if (!chips.read(sums, kFirst + 2, &count, 1) || !chips.read(sums, kFirst, now, kDataBytes) || !chips.read(sums, kFirst + 2, &again, 1))
-            return say("its sums cannot be read\n");
-    const uint64_t ms = baldur_platform_ms();
+    if (const char *wrong = look.read(chips, setting, sums)) return say("%s\n", wrong);
+    const uint8_t (&config)[kConfigBytes] = look.config, (&now)[kDataBytes] = look.data;
+    const uint64_t ms = awakeOrNotMs();
     const Setup s = setup(config);
     say("switch %02x, a sample every %u ms, %u uW a count, %llu ms since the last look; setting %02x %02x %02x %02x %02x %02x %02x %02x\n", now[0], s.period_ms, s.unit_uw,
         readAt ? ms - readAt : 0, config[0], config[1], config[2], config[3], config[4], config[5], config[6], config[7]);
@@ -194,6 +214,40 @@ int handle SYSCTL_HANDLER_ARGS
 }
 
 }  // namespace
+
+// For BaldurSleep.cpp, on a thread: the last thing before all cores stop, and the first one when they run again. The log gets what each supply took between.
+extern "C" void baldur_power_lab_sleep(bool over)
+{
+    using namespace baldur_meter;
+    static MeterLook before, after;
+    static uint64_t from;
+    if (!gLock) return;
+    PowerChips chips;
+    const int setting = chips.open() ? chips.channel(0x0a0, false) : -1, sums = setting < 0 ? -1 : chips.channel(0x0a2, true);
+    const char *const wrong = sums < 0 ? "there is no meter" : (over ? after : before).read(chips, setting, sums);
+    const uint64_t now = awakeOrNotMs(), ms = now - from;
+    if (wrong || !over) {
+        from = wrong ? 0 : now;
+        if (wrong) IOLog("BALDUR PowerLab: the sleep is not metered: %s\n", wrong);
+        return;
+    }
+    if (!from) return;
+    const Setup s = setup(after.config);
+    char line[400];
+    int64_t all = 0;
+    size_t at = 0;
+    line[0] = 0;
+    for (uint32_t i = 0; i < kChannels && at < sizeof line - 24; ++i) {
+        const int64_t power = s.channel[i].on ? mean(sum(before.data, i), sum(after.data, i), s, ms) : -1;
+        if (power < 0) continue;
+        all += power;
+        const char *const name = supply(s.channel[i].regulator);
+        at += size_t(name ? snprintf(line + at, sizeof line - at, " %s %lld.%lld", name, power / 1000, power / 100 % 10)
+                          : snprintf(line + at, sizeof line - at, " %x %lld.%lld", s.channel[i].regulator, power / 1000, power / 100 % 10));
+    }
+    IOLog("BALDUR PowerLab: asleep for %llu ms, mW: %lld in all:%s%s\n", ms, all / 1000, line, after.data[0] & 0x80 ? "" : " (the meter is OFF: \"meter on\")");
+    from = 0;
+}
 
 void baldur_platform_power_lab(uint32_t)
 {

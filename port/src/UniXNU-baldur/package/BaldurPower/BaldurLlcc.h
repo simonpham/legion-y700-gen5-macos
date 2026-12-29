@@ -20,15 +20,20 @@ struct Slice {
     const char *name;
     uint32_t id, kib;
     bool fixed, writes, writesCacheable, stale;                 // Linux's fixed_size, write_scid_en, write_scid_cacheable_en, stale_en
-    uint32_t level;                                             // from which baldur-llcc on
+    uint32_t level;                                             // from which baldur-llcc on; kIsland: by baldur-llcc-island=1
+    uint32_t priority = 1, ways = ~0u;                          // the ways it may use besides its own, of which it has none
 };
+constexpr uint32_t kIsland = 9;
 constexpr Slice kSlices[] = {
     {"processors", 1, 5120, false, true, false, true, 2},
     {"GPU", 9, 5632, true, false, true, false, 3},
     {"GPU's page tables", 11, 512, true, false, false, false, 3},
     {"page tables", 18, 768, true, false, false, false, 2},
     {"write cache", 31, 512, true, false, false, false, 2},
+    // The audio DSP lives in this one while the memory sleeps. With the main supply off and nobody having set it up, the sister chip reset (docs/baldur-sleep.md).
+    {"sound's island", 12, 7936, true, false, false, false, kIsland, 7, 0x7fffffff},
 };
+constexpr bool isWanted(const Slice &s, uint32_t level, bool island) { return s.level == kIsland ? island : s.level <= level; }
 constexpr uint32_t kGpuSlice = 9;
 
 // ---- registers ----
@@ -49,8 +54,8 @@ constexpr uint32_t fieldOf(const Slice &s, uint32_t field, uint32_t banks)
 {
     switch (field) {
     case 0: return 0;
-    case 1: return ~0u;
-    case 2: return 1u << 12 | (s.fixed ? 1u << 8 : 0);          // priority 1; an ordinary cache that looks in all ways
+    case 1: return s.ways;
+    case 2: return s.priority << 12 | (s.fixed ? 1u << 8 : 0);  // an ordinary cache that looks in all ways
     default: return s.kib * 1024 / banks / 64;                  // lines
     }
 }

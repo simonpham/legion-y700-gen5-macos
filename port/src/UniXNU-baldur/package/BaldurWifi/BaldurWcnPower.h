@@ -15,6 +15,7 @@ int iceland_wcn_power_get(unsigned radio);
 int iceland_wcn_bt_reset(bool high);
 void iceland_wcn_power_dump(const char *tag);
 int iceland_pcie0_phy_power_get(void);
+int iceland_pcie0_memory_path(bool on);                         /* the vote for the way from PCIe 0 to the memory */
 int iceland_usb_power_get(void);
 int iceland_eusb2_repeater_mode(bool host);
 

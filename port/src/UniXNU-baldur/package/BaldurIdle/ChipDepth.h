@@ -2,7 +2,8 @@
 // How deep the cores, their clusters and the whole block have REALLY rested, by the chip's own count. The hypervisor's "granted" says only that it took the wish.
 //
 // Two sources, read only:
-//   - the shared memory's item 631, "apss" of Linux's qcom_stats.c: how often the whole block slept, and for how long, in ticks of the 19.2 MHz counter;
+//   - the shared memory's item 631, "apss" of Linux's qcom_stats.c: how often the whole block slept, and for how long, in ticks of the 19.2 MHz counter. The other
+//     processors of the chip keep the same count in the part they share with us (kOthers): the main supply goes off only while all of them sleep;
 //   - the control processor's table, qcom,cpuss-telemetry: a name and a number for each core (c4ent_2N), cluster (cl5ent_1N) and the block (ss3ent_0), and the
 //     time in milliseconds (..tnr_..). Its place is asked for with one SCMI message (protocol 0x80, GET_PARAM); layout as in Qualcomm's cpuss_telemetry.h, but the
 //     numbers of the entries differ between their published driver and this tablet, so they are looked up by name.
@@ -18,17 +19,28 @@ struct Rest { uint32_t times; uint64_t ms; };
 constexpr uint16_t kBlockItem = 631;
 constexpr uint64_t kTicksPerMs = 19200;
 
-// False: the firmware keeps no such item (yet).
-inline bool block(const QcomSmem &smem, Rest &out)
+struct Other { const char *name; uint16_t item, host; };
+constexpr Other kOthers[] = {{"sound", 606, 2}, {"its island", 613, 2}, {"charger", 607, 19}, {"compute", 607, 5}, {"graphics", 609, 0}, {"display", 610, 0}};
+constexpr unsigned kOtherCount = sizeof kOthers / sizeof *kOthers;
+struct Sleep { Rest rest; bool known, now; };                                   // now: it sleeps at this moment, and that is counted up to NOW
+
+// A count of the shared memory. False: the firmware keeps no such item (yet). As in Linux's qcom_smem_get, a host with a part of its own has it only there.
+inline bool counted(const QcomSmem &smem, uint16_t host, uint16_t item, uint64_t now, Rest &out, bool *asleep = nullptr)
 {
-    QcomSmemPartition global;
+    QcomSmemPartition part;
     uint32_t at, size;
-    if (qcom_smem_partition(&smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) || qcom_smem_find(&smem, &global, kBlockItem, &at, &size) || size < 32 || at & 3)
-        return false;
-    out.times = qcom_smem_read32(&smem, at + 4);                                // u32 type, count; u64 entered, left, altogether
-    out.ms = (qcom_smem_read32(&smem, at + 24) | uint64_t(qcom_smem_read32(&smem, at + 28)) << 32) / kTicksPerMs;
+    const bool own = host != QCOM_SMEM_HOST_GLOBAL && host != QCOM_SMEM_HOST_APPS && !qcom_smem_partition(&smem, QCOM_SMEM_HOST_APPS, host, &part);
+    if (!own && qcom_smem_partition(&smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &part)) return false;
+    if (qcom_smem_find(&smem, &part, item, &at, &size) || size < 32 || at & 3) return false;
+    const auto wide = [&](uint32_t o) { return qcom_smem_read32(&smem, at + o) | uint64_t(qcom_smem_read32(&smem, at + o + 4)) << 32; };
+    const uint64_t entered = wide(8), left = wide(16), whole = wide(24);        // u32 type, count; u64 entered, left, altogether
+    const bool in = entered > left;
+    out.times = qcom_smem_read32(&smem, at + 4);
+    out.ms = (whole + (in && now > entered ? now - entered : 0)) / kTicksPerMs;
+    if (asleep) *asleep = in;
     return true;
 }
+inline bool block(const QcomSmem &smem, Rest &out) { return counted(smem, QCOM_SMEM_HOST_GLOBAL, kBlockItem, 0, out); }
 
 // ---- the control processor's table ----
 

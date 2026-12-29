@@ -24,6 +24,7 @@ int main()
     CHECK(mean(sum(before, 0), sum(after, 0), s, 8000) == 6400);        // one count a sample
     CHECK(mean(5, 4, s, 8000) == -1 && mean(4, 5, s, 79) == -1);
     CHECK(mean(0, 1ull << 39, s, 80000) > 0);
+    CHECK(!strcmp(supply(0x600 | (0x9b + 3 * 4)), "cx") && !strcmp(supply(0x300 | (0x9b + 3 * 6)), "mmcx") && !supply(0x6b6));
     static_assert(8 + 5 * 23 + kFirst <= kTrigger);
     printf("power_meter: %u checks, %u bad\n", checks, bad);
     return bad != 0;

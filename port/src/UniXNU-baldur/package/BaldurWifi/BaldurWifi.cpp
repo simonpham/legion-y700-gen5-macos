@@ -39,6 +39,8 @@ int get_preemption_level(void);
 void thread_yield_to_preemption(void);
 void nw_wifi_rx_state(char *text, int size);                    // the core's own receive counters
 void nw_wifi_ring_state(char *text, int size);
+int nw_wifi_rest_request(int rest);                             // core/0023: the worker alone
+int nw_wifi_rest_state(void);                                   // 1 at rest
 // The tablet's own firmware, linked in by the build script: bytes, then {size, first digits of the SHA-256}.
 #define FIRMWARE(name) extern const uint8_t baldur_wifi_fw_##name[]; extern const uint32_t baldur_wifi_fw_##name##_len[2];
 FIRMWARE(amss) FIRMWARE(m3) FIRMWARE(aux) FIRMWARE(bdf) FIRMWARE(regdb) FIRMWARE(qdss)
@@ -121,9 +123,23 @@ AwdlTrace gTrace;
 IOSimpleLock *gTraceLock;
 uint32_t gTraceOn;
 
+// BaldurSleep.cpp: a record that outlives a restart. The radio's way back from a sleep has stopped the whole machine more than once, and then no log is left.
+extern "C" void baldur_sleep_words(const char *text) __attribute__((weak_import));
+bool gOnRecord;                                                 // worker thread: it is on that way
+void onRecord(const char *text)
+{
+    if (gOnRecord && &baldur_sleep_words && current_thread() == gWorker) baldur_sleep_words(text);
+}
+
 void coreLog(int level, const char *line)
 {
     if (!line || !*line) return;
+    if (gOnRecord) {
+        char text[160];
+        strlcpy(text, line, sizeof text);
+        hideAddresses(text);
+        onRecord(text);
+    }
     const bool traced = __atomic_load_n(&gTraceOn, __ATOMIC_ACQUIRE) && contains(line, "awdl:");
     const bool told = level <= 6 || (gVerbose && !contains(line, "awdl: t "));
     if (!traced && !told) return;
@@ -605,6 +621,103 @@ int linkRestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *reque
     return 0;
 }
 
+// ---- a sleep of the whole tablet ----
+// baldur-wifi-sleep, debug.baldur_wifi_sleep: 0 the radio is not told, it goes on by itself; 1 it is told that nobody will answer it, stays joined with its own
+// keep-alive, and the protocol on its link goes to M3 (core/0023); 2 it is off: macOS loses the network, the firmware stops (core/0024), the link, the chip and
+// their clocks go (LinkOff.h). Back, the firmware is loaded anew and macOS joins by itself. debug.baldur_wifi_keep, with baldur-sleep-lab: what stays then.
+uint32_t gSleepMode, gSleepKeep;
+struct sysctl_oid gSleepModeOid, gSleepKeepOid;
+volatile bool gRestWanted, gRestAnswered, gRests;
+bool gRadioOff;                                                 // worker thread: at rest by losing its power
+int sleepModeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    uint32_t wanted;
+    int changed;
+    const int error = baldur_switch::number(oid, request, __atomic_load_n(&gSleepMode, __ATOMIC_ACQUIRE), 0, 2, &wanted, &changed);
+    if (!error && changed) __atomic_store_n(&gSleepMode, wanted, __ATOMIC_RELEASE);
+    return error;
+}
+int sleepKeepSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    uint32_t wanted;
+    int changed;
+    const int error = baldur_switch::number(oid, request, __atomic_load_n(&gSleepKeep, __ATOMIC_ACQUIRE), 0, 7, &wanted, &changed);
+    if (!error && changed) __atomic_store_n(&gSleepKeep, wanted, __ATOMIC_RELEASE);
+    return error;
+}
+
+enum RestState : int {kAwake = 0, kResting = 1, kFirmwareGone = 3};                    // core/0023, 0024: nw_wifi_rest_state
+int askCore(int how)
+{
+    (void)nw_wifi_rest_request(how);
+    (void)nw_wifi_step();                                       // to its end
+    return nw_wifi_rest_state();
+}
+void radioBack()
+{
+    nw_wifi_status status = {};
+    nw_wifi_status_get(&status);
+    baldur_wifi_net_ready(status.mac);
+}
+int switchOn()
+{
+    gOnRecord = true;
+    onRecord("the radio: its power and its link");
+    const bool link = pcieWake();
+    onRecord(link ? "the radio: its firmware" : "the radio: no link");
+    const int state = link ? askCore(0) : -5;
+    onRecord(state == kAwake ? "the radio: awake" : "the radio: not awake");
+    gOnRecord = false;
+    if (state == kAwake) {
+        (void)pcieRest(gLinkNow);
+        radioBack();
+        return state;
+    }
+    __atomic_store_n(&gDead, 1u, __ATOMIC_RELEASE);
+    WLOG("the radio does not come back after the sleep (%d): Wi-Fi is gone until the next restart", state);
+    baldur_wifi_net_failed();
+    pcieStop("lost in a sleep");
+    return state;
+}
+int switchOff()
+{
+    baldur_wifi_net_sleep();
+    int state;
+    const uint64_t from = nowMs();
+    do {
+        (void)nw_wifi_step();                                   // the interface goes, its frames and answers with it
+        state = askCore(2);
+        if (state == kFirmwareGone) return pcieSleep(__atomic_load_n(&gSleepKeep, __ATOMIC_ACQUIRE)) ? state : switchOn();
+        IOSleep(5);
+    } while (nowMs() - from < 5000 && !dead());
+    radioBack();
+    return state;
+}
+
+// On the worker, before anything else of a round. True: the radio rests, and nothing of it may be touched.
+bool atRest()
+{
+    const bool wanted = __atomic_load_n(&gRestWanted, __ATOMIC_ACQUIRE);
+    if (wanted == gRests) {
+        if (gRests) waitFor(1000);
+        return gRests;
+    }
+    const uint64_t from = nowMs();
+    int state;
+    if (wanted ? __atomic_load_n(&gSleepMode, __ATOMIC_ACQUIRE) == 2 : gRadioOff) {
+        state = wanted ? switchOff() : switchOn();
+        gRadioOff = wanted && state == kFirmwareGone;
+    } else {
+        state = askCore(wanted);
+    }
+    __atomic_store_n(&gRests, wanted && (state == kResting || gRadioOff), __ATOMIC_RELEASE);
+    if (wanted && !gRests) __atomic_store_n(&gRestWanted, false, __ATOMIC_RELEASE);             // not again and again
+    static unsigned told;
+    if (state < 0 || told++ < 12) WLOG("%s for a sleep: %d after %llu ms", wanted ? "at rest" : "back", state, nowMs() - from);
+    __atomic_store_n(&gRestAnswered, true, __ATOMIC_RELEASE);
+    return gRests;
+}
+
 void housekeeping(uint64_t now)
 {
     static uint64_t nextCheck, nextLook, nextReport;
@@ -618,6 +731,11 @@ void housekeeping(uint64_t now)
             gLinkAsked = true;
             baldur_switch::publish(gLinkRestOid, "baldur_wifi_link", linkRestSysctl, "the Wi-Fi chip's link may sleep: 0 never, 1 lightly, 2 deeply",
                                    baldur_switch::Who::Screen);
+            baldur_switch::publish(gSleepModeOid, "baldur_wifi_sleep", sleepModeSysctl, "in a sleep of the tablet the radio is 0 not told, 1 at rest and still joined, 2 off",
+                                   baldur_switch::Who::Screen);
+            if (uint32_t lab = 0; PE_parse_boot_argn("baldur-sleep-lab", &lab, sizeof lab) && lab == 1)
+                baldur_switch::publish(gSleepKeepOid, "baldur_wifi_keep", sleepKeepSysctl, "when the radio goes off: 1 its way to the memory stays, 2 the clocks of that way, 4 the chip",
+                                       baldur_switch::Who::Screen);
             baldur_switch::publish(gLoseOid, "baldur_wifi_lose", loseSysctl, "1: lose the supplicant's session, to test that Wi-Fi comes back",
                                    baldur_switch::Who::Screen);
         }
@@ -717,6 +835,7 @@ void run()
     WLOG("the core runs: stage %u, %llu ms", nw_wifi_stats.stage, since(gBegan));
     uint64_t activeAt = nowMs(), sliceStart = activeAt;
     for (;;) {
+        if (atRest()) continue;
         const int busy = nw_wifi_step();
         const uint64_t now = nowMs();
         housekeeping(now);
@@ -740,6 +859,7 @@ void worker(void *, wait_result_t)
     unsigned verbose = 0;
     (void)PE_parse_boot_argn("log-wifi", &verbose, sizeof verbose);
     if (PE_parse_boot_argn("baldur-wifi-link", &gLinkRest, sizeof gLinkRest) && gLinkRest > 2) gLinkRest = 2;
+    if (PE_parse_boot_argn("baldur-wifi-sleep", &gSleepMode, sizeof gSleepMode) && gSleepMode > 2) gSleepMode = 2;
     (void)PE_parse_boot_argn("baldur-wifi-debug", &gDebugMask, sizeof gDebugMask);
     gVerbose = verbose != 0 || gDebugMask != 0;
     WLOG("start, level %u; firmware %u bytes (%08x), board file %u (%08x), regdb %u (%08x), phy %u, aux %u", gLevel, baldur_wifi_fw_amss_len[0],
@@ -775,6 +895,17 @@ extern "C" void baldur_wifi_logf(int level, const char *format, ...)
 }
 
 extern "C" bool baldur_wifi_dead(void) { return dead(); }
+
+// For BaldurSleep.cpp, on a thread that may wait: just before all cores stop, and when they run again. True: the radio rests.
+extern "C" bool baldur_wifi_rest(bool rest)
+{
+    if (dead() || gLevel != Full || !gReadyAt || (rest ? !__atomic_load_n(&gSleepMode, __ATOMIC_ACQUIRE) : !gRests && !gRestWanted)) return false;
+    __atomic_store_n(&gRestAnswered, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gRestWanted, rest, __ATOMIC_RELEASE);
+    baldur_wifi_wake();
+    for (unsigned ms = 0; ms < 8000 && !__atomic_load_n(&gRestAnswered, __ATOMIC_ACQUIRE) && !dead(); ms += 5) IOSleep(5);
+    return __atomic_load_n(&gRests, __ATOMIC_ACQUIRE);
+}
 
 extern "C" void nw_wifi_awdl_trace(int on);                     // core/0011: any thread, at any time
 extern "C" void baldur_wifi_trace_attach(void)

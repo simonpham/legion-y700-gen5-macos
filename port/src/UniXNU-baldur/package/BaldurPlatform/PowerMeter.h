@@ -28,6 +28,14 @@ inline Setup setup(const uint8_t (&c)[kConfigBytes])
     }
     return s;
 }
+// The chip's supply that a regulator feeds (hwinfo/live.dts: "cx.lvl" is pmh0110_g_s5_level and so on; a chip's Sn is its peripheral 9b + 3 (n - 1)).
+inline const char *supply(uint16_t regulator)
+{
+    constexpr struct {uint16_t regulator; const char *name;} kSupplies[] = {{0x6a7, "cx"}, {0x8b6, "mx"}, {0x3ad, "mmcx"}, {0x5b3, "mxc"}, {0x59b, "gfx"},
+        {0x5b6, "gmxc"}, {0x6b0, "lcx"}, {0x89b, "ebi"}, {0x39b, "mss"}, {0x39e, "nsp"}, {0x3a4, "nsp2"}};
+    for (const auto &s : kSupplies) if (s.regulator == regulator) return s.name;
+    return nullptr;
+}
 inline uint64_t sum(const uint8_t (&d)[kDataBytes], uint32_t channel)
 {
     uint64_t value = 0;

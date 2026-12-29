@@ -16,7 +16,7 @@ patches = Path(__file__).resolve().parents[1] / 'core'
 stage = out / 'stage'
 shutil.rmtree(stage, ignore_errors=True)
 stage.mkdir(parents=True)
-for name in ('src', 'tests'):
+for name in ('src', 'shim', 'tests'):
     shutil.copytree(module / name, stage / name)
 for name in patches.joinpath('series').read_text().split('\n'):
     if name.endswith('.patch'):
@@ -401,7 +401,7 @@ for line in (module / 'tools/sources.txt').read_text().split('\n'):
     tree, _, name = line.strip().rpartition(':')
     if not name or name.startswith('#') or line.startswith('#') or name in radio or tree in ('ath12k', 'mhi', 'qmi'):
         continue
-    source = module / 'out' / ('' if tree == 'generated' else tree) / name if tree else (stage if name.startswith('src/') else module) / name
+    source = module / 'out' / ('' if tree == 'generated' else tree) / name if tree else (stage if name.startswith(('src/', 'shim/')) else module) / name
     extra = ['-I', str(module / 'out' / tree)] if tree in ('mac80211', 'cfg80211') else []
     if tree == 'crypto' or name == 'src/nw_crypto_mac80211.c':
         extra += ['-I', str(module / 'shim/crypto'), '-I', str(module / 'out/crypto')]

@@ -44,7 +44,8 @@ links without them.
 | `baldur-sleep-count=<n>`, `baldur-sleep-gap=<s>` | so many times (1), so far apart (60) |
 | `baldur-sleep-deep=1` | needs `baldur-cpuidle`. The firmware is told that the system coordinates the cores; in a sleep the last core then asks for the chip's own deepest state (SS3): at level 1 from the fifth sleep of a test on, with `baldur-sleep-line=1`, at level 3 always. Not run yet |
 | `baldur-sleep-weigh=1` | level 1 in a test, best with `baldur-sleep-max=40`: the tablet runs on its battery for as long as the test takes, cable or not, and the battery's own charge counter is read before and after each sleep, and around the same time awake with the screen dark. The log ends with what each kind took: `weighed: ...` On 29 December, eight sleeps of 41 s: awake and dark 994 mW, asleep in retention about 1,400 (three sleeps, one of them odd), **in the chip's deepest state 380 mW** (four sleeps, 170 s; one step of the battery's counter is 95 mW there). That image still timed the sleeps by the clock that stands still, so its own lines are wrong |
-| `baldur-sleep-lists=1` | needs `baldur-sleep-deep`. The power controller's sleeping and waking lists carry our bus requests, unchanged; `=2`: once that is proven, the sound block's goes while asleep (docs/baldur-sleep.md) |
+| `baldur-sleep-lists=1` | needs `baldur-sleep-deep`. The power controller's sleeping and waking lists carry our bus requests, unchanged; `=2` to `=4`: once that is proven, more and more of them go while asleep, at 4 the main supply's last ones (docs/baldur-sleep.md) |
+| `baldur-sleep-storage=1`, `=2` | needs `baldur-sleep-deep`. While all cores stand still the storage's link and clocks rest; `=2`: its power domains too |
 | `armcpu-idle-latency-us=<n>` | how long a core needs to leave idle, told to the kernel when the cores are registered; `sysctl debug.baldur_idle_latency` (kernel patch 0141) changes it while macOS runs, 0 to 200. **Without it every short delay of a driver sleeps**: `IODelay(1)` sets a timer, switches the thread out and wakes a core again, because XNU spins only through a delay shorter than this. On 29 December the touch driver, which waits for its bus that way, was woken 3,591 times a second. The other side of it: an idle core's timer is set earlier by as much, and the rest is waited out awake |
 | no word needed | `sysctl debug.baldur_woke`: which interrupt lines ended the waits of all cores, as line:times. The first look starts the counting; before it nothing is counted |
 | no word needed | `sysctl debug.baldur_wakers` (kernel patch 0140): the same by name, a line each: `t` threads that an interrupt made run (`program/thread`; a nameless one of the kernel: `+` the function it goes on with, or `@` the places it was called from), `c` functions a timer's thread was called for, `d` functions of drivers' timers, with their addresses in the kernel file |
@@ -272,3 +273,15 @@ conditions. **The kernel with these words starts (29 December); the words themse
 Tried first and taken out again (529dd61): our display driver's frame clock slowed to 10 a second in the dark. It changed nothing: macOS makes its beat for
 programs (`CADisplayLink`) itself and went on at 120 (`tools/frameclock` in the notes' repository). What helps is that macOS knows: `baldur-lid=2`, see
 [baldur-platform.md](baldur-platform.md). Now and then macOS's own housekeeping (`StorageManagementService`, `dasd`) takes 0.8 to 1.3 W for some seconds.
+
+## A core that sleeps past its timer
+
+30 December 2026, second start of image `radio2`, 45 s after the start: core 5 went to retention with a timer a second ahead (the log writer's) and did not come
+back for 29 s. In that time it took no interrupt at all, although macOS was still starting and surely called it. The writer's watch then ended macOS ("log writer
+stalled for 30 s"), and the tablet restarted into Android. It is the only one in 123 logs; in 1,012 reports of the cores' waits before it, no core ever came more than 1.6 ms after
+its timer. Not known: whether the ring was lost, was taken and never ended, or the core hung in the firmware. The system's coordination of the cores' states
+(`baldur-sleep-deep=1`, PSCI's OS-initiated mode) is in use in about twenty of those runs, this one among them.
+
+So the cores look after each other (`Overslept.h`): four times a second one that has just woken compares the others' timers with the clock. A core more than 100 ms
+late is written down with the state of its timer line in the interrupt controller, and called. The log says "core N SLEEPS PAST ITS TIMER" with that state, and "core N woke ... ms after
+its timer ... by line L after C calls" once it is back. If a call brings it back, macOS goes on.

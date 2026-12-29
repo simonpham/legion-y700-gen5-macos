@@ -26,6 +26,8 @@ check() {
   [ "$(root 'id -u')" = 0 ] || die "no root"
   [ "$(call 7 i32 1)" = "00000000 00000001" ] || die "slot b is not marked successful: no way back"
   [ "$(call 4)" = "00000000 00000000" ] || die "an Android update is being merged"
+  local asked; asked=$(root "head -c 32 /dev/block/by-name/misc | tr -d '\\000' | head -c 32; echo .")      # as in start-macos/module/start.sh
+  [ "$asked" = . ] || die "Android has asked for \"${asked%.}\" at its next start (misc): from macOS there would be no way back. Restart Android first"
   [ "$(hash_part vbmeta_system_b)" = "$(hash_mac images/slot-b-vbmeta_system.img)" ] || die "vbmeta_system_b changed since the backup"
   [ "$(hash_part pvmfw_b)" = "$(hash_mac images/slot-b-pvmfw.img)" ] || die "pvmfw_b changed since the backup"
   root "$T/pinfile extents $T/macos-root.img" 2>/dev/null | grep -v total | cmp -s - <(grep -v total $PORT/hwinfo/extents.txt) || die "macos-root.img has moved: do not start macOS"

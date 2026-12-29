@@ -61,7 +61,7 @@ KEEP = {f"_nw_wifi_{n}" for n in (
     "where power tx_packet tx_packet_ex link_state tx_reasons rx_state ring_state buffer_stats_get buffer_pool_configure "
     "buffer_pool_trim irq_mode irq_pending wait_ms poll set_platform control_transport_set control_attach control_detach "
     "control_receive control_writable control_stats_get awdl_set_events awdl_configure awdl_tx awdl_status_get awdl_set_chanseq "
-    "awdl_sleep_quiesce awdl_tx_action awdl_set_service_tlvs awdl_resend awdl_keep_slots awdl_early awdl_search awdl_priority awdl_rate awdl_tries awdl_trace power_save").split()} | {"_nw_awdl_diag_rxcfg", "_nw_awdl_bridge_notify_country"}
+    "awdl_sleep_quiesce awdl_tx_action awdl_set_service_tlvs awdl_resend awdl_keep_slots awdl_early awdl_search awdl_priority awdl_rate awdl_tries awdl_trace power_save rest_request rest_state").split()} | {"_nw_awdl_diag_rxcfg", "_nw_awdl_bridge_notify_country"}
 
 
 def digest(path: Path) -> str:
@@ -121,7 +121,7 @@ def prepare_core(module: Path, patches: Path) -> list[dict]:
 
 
 def patch_module_sources(module: Path, patches: Path, copies: Path, folder: str) -> tuple[dict[str, Path], list[dict]]:
-    """Copies of the module's own sources with the patches of package/BaldurWifi/core (for its src/) or .../userspace applied; the checkout itself
+    """Copies of the module's own sources with the patches of package/BaldurWifi/core (for its src/ and shim/src/) or .../userspace applied; the checkout itself
     stays as it was fetched."""
     names = [l.strip() for l in (patches / "series").read_text().splitlines() if l.strip() and not l.startswith("#")]
     need(sorted(names) == sorted(p.name for p in patches.glob("*.patch")), f"{patches.name}/series does not list exactly the *.patch files")
@@ -135,7 +135,7 @@ def patch_module_sources(module: Path, patches: Path, copies: Path, folder: str)
         for target in targets:
             need(re.fullmatch(folder + r"/[\w-]+\.c", target) and (module / target).is_file(), f"{name}: {target} is not one of the module's sources")
             if target not in replaced:
-                (fresh / target).parent.mkdir(exist_ok=True)
+                (fresh / target).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(module / target, fresh / target)
                 replaced[target] = copies / target
         result = subprocess.run(["git", "apply", "-p1", str(patches / name)], cwd=fresh, text=True, stdout=subprocess.PIPE,
@@ -179,7 +179,7 @@ def core_jobs(module: Path, raw: Path, replaced: dict[str, Path]) -> list[tuple[
 
 def build_core(module: Path, package: Path, output: Path, triple: str) -> tuple[list[Path], list[dict]]:
     record = prepare_core(module, package / "ath12k")
-    replaced, more = patch_module_sources(module, package / "core", output / "core-src", "src")
+    replaced, more = patch_module_sources(module, package / "core", output / "core-src", "(?:shim/)?src")
     record += more
     raw, final = output / "core-raw", output / "core"
     raw.mkdir(parents=True, exist_ok=True)

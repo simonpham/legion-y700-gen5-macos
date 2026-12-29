@@ -33,6 +33,7 @@ void baldur_wifi_net_ready(const uint8_t mac[6]);
 void baldur_wifi_net_failed(void);
 void baldur_wifi_dark(bool dark);                               // worker thread: no display is lit; the radio may doze then
 void baldur_wifi_net_leave(void);
+void baldur_wifi_net_sleep(void);                               // worker thread: the radio goes for a sleep; baldur_wifi_net_ready when it is back
 void baldur_wifi_net_opened(void);
 uint32_t baldur_wifi_net_sent(void);
 bool baldur_wifi_net_usable(void);                              // the core may be entered
@@ -55,6 +56,7 @@ void baldur_wifi_trace(int on);
 void baldur_wifi_awdl_start(void);
 bool baldur_wifi_awdl(void);                                    // awdl0 exists
 void baldur_wifi_awdl_radio(void);                              // the radio came up, or macOS switched it
+void baldur_wifi_awdl_sleep(void);                              // the radio goes for a sleep; baldur_wifi_awdl_radio when it is back
 void baldur_wifi_awdl_country(void);                            // the networks around are known anew: AirDrop's channels follow their country
 void baldur_wifi_awdl_failed(void);                             // any thread, as baldur_wifi_net_failed
 // from awdl0 (BaldurWifiAwdlEther.cpp)
@@ -111,6 +113,8 @@ bool pcieAlive();                            // the link is up; false for good o
 bool pcieRestoreAfterReset();                // the chip's own reset may have cleared BAR 0 and the command register: put back
 void pcieLinkText(char *text, size_t size);
 void pcieStop(const char *why);              // bus master off, SMMU entry gone, link down, chip off
+bool pcieSleep(uint32_t keep);               // for a sleep of the tablet: link, chip, clocks and way to the memory; keep: baldur_link::Keep, for tests. Once the firmware is stopped (LinkOff.h)
+bool pcieWake();                             // and all of it back
 int pcieConfigRead(int offset, int size, uint32_t *value);
 int pcieConfigWrite(int offset, int size, uint32_t value);
 

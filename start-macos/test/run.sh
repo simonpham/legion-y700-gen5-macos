@@ -8,6 +8,7 @@ new() {  # a healthy tablet; state in $W/s
   rm -rf "$W/t"; mkdir -p "$W/t/rec" "$W/t/bin" "$W/t/blk" "$W/t/mod" "$W/t/s"; cp module/start.sh "$W/t/mod/"
   echo 1 > "$W/t/s/active"; echo 1 > "$W/t/s/good"; echo 0 > "$W/t/s/merge"; echo _b > "$W/t/s/slot"; echo 0 > "$W/t/s/uid"; echo no > "$W/t/s/once"
   : > "$W/t/s/refuse"; mkdir "$W/t/dev"; disks sdd12 sdd54; for p in vbmeta_system pvmfw; do echo $p | tee "$W/t/blk/${p}_a" > "$W/t/blk/${p}_b"; done
+  head -c 4096 /dev/zero > "$W/t/blk/misc"
   shasum -a 256 "$W/t/blk/boot_a" > "$W/t/rec/boot_a.sha256"; printf '0 100 200 0x1\n200 900 50 0x1\n' > "$W/t/rec/extents.txt"; cp "$W/t/rec/extents.txt" "$W/t/s/extents"
   cat > "$W/t/bin/service" <<'S'
 #!/bin/bash
@@ -56,6 +57,9 @@ new; s uid 2000; try "no root" stop
 new; s slot _a; try "Android on slot a" stop
 new; s good 0; try "slot b not good" stop
 new; s merge 2; try "update being merged" stop
+new; { printf boot-recovery; head -c 51 /dev/zero; printf 'recovery\n--prompt_and_wipe_data\n'; } > "$W/t/blk/misc"; try "recovery asked for" stop
+new; { head -c 64 /dev/zero; echo old; } > "$W/t/blk/misc"; try "a request already answered" clean
+new; rm "$W/t/blk/misc"; try "misc not readable" stop
 new; echo x > "$W/t/blk/vbmeta_system_a"; try "other vbmeta_system" stop
 new; echo x > "$W/t/blk/pvmfw_b"; try "other pvmfw" stop
 new; rm "$W/t/blk/pvmfw_a" "$W/t/blk/pvmfw_b"; try "partitions not readable" stop

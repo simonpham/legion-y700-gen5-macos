@@ -70,9 +70,36 @@ static void smem()
     CHECK(!block(s, r));
 }
 
+// The sound processor's count lies in the part it shares with us; whoever has no such part, in everybody's.
+static void others()
+{
+    const uint32_t size = 0x4000, toc = size - 0x1000, all = 0x1000, two = 0x2000;
+    std::vector<uint32_t> w(size / 4);
+    const auto at = [&](uint32_t o) -> uint32_t & { return w[o / 4]; };
+    at(toc) = 0x434f5424, at(toc + 4) = 1, at(toc + 8) = 2;
+    at(toc + 32) = all, at(toc + 36) = 0x1000, at(toc + 44) = 0xfffefffe, at(toc + 48) = 64;
+    at(toc + 32 + 48) = two, at(toc + 36 + 48) = 0x1000, at(toc + 44 + 48) = 2 << 16, at(toc + 48 + 48) = 64;
+    const auto part = [&](uint32_t p, uint32_t hosts, uint32_t item, uint32_t times) {
+        at(p) = 0x54525024, at(p + 4) = hosts, at(p + 8) = 0x1000, at(p + 12) = 32 + 16 + 32, at(p + 16) = 0x1000;
+        at(p + 32) = 0xa5a5 | item << 16, at(p + 36) = 32;
+        at(p + 48 + 4) = times, at(p + 48 + 8) = 19200 * 100, at(p + 48 + 16) = 19200 * 90, at(p + 48 + 24) = 19200 * 7;
+    };
+    part(all, 0xfffefffe, 606, 1), part(two, 2 << 16, 606, 5);
+    const QcomSmem s = {reinterpret_cast<volatile uint8_t *>(w.data()), size};
+    Rest r = {};
+    bool now = false;
+    CHECK(counted(s, 2, 606, 19200 * 130, r, &now) && r.times == 5 && r.ms == 7 + 30 && now);           // asleep since 100: up to now it counts
+    at(two + 48 + 16) = 19200 * 120;
+    CHECK(counted(s, 2, 606, 19200 * 130, r, &now) && r.ms == 7 && !now);
+    CHECK(counted(s, 19, 606, 0, r, &now) && r.times == 1 && r.ms == 7 && now);                         // no part of its own; a clock behind: nothing added
+    at(two + 32) = 0xa5a5 | 605u << 16;
+    CHECK(!counted(s, 2, 606, 0, r, &now));                                                             // its own part has none: not everybody's
+}
+
 int main()
 {
     smem();
+    others();
 
     const auto n = names();
     CHECK(n.size() == 62 && n[60] == "ss3ent_0" && n[32] == "c4ent_20" && n[54] == "cl5ent_11");

@@ -75,6 +75,9 @@ does it, taken from the port author's 074ea44 (juniorWee/y700-gen5-macos).
 | 2 | the processors' slice (5120 KiB), the page tables' (768) and the write cache (512) are on |
 | 3 | the GPU's (5632) and its page tables' (512) too, and the GPU's traffic carries the slice's number, again after every rest of the GPU |
 
+`baldur-llcc-island=1`, alone or with any level: the audio DSP's slice (ISLAND1, number 12, 7936 KiB), with the values of Linux's `kaanapali_data`. Needed before the
+chip's main supply may go off in a sleep (`docs/baldur-sleep.md`). Off, not run yet.
+
 **Off here until this tablet has run it.** The author ran 2 and 3 on 28 December, 880 s each, on the same model: the hypervisor let every write through,
 the slices were still on 90 s later, one access of 24 MiB took 37 to 43 ns instead of 86 to 95, several cores read 7 % more, a glass window made 3 to 4 % more
 pictures. Nobody has measured what it does to the battery: each access that the cache answers is one the memory does not have to, so it should be less power

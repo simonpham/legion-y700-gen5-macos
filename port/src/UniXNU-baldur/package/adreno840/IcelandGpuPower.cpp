@@ -94,6 +94,7 @@ volatile uint64_t native_adreno_fence_phys = 0;
 #include "NativeAdrenoMemory.h"
 #include "../BaldurPlatform/BaldurSwitch.h"
 #include "BaldurGpuPower.h"
+#include "GpuKept.h"
 #include "BaldurGpuRecover.h"
 
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *, NativeAdrenoSubmit *, NativeAdrenoRing *, const NativeAdrenoRingClock *,
@@ -1306,6 +1307,7 @@ static void corePostAgain() {
     if (powerWantedLevel() >= BGP_MEASURE && gM6.ifpc_armed) powerFillPwrup();
 }
 
+static volatile uint32_t gSupplyLost;                    // the block's CX side was new after a sleep: the secure world is asked once more
 // --- the slumber's five jobs ---------------------------------------------------------------------------------
 static int powerHfiPrepareSlumber(void *) {
     const uint32_t words[3] = {0, 0, 0};
@@ -1320,6 +1322,11 @@ static int powerGmuStart(void *) {
     igm_io io = {nullptr, grd, gwr, barrier, delayUs};
     static igm_result result;
     if (!gGmuMemoryReady) return 1;
+    // The supply was off (GpuKept.h): what the secure world had set there is gone too, as before the first start.
+    if (__atomic_exchange_n(&gSupplyLost, 0u, __ATOMIC_ACQ_REL)) {
+        (void)guardSecure();
+        openCpAperture();
+    }
     // The cold start refuses a GMU that still says its HFI is up; after a CM3 reset that bit means nothing, and
     // the real guard is CM3_SYSRESET, which the way down set.
     gwr(nullptr, IGM_WIN_GMU, IGM_GMU(IGM_HFI_CTRL_STATUS), 0);
@@ -2711,6 +2718,92 @@ extern "C" void iceland_gpu_sleep(bool entering) {
         // Briefly allow DCVS thread to restore BW9 before backlight turns on.
         IOSleep(4);
     }
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// A sleep of the whole tablet in which the chip's main supply goes (GpuKept.h; BaldurSleep.cpp asks, with baldur-sleep-lists=4). In a thread, before the cores
+// stop: the controller goes into its slumber, at whatever level baldur-gpupower lets it work. False: it did not, and the supply has to stay.
+extern "C" bool iceland_gpu_rest(void) {
+    if (__atomic_load_n(&gPowerOn, __ATOMIC_ACQUIRE) < BGP_IFPC_DARK || !powerMaySleep()) return false;
+    for (unsigned tries = 0; tries < 50; ++tries) {
+        uint32_t pwr = 0;
+        powerLock();
+        const bool free = !__atomic_load_n(&gPowerQuiesced, __ATOMIC_ACQUIRE) && gPower.phase != BGP_PHASE_LOST && !gPower.holders &&
+                          !ringPending(gRing.lastSubmitted());
+        if (free && gPower.phase == BGP_PHASE_HELD && bgp_oob_drop(&gPowerIo, &gPower)) powerFail("the vote, before a sleep");
+        else if (free && gPower.phase == BGP_PHASE_FREE && !bgpGmuRd(nullptr, BGP_GMU_PWR_CLK_STATUS, &pwr) && (pwr & BGP_GX_OFF_MASK) == BGP_GX_OFF_MASK &&
+                 bgp_slumber(&gPowerIo, &gPower, &gPowerOps))
+            tries = 50;
+        const bool down = gPower.phase == BGP_PHASE_DOWN;
+        __atomic_store_n(&gPowerHeld, gPower.held ? 1u : 0u, __ATOMIC_RELEASE);
+        powerUnlock();
+        if (down) return true;
+        IOSleep(10);
+    }
+    return false;
+}
+// On the last core, all others stopped and no interrupt.
+struct KeptPort {
+    uint32_t cc(uint32_t at) {
+        uint32_t way = 0, v = 0;
+        if (::rd(nullptr, IG_WIN_GCC_GPU, IG_GCC_GPU_CFG_AHB, &way) || (way & IG_CBCR_CLK_OFF) || ::rd(nullptr, IG_WIN_GPUCC, at, &v))
+            return at == baldur_gpu_kept::kUnitClock ? baldur_gpu_kept::kStands : 0;
+        return v;
+    }
+    uint32_t rd(uint32_t at) { return *reinterpret_cast<volatile uint32_t *>(gSmmu.va + at); }
+    void wr(uint32_t at, uint32_t value) {
+        *reinterpret_cast<volatile uint32_t *>(gSmmu.va + at) = value;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    void us(unsigned n) { IODelay(n); }
+    uint64_t now() { return __builtin_arm_rsr64("CNTVCT_EL0"); }
+    // GMUCX and CX_MISC AO_COUNTER: one clock, read here and set there (Linux KGSL's gen8_cx_timer_init).
+    uint64_t time() {
+        uint32_t hi = 0, lo = 0, again = 0;
+        do {
+            (void)grd(nullptr, IGM_WIN_GMU, IGM_GMU(0x1f841), &hi);
+            (void)grd(nullptr, IGM_WIN_GMU, IGM_GMU(0x1f840), &lo);
+            (void)grd(nullptr, IGM_WIN_GMU, IGM_GMU(0x1f841), &again);
+        } while (hi != again);
+        return uint64_t(hi) << 32 | lo;
+    }
+    void time(uint64_t value) {
+        (void)gwr(nullptr, IGM_WIN_CXMISC, 0x200, uint32_t(value));
+        (void)gwr(nullptr, IGM_WIN_CXMISC, 0x204, uint32_t(value >> 32));
+    }
+    bool wake() {
+        const ig_io io = {nullptr, ::rd, ::wr, delayUs};
+        static ig_result r;
+        static ig_gmu_clocks clocks;
+        r = {};
+        if (ig_set_enable(&io, &r, IG_WIN_GCC_GPU, IG_GCC_GPU_CFG_AHB)) return false;
+        IODelay(10);
+        ig_read_gpucc(&io, &r);
+        if (!ig_gdsc_on(r.cx_hwctrl)) ig_power_cx(&io, &r);
+        if (!ig_gdsc_on(r.cx_hwctrl)) return false;
+        ig_cx_clocks(&io, &r);
+        if (!r.clocks_on) return false;
+        ig_gmu_clocks_on(&io, &r, &clocks);
+        return clocks.step == 7 && !r.io_error;
+    }
+};
+static baldur_gpu_kept::Kept gKept;
+extern "C" bool iceland_gpu_keep(const char **why) {
+    KeptPort port;
+    gKept.known = false;
+    *why = __atomic_load_n(&gPowerOn, __ATOMIC_ACQUIRE) < BGP_IFPC_DARK || gPower.phase != BGP_PHASE_DOWN || gPowerOwner ? "its controller works" :
+           !gSmmu.va || !bank0() ? "its address unit is not known" : baldur_gpu_kept::keep(port, gKept);
+    return !*why;
+}
+// After a sleep for which iceland_gpu_keep said yes. Nullptr: it is as it was. LOST: how many settings had to be written again.
+extern "C" const char *iceland_gpu_back(uint32_t *lost) {
+    KeptPort port;
+    const baldur_gpu_kept::Back back = baldur_gpu_kept::back(port, gKept);
+    gKept.known = false;
+    *lost = back.lost + back.domain + back.clock;
+    if (*lost) __atomic_store_n(&gSupplyLost, 1u, __ATOMIC_RELEASE);
+    return back.wrong;
 }
 
 extern "C" void iceland_gpu_input_boost(uint32_t ms) {

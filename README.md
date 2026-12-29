@@ -30,7 +30,7 @@ This repo puts **macOS** on it.
   <img src="docs/images/about-this-mac.webp" alt="The macOS desktop on the tablet: About This Mac says Snapdragon 8 Elite Gen 5, with Activity Monitor behind it" width="820">
 </p>
 
-> 🧪 **Status: it's a hobby project, and I use it on ONE tablet.** It works for me every day. It can still erase yours. Read [what can go wrong](docs/getting-started.md#%EF%B8%8F-what-can-go-wrong) first.
+> 🧪 **Status: it's a hobby project, and I test it on ONE tablet: mine.** It can erase yours. Read [what can go wrong](docs/getting-started.md#%EF%B8%8F-what-can-go-wrong) first.
 
 ## 🚦 What works, what doesn't
 
@@ -127,7 +127,7 @@ Last update: 29 December 2026.
 |---|---|---|
 | ✅ | Charging, battery level, heat protection | |
 | ✅ | Power button like a closed lid | Locks at once and takes about 0.6 W. It was 3.7 W on the first day |
-| 🟡 | Real sleep | Slept and woke 43 of 43 times, at about 0.4 W. Not automatic yet |
+| 🟡 | Real sleep | macOS sleeps by itself, 15 minutes at a time, and wakes up again. Takes about 0.8 W, I want half of that. Off by default |
 | 🟡 | A night in a bag | Not tested yet |
 | 🟡 | Charge limit of 80 % | Not watched over a full charge |
 | 🟡 | Heat in use | Much cooler than on the first day. Screen on, nothing to do, lowest brightness: 2.2 W |

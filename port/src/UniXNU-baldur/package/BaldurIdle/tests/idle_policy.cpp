@@ -225,6 +225,11 @@ int main()
     // when it wakes by itself: as asked; a key that cannot be read, or not any more, never leaves it asleep
     CHECK(sleepLimit(120, true, 0, 200) == 120 && sleepLimit(0, true, 200, 200) == 0 && sleepLimit(0, true, 201, 200) == 1);
     CHECK(sleepLimit(0, false, 0, 200) == 60 && sleepLimit(30, false, 0, 200) == 30 && sleepLimit(600, false, 0, 200) == 60);
+    // For as long as asked only with the audio DSP at rest and no cover to watch; under its minute otherwise. One that only proves the clock is short.
+    CHECK(sleepMost(1800, false, true, false) == 1800 && !sleepMost(0, false, true, false));
+    CHECK(sleepMost(1800, false, false, false) == 45 && sleepMost(0, false, false, false) == 45 && sleepMost(0, false, true, true) == 45);
+    CHECK(sleepMost(30, false, false, true) == 30 && sleepMost(0, true, false, true) == kProvingSeconds && sleepMost(10, true, true, false) == 10);
+    CHECK(kProvingSeconds > 2 * 8 && kUnserved < 55);
 
     // the interrupt distributor: never the cores' own word, never the kernel's calls (1004 and up)
     CHECK(lineWords(0x037a041f) == 32 && lineWords(0x1e) == 31 && lineWords(0) == 0 && lineWords(0xffffffff) == 0);

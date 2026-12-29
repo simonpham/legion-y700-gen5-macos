@@ -69,9 +69,22 @@ const char *findTable()
     return entries(Part{gNames, gNamesAt}, gTable);
 }
 
+// Each of the others: how often and how long, since FROM if there is one.
+size_t others(const Look &l, const Look *from, char *text, size_t size)
+{
+    size_t at = scnprintf(text, size, "; others:");
+    for (unsigned n = 0; n < kOtherCount; ++n) {
+        const Sleep &s = l.other[n];
+        const Rest was = from && from->other[n].known ? from->other[n].rest : Rest{};
+        if (!s.known) at += scnprintf(text + at, size - at, " %s ?", kOthers[n].name);
+        else at += scnprintf(text + at, size - at, " %s %u (%llu ms%s)", kOthers[n].name, s.rest.times - was.times, s.rest.ms - was.ms, s.now ? ", asleep" : "");
+    }
+    return at;
+}
+
 int depthSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
 {
-    char text[400];
+    char text[640];
     const Look l = look();
     size_t at = l.block ? scnprintf(text, sizeof text, "whole block %u times, %llu ms", l.slept.times, l.slept.ms) : scnprintf(text, sizeof text, "whole block not counted");
     if (l.table) {
@@ -82,6 +95,7 @@ int depthSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
     }
     else if (const char *why = gNoTable) at += scnprintf(text + at, sizeof text - at, "; no table: %s, answer %d, place %#llx, %u counters, names %#llx, values %#llx", why,
                                                        gAnswer, (unsigned long long)gPlace, gTable.counters, (unsigned long long)gTable.names, (unsigned long long)gTable.values);
+    at += others(l, nullptr, text + at, sizeof text - at);
     return SYSCTL_OUT(request, text, at + 1);
 }
 
@@ -117,6 +131,10 @@ Look look()
     Look l = {};
     const QcomSmem smem = {gSmem.va, uint32_t(kSmemBytes)};
     l.block = smem.base && block(smem, l.slept);
+    for (unsigned n = 0; smem.base && n < kOtherCount; ++n) {
+        Sleep &s = l.other[n];
+        s.known = counted(smem, kOthers[n].host, kOthers[n].item, __builtin_arm_rsr64("cntvct_el0"), s.rest, &s.now);
+    }
     if (__atomic_load_n(&gTableReady, __ATOMIC_ACQUIRE)) l.table = read(Part{gHead, gHeadAt}, Part{gValues, gValuesAt}, gTable, l.place);
     return l;
 }
@@ -125,6 +143,9 @@ void tell(const Look &a, const Look &b)
 {
     if (b.block) LOG("the whole block really slept %u times, %llu ms", b.slept.times - (a.block ? a.slept.times : 0), b.slept.ms - (a.block ? a.slept.ms : 0));
     else LOG("the whole block: the firmware counts nothing yet");
+    char text[320];
+    (void)others(b, &a, text, sizeof text);
+    LOG("meanwhile%s", text + 1);
     if (!a.table || !b.table) return;
     Rest d[kPlaces];
     for (unsigned p = 0; p < kPlaces; ++p) d[p] = {b.place[p].times - a.place[p].times, b.place[p].ms - a.place[p].ms};

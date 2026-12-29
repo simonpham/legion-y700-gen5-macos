@@ -51,12 +51,12 @@ static inline void publish(struct sysctl_oid &oid, const char *name, Handler han
     sysctl_register_oid(&oid);
 }
 
-// A text to read, for everybody.
-static inline void publishText(struct sysctl_oid &oid, const char *name, Handler handler, const char *what)
+// A text to read, for everybody. Screen: to write as well, and the handler asks mayTurn().
+static inline void publishText(struct sysctl_oid &oid, const char *name, Handler handler, const char *what, Who who = Who::Root)
 {
     oid.oid_parent = &sysctl__debug_children;
     oid.oid_number = OID_AUTO;
-    oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oid.oid_kind = int(CTLTYPE_STRING | (who == Who::Screen ? CTLFLAG_RW | CTLFLAG_ANYBODY : CTLFLAG_RD) | CTLFLAG_LOCKED | CTLFLAG_OID2);
     oid.oid_name = name;
     oid.oid_handler = handler;
     oid.oid_fmt = "A";

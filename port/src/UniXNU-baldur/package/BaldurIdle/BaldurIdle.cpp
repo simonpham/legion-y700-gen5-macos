@@ -33,6 +33,7 @@
 #include "BaldurWakeLine.h"
 #include "BaldurWakers.h"
 #include "IdlePolicy.h"
+#include "Overslept.h"
 #include "Trail.h"
 #include "Woke.h"
 #include "../BaldurPlatform/BaldurSwitch.h"
@@ -48,6 +49,7 @@ bool baldur_dp_live(void);                                                      
 void baldur_cpu_touched(void) __attribute__((weak_import));                     // package/BaldurPower
 void iceland_gpu_sleep(bool entering);                                          // package/adreno840
 int32_t baldur_battery_draw(void) __attribute__((weak_import));                 // package/BaldurPlatform: mW, 0 unknown
+int armcpu_timer_line(uint64_t affinity, uint32_t out[3]) __attribute__((weak_import));     // patches/unixnu/0008
 }
 
 #define LOG(format, ...) IOLog("BALDUR Idle: " format "\n", ##__VA_ARGS__)
@@ -78,6 +80,9 @@ struct alignas(128) Core {
     uint64_t late[2], lateTicks[2], lateMost[2];   // woken by the timer: how long after its time; [0] from WFI, [1] from retention
     volatile uint64_t timer;        // while it waits
     volatile uint64_t since;        // when the present idle began, 0 between two
+    uint64_t overslept, oversleptSince;                         // the last wait that went on past its timer: how long, and which
+    uint32_t oversleptKind, oversleptLine;
+    volatile uint32_t oversleeps;
 };
 
 struct Times {
@@ -179,7 +184,6 @@ Kind retain(Core &core, unsigned cpu, uint64_t timer, bool lit)
     Kind kind = kRet;
     int32_t answer = kDenied;
     if (gOsi) {
-        __atomic_store_n(&core.timer, timer, __ATOMIC_RELAXED);
         const uint32_t now = __atomic_or_fetch(&waiting, core.bit, __ATOMIC_SEQ_CST);
         if (!lit && gLevel >= 4 && !core.deeper && (now & core.all) == core.all) {
             uint64_t earliest = timer;
@@ -204,6 +208,60 @@ Kind retain(Core &core, unsigned cpu, uint64_t timer, bool lit)
     return kWfi;
 }
 
+// ---- the cores look after each other (Overslept.h) ----
+uint64_t gGrace;                                                    // 100 ms
+volatile uint64_t gNextLook = kNever;                               // four times a second, by whichever core wakes then
+Incident gIncidents[kCores];
+uint64_t mpidrOf(unsigned cpu) { return cpu < 6 ? uint64_t(cpu) << 8 : 0x10000u | uint64_t(cpu - 6) << 8; }
+struct Others {
+    Nap nap(unsigned n) const
+    {
+        const uint64_t since = __atomic_load_n(&gCores[n].since, __ATOMIC_ACQUIRE), timer = __atomic_load_n(&gCores[n].timer, __ATOMIC_ACQUIRE);
+        return {__atomic_load_n(&gCores[n].since, __ATOMIC_ACQUIRE) == since ? since : 0, timer};
+    }
+    Lines line(unsigned n) const
+    {
+        uint32_t out[3] = {};
+        const bool known = &armcpu_timer_line && armcpu_timer_line(mpidrOf(n), out);
+        return {known, bool(out[0]), bool(out[1]), bool(out[2])};
+    }
+    void call(unsigned n) const { __asm__ volatile("dsb ishst\n\tmsr S3_0_C12_C11_5, %0\n\tisb" ::"r"(callOf(mpidrOf(n))) : "memory"); }       // ICC_SGI1R_EL1
+};
+__attribute__((noinline)) void lookAfterOthers(unsigned self, uint64_t now)
+{
+    uint64_t due = __atomic_load_n(&gNextLook, __ATOMIC_ACQUIRE);
+    if (now < due || !__atomic_compare_exchange_n(&gNextLook, &due, now + gHz / 4, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    Others others;
+    (void)lookAfter(others, gIncidents, self, now, gGrace);
+}
+__attribute__((noinline)) void noteOversleep(Core &core, uint64_t since, uint64_t late, Kind kind)
+{
+    uint64_t line;
+    __asm__ volatile("mrs %0, S3_0_C12_C12_2" : "=r"(line));                    // ICC_HPPIR1_EL1: what woke it
+    core.overslept = late, core.oversleptSince = since, core.oversleptKind = kind, core.oversleptLine = uint32_t(line & 0xffffff);
+    (void)__atomic_add_fetch(&core.oversleeps, 1, __ATOMIC_RELEASE);
+}
+void tellOversleeps()
+{
+    static uint32_t told[kCores], calls[kCores];
+    static uint64_t open[kCores];
+    static const char *const kinds[kKinds] = {"WFI", "retention", "the cluster's state"};
+    for (unsigned n = 0; n < kCores; ++n) {
+        const Incident i = gIncidents[n];
+        const Core &core = gCores[n];
+        if (i.calls && (i.since != open[n] || i.calls / 16 != calls[n] / 16)) {
+            LOG("core %u SLEEPS PAST ITS TIMER: called %u times; before that its timer line was%s%s%s%s", n, i.calls, i.line.known ? "" : " not to be read",
+                i.line.known && !i.line.enabled ? " off" : "", i.line.pending ? " pending" : "", i.line.active ? " active" : i.line.known && !i.line.pending ? " silent" : "");
+            open[n] = i.since, calls[n] = i.calls;
+        }
+        if (const uint32_t times = __atomic_load_n(&core.oversleeps, __ATOMIC_ACQUIRE); times != told[n]) {
+            LOG("core %u woke %llu ms after its timer, from %s, by line %u, after %u calls; %u times since the start", n, core.overslept * 1000 / gHz,
+                kinds[core.oversleptKind], core.oversleptLine, i.since == core.oversleptSince ? i.calls : 0, times);
+            told[n] = times;
+        }
+    }
+}
+
 void idleWait(int cpu)
 {
     const uint32_t level = gLevel;
@@ -221,7 +279,8 @@ void idleWait(int cpu)
                      gTimes.litLimit, gTimes.touchLimit), lit};
     Wait how = choose(ask, ret, core.learned);
     if (how == Wait::WfiThenRet && timer == kNever) how = Wait::Ret;    // no timer to borrow
-    __atomic_store_n(&core.since, begin, __ATOMIC_RELAXED);
+    __atomic_store_n(&core.timer, timer, __ATOMIC_RELAXED);
+    __atomic_store_n(&core.since, begin, __ATOMIC_RELEASE);
     uint64_t asleep = begin;                                            // when retention began
     Kind kind = kWfi;
     if (how == Wait::WfiThenRet) {
@@ -271,6 +330,8 @@ void idleWait(int cpu)
         core.lateTicks[from] += late;
         if (late > core.lateMost[from]) core.lateMost[from] = late;
     }
+    if (overslept({begin, timer}, end, gGrace)) noteOversleep(core, begin, end - timer, kind);
+    if (end >= __atomic_load_n(&gNextLook, __ATOMIC_RELAXED)) lookAfterOthers(unsigned(cpu), end);
 }
 
 // ---- the reports ----
@@ -283,8 +344,6 @@ struct Sum {
 };
 Sum gBefore, gNow;
 bool gStat;                                                         // the firmware counts too (PSCI_STAT)
-
-uint64_t mpidrOf(unsigned cpu) { return cpu < 6 ? uint64_t(cpu) << 8 : 0x10000u | uint64_t(cpu - 6) << 8; }
 
 void collect(Sum &s)
 {
@@ -468,6 +527,7 @@ void idleThread(void *, wait_result_t)
             }
         }
 
+        if (inForce) tellOversleeps();
         const uint32_t top = __atomic_load_n(&gTop, __ATOMIC_ACQUIRE);
         if (gAb && now >= turn) {
             if (inForce) report(inForce);
@@ -539,6 +599,8 @@ bool startIdle()
     bzero(gCores, kCores * sizeof(Core));
     for (unsigned n = 0; n < kCores; ++n) gCores[n].timer = kNever;
     gTop = gBoot;
+    gGrace = gHz / 10;
+    __atomic_store_n(&gNextLook, counter() + gHz / 4, __ATOMIC_RELEASE);
     setLevel(gBoot);
     collect(gBefore);
     baldur_switch::publish(gOid, "baldur_cpuidle", levelSysctl, "BaldurIdle: 0 the kernel's WFI, 1 measure, 2 retention, 3 more of it", baldur_switch::Who::Screen);

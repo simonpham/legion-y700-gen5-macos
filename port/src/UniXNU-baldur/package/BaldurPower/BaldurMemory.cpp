@@ -24,6 +24,7 @@
 extern "C" void baldur_memory_start(void);
 extern "C" void baldur_memory_look(const uint32_t mhz[2], const uint32_t busy[2], bool lit, bool touched, bool moving, bool saving, bool boost, uint8_t floors);
 extern "C" uint32_t baldur_memory_mhz(void);
+extern "C" bool baldur_memory_rest(bool rest, uint32_t *address, uint32_t *word);
 extern "C" bool baldur_dp_live(void) __attribute__((weak_import));             // BaldurDp: a picture on the monitor
 
 #define LOG(format, ...) IOLog("BALDUR Memory: " format "\n", ##__VA_ARGS__)
@@ -40,6 +41,7 @@ volatile uint32_t gBase;                                // debug.baldur_mem_base
 volatile uint32_t gPeak;                                // debug.baldur_mem_peak
 uint32_t gPeakSent;
 bool gTaken;                                            // it is ours
+volatile bool gRest, gAnew;                             // baldur_memory_rest: all cores are about to stand still; afterwards everything is asked for anew
 baldur_memory::Governor gGovernor;
 volatile uint32_t gMode;
 uint32_t gAb, gSent, gRequests, gBusy;                  // gSent: the rung last asked for
@@ -210,7 +212,8 @@ bool take(bool ours)
     baldur_trail("memory base", ours, value[0]);
     if (!send(address, value)) return false;
     gTaken = ours;
-    LOG("the boot program's request is %s: MC0 %08x, SH0 %08x; the memory ran at %u MHz", ours ? "taken over" : "put back", value[0], value[1], clockMHz());
+    static unsigned told;                               // it is asked for anew after every sleep
+    if (told++ < 6) LOG("the boot program's request is %s: MC0 %08x, SH0 %08x; the memory ran at %u MHz", ours ? "taken over" : "put back", value[0], value[1], clockMHz());
     return true;
 }
 
@@ -290,6 +293,23 @@ void report(uint64_t now, uint32_t mode)
 
 uint32_t baldur_memory_mhz(void) { return clockMHz(); }
 
+// For a sleep of the whole tablet (BaldurIdle/BaldurSleep.cpp). REST: only the base request stands from now on; without this the memory keeps the clock of the last
+// moment awake until the wake, up to 2092 MHz. True: that has happened, and ADDRESS and WORD say what the base is, on the memory's bus. Not REST: the cores run again.
+bool baldur_memory_rest(bool rest, uint32_t *address, uint32_t *word)
+{
+    if (!rest) __atomic_store_n(&gAnew, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&gRest, rest, __ATOMIC_RELEASE);
+    if (!rest || !__atomic_load_n(&gReady, __ATOMIC_ACQUIRE)) return false;
+    for (unsigned n = 0; n < 120; ++n) {                 // only the looks send, and with the screen dark they come up to 250 ms apart
+        if (!__atomic_load_n(&gSent, __ATOMIC_ACQUIRE) && gTaken && idle()) {
+            *address = gLeft[0].address, *word = baldur_memory::kSmallRequest;
+            return true;
+        }
+        IOSleep(5);
+    }
+    return false;
+}
+
 void baldur_memory_look(const uint32_t mhz[2], const uint32_t busy[2], bool lit, bool touched, bool moving, bool saving, bool boost, uint8_t floors)
 {
     static uint32_t before;
@@ -316,6 +336,8 @@ void baldur_memory_look(const uint32_t mhz[2], const uint32_t busy[2], bool lit,
     uint32_t want = gGovernor.next(look);
     if (mode == 3) want = baldur_memory::kTop;
     if (mode == 1 && !gTaken) want = 0;
+    if (__atomic_load_n(&gRest, __ATOMIC_ACQUIRE)) want = 0;
+    else if (__atomic_exchange_n(&gAnew, false, __ATOMIC_ACQ_REL)) gTaken = false, gSent = 0;  // step() sends both again
     if (const uint32_t peak = base ? __atomic_load_n(&gPeak, __ATOMIC_RELAXED) : 0; (peak || gPeakSent) && gTaken) {
         if (peak == gPeakSent) return;
         const uint32_t address[2] = {gMemory.address, gCache.address};

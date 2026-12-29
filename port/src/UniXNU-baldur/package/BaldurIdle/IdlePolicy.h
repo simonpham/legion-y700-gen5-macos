@@ -138,10 +138,19 @@ inline TestSleep nextSleep(uint32_t n, const TestWishes &wanted, uint32_t proofs
 
 // How long the system may sleep before it wakes by itself, in seconds; 0: for ever. A key that cannot be read must not leave it asleep: then a
 // minute at most, and at once when the key stopped answering on the way.
+inline uint32_t atMost(uint32_t asked, uint32_t most) { return most && (!asked || asked > most) ? most : asked; }
 inline uint32_t sleepLimit(uint32_t asked, bool key, uint32_t unread, uint32_t tooManyUnread)
 {
-    const uint32_t most = !key ? 60 : unread > tooManyUnread ? 1 : 0;
-    return most && (!asked || asked > most) ? most : asked;
+    return atMost(asked, !key ? 60 : unread > tooManyUnread ? 1 : 0);
+}
+
+// The same, known before it begins. PROVING: a sleep whose only purpose is that the alarm clock rings, on the way to the deepest state: two of its
+// rounds of 8 s are enough. QUIET: the audio DSP waits for nothing (baldur_sensors_rest); it crashes when nobody answers it for about a minute.
+// COVER: the magnet of the cover is only read awake.
+constexpr uint32_t kProvingSeconds = 18, kUnserved = 45;
+inline uint32_t sleepMost(uint32_t asked, bool proving, bool quiet, bool cover)
+{
+    return atMost(asked, proving ? kProvingSeconds : !quiet || cover ? kUnserved : 0);
 }
 
 // The interrupt distributor's enable words. Word 0 are the cores' own; 1004 and up stand for the kernel's calls between cores (ArmCpu's

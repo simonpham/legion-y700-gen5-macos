@@ -122,6 +122,7 @@ static std::atomic<int> magnet{0}, magnetStatus{3};
 static std::atomic<unsigned> coverStarts{0}, coverStops{0};
 static std::atomic<unsigned> dspStarts{0}, dspStops{0}, dspSamples{0}, dspAttached{0};
 static std::atomic<bool> filesDone{false};
+static std::atomic<unsigned> dspHeard{0};                            // messages of ours, router and files
 
 static bool oldForm;
 static uint32_t rd32(const uint8_t *p) {uint32_t v; memcpy(&v, p, 4); return v;}
@@ -226,6 +227,7 @@ static void dspPoll()
     while (!dsp.filesIn.empty()) {
         const std::vector<uint8_t> v = dsp.filesIn.front();
         dsp.filesIn.erase(dsp.filesIn.begin());
+        ++dspHeard;
         CHECK(v.size() == 40);
         const uint8_t *m = v.data();
         const uint32_t handle = rd32(m + 16), sc = rd32(m + 20), method = sc >> 24 & 31;
@@ -441,6 +443,7 @@ static void *dspThread(void *)
         while (!dsp.routerIn.empty()) {
             const std::vector<uint8_t> v = dsp.routerIn.front();
             dsp.routerIn.erase(dsp.routerIn.begin());
+            ++dspHeard;
             if (rd32(&v[4]) == QCOM_QRTR_RESUME_TX) dspResumes(v);
             else CHECK(!qcom_qrtr_receive(&dsp.qrtr, v.data(), uint32_t(v.size())));
         }
@@ -594,9 +597,21 @@ int main(int argc, char **argv)
     printf("property: %s\n", property.c_str());
     CHECK((property.find("; magnet near, status 0, 32 values") != std::string::npos) == cover);     // the last one, which the sensor did not trust
     CHECK(flowResumed >= 10 && !flowWrong && !flowHeld && logged("BALDUR Sensors: streaming: hub: 20 samples") && !logged("no answer"));
+    // A sleep: yes only once the DSP has switched everything off, the magnet too, and no message is under way. Then not a word until it is over.
+    coverWanted = cover;
+    CHECK(!cover || soon(3000, [] {return coverStarts == 2;}));
+    CHECK(!baldur_sensors_rest(true, 0));                           // it streams: not at once
+    CHECK(baldur_sensors_rest(true, 5000) && dspStops == dspStarts && lightStops == lightStarts && coverStops == coverStarts);
+    const unsigned asleep = dspSamples, heard = dspHeard;
+    usleep(1500000);
+    CHECK(dspSamples == asleep && dspHeard == heard && !baldur_sensors_dead());
+    const unsigned starts = dspStarts;
+    CHECK(baldur_sensors_rest(false, 0) && soon(3000, [starts] {return dspStarts == starts + 1;}));
+    CHECK(!cover || soon(3000, [] {return coverStarts == 3;}));
     dspState = 3;                                                   // the DSP crashes
     CHECK(soon(3000, [] {return logged("no more sensors in this boot") && logged("files: ended, the DSP crashed");}));
     CHECK(baldur_sensors_pace(250) == 250 && !ours.broken && !dsp.releases);
+    CHECK(baldur_sensors_dead() && baldur_sensors_rest(true, 0));   // nobody waits for us any more
     stopAll = true;
     pthread_join(one, nullptr);
     pthread_join(two, nullptr);

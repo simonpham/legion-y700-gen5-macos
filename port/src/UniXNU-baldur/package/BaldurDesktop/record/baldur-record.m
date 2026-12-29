@@ -52,7 +52,10 @@ int main(int argc, char **argv)
         [output startRecordingToOutputFileURL:[NSURL fileURLWithPath:path] recordingDelegate:done];
         [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
         [output stopRecording];
-        const long late = dispatch_semaphore_wait(done.finished, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC));
+        // The end is told on this thread's run loop: one that only waits here never hears of it, and the file stays without its index.
+        long late = 1;
+        for (int n = 0; n < 300 && (late = dispatch_semaphore_wait(done.finished, DISPATCH_TIME_NOW)); ++n)
+            [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
         [session stopRunning];
         NSDictionary *info = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
         AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];

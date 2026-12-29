@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // A real system sleep in the manner of Linux's s2idle: every core but the boot core stands still in its own kernel thread, interrupts masked,
 // in WFI or in the retention state that baldur-cpuidle already uses; the boot core looks for the power key twenty times a second and pings
-// the hypervisor's watchdog. No core is switched off, no cluster state is asked for, no supply vote is touched: nothing has to be restored
-// but the clock. Off by default. docs/baldur-idle.md has the tests.
+// the hypervisor's watchdog (with baldur-sleep-line the key and a clock ring by themselves, and it hardly ever looks). No core is switched off,
+// no cluster state is asked for (but see baldur-sleep-deep), no supply vote is touched:
+// nothing has to be restored but the clock. Off by default. docs/baldur-idle.md has the tests.
 //
 //   baldur-sleep=0  nothing (macOS stays forbidden to sleep, the device tree's sleep-disabled)
 //               =1  the board alone: macOS is not told, its drivers do not stop, all cores stand still. Only with -test or -dark below
@@ -12,7 +13,20 @@
 //                           (that DSP crashes when nobody serves it for about a minute, docs/baldur-sensors.md), else 120
 //   baldur-sleep-test=<s>   sleeps by itself so long after this driver's start (at level 1 first in WFI, from the second time in retention)
 //   baldur-sleep-count=<n>  so many times (1), -gap=<s> apart (60)
-//   baldur-sleep-dark=<s>   daily use: sleeps once the panel has been dark for so long (the power key, or nobody there); 0: never
+//   baldur-sleep-weigh=1    at level 1 in a test: on the battery for as long as the test takes, cable or not, and the battery's charge is read before and after
+//                           each sleep and around the same time awake with the screen dark; the log says what each kind takes. Use -max=40 with it
+//   baldur-sleep-deep=1     the last core asks for the chip's own deepest state (IdlePolicy.h, Descent): at level 1 only in a test, with
+//                           baldur-sleep-line and after two sleeps in which that line's alarm rang, so from the fifth on; at level 3 always. Needs baldur-cpuidle=1 or more. Shows only that the firmware takes it and comes back:
+//                           the chip's supplies stay on as long as our drivers' votes stand
+//   baldur-sleep-line=1     the power key and the alarm of the power chips' clock wake the boot core over the wake controller (WakeLine.h), which needs no
+//                           supply that a deep sleep takes away: at level 1 from the third sleep of a test on, else always. The core's own timer stays as a
+//                           reserve, every 10 s; the log says how often it was needed
+//   baldur-sleep-lists=1    the power controller gets its own lists for the deepest state (SleepLists.h), with what stands anyway, the same in both: no supply
+//                           changes, the log says whether it sent them. At level 1 only in a test, after a sleep in which that state was granted
+//                     =2    the same, and once it has sent and answered them in full, the sleeping one takes away what kMayGo names
+//   baldur-sleep-dark=<s>   daily use, at any level: a tablet closed by its key or a cover sleeps after so long (SleepDaily.h), if no sound plays, no monitor is
+//                           on and nothing uses the USB port; 0: never. At level 1 each sleep is as deep as the ones before it have proven safe, as in a test.
+//                           `sysctl debug.baldur_sleep_after` changes it while macOS runs, debug.baldur_sleeps says how it went
 //
 // The kernel's half is patches/xnu-12377/0130-baldur-s2idle.patch. A core that does not follow within a second ends the sleep before it
 // begins. If the waiting itself hangs, nobody pings the watchdog: the tablet restarts into Android after 30 s.
@@ -25,30 +39,43 @@
 
 #include "BaldurIdle.h"
 #include "BaldurPlatform.h"
+#include "BaldurSwitch.h"
 #include "IdlePolicy.h"
+#include "PmicBus.h"
+#include "BaldurWakeLine.h"
+#include "RpmhTurn.h"
+#include "SleepDaily.h"
+#include "SleepLists.h"
+#include "BaldurDepth.h"
+#include "SleepRequests.h"
+#include "SleepWeight.h"
+#include "Sm8750MmVotes.h"
 
 // osfmk/arm64/cpu.c's, from the patch.
 struct baldur_sleep_board {
-    uint32_t size, look_ms;
+    uint32_t size, version;
     void (*before)(void);
     void (*lines)(bool off);
     void (*wait)(int cpu);
-    int (*look)(bool first);
+    int (*look)(bool first, uint32_t *wait_ms);
     void (*awake)(int why);
+    uint32_t line;
 };
 struct baldur_sleep_told {
     uint32_t size;
     int32_t why;
-    uint32_t missing, looks, early, taken, line, stray, park_us, stop_us, back_us, runs;
+    uint32_t missing, looks, early, taken, line, stray, woken, park_us, stop_us, back_us, runs;
     uint64_t slept;
 };
-static_assert(sizeof(baldur_sleep_board) == 48 && sizeof(baldur_sleep_told) == 56, "differs from osfmk/arm64/cpu.c");
+constexpr uint32_t kBoardVersion = 3;                                                       // BALDUR_BOARD
+static_assert(sizeof(baldur_sleep_board) == 56 && sizeof(baldur_sleep_told) == 64, "differs from osfmk/arm64/cpu.c");
 
 extern "C" {
 int baldur_sleep_arm(const struct baldur_sleep_board *board, uint32_t may);                 // 0130-baldur-s2idle.patch; else -99
 int baldur_sleep_run(void (*quiesce)(void), void (*active)(void));
 void baldur_sleep_last(struct baldur_sleep_told *out, uint32_t size);
 void baldur_sleep_force(bool on);
+extern volatile uint32_t sm8750_mm_votes[SM8750_MM_WORDS];                                  // package/BaldurQcom/RpmhTurn.c
 void clock_wakeup_calendar(void);
 void boot_reset_watchdog_ping(void);                                                        // package/BootReset.c
 void iceland_gpu_sleep(bool entering);                                                      // package/adreno840
@@ -57,54 +84,57 @@ void baldur_screen_idle(bool dark) __attribute__((weak_import));                
 extern volatile int32_t native_audio_stats[16] __attribute__((weak_import));                // package/BaldurAudio: [4] periods sent
 _Bool baldur_dp_live(void);
 _Bool baldur_usb_sleeps(void);                                                              // package/BaldurUsb: takes its host down for a sleep
+_Bool baldur_usb_used(void);
 }
 
 #define LOG(format, ...) IOLog("BALDUR Sleep: " format "\n", ##__VA_ARGS__)
 
 namespace {
 
+using baldur_wake::counter;
 constexpr uint32_t kLookMs = 50, kPatience = 3000 / kLookMs, kPingSeconds = 5, kUnserved = 45;
+constexpr uint32_t kAlarmSeconds = 8, kReserveMs = 10000;   // Gunyah's watchdog barks after 30 s
 constexpr uint64_t kDistributor = 0x17000000;           // hwinfo/live.dts, interrupt-controller@17000000
 enum Why : int { kStillAsleep = 0, kByKey = 1, kByLimit = 2 };
 
 BaldurPlatformWindow gPon, gCounters, gGic;
 bool gKey, gRetain, gNoticed;
+bool gDeepWanted, gDeep;                                // baldur-sleep-deep; this sleep
+bool gLineWanted, gLine;                                // baldur-sleep-line; this sleep
+const char *gLineWrong;
+struct {uint32_t alarms, presses, strangers, reserve;} gRang;       // this sleep; reserve: the core's own timer had to come
+bool gQuietly;                                          // daily use goes on all night: only what went wrong is worth a line
+baldur_idle::Descent gDescent;
+uint32_t gListsWanted;                                  // baldur-sleep-lists
+bool gLists, gListsProven;                              // this sleep; the controller has sent and answered both lists in full
+uint32_t gGoing[baldur_lists::kGoing];                  // the addresses of kMayGo
+struct {
+    BaldurPlatformWindow rsc;                           // open from the first sleep with lists on
+    const char *wrong;
+    unsigned count, taken;
+    uint32_t issued[2], completed[2];                   // sleeping, waking: one bit for each request
+    bool stayed;                                        // they could not be emptied again
+} gSent;
 volatile int gBoot = -1;                                // the core that looks
 bool gShaded;                                           // this file turned the panel off, so it turns it on again
-uint32_t gLevel, gMax = 120, gTest, gCount = 1, gGap = 60, gDark, gLines;
-uint64_t gHz, gBegan, gPinged;
+uint32_t gLevel, gMax = 120, gTest, gCount = 1, gGap = 60, gLines, gWeigh;
+volatile uint32_t gDark;                                // baldur-sleep-dark, debug.baldur_sleep_after
+uint64_t gHz, gBegan, gPinged, gLooked;
 baldur_idle::SleepKey gSleepKey;
-uint32_t gUnread;
+uint32_t gUnread, gUnreadMs;
 volatile uint32_t gRefused;                             // PSCI answers that were not 0: WFI instead
 uint32_t gOff[baldur_idle::kLineWords];                 // the interrupt lines this file has switched off
 volatile uint32_t gWoken, gSlept;                       // sleeps of macOS that are over, and those in which the cores really stood still
 uint32_t gRunsBefore;                                   // the kernel's count of runs when macOS went to sleep
+baldur_depth::Look gDepthBefore;                        // the chip's own count then
 int gTell;                                              // the test waits on its address
 
-// The kernel's clock is set back after a sleep and may not be read while everything stands still: only the counter.
-inline uint64_t counter()
-{
-    uint64_t now;
-    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(now)::"memory");
-    return now;
-}
-
-bool answered(uint32_t *status)
-{
-    for (const uint64_t begin = counter(); counter() - begin < gHz / 1000;)
-        if ((*status = gPon.rd(0x08)) & 1) return true;
-    return false;
-}
-
-// The power-on block through the arbiter's observer channel, as package/BaldurPlatform/BaldurButtons.cpp finds and reads it. That driver may
-// have been stopped between its command and its answer; it reads the same register, so what it finds is still right.
+// The power-on block through the arbiter's observer channel, as package/BaldurPlatform/BaldurButtons.cpp finds and reads it.
 bool readPon(uint8_t reg, uint8_t *value)
 {
-    uint32_t status = 0;
-    gPon.wr(0x00, 1u << 27 | uint32_t(reg) << 4);
-    if (!answered(&status) || status & 0x7e) return false;
-    *value = uint8_t(gPon.rd(0x18));
-    return true;
+    const baldur_pmic::Answer answer = baldur_pmic::exchange(baldur_wake::StillChannel{{gPon, 0}}, baldur_pmic::read(reg));
+    if (answer.ok()) *value = uint8_t(answer.data);
+    return answer.ok();
 }
 
 void findKey()
@@ -132,9 +162,90 @@ void flush()
     if (&boot_log_flush_now) boot_log_flush_now();
 }
 
+// Which requests hold the chip's supplies (SleepRequests.h). The video core's are in the words it shares.
+baldur_requests::Chip requests(bool told)
+{
+    using baldur_requests::Chip;
+    constexpr uint32_t kDatabaseBytes = 0x20000;
+    BaldurPlatformWindow db, rsc;
+    QcomRpmhAsked asked[QCOM_RPMH_ASKED];
+    const unsigned count = qcom_rpmh_asked(asked, QCOM_RPMH_ASKED);
+    Chip chip = Chip::Unreadable;
+    if (db.open(0x81c60000, kDatabaseBytes) && rsc.open(0x18920000, 0x10000))                             // hwinfo/live.dts: cmd-db, rsc@18900000 drv-2
+        chip = baldur_requests::survey(db, kDatabaseBytes, rsc, asked, count, [told](const char *text) {
+            if (told) LOG("requests: %s", text);
+        });
+    db.close(), rsc.close();
+    if (told)
+        LOG("requests: %u addresses asked for by our drivers, %s; display, video and cameras together: mxc %x, mmcx %x, MM1 %x (sent: %x)", count,
+            chip == Chip::HeldUp ? "they keep the main supply on" : chip == Chip::MayGoDown ? "NONE of them keeps the main supply on" : "but the controller CANNOT BE READ",
+            sm8750_mm_votes[sm8750_mm_sent_index(SM8750_MM_MXC)], sm8750_mm_votes[sm8750_mm_sent_index(SM8750_MM_MMCX)],
+            sm8750_mm_votes[sm8750_mm_sent_index(SM8750_MM_MM1)], sm8750_mm_votes[SM8750_MM_SENT_VALID]);
+    return chip;
+}
+
+// The last core, all others stopped, interrupts masked. A driver that was stopped in the middle of a request still has the turn: then there are no lists.
+void listsIn()
+{
+    gSent.wrong = nullptr;
+    gSent.count = gSent.taken = 0;
+    gSent.stayed = false;
+    gSent.issued[0] = gSent.issued[1] = gSent.completed[0] = gSent.completed[1] = 0;
+    static QcomRpmhAsked asked[QCOM_RPMH_ASKED];
+    baldur_lists::Request same[baldur_lists::kMost], asleep[baldur_lists::kMost];
+    static const uint32_t none[baldur_lists::kGoing] = {};
+    if (!gDeep) gSent.wrong = "not in the deepest state";
+    else if (__atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE)) gSent.wrong = "a driver was stopped while it had the turn";
+    else {
+        const unsigned count = baldur_lists::standing(asked, qcom_rpmh_asked(asked, QCOM_RPMH_ASKED), same);
+        const unsigned taken = baldur_lists::without(same, count, gListsWanted > 1 && gListsProven ? gGoing : none, asleep);
+        gSent.wrong = baldur_lists::fill(gSent.rsc, asleep, same, count);
+        if (!gSent.wrong) gSent.count = count, gSent.taken = taken;
+    }
+}
+
+void listsOut()
+{
+    if (!gSent.count) return;
+    const uint32_t slots[2] = {baldur_lists::kSleeping, baldur_lists::kWaking};
+    for (unsigned n = 0; n < 2; ++n) {
+        gSent.issued[n] = baldur_lists::marked(gSent.rsc, slots[n], gSent.count, baldur_lists::kIssued);
+        gSent.completed[n] = baldur_lists::marked(gSent.rsc, slots[n], gSent.count, baldur_lists::kCompleted);
+    }
+    gSent.stayed = !baldur_lists::clear(gSent.rsc, qcom_rsc_layout(gSent.rsc.rd(0)));
+}
+
+void openLists()            // a thread
+{
+    constexpr uint32_t kDatabaseBytes = 0x20000;
+    if (!gSent.rsc.open(0x18920000, 0x10000)) {
+        gLists = false, LOG("the power controller cannot be reached: no lists");
+        return;
+    }
+    BaldurPlatformWindow db;
+    uint8_t *copy = static_cast<uint8_t *>(IOMallocData(kDatabaseBytes));
+    if (copy && db.open(0x81c60000, kDatabaseBytes)) {
+        for (uint32_t at = 0; at < kDatabaseBytes; at += 4) *reinterpret_cast<uint32_t *>(copy + at) = db.rd(at);
+        for (unsigned n = 0; n < baldur_lists::kGoing; ++n) {
+            QcomRpmhResource found = {};
+            gGoing[n] = qcom_cmd_db_find(copy, kDatabaseBytes, baldur_lists::kMayGo[n], &found) == QcomRpmhOk ? found.address : 0;
+        }
+    }
+    db.close();
+    if (copy) IOFreeData(copy, kDatabaseBytes);
+}
+
 void before()               // a thread; the last chance to say something
 {
-    LOG("all cores stop now, waiting in %s; power key %s, limit %u s", gRetain ? "retention" : "WFI", gKey ? "watched" : "NOT readable", gMax);
+    if (gDeep && requests(false) != baldur_requests::Chip::HeldUp) {
+        gDeep = false;
+        LOG("not that deep this time: no request of ours keeps the main supply on, and without it our timer would not wake the tablet");
+    }
+    gRang = {};
+    gLineWrong = nullptr;
+    if (gLists && !gSent.rsc.va) openLists();
+    LOG("all cores stop now, waiting in %s; power key %s%s, limit %u s", gDeep ? "the chip's deepest state" : gRetain ? "retention" : "WFI",
+        gKey ? "watched" : "NOT readable", gLine ? " and on the wake line" : "", gMax);
     flush();
 }
 
@@ -154,48 +265,114 @@ void lines(bool off)
     for (unsigned n = 0; n < 10000 && gGic.rd(0) >> 31; ++n) __asm__ volatile("isb");            // GICD_CTLR.RWP: it has arrived
 }
 
-// One core, interrupts masked: returns with one pending. Retention comes back like a function, the core's state is whole.
-// The boot core only ever takes WFI: with all eight in a PSCI suspend the hypervisor may hold the whole machine for suspended, its own watchdog
-// included. A precaution, not a finding: what stopped test 54 was a panic in the kernel's half, before any core stood still.
+struct Firmware {
+    int32_t suspend(uint32_t state) const
+    {
+        register uint64_t x0 __asm__("x0") = 0xc4000001;                                        // PSCI CPU_SUSPEND
+        register uint64_t x1 __asm__("x1") = state;
+        register uint64_t x2 __asm__("x2") = 0;
+        register uint64_t x3 __asm__("x3") = 0;
+        __asm__ volatile("dsb sy\n\tsmc #0\n\tisb" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)::"x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                         "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+        return int32_t(x0);
+    }
+    bool pending() const
+    {
+        uint64_t some;
+        __asm__ volatile("mrs %0, isr_el1" : "=r"(some));
+        return some & 0x1c0;
+    }
+    void pause() const {for (unsigned n = 0; n < 10; ++n) baldur_wake::StillChannel::microsecond();}
+};
+
+// One core, interrupts masked: returns with one pending. These states come back like a function, the core's own is whole.
+// Without baldur-sleep-deep the boot core only ever takes WFI: with all eight in a PSCI suspend the hypervisor may hold the whole machine for
+// suspended, its own watchdog included. A precaution, not a finding: what stopped test 54 was a panic in the kernel's half, before any core stood still.
 void wait(int cpu)
 {
     __asm__ volatile("dsb sy" ::: "memory");
-    if (gRetain && cpu != gBoot) {
-        register uint64_t x0 __asm__("x0") = 0xc4000001;                                        // PSCI CPU_SUSPEND
-        register uint64_t x1 __asm__("x1") = baldur_idle::kSmallUs.power;
-        register uint64_t x2 __asm__("x2") = 0;
-        register uint64_t x3 __asm__("x3") = 0;
-        __asm__ volatile("smc #0\n\tisb" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)::"x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
-                         "x13", "x14", "x15", "x16", "x17", "cc", "memory");
-        if (!int32_t(x0)) return;
+    if (gDeep || (gRetain && cpu != gBoot)) {
+        if (!(gDeep ? gDescent.go(uint32_t(cpu), gBoot, Firmware{}) : Firmware{}.suspend(baldur_idle::kSmallUs.power))) return;
         (void)__atomic_add_fetch(&gRefused, 1, __ATOMIC_RELAXED);
     }
     __asm__ volatile("wfi\n\tisb" ::: "memory");
 }
 
-int look(bool first)
+// Seconds until the alarm: before the watchdog, and not after the time limit.
+uint32_t alarmIn(uint64_t now)
+{
+    const uint64_t slept = (now - gBegan) / gHz;
+    return !gMax || gMax > slept + kAlarmSeconds ? kAlarmSeconds : gMax > slept ? uint32_t(gMax - slept) : 1;
+}
+
+void lineOff()
+{
+    baldur_wake::deliver(gGic, false);
+    if (!baldur_wake::disarm()) gLineWrong = "not all of it could be put back";
+    gLine = false;
+}
+
+// Who ended the wait? Somebody else's interrupt on the same line cannot be answered here: then it is switched off and the looks come often again.
+void lineRang(uint64_t now)
+{
+    uint32_t rang = baldur_wake::came();
+    if (!rang && !baldur_wake::up(gGic)) {
+        gRang.reserve += now - gLooked >= uint64_t(kReserveMs - kLookMs) * gHz / 1000;
+        return;
+    }
+    if (!rang) {
+        for (unsigned n = 0; n < 10; ++n) Firmware{}.pause();                                   // it may just be falling
+        if (baldur_wake::up(gGic) && !(rang = baldur_wake::came()) && ++gRang.strangers >= 3) {
+            gLineWrong = "somebody else's interrupt stays on it";
+            gDeep = false;
+            lineOff();
+            return;
+        }
+    }
+    if (rang & baldur_wake::Key) ++gRang.presses, gSleepKey.rang();
+    if (rang & baldur_wake::Alarm) ++gRang.alarms;
+    if ((rang & baldur_wake::Alarm) && !baldur_wake::next(alarmIn(now))) gLineWrong = "the alarm could not be set again", gDeep = false, lineOff();
+}
+
+int look(bool first, uint32_t *wait)
 {
     const uint64_t now = counter();
     if (first) {
         gBoot = cpu_number();
         gBegan = now;
         gSleepKey.begin();
-        gUnread = 0;
+        gUnread = gUnreadMs = 0;
+        if (gLine) {
+            gLineWrong = baldur_wake::arm(alarmIn(now), gKey);
+            if (gLineWrong) gLine = gDeep = false;      // the deepest state only with both alarms
+            else baldur_wake::deliver(gGic, true);
+        }
+        if (gLists) listsIn();
+    } else if (gLine) {
+        lineRang(now);
     }
+    gLooked = now;
     if (first || now - gPinged >= kPingSeconds * gHz) {
         boot_reset_watchdog_ping();
         gPinged = now;
     }
     uint8_t levels = 0;
-    if (gKey && !readPon(0x10, &levels)) ++gUnread;
+    if (gKey && !readPon(0x10, &levels)) ++gUnread, gUnreadMs += *wait;
     else if (gKey && gSleepKey.look(levels & 0x80, kPatience)) return kByKey;
-    const uint32_t limit = baldur_idle::sleepLimit(gMax, gKey, gUnread, 10000 / kLookMs);
-    return limit && now - gBegan >= limit * gHz ? kByLimit : kStillAsleep;
+    const uint32_t limit = baldur_idle::sleepLimit(gMax, gKey, gUnreadMs, 10000);
+    if (limit && now - gBegan >= limit * gHz) return kByLimit;
+    *wait = gLine && !(gKey && gSleepKey.watching()) ? kReserveMs : kLookMs;
+    return kStillAsleep;
 }
 
-void awake(int) { boot_reset_watchdog_ping(); }         // the thread that pings has up to 10 s of its own waiting left
+void awake(int)
+{
+    if (gLists) listsOut();
+    boot_reset_watchdog_ping();                         // the thread that pings has up to 10 s of its own waiting left
+    if (gLine) lineOff(), gLine = true;                 // for the report
+}
 
-const baldur_sleep_board kBoard = {sizeof kBoard, kLookMs, before, lines, wait, look, awake};
+const baldur_sleep_board kBoard = {sizeof kBoard, kBoardVersion, before, lines, wait, look, awake, baldur_wake::kIntid};
 
 // ---- around it ----
 
@@ -216,27 +393,61 @@ int report()
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(t.slept, &ns);
     static const char *const kNot[] = {"the kernel has no board or a core no thread", "a core stayed busy", "a core did not answer"};
+    if (t.why >= 0 && !t.missing && !gRang.reserve && !gLineWrong && gQuietly) return t.why;
     if (t.why < 0)
         LOG("sleep %u did NOT happen: %s (cores %#x; %u us, %u us)", t.runs, kNot[t.why >= -3 ? -t.why - 1 : 0], t.missing, t.park_us, t.stop_us);
     else
-        LOG("sleep %u over after %llu ms by %s: %u looks (%u unread), %u early (%u strays, last line %u), other cores %u strays, %u refusals; "
+        LOG("sleep %u over after %llu ms by %s: %u looks (%u unread), %u early (%u strays, last line %u), other cores %u strays, woken %u times, %u refusals; "
             "stopped in %u + %u us, back in %u us%s", t.runs, ns / 1000000, t.why == kByKey ? "the power key" : "the time limit", t.looks, gUnread,
-            t.early, t.taken, t.line, t.stray, gRefused, t.park_us, t.stop_us, t.back_us, t.missing ? ", NOT all of them" : "");
+            t.early, t.taken, t.line, t.stray, t.woken, gRefused, t.park_us, t.stop_us, t.back_us, t.missing ? ", NOT all of them" : "");
     if (t.why >= 0 && t.missing) LOG("cores %#x did not come back", t.missing);
+    if (gLine || gLineWrong)
+        LOG("wake line: %u alarms, %u presses, the core's own timer had to come %u times%s%s", gRang.alarms, gRang.presses, gRang.reserve, gLineWrong ? "; " : "",
+            gLineWrong ? gLineWrong : "");
+    if (gDeep) LOG("the chip's deepest state: granted %u times so far, %u times a core below was still up, last other answer %d", gDescent.chip,
+                   gDescent.denied, gDescent.refusal);
+    if (gLists && gSent.wrong) LOG("the controller's lists: left empty, %s", gSent.wrong);
+    else if (gLists)
+        LOG("the controller's lists: %u requests in each, %u of them taken away asleep; sleeping: sent %#x, answered %#x; waking: sent %#x, answered %#x%s", gSent.count,
+            gSent.taken, gSent.issued[0], gSent.completed[0], gSent.issued[1], gSent.completed[1], gSent.stayed ? "; NOT emptied again" : "");
+    if (gLists && !gSent.wrong) {
+        const uint32_t all = (1u << gSent.count) - 1;
+        gListsProven = !gSent.stayed && gSent.issued[0] == all && gSent.issued[1] == all && gSent.completed[1] == all;
+    }
     return t.why;
 }
 
 // Level 1: nobody but the board knows. The calendar is told, sockets and programs see a tablet that was slow for a while.
-int alone(bool retain)
+int alone(bool retain, bool deep, bool line, bool lists = false)
 {
     gRetain = retain;
-    counters("before");
+    gDeep = deep;
+    gLine = line;
+    gLists = lists;
+    if (!gQuietly) counters("before");
+    const baldur_depth::Look before = baldur_depth::look();
     const int why = baldur_sleep_run(nullptr, nullptr);
     clock_wakeup_calendar();
+    if (why == kByKey) baldur_screen_open("the power key");
     (void)report();
+    if (gQuietly) return why;
+    baldur_depth::tell(before, baldur_depth::look());
     counters("after");
-    if (why == kByKey) baldur_platform_screen_on();
     flush();
+    return why;
+}
+
+// The next sleep of level 1, as deep as the ones before it have proven safe. False: it did not happen.
+uint32_t gProofs, gAlone;                               // since the start: sleeps in a row that the power chips' clock ended; all of them
+baldur_idle::TestSleep nextStep()
+{
+    return baldur_idle::nextSleep(gAlone, {gDeepWanted, gLineWanted, gListsWanted != 0}, gProofs, gDescent.chip != 0);
+}
+int next(const baldur_idle::TestSleep &step)
+{
+    ++gAlone;
+    const int why = alone(step.retain, step.deep, step.line, step.lists);
+    gProofs = baldur_idle::proven(gProofs, step.line, why >= 0, {gRang.alarms, gRang.reserve, gLineWrong != nullptr});
     return why;
 }
 
@@ -266,6 +477,8 @@ IOReturn changed(void *, void *, UInt32 message, IOService *, void *, vm_size_t)
         iceland_gpu_sleep(true);
         gNoticed = true;
         gRunsBefore = runs();
+        gDepthBefore = baldur_depth::look();
+        gLine = gLineWanted;
         flush();
         break;
     case kIOMessageSystemWillNotSleep:
@@ -284,7 +497,8 @@ IOReturn changed(void *, void *, UInt32 message, IOService *, void *, vm_size_t)
         } else {
             LOG("macOS is awake again");
             const int why = report();
-            if (why == kByKey) baldur_platform_screen_on();
+            baldur_depth::tell(gDepthBefore, baldur_depth::look());
+            if (why == kByKey) baldur_screen_open("the power key");
             if (why >= 0) (void)__atomic_add_fetch(&gSlept, 1, __ATOMIC_ACQ_REL);
         }
         counters("after");
@@ -319,17 +533,47 @@ bool askMacOS(bool forced)
     return false;
 }
 
-bool soundRuns()
+constexpr uint32_t kSettleMs = 5000;                    // after the panel: what the battery gives still falls
+baldur_idle::Weighed gWeighed[baldur_idle::kWeighedKinds];
+
+bool weigh(baldur_idle::Weight *w)
 {
-    if (!&native_audio_stats) return false;
-    const int32_t sent = native_audio_stats[4];
-    IOSleep(300);                                       // a period is 10 ms
-    return native_audio_stats[4] != sent;
+    BaldurBatteryWeight b = {};
+    if (!&baldur_battery_weigh || !baldur_battery_weigh(4000, &b)) return false;
+    *w = {b.uah, b.mv, counter() * 1000 / gHz};         // the kernel's own time stands still in a sleep
+    LOG("battery: %d uAh, %d mV, %d mA taken", b.uah, b.mv, b.ma);
+    return true;
+}
+template <typename Body> void weighed(uint32_t kind, Body body)
+{
+    baldur_idle::Weight from = {}, to = {};
+    if (gWeigh) IOSleep(kSettleMs);
+    const bool begun = gWeigh && weigh(&from);
+    body();
+    if (gWeigh && !(begun && weigh(&to) && gWeighed[kind].add(from, to))) LOG("not weighed: the battery gave no reading");
+}
+void weighedAll()
+{
+    static const char *const kName[baldur_idle::kWeighedKinds] = {"awake and dark", "asleep in WFI", "asleep in retention", "the chip's deepest state", "the same with lists"};
+    for (uint32_t k = 0; k < baldur_idle::kWeighedKinds; ++k)
+        if (const baldur_idle::Weighed &w = gWeighed[k]; w.times)
+            LOG("weighed: %s: %d mW (%lld uAh in %llu ms, %u times)", kName[k], w.milliwatts(), w.uah, w.ms, w.times);
 }
 
 void test()
 {
     IOSleep(gTest * 1000);
+    (void)requests(true);
+    if (gWeigh && gLevel == 1 && &baldur_battery_alone) {
+        baldur_battery_alone((gCount + 2) * (gMax + gGap + 14) + 30);
+        for (unsigned n = 0; n < 2; ++n) {
+            shade(true);
+            IOSleep(3000);
+            weighed(baldur_idle::kAwakeDark, [] { IOSleep(gMax * 1000); });
+            shade(false);
+            IOSleep(gGap * 1000);
+        }
+    }
     unsigned done = 0;
     for (uint32_t n = 0; n < gCount; ++n) {
         if (n) IOSleep(gGap * 1000);
@@ -340,45 +584,126 @@ void test()
         }
         shade(true);
         IOSleep(3000);                                  // the GPU's vote and the clocks follow the panel
-        done += alone(n > 0) >= 0;
+        const baldur_idle::TestSleep step = nextStep();
+        if (gDeepWanted && !step.deep && n >= 2 + baldur_idle::kProofs) LOG("not the deepest state: the power chips' clock has not proven itself in the sleeps before");
+        int why = 0;
+        weighed(baldur_idle::weighedKind(step.retain, step.deep, step.lists), [&] { why = next(step); });
+        done += why >= 0;
         shade(false);
     }
+    if (gWeigh && &baldur_battery_alone) baldur_battery_alone(0);
+    weighedAll();
     LOG("test over: slept %u of %u times", done, gCount);
+    flush();
+}
+
+// ---- daily use ----
+
+struct {uint32_t sleeps, failed, deep, rests; uint64_t slept; char last[96];} gDaily;       // deep: the chip's own state granted; in the counter's time
+constexpr uint32_t kToldInFull = 8, kDailyMost = 24 * 3600;
+
+const char *whyNot()                                    // what a sleep would break; asked once a second, open or closed
+{
+    static int32_t before;
+    const int32_t sent = &native_audio_stats ? native_audio_stats[4] : 0;
+    const bool sound = sent != before;                  // a hundred periods a second
+    before = sent;
+    return baldur_dp_live() ? "a monitor is on" : baldur_usb_used() ? "something uses the USB port" : sound ? "sound plays" : nullptr;
+}
+
+// It was opened again, or something began: how the rest went, by the battery's own counter if the charger did not feed it.
+void restOver(const baldur_idle::Weight *from, uint32_t sleeps, uint64_t slept, uint64_t began)
+{
+    baldur_idle::Weight to = {};
+    baldur_idle::Weighed w = {};
+    const bool weighs = from->ms && weigh(&to) && w.add(*from, to);
+    const uint32_t seconds = uint32_t((counter() - began) / gHz);
+    snprintf(gDaily.last, sizeof gDaily.last, "the last rest: %u sleeps, %llu of %u s, %d mW", gDaily.sleeps - sleeps, (gDaily.slept - slept) / gHz, seconds,
+             weighs ? w.milliwatts() : 0);
+    ++gDaily.rests;
+    LOG("%s; the deepest state granted %u times in all", gDaily.last, gDaily.deep);
     flush();
 }
 
 void daily()
 {
-    unsigned dark = 0;
-    bool told = false;
+    baldur_idle::Daily rest;
+    baldur_idle::Weight from = {};
+    uint32_t sleeps = 0;
+    uint64_t slept = 0, began = 0;
+    const char *told = nullptr;
+    bool under = false;                                 // in a rest: between its first sleep and its end
     for (;;) {
         IOSleep(1000);
-        dark = baldur_screen_lit() || baldur_dp_live() ? 0 : dark + 1;
-        if (dark < gDark) continue;
-        dark = 0;
-        if (soundRuns()) {
-            if (!told) LOG("dark, but sound plays: no sleep");
-            told = true;
-            continue;
+        const uint32_t after = __atomic_load_n(&gDark, __ATOMIC_ACQUIRE);
+        const bool closed = after && baldur_screen_closed();
+        const char *busy = whyNot();
+        if (closed && busy && busy != told) LOG("closed, but %s: no sleep", busy);
+        told = closed ? busy ? busy : told : nullptr;
+        const bool due = rest.due(after, closed, busy);
+        if (under && !rest.resting()) under = false, restOver(&from, sleeps, slept, began);
+        if (!due) continue;
+        if (!under) {
+            under = true;
+            from = {};
+            (void)weigh(&from);
+            sleeps = gDaily.sleeps, slept = gDaily.slept, began = counter();
         }
-        told = false;
-        if (gLevel == 1) (void)alone(true);
-        else (void)askMacOS(false);
+        gQuietly = gDaily.sleeps >= kToldInFull;
+        const uint32_t deep = gDescent.chip;
+        const uint64_t at = counter();
+        int why = -1;
+        if (gLevel == 1) why = next(nextStep());
+        else if (askMacOS(false)) why = kByLimit;
+        rest.slept(why == kByLimit);
+        if (why < 0) ++gDaily.failed;
+        else ++gDaily.sleeps, gDaily.slept += counter() - at, gDaily.deep += gDescent.chip - deep;
     }
 }
 
+int sleepsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
+{
+    char text[256];
+    snprintf(text, sizeof text, "%u sleeps, %llu s, %u did not happen, the deepest state granted %u times, %u proofs; %u rests; %s", gDaily.sleeps, gDaily.slept / gHz,
+             gDaily.failed, gDaily.deep, gProofs, gDaily.rests, gDaily.rests ? gDaily.last : "none is over yet");
+    return SYSCTL_OUT(request, text, strlen(text) + 1);
+}
+int afterSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    uint32_t wanted;
+    int changed;
+    const int error = baldur_switch::number(oid, request, gDark, 0, kDailyMost, &wanted, &changed);
+    if (!error && changed) __atomic_store_n(&gDark, wanted, __ATOMIC_RELEASE);
+    return error;
+}
+struct sysctl_oid gSleepsOid, gAfterOid;
+
 void sleepThread(void *, wait_result_t)
 {
+    if (gLineWanted)
+        if (const char *wrong = baldur_wake::open()) gLineWanted = false, LOG("baldur-sleep-line: %s; the looks come often instead", wrong);
     const int answer = baldur_sleep_arm(&kBoard, gLevel >= 2);
     IONotifier *notifier = answer || gLevel < 2 ? nullptr : registerSleepWakeInterest(changed, nullptr, nullptr);
     LOG("level %u: kernel %d (0 is good), %s; limit %u s, %u tests, after %u s of dark (0: never)", gLevel, answer,
         gLevel < 2 ? "macOS is not told" : notifier ? "macOS may sleep" : "no notifications", gMax, gTest ? gCount : 0, gDark);
     if (!answer && gTest) test();
-    if (!answer && gDark) daily();
+    if (!answer) {
+        baldur_switch::publish(gAfterOid, "baldur_sleep_after", afterSysctl, "seconds after which a tablet closed by its key or a cover sleeps, 0 never",
+                               baldur_switch::Who::Screen);
+        baldur_switch::publishText(gSleepsOid, "baldur_sleeps", sleepsSysctl, "how the sleeps of daily use went since the start");
+        daily();
+    }
     (void)thread_terminate(current_thread());
 }
 
 }  // namespace
+
+// For BaldurBattery.cpp: the same list outside a sleep. Reads only.
+extern "C" void baldur_requests_tell(const char *why)
+{
+    LOG("requests, because %s:", why);
+    (void)requests(true);
+}
 
 extern "C" void baldur_sleep_start(void)
 {
@@ -390,17 +715,26 @@ extern "C" void baldur_sleep_start(void)
     (void)PE_parse_boot_argn("baldur-sleep-max", &gMax, sizeof gMax);
     (void)PE_parse_boot_argn("baldur-sleep-count", &gCount, sizeof gCount);
     (void)PE_parse_boot_argn("baldur-sleep-gap", &gGap, sizeof gGap);
-    (void)PE_parse_boot_argn("baldur-sleep-dark", &gDark, sizeof gDark);
+    (void)PE_parse_boot_argn("baldur-sleep-weigh", &gWeigh, sizeof gWeigh);
+    uint32_t after = 0;
+    if (PE_parse_boot_argn("baldur-sleep-dark", &after, sizeof after)) gDark = after < kDailyMost ? after : kDailyMost;
     (void)PE_parse_boot_argn("baldur-usb", &usb, sizeof usb);
+    if (uint32_t deep = 0; PE_parse_boot_argn("baldur-sleep-deep", &deep, sizeof deep) && deep) {
+        gDeepWanted = baldur_idle_system_coordinates();
+        if (!gDeepWanted) LOG("baldur-sleep-deep: the firmware does not leave the cores' coordination to us (or baldur-cpuidle is off): not that deep");
+    }
+    if (uint32_t line = 0; PE_parse_boot_argn("baldur-sleep-line", &line, sizeof line)) gLineWanted = line != 0;
+    (void)PE_parse_boot_argn("baldur-sleep-lists", &gListsWanted, sizeof gListsWanted);
     if (gTest && !gMax) gMax = 30;
     if (sensors >= 2 && (!gMax || gMax > kUnserved))
         LOG("limit %u s with baldur-sensors=%u: the audio DSP may crash when nobody serves it for that long", gMax, sensors);
     if (gTest > 3600) gTest = 3600;
     if (gGap > 3600) gGap = 3600;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(gHz));
+    gHz = baldur_wake::hertz();
     findKey();
     (void)gCounters.open(0x0c3f0000, 0x400);
     gRetain = gLevel >= 3;
+    gDeep = gRetain && gDeepWanted;
     if (gGic.open(kDistributor, 0x10000)) gLines = baldur_idle::lineWords(gGic.rd(0x4));         // GICD_TYPER
     LOG("level %u: power key %s, %u interrupt lines", gLevel, gKey ? "readable" : "NOT readable", gLines * 32);
     counters("now");

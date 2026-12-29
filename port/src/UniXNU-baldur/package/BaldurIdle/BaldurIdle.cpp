@@ -16,7 +16,7 @@
 //   baldur-cpuidle-lit=<us> longest wake-up on a lit panel (500), -touch=<ms> after a touch only WFI (1000; 0: no matter)
 //   baldur-cpuidle-ab=<s>   every so many seconds the other way round: level 1 and the wanted level in turns, with the battery's power
 //   baldur-gpuidle=1        panel dark: the GPU at its lowest clock and without a memory vote (IcelandGpuPower.cpp, iceland_gpu_sleep)
-// sysctl debug.baldur_cpuidle (root): the level, also to change it while running, up to the boot argument's or 3.
+// sysctl debug.baldur_cpuidle: the level, also to change it while running, up to the boot argument's or 3; debug.baldur_gpuidle: 0 or 1.
 //
 // Needs patches 0115-baldur-cpuidle-hook. Prior art read for the numbers and the traps: MiaM1ku's and K1ym's PSCI idle for the same chip
 // (UPSTREAM); this is written anew.
@@ -29,10 +29,18 @@
 #include <sys/sysctl.h>
 
 #include "BaldurIdle.h"
+#include "BaldurDepth.h"
+#include "BaldurWakeLine.h"
+#include "BaldurWakers.h"
 #include "IdlePolicy.h"
+#include "Trail.h"
+#include "Woke.h"
+#include "../BaldurPlatform/BaldurSwitch.h"
 
 using namespace baldur_idle;
 
+extern "C" uint64_t baldur_idle_latency(void);                    // patch 0141; else BaldurIdleDefaults.c
+extern "C" void baldur_set_idle_latency(uint64_t ticks);
 extern "C" {
 extern void (*baldur_cpu_idle_wait)(int cpu);                                   // patch 0115, osfmk/arm64/cpu.c; else BaldurIdleDefaults.c
 bool baldur_screen_lit(void);                                                   // package/BaldurPlatform; one load
@@ -80,7 +88,8 @@ struct Times {
 Core *gCores;
 Times gTimes;
 uint64_t gHz;
-uint32_t gBoot, gTop, gAb, gGpu;
+uint32_t gBoot, gTop, gAb;
+volatile uint32_t gGpu;
 bool gOsi;
 volatile uint32_t gLevel, gHolds, gWaiting[2];
 volatile uint64_t gTouched;
@@ -118,6 +127,18 @@ inline bool interruptPending()
     return pending & 0x1c0;
 }
 
+// Which interrupt line ended each wait (sysctl debug.baldur_woke, tools/live/rest.sh of the notes; BaldurPowerLab.cpp). Counted once somebody has asked.
+uint32_t gWoke[kLines];
+bool gCountWakes;
+uint64_t gCountedFrom;
+inline void countWake()
+{
+    if (!__atomic_load_n(&gCountWakes, __ATOMIC_RELAXED)) return;
+    uint64_t line;
+    __asm__ volatile("mrs %0, S3_0_C12_C12_2" : "=r"(line));                    // ICC_HPPIR1_EL1: what is pending; interrupts are masked here
+    if ((line &= 0xffffff) < kLines) (void)__atomic_add_fetch(&gWoke[line], 1, __ATOMIC_RELAXED);
+}
+
 inline void waitForInterrupt() { __asm__ volatile("dsb sy\n\twfi\n\tisb" ::: "memory"); }
 
 int64_t smc(uint32_t function, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0)
@@ -133,7 +154,9 @@ int64_t smc(uint32_t function, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0)
 inline int32_t suspend(uint32_t power)
 {
     __asm__ volatile("dsb sy" ::: "memory");
+    baldur_register *const mark = baldur_firmware_in("psci", power);
     const int32_t answer = int32_t(smc(kPsciSuspend, power));      // no entry point: retention comes back here
+    baldur_register_out(mark, power);
     __asm__ volatile("isb" ::: "memory");
     return answer;
 }
@@ -221,6 +244,7 @@ void idleWait(int cpu)
     } else if (how == Wait::Ret) kind = retain(core, unsigned(cpu), timer, lit);
     else waitForInterrupt();
 
+    countWake();
     const uint64_t end = counter(), lasted = end - begin, retained = kind == kWfi ? 0 : end - asleep;
     const bool wasLong = lasted >= ret.residency;
     if (kind != kWfi) {
@@ -373,19 +397,42 @@ void setLevel(uint32_t level)
     __atomic_store_n(&baldur_cpu_idle_wait, level ? &idleWait : nullptr, __ATOMIC_RELEASE);
 }
 
-int levelSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
+int levelSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
 {
-    int changed = 0;
-    uint32_t wanted = gTop;
-    const int error = sysctl_io_number(request, wanted, sizeof wanted, &wanted, &changed);
+    int changed;
+    uint32_t wanted;
+    const int error = baldur_switch::number(oid, request, gTop, 0, gBoot > 3 ? gBoot : 3, &wanted, &changed);
     if (error || !changed) return error;
-    if (wanted > (gBoot > 3 ? gBoot : 3)) return EINVAL;
-    LOG("level %u -> %u by sysctl", gTop, wanted);
     __atomic_store_n(&gTop, wanted, __ATOMIC_RELEASE);
     wake();
     return 0;
 }
-struct sysctl_oid gOid;
+// What baldur-gpuidle says at the start, while macOS runs.
+int gpuSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    int changed;
+    uint32_t wanted;
+    const int error = baldur_switch::number(oid, request, gGpu, 0, 1, &wanted, &changed);
+    if (error || !changed) return error;
+    __atomic_store_n(&gGpu, wanted, __ATOMIC_RELEASE);
+    wake();
+    return 0;
+}
+// How long the kernel takes a core to need for leaving idle, in microseconds (armcpu-idle-latency-us at the start; patch 0141): a thread's delay shorter
+// than that spins, a longer one blocks on a timer.
+int latencySysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    int changed;
+    uint32_t wanted;
+    uint64_t ns = 0, latency = 0;
+    absolutetime_to_nanoseconds(baldur_idle_latency(), &ns);        // the kernel's clock, which is not the counter this file measures with
+    const int error = baldur_switch::number(oid, request, uint32_t((ns + 500) / 1000), 0, 200, &wanted, &changed);
+    if (error || !changed) return error;
+    nanoseconds_to_absolutetime(wanted * 1000ull, &latency);
+    baldur_set_idle_latency(latency);
+    return 0;
+}
+struct sysctl_oid gOid, gGpuOid, gLatencyOid;
 
 // One thread for both: the level in force with its reports, and the GPU's vote.
 void idleThread(void *, wait_result_t)
@@ -399,7 +446,8 @@ void idleThread(void *, wait_result_t)
         // The GPU wants to know of the panel at once. Told of it (baldur_idle_panel) this can sleep long; else it looks, and while the GPU is
         // parked it looks often, because somebody would see a slow GPU.
         uint32_t ms = inForce ? 5000 : 60000;
-        if (gGpu && !gPanelTold) ms = parked ? 100 : 1000;
+        const bool gpu = gGpu || parked;                // switched off while parked: it still has to come back
+        if (gpu && !gPanelTold) ms = parked ? 100 : 1000;
         else if (gGpu && !parked && !baldur_screen_lit()) ms = 1000;
         assert_wait_timeout(&gWake, THREAD_UNINT, ms, NSEC_PER_MSEC);
         if (__atomic_load_n(&gEvents, __ATOMIC_ACQUIRE) != seen) (void)clear_wait(current_thread(), THREAD_AWAKENED);
@@ -408,10 +456,10 @@ void idleThread(void *, wait_result_t)
         const uint64_t now = counter();
         const bool lit = baldur_screen_lit() || (gGpu && baldur_dp_live());
 
-        if (gGpu) {
+        if (gGpu || parked) {
             if (lit) darkSince = 0;
             else if (!darkSince) darkSince = now;
-            const bool want = !lit && now - darkSince >= 2 * gHz;
+            const bool want = gGpu && !lit && now - darkSince >= 2 * gHz;
             if (want != parked) {
                 iceland_gpu_sleep(want);
                 parked = want;
@@ -475,11 +523,13 @@ bool startIdle()
         LOG("level 4 resets this tablet at random under Linux and saved nothing there: baldur-cpuidle-cluster=1 is needed too. Level 3 instead");
         gBoot = 3;
     }
-    if (gBoot == 4) {                    // before any core has used CPU_SUSPEND, as PSCI wants it
+    uint32_t deep = 0;                   // BaldurSleep.cpp's: only a system sleep goes that far, these idles stay as they are
+    (void)PE_parse_boot_argn("baldur-sleep-deep", &deep, sizeof deep);
+    if (gBoot == 4 || deep) {            // before any core has used CPU_SUSPEND, as PSCI wants it
         const int32_t answer = suspendable & 1 && !mode ? int32_t(smc(kPsciSuspendMode, 1)) : kNotSupported;
         gOsi = !answer;
         LOG("the OS coordinates the cluster's state: %d%s", answer, gOsi ? "" : ", so there is none");
-        if (!gOsi) gBoot = 3;
+        if (!gOsi && gBoot == 4) gBoot = 3;
     }
     gStat = !stat && !counts;
     gTimes = {inTicks(kSmallUs), inTicks(kLargeUs), inTicks(kClusterUs), {}, ticks(touch, 1000), ticks(100, 1000000), ticks(lit, 1000000), ticks(10, 1000000)};
@@ -491,17 +541,25 @@ bool startIdle()
     gTop = gBoot;
     setLevel(gBoot);
     collect(gBefore);
-    gOid.oid_parent = &sysctl__debug_children;
-    gOid.oid_number = OID_AUTO;
-    gOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
-    gOid.oid_name = "baldur_cpuidle";
-    gOid.oid_handler = levelSysctl;
-    gOid.oid_fmt = "IU";
-    gOid.oid_descr = "BaldurIdle: 0 the kernel's WFI, 1 measure, 2 retention, 3 more of it";
-    gOid.oid_version = SYSCTL_OID_VERSION;
-    sysctl_register_oid(&gOid);
+    baldur_switch::publish(gOid, "baldur_cpuidle", levelSysctl, "BaldurIdle: 0 the kernel's WFI, 1 measure, 2 retention, 3 more of it", baldur_switch::Who::Screen);
     LOG("level %u, lit limit %u us, touch %u ms%s", gBoot, lit, touch, gAb ? ", in turns with level 1" : "");
     return true;
+}
+
+// false: the counting begins with this call.
+bool countFromNow()
+{
+    uint64_t none = 0;
+    (void)__atomic_compare_exchange_n(&gCountedFrom, &none, counter(), false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    return __atomic_exchange_n(&gCountWakes, true, __ATOMIC_ACQ_REL);
+}
+
+struct sysctl_oid gWokeOid;
+int wokeSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
+{
+    char text[900];
+    (void)countFromNow();
+    return SYSCTL_OUT(request, text, wokeText(text, sizeof text, gWoke, us(counter() - gCountedFrom) / 1000, scnprintf) + 1);
 }
 
 }  // namespace
@@ -533,6 +591,7 @@ bool baldur_idle_times(unsigned long long idle[8], unsigned long long *now, unsi
     return true;
 }
 unsigned baldur_idle_level(void) { return gLevel; }
+bool baldur_idle_system_coordinates(void) { return gOsi; }
 int baldur_idle_power(void) { return batteryPower(); }
 
 void baldur_idle_hold(bool on)
@@ -553,7 +612,8 @@ void baldur_idle_start(void)
     if (started) return;
     started = true;
     (void)PE_parse_boot_argn("baldur-cpuidle", &gBoot, sizeof gBoot);
-    (void)PE_parse_boot_argn("baldur-gpuidle", &gGpu, sizeof gGpu);
+    uint32_t gpu = 0;
+    if (PE_parse_boot_argn("baldur-gpuidle", &gpu, sizeof gpu)) gGpu = gpu != 0;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(gHz));
     if (!gHz) gHz = 19200000;
     if (gBoot && !startIdle()) gBoot = 0, gAb = 0;
@@ -561,10 +621,38 @@ void baldur_idle_start(void)
         thread_t thread = nullptr;
         if (kernel_thread_start(idleThread, nullptr, &thread) == KERN_SUCCESS) {
             thread_set_thread_name(thread, "baldur-idle");
+            baldur_switch::publish(gGpuOid, "baldur_gpuidle", gpuSysctl, "Panel dark for 2 s: the GPU at its lowest clock and without a memory vote",
+                                   baldur_switch::Who::Screen);
             thread_deallocate(thread);
         } else LOG("no thread, no reports");
     }
+    baldur_switch::publish(gLatencyOid, "baldur_idle_latency", latencySysctl, "microseconds a core needs to leave idle: a driver's delay shorter than that spins, a longer one sleeps",
+                           baldur_switch::Who::Screen);
+    baldur_switch::publishText(gWokeOid, "baldur_woke", wokeSysctl, "which interrupt lines ended the cores' waits, line:times; the first look starts the counting");
+    baldur_wakers::publish();
+    baldur_wake::publish();
+    baldur_depth::start();
     baldur_sleep_start();
 }
 
+}
+
+// The lines that woke a core since this was last asked, the busiest first, with their number a second. For one caller, the lab's.
+extern "C" size_t baldur_idle_wakes(char *out, size_t size)
+{
+    static uint64_t before;
+    static WokeSince since;
+    const bool counting = countFromNow();
+    const uint64_t now = counter(), passed = now - before;
+    since.look(gWoke);
+    before = now;
+    out[0] = 0;
+    if (!counting) return scnprintf(out, size, "counting from now on\n");
+    size_t at = 0;
+    uint32_t times;
+    for (unsigned n = 0, line; n < 24 && (line = since.busiest(times)) < kLines; ++n) {
+        const uint64_t tenths = times * 10ull * gHz / passed;
+        at += scnprintf(out + at, size - at, "line %u: %llu.%llu/s\n", line, tenths / 10, tenths % 10);
+    }
+    return at;
 }

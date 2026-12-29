@@ -13,6 +13,7 @@ void baldur_idle_hold(bool on);        // while held no core retains: for hardwa
 // seen, all in ticks of the 19.2 MHz counter. False: nobody counts.
 bool baldur_idle_times(unsigned long long idle[8], unsigned long long *now, unsigned long long *touched);
 unsigned baldur_idle_level(void);      // in force now
+bool baldur_idle_system_coordinates(void);  // the firmware leaves it to us which core takes its cluster or the chip along (baldur-cpuidle=4, baldur-sleep-deep)
 int baldur_idle_power(void);           // mW the tablet takes; not from a driver's own thread that must not wait
 void baldur_sleep_start(void);         // BaldurSleep.cpp, called by baldur_idle_start
 #ifdef __cplusplus

@@ -7,6 +7,7 @@
 #ifndef BALDUR_PANEL_CURVE_H
 #define BALDUR_PANEL_CURVE_H
 #include <stdint.h>
+#include "../BaldurPlatform/Patience.h"
 
 namespace baldur_panel {
 
@@ -28,6 +29,16 @@ constexpr bool isWarm(bool before, int temperature)                 // no believ
     return temperature < -200 || temperature > 900 || temperature >= (before ? kCoolAgain : kWarm);
 }
 
+// What the brightness thread waits for beside a new wish, in ms; 0: nothing. byOthers: somebody else has switched the chip off, is it on again?
+// failing: the chip did not take the last code, another try. bright: has the tablet become warm or cool?
+inline uint32_t waitMs(bool byOthers, bool wantDark, bool bright, const baldur::Patience &patience, uint64_t now)
+{
+    if (byOthers) return 2000;
+    if (wantDark) return 0;
+    if (patience.failing()) return patience.left(now) > 1000 ? patience.left(now) : 1000;
+    return bright ? 5000 : 0;
+}
+
 constexpr int32_t nitsForCode(uint32_t code)
 {
     if (code <= kPoints[0].code) return static_cast<int32_t>(kPoints[0].nits) << 16;
@@ -39,6 +50,9 @@ constexpr int32_t nitsForCode(uint32_t code)
     }
     return static_cast<int32_t>(kPoints[kPointCount - 1].nits) << 16;
 }
+
+// So big a step at once that the eye takes it for a jump: three times the light or a third of it.
+constexpr bool leap(uint32_t before, uint32_t now) {return before && (now > before * 3 || now * 3 < before);}
 
 constexpr uint32_t clampCode(uint32_t code) {return code < kMinCode ? kMinCode : code > kMaxCode ? kMaxCode : code;}
 

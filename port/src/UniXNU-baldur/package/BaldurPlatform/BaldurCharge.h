@@ -21,7 +21,7 @@ namespace baldur_charge {
 
 constexpr int32_t kLowest = 55, kHighest = 100, kBand = 5, kIdleMa = 300;
 constexpr uint32_t kOpGet = 0x30, kOpSet = 0x31, kOpLimit = 0x48, kIdEnable = 24, kIdStart = 25, kIdEnd = 26;
-constexpr uint64_t kRetryMs = 30000, kStallMs = 180000, kNudgeEveryMs = 1800000, kNudgeMs = 4000;
+constexpr uint64_t kRetryMs = 30000, kStallMs = 180000, kNudgeEveryMs = 1800000, kNudgeMs = 4000, kForgiveMs = 1800000;
 constexpr unsigned kTries = 3;
 
 struct Request {uint32_t opcode, word[3];};             // after the owner and the message type
@@ -51,7 +51,8 @@ struct Limiter {
     // Safety.
     bool paused = false;
     uint64_t starvingMs = 0, nudgedMs = 0, notBeforeMs = 0;
-    int32_t failedFor = -1;
+    int32_t failedFor = -1;                             // the limit the firmware did not take; given up after kTries, tried again after kForgiveMs
+    uint64_t failedMs = 0;
     unsigned failures = 0, surveys = 0;
     Reading now;
 
@@ -136,6 +137,7 @@ struct Limiter {
             return;
         }
         if (!mayWrite || ms < notBeforeMs) return;
+        if (failures >= kTries && ms - failedMs >= kForgiveMs) failures = 0;
         const int32_t w = want();
         if (w == told) return;
         if (w) {
@@ -211,12 +213,11 @@ struct Limiter {
         told = -1;                                      // whatever arrived: want() == 0 from here on leads to Undo
         failures = failedFor == g ? failures + 1 : 1;
         failedFor = g;
+        failedMs = ms;
         if (failures < kTries) {
             notBeforeMs = ms + kRetryMs;
             return Event::Failed;
         }
-        if (asked == g) asked = 0;
-        hold(false);
         return Event::GivenUp;
     }
 

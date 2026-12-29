@@ -59,7 +59,8 @@ constexpr Click kClicks[kKinds][kMaxStrength + 1] = {
 constexpr uint32_t kStaleUs = 20000;            // a click that comes later than this after the touch only confuses
 constexpr uint32_t kSettleMs = 22, kLimitMs = 60;
 static_assert(kLongestUs < kSettleMs * 1000, "the wave is over when the driver looks");
-constexpr unsigned kRepairs = 3;
+constexpr unsigned kRepairs = 3;                // in a row, less than ten minutes apart
+constexpr uint64_t kForgiveUs = 600000000;
 
 // Constant from the start: the file's initialiser runs late, in publish(), and must not find anything of these to do.
 #define FIXED [[clang::require_constant_initialization]]
@@ -68,6 +69,7 @@ FIXED Chip<HapticsBus> gChips[HapticsBus::Motors] = {{gBus, HapticsBus::kAddress
 const char *const kName[HapticsBus::Motors] = {"right", "left"};
 bool gReady[HapticsBus::Motors];
 unsigned gRepaired[HapticsBus::Motors];
+uint64_t gRepairedAt[HapticsBus::Motors];
 FIXED Budget gBudget;
 
 IOLock *gLock;
@@ -106,6 +108,9 @@ void repair(unsigned m, const char *why, int error)
     gReady[m] = false;
     if (get(gClosing)) return;
     BH_LOG("%s motor: %s (%d, events %#x); in reset", kName[m], why, error, gChips[m].events);
+    const uint64_t now = nowUs();
+    if (now - gRepairedAt[m] > kForgiveUs) gRepaired[m] = 0;
+    gRepairedAt[m] = now;
     if (++gRepaired[m] <= kRepairs) gReady[m] = setUp(m);
     else BH_LOG("%s motor: off until the next start", kName[m]);
 }

@@ -38,7 +38,7 @@ enum Stage : uint32_t {Running, Processes, FileSystems, Devices, Final, Stages};
 const char *const kStage[Stages] = {"running", "ending the processes", "writing the file systems", "stopping the devices", "last step"};
 // launchd gives a job that will not end 20 s, twice at most (iceland cuts it off after 10 s); reboot_kernel() alone may take 10 + 26 + 30
 // + 26 s in its own worst case; XNU panics 30 s after the device stage began.
-constexpr uint32_t kProcessesMs = 60000, kFileSystemsMs = 120000, kDevicesMs = 10000, kFinalMs = 15000, kFlushMs = 12000;
+constexpr uint32_t kProcessesMs = 60000, kFileSystemsMs = 120000, kDevicesMs = 10000, kFinalMs = 15000, kFlushMs = 12000, kGoodbyeMs = 1500;
 
 uint32_t gLevel, gStage, gFlushed;
 uint64_t gStageMs;
@@ -64,6 +64,7 @@ void enter(uint32_t stage)
         if (!__atomic_compare_exchange_n(&gStage, &was, stage, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
         if (was == Running) BP_LOG("%s begins: %s", kind(), kStage[stage]);
         else BP_LOG("%s: %s (%s took %llu ms)", kind(), kStage[stage], kStage[was], took);
+        if (stage >= FileSystems) (void)thread_wakeup(event_t(&gStage)), baldur_battery_news();      // the battery's thread has to say goodbye
         return;
     }
 }
@@ -98,9 +99,20 @@ void flush()
     if (!get(gFlushed)) BP_LOG("flash or log did not finish in %u ms", kFlushMs);
 }
 
+// The battery's processor goes on running through a restart, and one that was left in the middle of a conversation does not talk to Android afterwards.
+// The goodbye takes some 15 ms from the moment the file systems are written, which takes ten times as long; this is for the day it does not.
+void waitForGoodbye()
+{
+    uint32_t waited = 0;
+    for (; baldur_battery_talks() && waited < kGoodbyeMs; waited += 5) IOSleep(5);
+    if (waited) BP_LOG("waited %u ms for the goodbye to the SOCCP%s", waited, baldur_battery_talks() ? ", in vain" : "");
+}
+
 // Returns only if the firmware refused.
 void transition(bool off)
 {
+    waitForGoodbye();
+    baldur_bell_off();
     BP_LOG("PSCI %s now", off ? "SYSTEM_OFF" : "SYSTEM_RESET");
     flush();
     if (off) BP_LOG("PSCI SYSTEM_OFF came back with %d, resetting instead", psci(kPsciSystemOff));
@@ -217,6 +229,13 @@ extern "C" void baldur_platform_shutdown_begin(int halt)
     if (!gLevel) return;
     set(gHalt, halt ? 1 : 0);
     enter(FileSystems);
+}
+
+bool baldur_platform_halt(void)
+{
+    if (gLevel < 2 || get(gStage) != Running) return false;
+    set(gHalt, 1);
+    return baldur_platform_thread(rebootThread, "baldur-reboot");
 }
 
 bool baldur_platform_leaving(void) { return get(gStage) >= FileSystems; }

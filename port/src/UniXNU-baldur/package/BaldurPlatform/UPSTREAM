@@ -4,7 +4,8 @@ Licence: BSD-2-Clause-Patent (acm/LICENSE for acm/). What it is made from:
 - zhangxucheng018/UniXNU-iceland ed9dc17c91cf, package/power (BSD-2-Clause-Patent, OnePlus Pad 3 Pro, the same SM8850P):
   - IcelandBatteryProbe.cpp -> BaldurBattery.cpp (the battery manager's requests) and BaldurSmartBattery.cpp (the published services).
     Removed: everything that sets something (charge current, 9 V / 27 W contract, SuperVOOC, OEM properties) and its telemetry properties.
-    What baldur-charge=2 sets (BaldurCharge.h) is new and only the charge limit.
+    What baldur-charge=2 sets (BaldurCharge.h) is new and only the charge limit. BaldurChargeHeat.h and its test: juniorWee/y700-gen5-macos 074ea44;
+    different here: the sysctl debug.baldur_charge_heat, and switched off the first step is set again.
     New: one request at a time with a timeout, a refused or unanswered property does not stop the others, no charge is invented before the
     first reading, the thermal level forgets the temperature when the SOCCP falls silent.
   - IcelandButtonsProbe.cpp -> BaldurButtons.cpp (observer channel of the power-on block, 420 ms power press). Different here: resin is

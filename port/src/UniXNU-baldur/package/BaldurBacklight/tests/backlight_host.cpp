@@ -134,6 +134,7 @@ struct Bus {
 static void curve()
 {
     using namespace baldur_panel;
+    assert(leap(48, 2039) && leap(2039, 48) && !leap(48, 144) && !leap(1003, 2039) && !leap(48, 48) && !leap(0, 2039));     // 0: nothing asked for yet
     static_assert(!isWarm(false, 399) && isWarm(false, 400) && isWarm(true, 390) && !isWarm(true, 384) && isWarm(false, -2000) && isWarm(false, 10000));
     static_assert(kMinCode >= kFloor, "the floor of the chip code");
     for (uint32_t c = kMinCode; c < kMaxCode; ++c) {
@@ -283,6 +284,31 @@ int main()
         dead.stretchEvery = 5;
         Bus deadBus(dead);
         assert(setCode(deadBus, 300, &seen) == baldur_i2c::kClockHeld && !dead.writes && deadBus.lines.us < 20000);
+    }
+    {   // a chip that does not answer for an hour: asked again by itself, seldom, and the brightness is right when it is back
+        baldur::Patience patience(5, 1000, 30000);
+        Model m;
+        uint32_t seen = 0, asked = 0;
+        uint64_t ms = 0;
+        assert(!panel::waitMs(false, false, false, patience, ms));           // all is well and nothing warm to watch: until somebody asks
+        assert(panel::waitMs(false, false, true, patience, ms) == 5000 && panel::waitMs(true, false, true, patience, ms) == 2000);
+        m.stuckClocks = 1u << 30, m.lastSda = false;
+        while (ms < 3600000) {
+            Bus bus(m);
+            const bool good = setCode(bus, 500, &seen) == kDone;
+            assert(!good);
+            (void)patience.heard(good, ms), ++asked;
+            const uint32_t wait = panel::waitMs(false, false, false, patience, ms);
+            assert(wait >= 1000 && wait <= 30000);
+            assert(!panel::waitMs(false, true, true, patience, ms));                // not while it is to be dark
+            ms += wait;
+        }
+        assert(asked > 100 && asked < 140);
+        m.stuckClocks = 0;
+        Bus bus(m);
+        assert(setCode(bus, 500, &seen) == kDone && m.code() == 500);
+        (void)patience.heard(true, ms);
+        assert(!panel::waitMs(false, false, false, patience, ms));
     }
     puts("backlight_host: ok");
     return 0;

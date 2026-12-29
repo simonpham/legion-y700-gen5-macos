@@ -2,7 +2,8 @@
 /* RPMh for a remote processor's proxy votes: find a resource in the AOP command database (cmd-db) and turn a level into the index the
  * ARC resource takes, and describe the register writes of one active-only request in a TCS of the application processor's RSC, for
  * both register layouts (the RSC's major version 3 moved the TCS registers). Nothing here touches hardware: the owner applies the
- * writes and waits for the TCS done interrupt. */
+ * writes and waits for the TCS done interrupt. What was asked for is remembered: a request stands until somebody takes it back, and the
+ * controller does not say which ones do. */
 #ifndef QCOM_RPMH_H
 #define QCOM_RPMH_H
 #include <stddef.h>
@@ -32,7 +33,7 @@ typedef struct {uint32_t offset, value;} QcomRpmhWrite;
 
 /* The register layout of an RSC DRV; offsets are relative to the TCS block (DRV base + tcs-offset). */
 typedef struct {
-    uint32_t tcs_stride, cmd_stride, irq_status, irq_clear, wait_for_cmpl, control, status, cmd_enable, cmd_msgid, cmd_addr, cmd_data;
+    uint32_t tcs_stride, cmd_stride, irq_status, irq_clear, wait_for_cmpl, control, status, cmd_enable, cmd_msgid, cmd_addr, cmd_data, cmd_status;
 } QcomRscLayout;
 
 /* The layout for a DRV whose id register reads drv_id (major version in bits 23:16). */
@@ -43,6 +44,12 @@ unsigned qcom_rpmh_active_request(const QcomRscLayout *l, unsigned tcs, const ui
                                   QcomRpmhWrite *writes, unsigned capacity);
 /* The writes that return the TCS to idle after its done interrupt. */
 unsigned qcom_rpmh_finish(const QcomRscLayout *l, unsigned tcs, QcomRpmhWrite *writes, unsigned capacity);
+
+/* The last request for each address that came through the two functions above. acknowledged: qcom_rpmh_finish followed; 0: nobody knows what the
+ * controller made of it. Returns how many were written to out. */
+typedef struct {uint32_t address, value, acknowledged;} QcomRpmhAsked;
+enum {QCOM_RPMH_ASKED = 96};
+unsigned qcom_rpmh_asked(QcomRpmhAsked *out, unsigned capacity);
 
 #ifdef __cplusplus
 }

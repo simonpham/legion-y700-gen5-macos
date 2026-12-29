@@ -52,8 +52,41 @@ int qcom_rpmh_level_index(const QcomRpmhResource *r, uint32_t level, uint32_t *i
 
 QcomRscLayout qcom_rsc_layout(uint32_t drv_id)
 {
-    if (((drv_id >> 16) & 0xff) >= 3) return (QcomRscLayout){672, 24, 0x04, 0x08, 0x20, 0x24, 0x28, 0x2c, 0x34, 0x38, 0x3c};
-    return (QcomRscLayout){672, 20, 0x04, 0x08, 0x10, 0x14, 0x18, 0x1c, 0x30, 0x34, 0x38};
+    if (((drv_id >> 16) & 0xff) >= 3) return (QcomRscLayout){672, 24, 0x04, 0x08, 0x20, 0x24, 0x28, 0x2c, 0x34, 0x38, 0x3c, 0x40};
+    return (QcomRscLayout){672, 20, 0x04, 0x08, 0x10, 0x14, 0x18, 0x1c, 0x30, 0x34, 0x38, 0x3c};
+}
+
+/* A slot belongs to one sender at a time, but two slots may be at work at once: a line is claimed by its address, and never given back. */
+static struct {uint32_t address, value, state;} asked[QCOM_RPMH_ASKED];    /* state: 1 asked, 2 acknowledged */
+static struct {uint32_t line[4], count;} under_way[3];                     /* of the slots for the running state */
+
+static void remember(unsigned tcs, const uint32_t *addresses, const uint32_t *values, unsigned count)
+{
+    if (tcs >= 3) return;
+    under_way[tcs].count = 0;
+    for (unsigned c = 0; c < count; ++c)
+        for (unsigned i = 0; i < QCOM_RPMH_ASKED; ++i) {
+            uint32_t there = 0;
+            if (!__atomic_compare_exchange_n(&asked[i].address, &there, addresses[c], 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && there != addresses[c]) continue;
+            __atomic_store_n(&asked[i].state, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&asked[i].value, values[c], __ATOMIC_RELEASE);
+            under_way[tcs].line[under_way[tcs].count++] = i;
+            break;
+        }
+}
+
+unsigned qcom_rpmh_asked(QcomRpmhAsked *out, unsigned capacity)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < QCOM_RPMH_ASKED && n < capacity; ++i) {
+        const uint32_t address = __atomic_load_n(&asked[i].address, __ATOMIC_ACQUIRE), state = __atomic_load_n(&asked[i].state, __ATOMIC_ACQUIRE);
+        if (!address) break;
+        if (!state) continue;                                              /* claimed a moment ago */
+        out[n].address = address;
+        out[n].value = __atomic_load_n(&asked[i].value, __ATOMIC_ACQUIRE);
+        out[n++].acknowledged = state == 2 && __atomic_load_n(&asked[i].state, __ATOMIC_ACQUIRE) == 2;
+    }
+    return n;
 }
 
 #define MSGID_WRITE_RESPONSE (8u | 1u << 8 | 1u << 16)  /* 4-byte payload code, response requested, write */
@@ -80,6 +113,7 @@ unsigned qcom_rpmh_active_request(const QcomRscLayout *l, unsigned tcs, const ui
     w[n++] = (QcomRpmhWrite){base + l->cmd_enable, mask};
     w[n++] = (QcomRpmhWrite){base + l->control, CONTROL_ACTIVE_MODE};
     w[n++] = (QcomRpmhWrite){base + l->control, CONTROL_ACTIVE_MODE | CONTROL_TRIGGER};
+    remember(tcs, addresses, values, count);
     return n;
 }
 
@@ -90,5 +124,9 @@ unsigned qcom_rpmh_finish(const QcomRscLayout *l, unsigned tcs, QcomRpmhWrite *w
     w[0] = (QcomRpmhWrite){l->irq_clear, 1u << tcs};
     w[1] = (QcomRpmhWrite){base + l->control, 0};
     w[2] = (QcomRpmhWrite){base + l->cmd_enable, 0};
+    if (tcs < 3) {
+        for (unsigned c = 0; c < under_way[tcs].count; ++c) __atomic_store_n(&asked[under_way[tcs].line[c]].state, 2u, __ATOMIC_RELEASE);
+        under_way[tcs].count = 0;
+    }
     return 3;
 }

@@ -3,6 +3,7 @@
 // Up at once, down only after a while of less: a picture that comes too late is seen, a few milliseconds at too high a clock are not.
 #pragma once
 #include <stdint.h>
+#include "../BaldurPlatform/Patience.h"
 
 namespace baldur_load {
 
@@ -55,11 +56,92 @@ public:
     }
 };
 
+// When a cluster is asked for another level. Refused ones: 20 in a row, then after ever longer pauses, up to a minute. But not when it runs above what the
+// temperature allows: that is asked again four times a second for as long as it takes.
+class Asking {
+    baldur::Patience patience{20, 5000, 60000};
+    uint64_t tried = 0;
+    static constexpr uint32_t kHot = 250;                               // ms
+
+public:
+    bool due(uint32_t want, uint32_t set, uint32_t limit, uint64_t now) const
+    {
+        return want != set && (patience.ask(now) || (set > limit && now - tried >= kHot));
+    }
+    bool failing() const { return patience.failing(); }
+    baldur::Patience::News heard(bool taken, uint64_t now) { return tried = now, patience.heard(taken, now); }
+};
+
+// Both clusters, each with a patience of its own: one that refuses must not keep the other from being slowed down. top: the highest level, 0 for a cluster
+// without levels. limit: what the temperature allows. set: what the cluster has. send(cluster, level): whether it was taken. told(cluster, level, taken,
+// first, news): for the log; first: the one before was taken.
+template <typename Send, typename Told>
+void askBoth(Asking (&asking)[2], const uint32_t (&top)[2], const uint32_t (&limit)[2], const uint32_t (&want)[2], uint32_t (&set)[2], uint64_t now, Send send,
+             Told told)
+{
+    for (unsigned d = 0; d < 2; ++d) {
+        if (!top[d] || !asking[d].due(want[d], set[d], limit[d], now)) continue;
+        const bool first = !asking[d].failing(), taken = send(d, want[d]);
+        if (taken) set[d] = want[d];
+        told(d, want[d], taken, first, asking[d].heard(taken, now));
+    }
+}
+
+// Whether a message's result settles the question: done, or SCMI's not supported, invalid, denied, not found (-1 to -4). Busy, a hardware or transport
+// error, our own -22 and -110 (no sensible reply, none at all) do not.
+constexpr bool settles(int result) { return result <= 0 && result >= -4; }
+
+// Asks until there is an answer: 20 times four times a second, then after ever longer pauses, up to a minute. ask(): whether there was one, also "no".
+// pause(ms, silent): waits; silent once, when the quick tries are used up. For the start of the clocks' thread: if it gave up, nobody would slow hot processors.
+template <typename Ask, typename Pause> void untilAnswered(Ask ask, Pause pause)
+{
+    baldur::Patience patience(20, 5000, 60000);
+    for (uint64_t now = 0; !ask();) {
+        const bool silent = patience.heard(false, now) == baldur::Patience::News::Silent;
+        const uint32_t ms = patience.ask(now) ? 250 : patience.left(now);
+        pause(ms, silent);
+        now += ms;
+    }
+}
+
+// ms until the next look. With no display lit and hardly anything to do, a look costs more than it can find: it wakes a core that slept. Work that begins
+// then waits a quarter of a second for a higher clock, once. calm: low clocks and no pictures. busiest: per mille of the busiest core in the last look.
+constexpr uint32_t kDarkQuiet = 300;
+constexpr uint32_t lookMs(bool dark, bool calm, uint32_t busiest) { return !calm ? 20 : dark && busiest < kDarkQuiet ? 250 : 40; }
+
 // Busy per mille from a core's idle time over the last look. The two are read at slightly different moments.
 inline uint32_t busyOf(uint64_t idleBefore, uint64_t idleNow, uint64_t span)
 {
     const uint64_t idle = idleNow > idleBefore ? idleNow - idleBefore : 0;
     return !span ? 0 : idle >= span ? 0 : uint32_t((span - idle) * 1000 / span);
 }
+
+// Whether the two big cores have the night off: while no display is lit there is little to do, and every little thing that wakes one of them wakes its
+// whole cluster (50 mW for a cluster 1 % busy, measured 2026-12-28; Android leaves it asleep). They go once it has been dark and quiet for a while, and are
+// back at once with the light, or when the small cores have more than they can do.
+class BigCores {
+    uint64_t quietSince = 0, crowdedSince = 0;                          // 0: it is not
+    bool off = false;
+
+public:
+    static constexpr uint64_t kQuiet = 5000, kCrowded = 200;            // ms
+    static constexpr uint32_t kCrowd = 800, kSpare = 500;               // per mille of all small cores together
+    // crowd: that busy the small cores are on average. now: any clock in ms, never 0.
+    bool rest(bool allowed, bool lit, uint32_t crowd, uint64_t now)
+    {
+        if (!allowed || lit) quietSince = crowdedSince = 0, off = false;
+        else if (crowd >= kCrowd) {
+            quietSince = 0;
+            if (!crowdedSince) crowdedSince = now;
+            if (now - crowdedSince >= kCrowded) off = false;
+        } else {
+            crowdedSince = 0;
+            if (crowd >= kSpare) quietSince = 0;
+            else if (!quietSince) quietSince = now;
+            else if (now - quietSince >= kQuiet) off = true;
+        }
+        return off;
+    }
+};
 
 }  // namespace baldur_load

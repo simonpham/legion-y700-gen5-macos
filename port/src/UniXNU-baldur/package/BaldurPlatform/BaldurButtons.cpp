@@ -18,6 +18,8 @@
 // Register use and the 420 ms press from iceland's package/power/IcelandButtonsProbe.cpp.
 #include "BaldurPlatform.h"
 #include "BaldurHidDevice.h"
+#include "PmicBus.h"
+#include "Patience.h"
 #include "PowerKey.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
@@ -26,7 +28,6 @@ namespace {
 // spmi@c400000 (arbiter version 8): core, channel map, channel owners, observer channels (0x20 bytes each for execution environment 0).
 constexpr uint64_t kCore = 0x0c400000, kMap = 0x0c403000, kOwners = 0x0c42a000, kObservers = 0x0c4c0000, kPin = 0x0f165000;
 constexpr uint32_t kChannels = 0x2000, kPonBlock = 0x013;                      // PMIC address 0, peripheral 0x13
-constexpr uint32_t kCommand = 0x00, kStatus = 0x08, kReadData = 0x18, kReadLong = 1u << 27, kDone = 1u << 0, kErrors = 0x7e;
 constexpr uint8_t kRegType = 0x04, kRegSubtype = 0x05, kRegLevels = 0x10;
 constexpr uint8_t kPonPower = 1u << 7, kPonResin = 1u << 6;
 constexpr uint8_t kPower = 1u << 0, kVolumeUp = 1u << 1, kVolumeDown = 1u << 2;   // the report's bits
@@ -36,24 +37,16 @@ const uint8_t kDescriptor[] = {0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0
                                0x09, 0xe9, 0x09, 0xea, 0x81, 0x02, 0x95, 0x05, 0x81, 0x01, 0xc0};
 
 BaldurPlatformWindow gPon, gVolume;
-uint32_t gLevel, gPonErrors;
+uint32_t gLevel;
+baldur::Patience gPonPatience(100, 1000, 1000);       // no other key wakes the screen
 bool gUsePon, gUsePin;
 uint64_t gPressedUntil;     // ms; by baldur_platform_press
 
 bool readPon(uint8_t reg, uint8_t *value)
 {
-    gPon.wr(kCommand, kReadLong | uint32_t(reg) << 4);   // one byte
-    for (unsigned n = 0; n < 1000; ++n) {
-        const uint32_t status = gPon.rd(kStatus);
-        if (!(status & kDone)) {
-            IODelay(1);
-            continue;
-        }
-        if (status & kErrors) return false;
-        *value = uint8_t(gPon.rd(kReadData));
-        return true;
-    }
-    return false;
+    const baldur_pmic::Answer answer = baldur_pmic::exchange(BaldurPmicChannel{gPon, 0}, baldur_pmic::read(reg));
+    if (answer.ok()) *value = uint8_t(answer.data);
+    return answer.ok();
 }
 
 void findPon()
@@ -100,15 +93,16 @@ void findPin()
 uint8_t look()
 {
     uint8_t keys = gUsePin && !(gVolume.rd(4) & 1) ? kVolumeUp : 0, levels = 0;
-    if (baldur_platform_ms() < __atomic_load_n(&gPressedUntil, __ATOMIC_ACQUIRE)) keys |= kPower;
-    if (!gUsePon) return keys;
-    if (readPon(kRegLevels, &levels)) {
-        gPonErrors = 0;
-        if (levels & kPonPower) keys |= kPower;
-        if (levels & kPonResin) keys |= kVolumeDown;
-    } else if (++gPonErrors == 100) {
-        gUsePon = false;
-        BP_LOG("buttons: the PMIC no longer answers, power and volume down are OFF");
+    const uint64_t now = baldur_platform_ms();
+    if (now < __atomic_load_n(&gPressedUntil, __ATOMIC_ACQUIRE)) keys |= kPower;
+    if (!gUsePon || !gPonPatience.ask(now)) return keys;
+    const bool answered = readPon(kRegLevels, &levels);
+    if (answered && levels & kPonPower) keys |= kPower;
+    if (answered && levels & kPonResin) keys |= kVolumeDown;
+    switch (gPonPatience.heard(answered, now)) {
+    case baldur::Patience::News::Silent: BP_LOG("buttons: the PMIC does not answer, power and volume down do nothing; asked once a second"); break;
+    case baldur::Patience::News::Back: BP_LOG("buttons: the PMIC answers again"); break;
+    default: break;
     }
     return keys;
 }
@@ -155,10 +149,14 @@ void keyThread(void *, wait_result_t)
     (void)PE_parse_boot_argn("baldur-power-report", &power.reportMs, sizeof power.reportMs);
     if (power.reportMs < baldur_buttons::kReportMs || power.reportMs > baldur_buttons::kReportMost) power.reportMs = baldur_buttons::kReportMs;
     BP_LOG("buttons: a power key held for %u ms is macOS's, for %u ms at least", baldur_buttons::kLongPressMs, power.reportMs);
-    uint32_t told = 0, errors = 0;
+    uint32_t told = 0, errors = 0, met = 1;
     for (;;) {
         IOSleep(sent || power.busy() || baldur_platform_ms() - usedMs < 10000 ? 20 : 50);
         uint8_t raw = look();
+        if (const uint32_t waits = baldur_pmic_waits; waits >= met) {
+            BP_LOG("buttons: %u commands to the power chips had to wait for another driver's", waits);
+            met = waits < 4 ? 4 : 4 * waits;
+        }
         if (raw != seen) {
             IOSleep(10);
             if (look() != raw) continue;   // still bouncing
@@ -207,4 +205,5 @@ void baldur_platform_buttons(uint32_t level)
     findPon();
     findPin();
     if (gUsePon || gUsePin) (void)baldur_platform_thread(keyThread, "baldur-buttons");
+    if (level >= 2) baldur_platform_lid();
 }

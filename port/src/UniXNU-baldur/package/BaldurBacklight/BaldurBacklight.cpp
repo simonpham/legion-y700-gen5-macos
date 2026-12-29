@@ -36,8 +36,8 @@ extern kmod_info_t g_kernel_kmod_info;
 // it once Apple's class can be found.
 extern "C" void baldur_backlight_meta_init(void) __asm__("__GLOBAL__sub_I_BaldurBacklight.cpp");
 extern "C" void baldur_backlight_start(void);
-extern "C" bool baldur_backlight_power(bool on);         // BaldurScreen.cpp: macOS's display sleep
 extern "C" void baldur_screen_idle(bool dark);
+extern "C" void proc_selfname(char *name, int bytes);
 extern "C" uint32_t baldur_panel_turn(void);            // package/BaldurGopDisplay/PanelTurn.cpp
 extern "C" void baldur_panel_turn_request(uint32_t turn, bool fromSensor);
 extern "C" void baldur_panel_turn_by_sensor(bool on);
@@ -138,8 +138,8 @@ void *volatile gService;
 const OSMetaClass *gAppleClass;
 bool gPosing;
 
-constexpr unsigned kTries = 4, kGiveUpAfter = 5;
-constexpr uint32_t kPauseMs = 16, kDarkPollMs = 2000, kFadeMs = 11;       // a step of a fade, beside the milliseconds the chip takes
+constexpr unsigned kTries = 4;
+constexpr uint32_t kPauseMs = 16, kFadeMs = 11;       // a step of a fade, beside the milliseconds the chip takes
 
 }  // namespace
 
@@ -161,6 +161,7 @@ private:
     uint32_t wanted;
     bool pending, wantDark;
     uint32_t requests;
+    uint32_t leaps;                                                     // of those, big jumps told in the log
 
     void publishLevel(uint32_t code);
     void publishRange();
@@ -301,16 +302,22 @@ IOReturn BaldurBacklight::setProperties(OSObject *properties)
     } else {
         return kIOReturnSuccess;                                        // fade times and the like: nothing to do
     }
-    (void)baldur_backlight_power(asked > 0);                            // 0 is how macOS switches the display off
-    if (asked <= 0) return kIOReturnSuccess;
+    // The slider's bottom end asks for 0. It gets the lowest code like every request below it: a dark panel takes no touches, so nobody
+    // could move the slider up again. Display sleep has a signal of its own, native_legacy_power_transition() in BaldurGopDisplay.
     IOLockLock(lock);
+    const uint32_t before = wanted;
     wanted = code;
     pending = true;
     const uint32_t count = ++requests;
+    const bool leap = panel::leap(before, code) && ++leaps <= 60;
     IOLockWakeup(lock, &pending, true);
     IOLockUnlock(lock);
     publishLevel(code);
-    if (count <= 12 || count % 512 == 0) IOLog("BALDUR Backlight: request %u: %d%s -> code %u\n", count, asked, unit, code);
+    if (leap) {                                                         // the slider and the sensor go in small steps
+        char who[33] = {};
+        proc_selfname(who, sizeof who);
+        IOLog("BALDUR Backlight: request %u: %d%s -> code %u at once, before %u, from %s\n", count, asked, unit, code, before, who);
+    } else if (count <= 12 || count % 512 == 0) IOLog("BALDUR Backlight: request %u: %d%s -> code %u\n", count, asked, unit, code);
     return kIOReturnSuccess;
 }
 
@@ -340,29 +347,38 @@ bool BaldurBacklight::fade(uint32_t to, bool toDark, uint32_t *shown)
     return true;
 }
 
+uint64_t milliseconds()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000;
+}
+
 // The driver's own thread.
 void BaldurBacklight::serve()
 {
     uint32_t fades = 1;                                                 // baldur-fade=0: dark and lit at once
     (void)PE_parse_boot_argn("baldur-fade", &fades, sizeof fades);
     bool off = false, rising = false;                                   // rising: the brightness comes back by degrees
-    uint32_t failures = 0, written = 0, shown = firstCode;
+    uint32_t written = 0, shown = firstCode;
     bool dark = false, warm = true;
-    while (failures < kGiveUpAfter) {
+    baldur::Patience patience(5, 1000, 30000);
+    for (;;) {
         bool looking = false;                                           // nothing asked for: has the tablet become warm or cool?
         IOLockLock(lock);
         while (!pending) {
-            if (!dark && (wanted <= panel::kWarmCode || wantDark)) {
+            const uint32_t wait = panel::waitMs(dark, wantDark, wanted > panel::kWarmCode, patience, milliseconds());
+            if (!wait) {
                 IOLockSleep(lock, &pending, THREAD_UNINT);
                 continue;
             }
             AbsoluteTime deadline;
-            clock_interval_to_deadline(dark ? kDarkPollMs : 5000, kMillisecondScale, &deadline);
+            clock_interval_to_deadline(wait, kMillisecondScale, &deadline);
             if (IOLockSleepDeadline(lock, &pending, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;     // look whether it is on again
         }
         uint32_t code = wanted;
         const bool wantOff = wantDark;
-        looking = !pending && !dark;
+        looking = !pending && !dark && !patience.failing();
         pending = false;
         IOLockUnlock(lock);
         if (code > panel::kWarmCode) {
@@ -423,14 +439,14 @@ void BaldurBacklight::serve()
             dark = true;
             continue;
         }
+        const bool quiet = !patience.ask(milliseconds());               // a wish within a pause: tried, but not told
+        const auto news = patience.heard(!result, milliseconds());
         if (result) {
-            ++failures;
-            IOLog("BALDUR Backlight: code %u failed (%d) %u times, the chip holds %u%s\n", code, result, kTries, shown,
-                  failures == kGiveUpAfter ? "; giving up, the brightness stays as it is until the next boot" : "");
+            if (!quiet) IOLog("BALDUR Backlight: code %u failed (%d) %u times, the chip holds %u%s\n", code, result, kTries, shown,
+                              news == baldur::Patience::News::Silent ? "; from now on tried again by itself, after ever longer pauses" : "");
         } else {
-            if (dark) IOLog("BALDUR Backlight: the chip is on again, code %u written\n", code);
+            if (dark || news == baldur::Patience::News::Back) IOLog("BALDUR Backlight: the chip is on again, code %u written\n", code);
             dark = false;
-            failures = 0;
             if (++written <= 4) IOLog("BALDUR Backlight: code %u is in the chip\n", shown);
         }
         IOSleep(kPauseMs);

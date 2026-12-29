@@ -16,6 +16,7 @@
 #include "BaldurTorch.h"
 #include "TorchCore.h"
 #include "TorchSpmi.h"
+#include "../BaldurPlatform/BaldurSwitch.h"
 #include <IOKit/IOKitKeysPrivate.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
@@ -125,10 +126,7 @@ int set(uint32_t level)
 
 int torchSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
 {
-    // Root, and the user whose desktop is on the screen (from any of that user's programs, one started over the network too).
-    if (request->newptr && IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess &&
-        IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeConsoleUser) != kIOReturnSuccess)
-        return EPERM;
+    if (request->newptr && !baldur_switch::mayTurn()) return EPERM;
     int changed = 0;
     IOLockLock(gLock);
     uint32_t wanted = gShows;
@@ -261,15 +259,7 @@ void work()
     if (!clean) return;
     uint32_t wish = 0;
     if (PE_parse_boot_argn("baldur-torch-test", &wish, sizeof wish) && wish) test();
-    gOid.oid_parent = &sysctl__debug_children;
-    gOid.oid_number = OID_AUTO;
-    gOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_OID2;         // torchSysctl decides who may
-    gOid.oid_name = "baldur_torch";
-    gOid.oid_handler = torchSysctl;
-    gOid.oid_fmt = "IU";
-    gOid.oid_descr = "BaldurTorch: 0 off, 1 low, 2 middle, 3 high";
-    gOid.oid_version = SYSCTL_OID_VERSION;
-    sysctl_register_oid(&gOid);
+    baldur_switch::publish(gOid, "baldur_torch", torchSysctl, "BaldurTorch: 0 off, 1 low, 2 middle, 3 high", baldur_switch::Who::Screen);
     BT_LOG("ready: debug.baldur_torch 0 to %u: %u, %u, %u mA of %u, off by itself after %llu s", kHighest, milliamps(1), milliamps(2), milliamps(3), kLimitUa / 1000, kLongestS);
     serve();
 }

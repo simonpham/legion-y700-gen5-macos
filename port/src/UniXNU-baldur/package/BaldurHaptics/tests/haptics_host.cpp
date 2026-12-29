@@ -294,6 +294,11 @@ int main()
     baldur_haptics_start();
     CHECK(said("right motor: went on playing") && said("right motor: off until the next start") && !said("no motor left"));
 
+    fresh();                                                    // the same, but hours apart: it stays
+    gScript.assign(8, [] {gNowUs += 3600000000ull; gModel[0].stuck = true; CHECK(baldur_haptics_click(1)); });
+    baldur_haptics_start();
+    CHECK(said("right motor: went on playing") && !said("off until the next start") && gPlayed.size() == 16);
+
     fresh();                                                    // a fault after the wave
     gScript = {[] {CHECK(baldur_haptics_click(1)); gModel[0].reg[kEvents] = 0x04;}, [] {CHECK(baldur_haptics_click(1));}};
     baldur_haptics_start();

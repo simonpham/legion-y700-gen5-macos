@@ -2,10 +2,13 @@
 // Battery and charger readings from the battery manager in the SOCCP, the always-on processor that charges this tablet by itself
 // (Android's device tree: remoteproc-soccp@a3380000; pmic-glink with battery-charger on the GLINK channel PMIC_RTR_SOCCP_APPS).
 //
-// READ ONLY unless baldur-charge=2. The messages this file can build are "get battery property" (0x30), "get USB property" (0x32) and "tell me
+// READ ONLY unless baldur-charge=2 or baldur-charge-heat=2. The messages this file can build are "get battery property" (0x30), "get USB property" (0x32) and "tell me
 // about changes" (0x04), with baldur-battery-ending=1 at the end "the system goes" (0x47), all to the battery manager (owner 32778), and with baldur-charge=2 the two of BaldurCharge.h, which set the charge limit
-// and nothing else. Nothing goes to UCSI (32779): voltages, currents and the USB-PD contract stay what the firmware makes of them. The DisplayPort driver (package/BaldurDp, baldur-dp=1 or 2) uses the same channel for
+// and nothing else, and with baldur-charge-heat=2 the one of BaldurChargeHeat.h, which lowers the charge current of a warm battery as Android does. Nothing goes to UCSI (32779): voltages, currents and the USB-PD contract stay what the firmware makes of them. The DisplayPort driver (package/BaldurDp, baldur-dp=1 or 2) uses the same channel for
 // its owner, PAN (32780): its messages are passed on, unread, and its "tell me" and "understood" are sent for it.
+// The one exception to "nothing goes to UCSI", off unless asked for: with baldur-typec=1 the two connectors are asked what they hold through UCSI
+// (BaldurTypec.h): SET_NOTIFICATION_ENABLE, GET_CONNECTOR_STATUS and ACK_CC_CI only, no reset, no role and no contract; the USB driver
+// (package/BaldurUsb) hears the answers through baldur_usb_plug.
 //
 // The boot loader starts the SOCCP; like Android, this file only attaches to it: no firmware, no reset, no TrustZone call. The order is
 // Android's and the one that worked on the sibling tablet TB324ZC (wuji): our SMP2P item, a ping, then GLINK. No interrupt: the thread
@@ -21,12 +24,18 @@
 // From iceland's package/power/IcelandBatteryProbe.cpp (requests, publishing) and wuji's package/WujiSoccp.cpp (attaching to a running
 // SOCCP); the message layouts and property numbers were checked against this tablet's own qti_battery_charger.ko.
 #include "BaldurCharge.h"
+#include "BaldurChargeHeat.h"
+#include "BaldurEmpty.h"
+#include "BaldurOnBattery.h"
 #include "BaldurPlatform.h"
+#include "LinkPace.h"
+#include "../Nap.h"
+#include "BaldurTypec.h"
 #ifdef KERNEL
-#include <sys/errno.h>
-#include <sys/sysctl.h>
+#include "BaldurSwitch.h"
 #endif
 extern "C" {
+#include "Trail.h"
 #include "QcomGlink.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
@@ -37,7 +46,14 @@ extern "C" void baldur_dp_pan_state(int up);
 extern "C" void baldur_dp_pan_receive(const uint8_t *message, uint32_t bytes);
 extern "C" int baldur_dp_pan_next(uint32_t message[6]);
 extern "C" void baldur_dp_pan_sent(int ok);
-extern "C" uint32_t baldur_dp_pan_pace(uint32_t ms);
+extern "C" int baldur_dp_pan_listens(void);
+// The device tree names supplies for the SOCCP (cx-uV-uA and mx-uV-uA: level 64, clocks xo). They are for a start by the main processor only: Android's
+// qcom_q6v5_pas.ko drops them at the handover (qcom_pas_handover), and takes none for a SOCCP that the boot program has started (adsp_attach), which is
+// what is done here. So nothing is asked for. The log still says what stands (BaldurSleep.cpp; reads only), at the start and when the SOCCP crashes.
+extern "C" void baldur_requests_tell(const char *why) __attribute__((weak_import));
+extern "C" bool baldur_dp_live(void);
+// package/BaldurUsb (BaldurUsb.cpp): what is plugged into a connector; stand-in in package/BaldurDrivers/BaldurDriverDefaults.c.
+extern "C" void baldur_usb_plug(unsigned connector, unsigned source, int present, int monitor);
 
 namespace {
 
@@ -53,7 +69,7 @@ const char kChannel[] = "PMIC_RTR_SOCCP_APPS";
 constexpr uint32_t kIntentBytes = 1024, kIntents = 4;
 
 constexpr uint32_t kOwner = 32778, kOwnerDisplayPort = 32780, kRequest = 1, kNotify = 2, kOpSubscribe = 0x04, kOpChanged = 0x07, kOpBattery = 0x30, kOpUsb = 0x32, kOpEnding = 0x47;
-constexpr uint32_t kAnswerMs = 1000, kRefreshMs = 20000, kOpenByMs = 5000, kSlowEvery = 10;
+constexpr uint32_t kAnswerMs = 1000, kRefreshMs = 20000, kMeasureMs = 4000, kOpenByMs = 5000, kSlowEvery = 10;
 
 enum Field : unsigned {
     Capacity, Status, Voltage, Current, Temperature, Counter, ToFull, ToEmpty,   // battery, every time
@@ -70,6 +86,7 @@ const Property kProperty[Fields] = {
     {kOpBattery, 2, "present"}, {kOpBattery, 5, "health"}, {kOpBattery, 15, "cycles"}, {kOpBattery, 16, "design"}, {kOpBattery, 17, "full"},
 };
 constexpr unsigned kFirstSlow = Present;
+constexpr uint32_t kNoWish = 0xffffffffu;
 
 struct Battery {
     BaldurPlatformWindow smemWindow, mutexWindow, ipccWindow;
@@ -85,22 +102,39 @@ struct Battery {
     uint32_t known;                               // a bit per field
     unsigned at;                                  // the field being asked, Fields: none
     bool up, sent, subscribed, changed, complete;
-    uint64_t sentMs, refreshMs, blockedMs, completeMs;
+    uint64_t sentMs, refreshMs, blockedMs, completeMs, heardMs;
     uint32_t rounds, timeouts, refusals, strange, published;
+    uint32_t weighing;                            // gWeighAsked when this round of readings began
     uint32_t lost;                                // requests without an answer in a row
     baldur_charge::Limiter limiter;
     baldur_charge::Request limitRequest;
     bool limiting, undoing;
     bool ending = false;             // the SOCCP has answered that the system goes                       // the request under way is the limiter's; macOS is about to go
     uint32_t limitFailures;
+    baldur_charge_heat::Keeper heat;
+    bool heating;                                 // the request under way (limitRequest) is the heat keeper's
+    uint32_t heatFailures;
+    baldur_on_battery::Keeper input;
+    baldur_empty::Empty empty;
+    bool holding;                                 // the request under way (limitRequest) is about the charger's input
+    baldur_typec::Reader typec;                   // baldur-typec=1: the connectors through UCSI
 };
 Battery *gBattery;
 int32_t gTemperature = -1000, gOnline = -1;
 int32_t gDraw;                                    // mW, see baldur_battery_draw
+bool gTalks;                                      // the link thread runs its conversation
 uint32_t gEnding;                                 // baldur-battery-ending: tell the SOCCP that the system goes
 uint32_t gCharge;                                 // baldur-charge: 0 nothing, 1 look, 2 work
 uint32_t gAsked, gFallback;                       // from powerd or a test: percent, and powerd's policy bits << 8; from the boot argument or the sysctl
 uint32_t gHold;                                   // from Y700.app
+uint32_t gEmpty = 1, gEmptyAt = baldur_empty::kAt;   // baldur-empty: at an empty battery 0 nothing, 1 only say so, 2 shut down; at how many percent
+uint32_t gHeat;                                   // baldur-charge-heat: 0 nothing, 1 look, 2 work
+uint32_t gOnBattery = kNoWish, gOnBatteryLeft;    // debug.baldur_on_battery: seconds just asked for; how many are left
+uint32_t gWeighAsked, gWeighGiven;                // baldur_battery_weigh: rounds of readings asked for, and the last one that is complete
+BaldurBatteryWeight gWeight;                      // written before gWeighGiven
+volatile uint32_t gNews;                          // the link thread rests on it: the SOCCP's doorbell, or somebody's wish
+int32_t gPercent = -1;
+uint32_t gTypec;                                  // baldur-typec: 0 nothing, 1 the connectors through UCSI, told to the USB driver
 
 volatile uint32_t *item(uint16_t id, uint32_t *size)
 {
@@ -108,6 +142,26 @@ volatile uint32_t *item(uint16_t id, uint32_t *size)
     if (qcom_smem_find(&gBattery->smem, &gBattery->partition, id, &at, &bytes)) return nullptr;
     if (size) *size = bytes;
     return reinterpret_cast<volatile uint32_t *>(gBattery->smemWindow.va + at);
+}
+
+// What the SOCCP wrote down when it crashed, if it did. The text stays there until its next start.
+void tellCrashNote()
+{
+    Battery &b = *gBattery;
+    QcomSmemPartition common;
+    uint32_t at = 0, size = 0;
+    if (!qcom_smem_partition(&b.smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &common) &&
+        !qcom_smem_find(&b.smem, &common, kItemCrash, &at, &size) && size >= 4) {
+        char text[81] = {};
+        for (uint32_t n = 0; n + 4 <= size && n + 4 < sizeof text; n += 4) {
+            const uint32_t word = b.smemWindow.rd(at + n);
+            for (unsigned k = 0; k < 4; ++k) {
+                const char c = char(word >> (8 * k));
+                text[n + k] = c && (c < 32 || c > 126) ? '.' : c;
+            }
+        }
+        if (text[0]) BP_LOG("battery: SOCCP crash note \"%s\"", text);
+    }
 }
 
 // Reads only. False: the SOCCP is not there or not in a state to talk to.
@@ -147,20 +201,8 @@ bool survey()
         volatile uint32_t *d = item(kItemIndices, nullptr);
         BP_LOG("battery: GLINK indices as the boot loader left them: ours %#x/%#x, theirs %#x/%#x (read/written)", d[0], d[1], d[2], d[3]);
     }
-    QcomSmemPartition common;
-    uint32_t at = 0, size = 0;
-    if (!qcom_smem_partition(&b.smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &common) &&
-        !qcom_smem_find(&b.smem, &common, kItemCrash, &at, &size) && size >= 4) {
-        char text[81] = {};
-        for (uint32_t n = 0; n + 4 <= size && n + 4 < sizeof text; n += 4) {
-            const uint32_t word = b.smemWindow.rd(at + n);
-            for (unsigned k = 0; k < 4; ++k) {
-                const char c = char(word >> (8 * k));
-                text[n + k] = c && (c < 32 || c > 126) ? '.' : c;
-            }
-        }
-        if (text[0]) BP_LOG("battery: SOCCP crash note \"%s\"", text);
-    }
+    tellCrashNote();
+    if (&baldur_requests_tell) baldur_requests_tell("the SOCCP is found");
     if (state & kFatal) return false;
     return true;   // "not ready" is only reported: the bit cannot be trusted as long as nothing but the version exchange was tried
 }
@@ -249,8 +291,11 @@ void linkState(void *, QcomGlinkChannel *, int up)
     Battery &b = *gBattery;
     b.up = up != 0;
     baldur_dp_pan_state(up);
-    b.sent = b.subscribed = b.limiting = false;
+    b.typec.state(up != 0, baldur_platform_ms());
+    b.sent = b.subscribed = b.limiting = b.heating = false;
     b.limiter.restart();
+    b.heat.restart();
+    b.input.restart();
     b.blockedMs = 0;
     b.at = b.up ? 0 : unsigned(Fields);
     b.refreshMs = baldur_platform_ms();
@@ -282,14 +327,42 @@ void limitEvent(baldur_charge::Event event)
     case Event::Failed:
     case Event::GivenUp:
         if (++b.limitFailures <= 10)
-            BP_LOG("charge: limit NOT taken (flag %d, start %d, end %d)%s", l.enabled, l.start, l.end, event == Event::GivenUp ? ", given up: back to normal charging" : "");
-        if (event == Event::GivenUp) {
-            __atomic_store_n(&gAsked, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&gHold, 0u, __ATOMIC_RELEASE);
-        }
+            BP_LOG("charge: limit NOT taken (flag %d, start %d, end %d)%s", l.enabled, l.start, l.end, event == Event::GivenUp ? ": normal charging for half an hour, then again" : "");
         break;
     }
     b.changed = true;                                   // macOS is to see it soon
+}
+
+void heatEvent(baldur_charge_heat::Event event)
+{
+    using baldur_charge_heat::Event;
+    Battery &b = *gBattery;
+    const baldur_charge_heat::Keeper &k = b.heat;
+    switch (event) {
+    case Event::None: return;
+    case Event::Surveyed: BP_LOG("charge: the firmware allows the battery %d mA, at most %d mA", k.now, k.maximum); return;
+    case Event::NotHere: BP_LOG("charge: this firmware tells no charge current (properties %u, %u)", baldur_charge_heat::kIdLimit, baldur_charge_heat::kIdMaximum); return;
+    case Event::Changed: BP_LOG("charge: the firmware now allows the battery %d mA (battery %d tenths of a degree)", k.now, k.deci); return;
+    case Event::Applied: BP_LOG("charge: at most %d mA into the battery (%d tenths of a degree)", k.now, k.deci); return;
+    case Event::Failed:
+        if (++b.heatFailures <= 10) BP_LOG("charge: %d mA NOT taken, the firmware says %d mA (battery %d tenths of a degree)", k.goal, k.now, k.deci);
+        return;
+    }
+}
+
+void inputEvent(baldur_on_battery::Event event)
+{
+    using baldur_on_battery::Event;
+    Battery &b = *gBattery;
+    switch (event) {
+    case Event::None: return;
+    case Event::Holding: BP_LOG("charge: the charger's input is held off for %u s: the tablet runs on its battery", b.input.left(baldur_platform_ms())); break;
+    case Event::Over: BP_LOG("charge: the charger's input is back"); break;
+    case Event::Found: BP_LOG("charge: the charger's input was still held off: taken back"); break;
+    case Event::Failed: BP_LOG("charge: no answer about the charger's input: given back"); break;
+    case Event::NotHere: BP_LOG("charge: this firmware cannot hold the charger's input off (property %u)", baldur_on_battery::kIdHold); break;
+    }
+    b.changed = true;
 }
 
 void next()
@@ -306,11 +379,13 @@ void next()
 void receive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length)
 {
     Battery &b = *gBattery;
-    if (length >= 12 && word(data) == kOwnerDisplayPort) baldur_dp_pan_receive(data, length);
+    if (length >= 12 && word(data) == kOwnerDisplayPort) b.heardMs = baldur_platform_ms(), baldur_dp_pan_receive(data, length);
+    if (length >= 12 && word(data) == baldur_typec::kOwner) b.typec.receive(data, length, baldur_platform_ms());
     if (length < 12 || word(data) != kOwner) return;   // USB-PD messages come on the same channel: not ours to answer
     const uint32_t opcode = word(data + 8);
     if (opcode == kOpChanged) {
         b.changed = true;
+        b.heardMs = baldur_platform_ms();
         return;
     }
     if (opcode == kOpEnding) {
@@ -334,7 +409,19 @@ void receive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length)
             return;
         }
     }
-    if (length < 24 || !b.sent || b.limiting || !b.subscribed || b.at >= Fields || opcode != kProperty[b.at].opcode || word(data + 12) != kProperty[b.at].id) {
+    if (b.sent && b.heating && opcode == b.limitRequest.opcode && length >= 24 && word(data + 12) == b.limitRequest.word[1]) {
+        b.sent = b.heating = false;
+        b.lost = 0;
+        heatEvent(b.heat.answered(!word(data + 20), int32_t(word(data + 16)), baldur_platform_ms()));
+        return;
+    }
+    if (b.sent && b.holding && opcode == b.limitRequest.opcode && length >= 24 && word(data + 12) == b.limitRequest.word[1]) {
+        b.sent = b.holding = false;
+        b.lost = 0;
+        inputEvent(b.input.answered(!word(data + 20), int32_t(word(data + 16)), baldur_platform_ms()));
+        return;
+    }
+    if (length < 24 || !b.sent || b.limiting || b.heating || b.holding || !b.subscribed || b.at >= Fields || opcode != kProperty[b.at].opcode || word(data + 12) != kProperty[b.at].id) {
         if (++b.strange <= 5) BP_LOG("battery: unexpected answer, opcode %#x, %u bytes", opcode, length);
         return;
     }
@@ -362,6 +449,18 @@ void ask()
             if (++b.timeouts <= 5) BP_LOG("charge: no answer to %#x", b.limitRequest.opcode);
             b.sent = b.limiting = false;
             limitEvent(b.limiter.answered(false, 0, now));
+            return;
+        }
+        if (b.heating) {
+            if (++b.timeouts <= 5) BP_LOG("charge: no answer to %#x, property %u", b.limitRequest.opcode, b.limitRequest.word[1]);
+            b.sent = b.heating = false;
+            heatEvent(b.heat.answered(false, 0, now));
+            return;
+        }
+        if (b.holding) {
+            if (++b.timeouts <= 5) BP_LOG("charge: no answer to %#x, property %u", b.limitRequest.opcode, b.limitRequest.word[1]);
+            b.sent = b.holding = false;
+            inputEvent(b.input.answered(false, 0, now));
             return;
         }
         if (++b.timeouts <= 5) BP_LOG("battery: no answer to \"%s\"", b.subscribed ? kProperty[b.at].name : "tell me about changes");
@@ -394,10 +493,41 @@ void ask()
             return;
         }
     }
+    // The current of a warm battery, in the same way and after the limiter. Switched off, it goes on until the first step is set again.
+    const uint32_t heat = __atomic_load_n(&gHeat, __ATOMIC_ACQUIRE);
+    if (b.subscribed && (heat || b.heat.mustUndo()) && b.rounds && b.heat.next(now, heat >= 2, &b.limitRequest)) {
+        const uint32_t message[6] = {kOwner, kRequest, b.limitRequest.opcode, b.limitRequest.word[0], b.limitRequest.word[1], b.limitRequest.word[2]};
+        if (qcom_glink_send(&b.glink, b.channel, message, sizeof message) == QcomGlinkAgain) {
+            if (!b.blockedMs) b.blockedMs = now;
+            return;
+        }
+        b.blockedMs = 0;
+        b.sent = b.heating = true;
+        b.sentMs = now;
+        return;
+    }
+    // The charger's input, for a measurement on the battery.
+    if (const uint32_t wish = __atomic_exchange_n(&gOnBattery, kNoWish, __ATOMIC_ACQ_REL); wish != kNoWish && !b.input.ask(wish, now))
+        BP_LOG("charge: on battery for %u s refused (%d%%)", wish, b.input.percent);
+    __atomic_store_n(&gOnBatteryLeft, b.input.left(now), __ATOMIC_RELEASE);
+    if (b.subscribed && b.rounds && b.input.next(now, &b.limitRequest)) {
+        const uint32_t message[6] = {kOwner, kRequest, b.limitRequest.opcode, b.limitRequest.word[0], b.limitRequest.word[1], b.limitRequest.word[2]};
+        if (qcom_glink_send(&b.glink, b.channel, message, sizeof message) == QcomGlinkAgain) {
+            if (!b.blockedMs) b.blockedMs = now;
+            return;
+        }
+        b.blockedMs = 0;
+        b.sent = b.holding = true;
+        b.sentMs = now;
+        return;
+    }
     if (b.subscribed && b.at >= Fields) {
-        if (!b.changed && now - b.refreshMs < kRefreshMs) return;
+        // Somebody measures (debug.baldur_on_battery): what the battery gives now, not twenty seconds ago.
+        const uint32_t weigh = __atomic_load_n(&gWeighAsked, __ATOMIC_ACQUIRE);
+        if (!b.changed && weigh == b.weighing && now - b.refreshMs < (__atomic_load_n(&gOnBatteryLeft, __ATOMIC_ACQUIRE) ? kMeasureMs : kRefreshMs)) return;
         if (now - b.refreshMs < 1000) return;   // however often the SOCCP reports changes
         b.changed = false;
+        b.weighing = weigh;
         b.refreshMs = now;
         b.lost = 0;
         b.at = 0;
@@ -431,6 +561,24 @@ void tellForDisplayPort()
         if (rc != QcomGlinkOk) return;          // no buffer: the next pass tries again
     }
 }
+
+// The UCSI reader's turn (baldur-typec=1): after the others, one message at a time.
+void tellForTypec()
+{
+    Battery &b = *gBattery;
+    const uint64_t now = baldur_platform_ms();
+    b.typec.dark = !baldur_screen_lit() && !baldur_dp_live();
+    b.typec.step(now);
+    uint8_t message[baldur_typec::kMessage];
+    uint32_t bytes = 0;
+    if (!b.up || !b.typec.next(message, &bytes)) return;
+    b.typec.sent(qcom_glink_send(&b.glink, b.channel, message, bytes) == QcomGlinkOk, now);
+}
+
+// known false: the reader withdraws what it said (the channel went, it gave up, the connector's status fails): the connector is unknown again
+// to the USB driver. So is a "nothing" before the firmware has shown that it reports that connector's changes (log 164: it said "nothing" once
+// and never again): a weak report. baldur_typec::usbPresent, so that tests/typec_look.cpp checks the same mapping.
+void plugSeen(void *, const baldur_typec::Report &r) {baldur_usb_plug(r.connector, 1, baldur_typec::usbPresent(r), r.monitor);}
 
 bool attach()
 {
@@ -544,15 +692,30 @@ void publish()
     static uint64_t lastMs;
     b.complete = false;
     b.completeMs = baldur_platform_ms();
+    if (gWeighGiven != b.weighing) {
+        gWeight = {get(Counter), get(Voltage) / 1000, get(Current) / 1000};
+        __atomic_store_n(&gWeighGiven, b.weighing, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&gTemperature, has(Temperature) && get(Temperature) >= -4000 && get(Temperature) <= 9000 ? get(Temperature) / 10 : -1000,
                      __ATOMIC_RELEASE);
     __atomic_store_n(&gOnline, has(Online) ? get(Online) != 0 : -1, __ATOMIC_RELEASE);
+    b.heat.reading(gTemperature);
+    if (!has(Capacity)) b.input.reading(-1), __atomic_store_n(&gPercent, -1, __ATOMIC_RELEASE);
     if (!has(Capacity)) return;                     // never invent a charge
     if (gCharge >= 2) {
         const BaldurBatterySnapshot raw = snapshot();
         limitEvent(b.limiter.reading({raw.percent, get(Status), raw.currentMa, raw.external}, b.completeMs));
     }
     const BaldurBatterySnapshot s = snapshot();
+    b.input.reading(s.percent);
+    const uint32_t atEmpty = __atomic_load_n(&gEmpty, __ATOMIC_ACQUIRE);
+    if (b.empty.reading(s.externalKnown && s.statusKnown, s.external, s.percent, s.currentMa, __atomic_load_n(&gEmptyAt, __ATOMIC_ACQUIRE), b.completeMs, atEmpty)) {
+        const bool halts = atEmpty >= 2 && baldur_platform_halt();
+        BP_LOG("battery: %d%% for a minute and no charger, %d mV %d mA: %s", s.percent, s.voltageMv, s.currentMa,
+               atEmpty < 2 ? "with baldur-empty=2 the tablet would shut down now" : halts ? "SHUTTING DOWN" : "it cannot shut down");
+        if (atEmpty >= 2 && !halts) b.empty.refused(b.completeMs);
+    }
+    __atomic_store_n(&gPercent, s.percent, __ATOMIC_RELEASE);
     __atomic_store_n(&gDraw, int32_t((int64_t(s.inputMv) * s.inputMa - int64_t(s.voltageMv) * s.currentMa) / 1000), __ATOMIC_RELEASE);
     const bool ok = baldur_platform_smart_battery_publish(s);
     const uint64_t now = baldur_platform_ms();
@@ -584,11 +747,33 @@ void finish()
     IOFree(b, sizeof(Battery));
 }
 
+// One request on the way out, at most 300 ms. True: it was answered.
+bool settle(const baldur_charge::Request &r)
+{
+    Battery &b = *gBattery;
+    const uint32_t message[6] = {kOwner, kRequest, r.opcode, r.word[0], r.word[1], r.word[2]};
+    const uint64_t sentAt = baldur_platform_ms();
+    b.undoing = true;
+    b.limitRequest = r;
+    int sent = QcomGlinkAgain;
+    while (baldur_platform_ms() - sentAt < 300) {
+        if (sent == QcomGlinkAgain && (sent = qcom_glink_send(&b.glink, b.channel, message, sizeof message)) == QcomGlinkOk)
+            b.sent = b.limiting = true;
+        if (qcom_glink_poll(&b.glink) < 0 || (sent == QcomGlinkOk && !b.sent)) break;
+        IOSleep(5);
+    }
+    const bool taken = sent == QcomGlinkOk && !b.sent;
+    b.sent = b.limiting = false;
+    return taken;
+}
+
 void linkThread(void *, wait_result_t)
 {
     Battery &b = *gBattery;
     b.at = Fields;
     b.limiter = baldur_charge::Limiter();
+    b.heat = baldur_charge_heat::Keeper();
+    b.input = baldur_on_battery::Keeper();
     if (!attach()) {
         BP_LOG("battery: off");
         finish();
@@ -596,8 +781,12 @@ void linkThread(void *, wait_result_t)
         return;
     }
     const uint64_t began = baldur_platform_ms();
+    __atomic_store_n(&gTalks, true, __ATOMIC_RELEASE);
     bool agreed = false, silent = false, blocked = false, stale = false;
+    const bool bell = baldur_bell_listen(kGlinkBell >> 16, 1u << (kGlinkBell & 0xffffu) | 1u << (kStateBell & 0xffffu), &gNews);
+    BP_LOG("battery: %s", bell ? "the SOCCP rings a doorbell" : "no doorbell, looking again and again");
     for (;;) {
+        const uint32_t noted = __atomic_load_n(&gNews, __ATOMIC_ACQUIRE);
         if (!b.glink.rx.data) {
             uint32_t bytes = 0;
             volatile uint8_t *fifo = reinterpret_cast<volatile uint8_t *>(item(kItemTheirFifo, &bytes));
@@ -610,7 +799,10 @@ void linkThread(void *, wait_result_t)
             break;
         }
         if (const uint32_t state = soccpState(); state & kFatal) {
+            baldur_trail("battery: SOCCP crashed", state, 0);
             BP_LOG("battery: the SOCCP reports a crash (%#x), stopped", state);
+            tellCrashNote();
+            if (&baldur_requests_tell) baldur_requests_tell("the SOCCP crashed");
             break;
         }
         const uint64_t age = baldur_platform_ms() - began;
@@ -638,25 +830,15 @@ void linkThread(void *, wait_result_t)
             const bool answered = !b.sent;
             // The firmware would keep the limit: it goes back to normal charging first. Both messages say so, either is enough.
             if (b.up && gCharge >= 2 && b.limiter.mustUndo()) {
-                unsigned taken = 0;
-                b.undoing = true;
-                const baldur_charge::Request undo[] = {baldur_charge::kRaise, baldur_charge::kDisable};
-                for (const baldur_charge::Request &r : undo) {
-                    const uint32_t message[6] = {kOwner, kRequest, r.opcode, r.word[0], r.word[1], r.word[2]};
-                    const uint64_t sentAt = baldur_platform_ms();
-                    b.limitRequest = r;
-                    int sent = QcomGlinkAgain;
-                    while (baldur_platform_ms() - sentAt < 300) {
-                        if (sent == QcomGlinkAgain && (sent = qcom_glink_send(&b.glink, b.channel, message, sizeof message)) == QcomGlinkOk)
-                            b.sent = b.limiting = true;
-                        if (qcom_glink_poll(&b.glink) < 0 || (sent == QcomGlinkOk && !b.sent)) break;
-                        IOSleep(5);
-                    }
-                    taken += sent == QcomGlinkOk && !b.sent;
-                    b.sent = b.limiting = false;
-                }
+                unsigned taken = settle(baldur_charge::kRaise);     // this one first, see BaldurCharge.h
+                taken += settle(baldur_charge::kDisable);
                 BP_LOG("charge: limit taken back before the end: %u of 2 messages answered", taken);
             }
+            b.heating = b.holding = false;
+            if (b.up && b.input.told())
+                BP_LOG("charge: the charger's input given back before the end: %s", settle(baldur_on_battery::kGoOn) ? "answered" : "NOT answered");
+            if (b.up && b.heat.mustUndo())
+                BP_LOG("charge: %d mA allowed again before the end: %s", b.heat.ceiling(), settle(b.heat.undo()) ? "answered" : "NOT answered");
             // What Android's driver says at every restart and power off (battery_chg_reboot_notify in qti_battery_charger.ko: a notice, 16 bytes).
             // Only with baldur-battery-ending=1: after this notice the power chips lose their supply right behind the reset (UVLO, then SMPL starts,
             // up to three times), after a reset without it they do not; the first restart of macOS that sent it ended in the charging screen.
@@ -682,6 +864,7 @@ void linkThread(void *, wait_result_t)
         }
         ask();
         tellForDisplayPort();
+        tellForTypec();
         if (b.complete) publish();
         const uint64_t now = baldur_platform_ms();
         if (!blocked && b.blockedMs && now - b.blockedMs > 5000) {
@@ -695,17 +878,42 @@ void linkThread(void *, wait_result_t)
             __atomic_store_n(&gOnline, -1, __ATOMIC_RELEASE);
         }
         stale = old;
-        const bool waiting = b.sent || b.limiter.busy() || (b.up && b.at < Fields && !blocked) || (!b.up && age < 60000);
-        IOSleep(baldur_dp_pan_pace(waiting ? 10 : 250));
+        const bool waiting = b.sent || b.limiter.busy() || b.heat.busy() || b.typec.busy() || (b.up && b.at < Fields && !blocked) || (!b.up && age < 60000);
+        baldur_nap(&gNews, noted, baldur_link::pace(waiting, baldur_platform_ms() - b.heardMs, baldur_dp_pan_listens() != 0,
+                                                    !baldur_screen_lit() && !baldur_dp_live(), bell && baldur_bell_rang(kGlinkBell >> 16)));
     }
+    __atomic_store_n(&gTalks, false, __ATOMIC_RELEASE);
     finish();
     (void)thread_terminate(current_thread());
 }
 
 }  // namespace
 
+void baldur_battery_news(void) { baldur_news(&gNews); }
+bool baldur_battery_talks(void) { return __atomic_load_n(&gTalks, __ATOMIC_ACQUIRE); }
+
 // Milliwatts the whole tablet takes: out of the charger, less what goes into the battery (or more, what comes out of it). 0: not known.
 extern "C" int32_t baldur_battery_draw(void) { return __atomic_load_n(&gDraw, __ATOMIC_ACQUIRE); }
+// The battery's own counter, read for this call: what is left in it. For one caller at a time, which waits at most WAIT_MS. False: no such reading.
+extern "C" bool baldur_battery_weigh(uint32_t wait_ms, BaldurBatteryWeight *out)
+{
+    if (!baldur_battery_talks()) return false;
+    const uint32_t mine = __atomic_add_fetch(&gWeighAsked, 1, __ATOMIC_ACQ_REL);
+    baldur_battery_news();
+    for (uint32_t waited = 0; waited < wait_ms; waited += 20) {
+        if (int32_t(__atomic_load_n(&gWeighGiven, __ATOMIC_ACQUIRE) - mine) >= 0) {
+            *out = gWeight;
+            return out->uah > 0 && out->mv > 0;
+        }
+        IOSleep(20);
+    }
+    return false;
+}
+// As debug.baldur_on_battery: the charger's input held off for so long, with all the rules of BaldurOnBattery.h. 0 ends it.
+extern "C" void baldur_battery_alone(uint32_t seconds)
+{
+    __atomic_store_n(&gOnBattery, seconds < baldur_on_battery::kLongest ? seconds : baldur_on_battery::kLongest, __ATOMIC_RELEASE);
+}
 extern "C" int32_t baldur_platform_battery_temp_deci(void) { return __atomic_load_n(&gTemperature, __ATOMIC_ACQUIRE); }
 extern "C" int baldur_platform_usb_online(void) { return __atomic_load_n(&gOnline, __ATOMIC_ACQUIRE); }
 
@@ -748,7 +956,8 @@ bool baldur_charge_fallback(uint32_t percent, const char *who)
 namespace {
 
 // sysctl debug.baldur_charge_limit: read, the stand-in limit; written (root), a new one. As package/adreno840/GpuFree.cpp registers its own.
-struct sysctl_oid gLimitOid;
+// sysctl debug.baldur_charge_heat: baldur-charge-heat of a running system, 0 to 2 (BaldurChargeHeat.h). From 2 back to less, the first step is set again.
+struct sysctl_oid gLimitOid, gHeatOid, gOnBatteryOid, gEmptyOid, gEmptyAtOid;
 
 int limitSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
 {
@@ -758,18 +967,49 @@ int limitSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
     return value >= 0 && baldur_charge_fallback(uint32_t(value), "sysctl") ? 0 : EINVAL;
 }
 
-void publishLimitSysctl()
+int heatSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
 {
-    gLimitOid.oid_parent = &sysctl__debug_children;
-    gLimitOid.oid_number = OID_AUTO;
-    gLimitOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
-    gLimitOid.oid_arg1 = nullptr;
-    gLimitOid.oid_name = "baldur_charge_limit";
-    gLimitOid.oid_handler = limitSysctl;
-    gLimitOid.oid_fmt = "I";
-    gLimitOid.oid_descr = "charge limit in percent while macOS asks for none: 0 none, 55..100 (package/BaldurPlatform/BaldurBattery.cpp)";
-    gLimitOid.oid_version = SYSCTL_OID_VERSION;
-    sysctl_register_oid(&gLimitOid);
+    int changed;
+    uint32_t wanted;
+    const int error = baldur_switch::number(oid, request, __atomic_load_n(&gHeat, __ATOMIC_ACQUIRE), 0, 2, &wanted, &changed);
+    if (!error && changed) __atomic_store_n(&gHeat, wanted, __ATOMIC_RELEASE);
+    return error;
+}
+
+// debug.baldur_empty, and debug.baldur_empty_at to try it with a battery that is not empty.
+template <uint32_t *what, uint32_t highest> int emptySysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    int changed;
+    uint32_t wanted;
+    const int error = baldur_switch::number(oid, request, __atomic_load_n(what, __ATOMIC_ACQUIRE), 0, highest, &wanted, &changed);
+    if (!error && changed) __atomic_store_n(what, wanted, __ATOMIC_RELEASE);
+    return error;
+}
+
+// Reads the seconds that are left.
+int onBatterySysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    int changed;
+    uint32_t wanted;
+    const int error = baldur_switch::number(oid, request, __atomic_load_n(&gOnBatteryLeft, __ATOMIC_ACQUIRE), 0, baldur_on_battery::kLongest, &wanted, &changed);
+    if (error || !changed) return error;
+    if (wanted && __atomic_load_n(&gPercent, __ATOMIC_ACQUIRE) < baldur_on_battery::kLeast) return EINVAL;
+    __atomic_store_n(&gOnBattery, wanted, __ATOMIC_RELEASE);
+    return 0;
+}
+
+void publishSwitches()
+{
+    baldur_switch::publish(gOnBatteryOid, "baldur_on_battery", onBatterySysctl,
+                           "seconds to run on the battery although a charger is there, to measure (package/BaldurPlatform/BaldurOnBattery.h)", baldur_switch::Who::Screen);
+    baldur_switch::publish(gLimitOid, "baldur_charge_limit", limitSysctl,
+                           "charge limit in percent while macOS asks for none: 0 none, 55..100 (package/BaldurPlatform/BaldurBattery.cpp)", baldur_switch::Who::Root);
+    baldur_switch::publish(gHeatOid, "baldur_charge_heat", heatSysctl,
+                           "less charge current for a warm battery: 0 no, 1 only read, 2 as Android does (package/BaldurPlatform/BaldurChargeHeat.h)", baldur_switch::Who::Screen);
+    baldur_switch::publish(gEmptyOid, "baldur_empty", emptySysctl<&gEmpty, 2>,
+                           "at an empty battery: 0 nothing, 1 only say so, 2 shut down (package/BaldurPlatform/BaldurEmpty.h)", baldur_switch::Who::Screen);
+    baldur_switch::publish(gEmptyAtOid, "baldur_empty_at", emptySysctl<&gEmptyAt, 100>, "at how many percent the battery counts as empty; for tests",
+                           baldur_switch::Who::Screen);
 }
 
 }  // namespace
@@ -803,7 +1043,7 @@ extern "C" void baldur_charge_early(void)
     }
     BP_LOG("charge: SMC for macOS's setting %s", baldur_platform_smc_publish() ? "published" : "NOT published");
 #ifdef KERNEL
-    publishLimitSysctl();
+    publishSwitches();
 #endif
 }
 
@@ -815,6 +1055,13 @@ void baldur_platform_battery(uint32_t level)
     uint32_t limit = 0;
     const uint32_t charge = chargeLevel(&limit);
     (void)PE_parse_boot_argn("baldur-battery-ending", &gEnding, sizeof gEnding);
+    (void)PE_parse_boot_argn("baldur-charge-heat", &gHeat, sizeof gHeat);
+    (void)PE_parse_boot_argn("baldur-empty", &gEmpty, sizeof gEmpty);
+    (void)PE_parse_boot_argn("baldur-typec", &gTypec, sizeof gTypec);
+    gBattery->typec.enabled = gTypec == 1;
+    gBattery->typec.report = plugSeen;
+    if (gTypec == 1) BP_LOG("typec: the connectors are asked through UCSI (baldur-typec=1)");
+    else if (gTypec) BP_LOG("typec: baldur-typec=%u is not a value this driver knows; nothing goes to UCSI", gTypec);
     if (there && level >= 2 && charge) {
         baldur_charge_early();                          // when package/BaldurDrivers has not done it
         __atomic_store_n(&gCharge, charge > 2 ? 2u : charge, __ATOMIC_RELEASE);

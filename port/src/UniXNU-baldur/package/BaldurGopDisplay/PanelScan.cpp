@@ -6,7 +6,7 @@
 // been recognized. Every step that does not work out leaves the display as it was found: 120 Hz, one buffer.
 //
 // Boot arguments: baldur-hz=<rate> (165; 0: as the boot loader left it), baldur-modes=1 (macOS may choose 120, 90 or 60 Hz instead, PanelModes.h;
-// 0 or absent: only the one rate), baldur-flip=0 (one buffer), baldur-idle=0 (always the full rate),
+// 0 or absent: only the one rate), baldur-flip=0 (one buffer), baldur-idle=0 (always the full rate), 2 (the full rate for motion only: PanelRate.h),
 // baldur-panelsleep=<0..3> (PanelSleep.h: how deep the panel sleeps two seconds after it went dark; 0 or absent: only its light goes out; sysctl
 // debug.baldur_panelsleep changes it), baldur-panel-start=1 (the glass wakes up from its reset, as Lenovo's Android does it: PanelStart.h; sysctl debug.baldur_panel_start),
 // baldur-mdp=0 (do not raise the controller's clock), baldur-white=0 (white as the panel makes it, 7400 K; 1 or absent: D65; a larger number: three
@@ -28,6 +28,7 @@
 #include "PanelModes.h"
 #include "PanelNight.h"
 #include "PanelPower.h"
+#include "PanelRate.h"
 #include "PanelScan.h"
 #include "PanelSleep.h"
 #include "PmicPin.h"
@@ -77,7 +78,10 @@ IOSimpleLock *gLock;                                                // registers
 Rotation gRotation;
 bool gFlips, gRateOk;
 uint32_t gDrawing = Rotation::kNone;
-uint64_t gHanded, gLastUse, gStuckAfter;
+uint64_t gHanded, gStuckAfter;
+char gKeeper;                                                       // the keep thread waits on it
+RateRule gRule;
+uint32_t gIdle = 1;                                                 // baldur-idle, debug.baldur_panel_rate
 Registers gFound[2];
 const Rate *gRate = &kRates[4];
 uint32_t gHz, gLines, gLineClocks, gWanted;                         // gLines: of a frame, as it is set now
@@ -746,7 +750,7 @@ bool nap()
               gSleep.depth, nanoseconds(mach_absolute_time() - from) / 1000000, gSleep.sleeps, gSleep.failures, gSleep.failed ? ", last " : "", gSleep.failed ? gSleep.failed : "");
     if (up) {
         gTriesUp = done ? 0 : gTriesUp + 1;
-        __atomic_store_n(&gLastUse, mach_absolute_time(), __ATOMIC_RELEASE);
+        gRule.touched(nanoseconds(mach_absolute_time()) / 1000);
         if ((done || gTriesUp == 3) && baldur_screen_shows) baldur_screen_shows();      // the light, also when it does not work out: then it is seen
     }
     if (up == done && baldur_touch_rest) baldur_touch_rest(false);  // awake: it wakes up with it, while the light is already on
@@ -767,17 +771,26 @@ void startSleep()
 
 // ---- fewer refreshes while nothing moves --------------------------------------------------------------------------------------------
 
+uint32_t levelNow()
+{
+    return gRateOk ? gRule.level(__atomic_load_n(&gIdle, __ATOMIC_ACQUIRE), __atomic_load_n(&gArmed, __ATOMIC_ACQUIRE), nanoseconds(mach_absolute_time()) / 1000) : 0;
+}
+
 void keep(void *, wait_result_t)
 {
-    uint32_t idle = 1;
-    (void)PE_parse_boot_argn("baldur-idle", &idle, sizeof idle);
+    bool changed = false;
     uint64_t reported = 0, looked = 0;
     uint32_t round = 0;
     for (;;) {
         const bool asleep = gSleep.depth;                           // then nothing happens by itself: seldom, for the lost and the forgotten
         const bool tired = gTriesUp >= kQuickTries;
-        assert_wait_timeout(&gLastUse, THREAD_UNINT, tired ? 2000 : asleep ? 10000 : 250, NSEC_PER_MSEC);
-        if (asleep && !gDark && !tired) thread_wakeup(&gLastUse);             // lit since it was looked at: this very wait is over
+        assert_wait_timeout(&gKeeper, THREAD_UNINT, tired ? 2000 : asleep ? 10000 : 250, NSEC_PER_MSEC);
+        if (asleep && !gDark && !tired) thread_wakeup(&gKeeper);             // lit since it was looked at: this very wait is over
+        // Who touches the glass while the rate is being changed still sees the old one and wakes nobody up: looked at again before the wait. The fence: each side
+        // writes its own word first and then reads the other's.
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (changed && levelNow() != gLevel) thread_wakeup(&gKeeper);
+        changed = false;
         (void)thread_block(THREAD_CONTINUE_NULL);
         if (nap()) {                                                // a rate chosen while it sleeps is its first work when it is awake
             looked = 0;
@@ -787,21 +800,20 @@ void keep(void *, wait_result_t)
             choose(asked & 0xff);
             __atomic_store_n(&gAnswered, asked, __ATOMIC_RELEASE);
         }
-        const uint64_t now = mach_absolute_time(), last = __atomic_load_n(&gLastUse, __ATOMIC_ACQUIRE);
-        const uint64_t quiet = now > last ? nanoseconds(now - last) : 0;
+        const uint64_t now = mach_absolute_time();
         if (looked) {
             gLitTicks += now - looked;
             if (gLevel) gSlowTicks += now - looked;
         }
         looked = now;
-        const bool busy = __atomic_load_n(&gArmed, __ATOMIC_ACQUIRE);
-        const uint32_t level = !idle || !gRateOk || busy || quiet < 2000000000ull ? 0 : quiet < 30000000000ull ? 1 : 2;
+        const uint32_t level = levelNow();
         const Rate &rate = *rateOf(gModes.hz[gMode]);
         const uint32_t lines = levelLines(rate, level);
         const bool same = &rate == gRate && lines == gLines;        // 60 Hz is not slowed to 60 Hz
         if (gRateOk && (level != gLevel || !same) && (same || setTiming(rate, lines))) {
             if (level && !gLevel && !same) ++gSlowed;
             __atomic_store_n(&gLevel, level, __ATOMIC_RELEASE);
+            changed = true;
         }
         checkShown();
         if (const uint32_t late = get(kStatus) & kUnderrun) {
@@ -810,11 +822,13 @@ void keep(void *, wait_result_t)
         }
         if (now - reported > ticks(10000000000ull)) {
             reported = now;
-            char text[320];
+            char text[400];
             int length = snprintf(text, sizeof text, "%u Hz, now %u lines, flips %d: %u shown, %u replaced, %u times another; %u late periods, %u late ticks, slowed %u times, %u %% of the time", gRate->hz,
                                   gLines, gFlips, gFlipped, gRotation.replaced, gElsewhere, gUnderruns, gLate, gSlowed,
                                   unsigned(gLitTicks ? gSlowTicks * 100 / gLitTicks : 0));
             if (gModes.count > 1) snprintf(text + length, sizeof text - size_t(length), "; mode %u of %u, chosen %u times, %u not taken, halves %d lines apart", gMode, gModes.count, gAnswered >> 8, gRefused, apart());
+            length = int(strlen(text));
+            snprintf(text + length, sizeof text - size_t(length), "; rule %u: %u pictures, motion began %u times", gIdle, gRule.pictures, gRule.motions);
             if (gReport) gReport->setProperty("BaldurPanel", text);
             if (gNight) nightReport();
             if (++round == 1 && gReport) gReport->setProperty("BaldurPanelStart", gStory);
@@ -871,7 +885,9 @@ extern "C" void baldur_scan_start(uint64_t base, uint32_t pitch, uint32_t height
     gFlips = flips && canFlip;
     gStuckAfter = ticks(200000000);
     startSleep();
-    gLastUse = mach_absolute_time();
+    (void)PE_parse_boot_argn("baldur-idle", &gIdle, sizeof gIdle);
+    if (gIdle > 2) gIdle = 1;
+    gRule.touched(nanoseconds(mach_absolute_time()) / 1000);
     if (gCounting) gTick = thread_call_allocate_with_priority(tick, nullptr, THREAD_CALL_PRIORITY_KERNEL_HIGH);
     thread_t thread = nullptr;
     if (kernel_thread_start(keep, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
@@ -904,10 +920,10 @@ extern "C" bool baldur_scan_choose(uint32_t mode)
     IOLockLock(gChoice);
     if (mode != baldur_scan_mode() && (!mode || gFailed[mode] < kTries)) {
         const uint32_t ask = ((gAsked >> 8) + 1) << 8 | mode;
-        __atomic_store_n(&gLastUse, mach_absolute_time(), __ATOMIC_RELEASE);
+        gRule.touched(nanoseconds(mach_absolute_time()) / 1000);
         __atomic_store_n(&gAsked, ask, __ATOMIC_RELEASE);
         for (uint32_t i = 0; i < 300 && __atomic_load_n(&gAnswered, __ATOMIC_ACQUIRE) != ask && !takenAsleep(mode); ++i) {
-            if (i < 10) thread_wakeup(&gLastUse);                   // it may just have been about to wait
+            if (i < 10) thread_wakeup(&gKeeper);                   // it may just have been about to wait
             IOSleep(10);
         }
     }
@@ -955,7 +971,7 @@ extern "C" bool baldur_panel_lit(bool on)
         if (on) gTriesDown = 0;
         asleep = gAsleep;
     }
-    if (on && asleep) thread_wakeup(&gLastUse);
+    if (on && asleep) thread_wakeup(&gKeeper);
     return !asleep;
 }
 
@@ -966,9 +982,19 @@ extern "C" bool baldur_panel_depth(uint32_t *depth, bool tell)
     if (tell) {
         __atomic_store_n(&gDepth, *depth, __ATOMIC_RELEASE);
         gTriesDown = 0;
-        thread_wakeup(&gLastUse);
+        thread_wakeup(&gKeeper);
     } else *depth = __atomic_load_n(&gDepth, __ATOMIC_ACQUIRE);
     return true;
+}
+
+// Which rule sets the panel's rate (PanelRate.h), asked or told (debug.baldur_panel_rate, GopDisplaySupport.cpp).
+extern "C" uint32_t baldur_panel_rate(const uint32_t *tell)
+{
+    if (tell) {
+        __atomic_store_n(&gIdle, *tell, __ATOMIC_RELEASE);
+        thread_wakeup(&gKeeper);
+    }
+    return __atomic_load_n(&gIdle, __ATOMIC_ACQUIRE);
 }
 
 // Whether the glass starts from its reset when it wakes up, asked or told (debug.baldur_panel_start, GopDisplaySupport.cpp).
@@ -985,7 +1011,7 @@ extern "C" void baldur_controller_use(bool on)
     else __atomic_fetch_sub(&gMonitors, 1u, __ATOMIC_ACQ_REL);
     if (!gLock || !on) return;
     for (uint32_t i = 0; i < 300 && gAsleep && (!gSleep.depth || gSleep.depth > kLinks); ++i) {
-        thread_wakeup(&gLastUse);
+        thread_wakeup(&gKeeper);
         IOSleep(5);
     }
 }
@@ -994,8 +1020,17 @@ extern "C" void baldur_controller_use(bool on)
 extern "C" void baldur_scan_wake(void)
 {
     if (!gLock) return;
-    __atomic_store_n(&gLastUse, mach_absolute_time(), __ATOMIC_RELEASE);
-    if (__atomic_load_n(&gLevel, __ATOMIC_ACQUIRE)) thread_wakeup(&gLastUse);
+    gRule.touched(nanoseconds(mach_absolute_time()) / 1000);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gLevel, __ATOMIC_ACQUIRE)) thread_wakeup(&gKeeper);
+}
+
+// A picture, or macOS's frame clock begins: the full rate only if the rule says so, but never the slowest.
+static void drawn(bool motion)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    const uint32_t level = __atomic_load_n(&gLevel, __ATOMIC_ACQUIRE);
+    if (level && (motion || level == RateRule::kSlowest || __atomic_load_n(&gIdle, __ATOMIC_ACQUIRE) < 2)) thread_wakeup(&gKeeper);
 }
 
 // How long a still screen takes to answer a finger: from the touch being told to macOS to the first new picture going to the panel. kind: 1
@@ -1028,7 +1063,7 @@ static void answered()
 // The buffer to draw the next frame into; nullptr: the boot loader's.
 extern "C" void *baldur_scan_begin(void)
 {
-    baldur_scan_wake();
+    if (gLock) drawn(gRule.drew(nanoseconds(mach_absolute_time()) / 1000));
     if (!gFlips) return nullptr;
     bool stuck;
     {
@@ -1142,7 +1177,7 @@ extern "C" void sheng_dpu_vblank_arm(bool on)
     if (!gTick) return;
     const bool before = __atomic_exchange_n(&gArmed, on, __ATOMIC_ACQ_REL);
     if (!on || before) return;
-    baldur_scan_wake();
+    drawn(false);
     uint32_t at, lines;
     {
         Locked lock;

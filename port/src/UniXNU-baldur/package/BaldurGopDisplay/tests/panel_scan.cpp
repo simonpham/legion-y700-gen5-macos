@@ -467,6 +467,61 @@ static void slowing()                                               // a chosen 
     CHECK(near(controller.milliHertz(), 90000, 1) && gLevel == 0);
     CHECK(seconds(gSlowTicks) <= 156 && seconds(gLitTicks) >= 198);  // those 40 s were not slow
 }
+static void motionOnly()                                            // baldur-idle=2: the full rate for motion, whether the frame clock runs or not
+{
+    arguments["baldur-modes"] = 1, arguments["baldur-idle"] = 2;
+    begin("the full rate for motion only");
+    CHECK(gIdle == 2);
+    choose(1, 120);
+    CHECK(!sheng_dpu_vblank_register(onTick, nullptr));
+    sheng_dpu_vblank_arm(true);                                     // a program has macOS's frame clock
+    testSkew += 2100000000;
+    CHECK(become(60, 700));
+    IOSleep(100);                                                   // the driver counts it once the frame is over
+    const auto picture = [] {
+        void *const to = baldur_scan_begin();
+        CHECK(to);
+        baldur_scan_end(true);
+    };
+    const uint32_t slowed = gSlowed, before = ticksSeen, late = gLate;
+    for (uint32_t i = 0; i < 4; ++i) {                              // a lone picture now and then, two at once as well
+        picture();
+        IOSleep(8);
+        picture();
+        IOSleep(250);
+        CHECK(near(controller.milliHertz(), 60000, 1) && gLevel == 1);
+    }
+    CHECK(gSlowed == slowed && !gRule.motions);
+    const uint32_t came = ticksSeen - before;                       // and the clock goes on with the refreshes that are left
+    printf("%s: %u ticks in about a second, %u late\n", gCase, came, gLate - late);
+    CHECK(came > 50 && came < 75);
+    const uint64_t begins = testNow();
+    for (uint32_t i = 0; i < 40; ++i) {
+        picture();
+        IOSleep(8);
+        if (i == 14) CHECK(gLevel == 0);
+    }
+    CHECK(near(controller.milliHertz(), 120000, 1) && gRule.motions == 1);
+    printf("%s: motion for %llu ms\n", gCase, (testNow() - begins) / 1000000);
+    CHECK(become(60, 1500));                                        // it is over
+    baldur_scan_wake();                                             // a finger
+    CHECK(become(120, 200));
+    testSkew += 40000000000;                                        // the clock still runs: never the slowest
+    CHECK(become(60, 700));
+    IOSleep(300);
+    CHECK(gLevel == 1);
+    sheng_dpu_vblank_arm(false);
+    CHECK(become(30, 700));
+    const uint64_t armed = testNow();
+    sheng_dpu_vblank_arm(true);
+    CHECK(become(60, 200));
+    printf("%s: 60 Hz again %llu ms after the clock began\n", gCase, (testNow() - armed) / 1000000);
+    // The other rule while it runs, and back.
+    uint32_t rule = 1;
+    CHECK(baldur_panel_rate(&rule) == 1 && become(120, 700));
+    rule = 2;
+    CHECK(baldur_panel_rate(&rule) == 2 && become(60, 700) && !controller.wrong && !controller.torn);
+}
 static void refused()                                               // the panel goes on as before, or the controller is too slow for the new rate
 {
     arguments["baldur-modes"] = 1;
@@ -664,7 +719,7 @@ static void sleeping()                                              // the panel
     for (uint32_t i = 0; i < 12; ++i) {
         (void)baldur_panel_lit(false);
         testSkew += 2100000000;
-        thread_wakeup(&gLastUse);
+        thread_wakeup(&gKeeper);
         IOSleep(37 * i % 230);
         (void)baldur_panel_lit(true);
         IOSleep(61 * i % 170);
@@ -699,7 +754,7 @@ static void restless()                                              // it does n
 {
     arguments["baldur-modes"] = 1, arguments["baldur-panelsleep"] = 5;
     begin("restless");
-    const auto dark = [] { (void)baldur_panel_lit(false), testSkew += 2100000000, thread_wakeup(&gLastUse); };
+    const auto dark = [] { (void)baldur_panel_lit(false), testSkew += 2100000000, thread_wakeup(&gKeeper); };
     // Lit while it is on its way down, which then fails: whoever lit it was told to wait for the light.
     controller.stubborn = true;
     for (uint32_t i = 0; i < 2; ++i) {
@@ -756,7 +811,7 @@ static void restless()                                              // it does n
 int main(int count, char **)
 {
     verbose = count > 1;
-    void (*const all[])() = {single, choices, slowing, refused, slowStart, lower, elsewhere, asFound, unknown, crowd, sleeping, restless, movedByUs, movedByOthers, movedFaults};
+    void (*const all[])() = {single, choices, slowing, motionOnly, refused, slowStart, lower, elsewhere, asFound, unknown, crowd, sleeping, restless, movedByUs, movedByOthers, movedFaults};
     bool good = true;
     for (void (*one)() : all) {
         int result = 2;

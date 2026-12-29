@@ -693,7 +693,7 @@ void publish()
     b.complete = false;
     b.completeMs = baldur_platform_ms();
     if (gWeighGiven != b.weighing) {
-        gWeight = {get(Counter), get(Voltage) / 1000, get(Current) / 1000};
+        gWeight = {get(Counter), get(Voltage) / 1000, get(Current) / 1000, has(Full) ? get(Full) : 0};
         __atomic_store_n(&gWeighGiven, b.weighing, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&gTemperature, has(Temperature) && get(Temperature) >= -4000 && get(Temperature) <= 9000 ? get(Temperature) / 10 : -1000,
@@ -957,7 +957,7 @@ namespace {
 
 // sysctl debug.baldur_charge_limit: read, the stand-in limit; written (root), a new one. As package/adreno840/GpuFree.cpp registers its own.
 // sysctl debug.baldur_charge_heat: baldur-charge-heat of a running system, 0 to 2 (BaldurChargeHeat.h). From 2 back to less, the first step is set again.
-struct sysctl_oid gLimitOid, gHeatOid, gOnBatteryOid, gEmptyOid, gEmptyAtOid;
+struct sysctl_oid gLimitOid, gHeatOid, gOnBatteryOid, gEmptyOid, gEmptyAtOid, gLeftOid;
 
 int limitSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
 {
@@ -986,6 +986,17 @@ template <uint32_t *what, uint32_t highest> int emptySysctl(struct sysctl_oid *o
     return error;
 }
 
+// The gauge's own words of its last round. What macOS shows is held at "full"; the counter itself goes above that on a charger, and a sleep weighed from up there
+// (BaldurSleep.cpp) lies.
+int leftSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
+{
+    char text[120] = "not known";
+    if (gBattery && has(Counter))
+        snprintf(text, sizeof text, "%d uAh of %d, %d mV, %d mA taken, %llu ms ago", get(Counter), get(Full), get(Voltage) / 1000, get(Current) / 1000,
+                 baldur_platform_ms() - gBattery->completeMs);
+    return SYSCTL_OUT(request, text, strlen(text) + 1);
+}
+
 // Reads the seconds that are left.
 int onBatterySysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
 {
@@ -1002,6 +1013,7 @@ void publishSwitches()
 {
     baldur_switch::publish(gOnBatteryOid, "baldur_on_battery", onBatterySysctl,
                            "seconds to run on the battery although a charger is there, to measure (package/BaldurPlatform/BaldurOnBattery.h)", baldur_switch::Who::Screen);
+    baldur_switch::publishText(gLeftOid, "baldur_charge_left", leftSysctl, "the battery's own charge counter, what it calls full, voltage and current");
     baldur_switch::publish(gLimitOid, "baldur_charge_limit", limitSysctl,
                            "charge limit in percent while macOS asks for none: 0 none, 55..100 (package/BaldurPlatform/BaldurBattery.cpp)", baldur_switch::Who::Root);
     baldur_switch::publish(gHeatOid, "baldur_charge_heat", heatSysctl,

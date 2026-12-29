@@ -11,6 +11,7 @@ struct TrySwitch {
 };
 static const struct TrySwitch kTrySwitches[] = {
     {"baldur_gpu_floors", 0, 1, "Lower Graphics Speed (cooler)", "降低图形频率（更凉）"},
+    {"baldur_panel_rate", 1, 2, "Refresh a Still Screen Less Often (cooler)", "画面静止时降低刷新率（更凉）"},
     {"baldur_wifi_ps", 0, 2, "Let Wi-Fi Sleep When Idle", "Wi-Fi 空闲时休眠"},
     {"baldur_dp_direct", 0, 1, "Monitor: Show Pictures Without Copying Them (cooler)", "外接显示器：不复制画面直接显示（更凉）"},
     {"baldur_dp_rest", 0, 1, "Monitor: Sleep When Nobody Is There", "外接显示器：无人时休眠"},

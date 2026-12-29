@@ -127,7 +127,7 @@ Last update: 29 December 2026.
 |---|---|---|
 | ✅ | Charging, battery level, heat protection | |
 | ✅ | Power button like a closed lid | Locks at once and takes about 0.6 W. It was 3.7 W on the first day |
-| 🟡 | Real sleep | macOS sleeps by itself, 15 minutes at a time, and wakes up again. Takes about 0.8 W, I want half of that. Off by default |
+| 🟡 | Real sleep | macOS sleeps by itself, 15 minutes at a time, and wakes up again. Takes 0.6 W, about 14 % of the battery in 8 hours. I want less than half of that. Off by default |
 | 🟡 | A night in a bag | Not tested yet |
 | 🟡 | Charge limit of 80 % | Not watched over a full charge |
 | 🟡 | Heat in use | Much cooler than on the first day. Screen on, nothing to do, lowest brightness: 2.2 W |

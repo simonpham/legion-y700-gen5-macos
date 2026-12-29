@@ -19,6 +19,7 @@
 using namespace baldurbt;
 using namespace sim;
 extern "C" void baldur_bluetooth_start(void);
+extern "C" bool baldur_bluetooth_rest(bool rest, const char **why);
 extern "C" void baldur_bluetooth_early(void);
 
 static std::atomic<int> failures;
@@ -213,6 +214,15 @@ void IOLockUnlock(IOLock *l)
 int IOLockSleep(IOLock *l, void *event, int)
 {
   (void)assert_wait_timeout(event, 0, 0, 0);
+  IOLockUnlock(l);
+  const int r = thread_block(nullptr);
+  IOLockLock(l);
+  return r;
+}
+int IOLockSleepDeadline(IOLock *l, void *event, uint64_t deadline, int)
+{
+  const uint64_t now = fk_now_ns();
+  (void)assert_wait_timeout(event, 0, deadline > now ? unsigned(deadline - now) : 1, 1);
   IOLockUnlock(l);
   const int r = thread_block(nullptr);
   IOLockLock(l);
@@ -793,6 +803,60 @@ static void busy()
   std::printf("  %u packets there and back, rx fifo peak %zu\n", kPackets, board([](Board &b) { return b.rxPeak; }));
 }
 
+// The tablet sleeps again and again while a client talks: the serial engine has no clocks then and comes back knowing nothing. Every packet comes back
+// all the same, and nobody touches the engine meanwhile (checkClean).
+static bool asleep()
+{
+  return board([](Board &b) { return !(b.g(kGccVote) & kVoteBits); });
+}
+static void sleeps()
+{
+  const char *why = nullptr;
+  gSleepUs = 50;                                         // the worker is a thread of this Mac: it needs real time as well
+  CHECK(baldur_bluetooth_rest(true, &why) && baldur_bluetooth_rest(false, &why) && !gThreadCount);   // before anybody has begun
+  echo(gBoard->chip);
+  baldur_bluetooth_start();
+  while (!gDevice) usleep(100);
+  Client c;
+  CHECK(c.open() == 0);
+  std::atomic<bool> over = false;
+  unsigned rests = 0, refused = 0;
+  std::thread sleeper([&] {
+    while (!over) {
+      if (baldur_bluetooth_rest(true, &why)) {
+        ++rests;
+        CHECK(asleep() && !why);
+        board([&](Board &b) { return b.forget(false), 0; });
+        IOSleep(rests % 5 ? 3 : 300);                    // now and then longer than the worker's own look
+        CHECK(asleep());
+      } else {
+        ++refused;
+        CHECK(why && !asleep());
+      }
+      CHECK(baldur_bluetooth_rest(false, &why) && !asleep());
+      IOSleep(2);
+    }
+  });
+  talk(c, 300, 3);
+  over = true;
+  sleeper.join();
+  std::printf("  %u sleeps, %u refused\n", rests, refused);
+  CHECK(rests > 20 && logged("came back without") && !logged("taken down"));
+  CHECK(c.close() == 0);
+  // An engine that does not come back: the controller goes off, safely, and the next client starts it again.
+  CHECK(baldur_bluetooth_rest(true, &why));
+  board([](Board &b) { return b.forget(true), 0; });
+  CHECK(baldur_bluetooth_rest(false, &why));
+  CHECK(waitLogged("has forgotten that it is a UART"));
+  CHECK(board([](Board &b) { return !b.btEn; }));
+  CHECK(baldur_bluetooth_rest(true, &why) && asleep() && baldur_bluetooth_rest(false, &why));      // off: only the votes go
+  board([](Board &b) { return b.fwRevision = 0x0266; });
+  IOSleep(400000);                                       // the driver's patience after a failure
+  CHECK(c.open() == 0);
+  talk(c, 10, 4);
+  CHECK(c.close() == 0);
+}
+
 static void powerFails(unsigned times)
 {
   gPowerRc = -5;
@@ -1116,6 +1180,7 @@ int main(int argc, char **argv)
     {"full-strict-watermark", [] { gBoard->strictWatermark = true, full(false, false); }},
     {"full-polled", [] { full(false, true); }},
     {"busy", busy},
+    {"sleeps", sleeps},
     {"power-fails-once", [] { powerFails(1); }},
     {"power-fails-twice", [] { powerFails(2); }},
     {"power-fails", [] { powerFails(3); }},

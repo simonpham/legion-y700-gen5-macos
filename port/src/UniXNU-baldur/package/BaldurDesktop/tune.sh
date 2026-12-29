@@ -6,6 +6,7 @@ reports=/private/var/db/.baldur-old-reports-2
 power=/private/var/db/.baldur-power-2
 apps=/private/var/db/.baldur-no-relaunch-1
 powerkey=/private/var/db/.baldur-power-key-1
+spotlight=/private/var/db/.baldur-spotlight-1
 user=$(/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null) || exit 0
 uid=$(/usr/bin/id -u "$user") || exit 0
 # Films put into the image at build time (BALDUR_DESKTOP_EXTRA) go to /Users/Shared, where Finder shows them; a newer film replaces the old one.
@@ -24,7 +25,8 @@ for plist in $(/usr/bin/grep -l caffeinate /Library/LaunchDaemons/*.plist /Libra
     /bin/launchctl disable "system/$label"
     /bin/launchctl bootout "system/$label" 2>/dev/null
 done
-case $(/usr/sbin/ioreg -p IODeviceTree -n chosen -r -d 1 -w 0 2>/dev/null) in
+words=$(/usr/sbin/ioreg -p IODeviceTree -n chosen -r -d 1 -w 0 2>/dev/null)
+case $words in
     *baldur-sleep=[23]*) /usr/bin/pmset -a sleep 0 disablesleep 0 hibernatemode 0 standby 0 powernap 0 >/dev/null 2>&1 ;;
     *) /usr/bin/pmset -a sleep 0 disablesleep 1 >/dev/null 2>&1 ;;
 esac
@@ -33,7 +35,13 @@ if [ ! -e "$power" ]; then
     /usr/bin/sudo -H -u "$user" /usr/bin/defaults -currentHost write com.apple.screensaver idleTime -int 0
     /usr/bin/touch "$power"
 fi
-/usr/bin/mdutil -a -i off >/dev/null 2>&1   # Spotlight indexing, as UniXNU's own default
+# Spotlight's index of the owner's files. Off at every start since the first image, from the time when the kernel could not find a file by its number under the
+# union of the two volumes (patch 0125 can). baldur-spotlight=1 switches it on, once: whoever wants it off afterwards says so, and it stays off
+# (sudo mdutil -i off /System/Volumes/Data). Without the word as before, and the next start with it begins anew.
+case $words in
+    *baldur-spotlight=1*) [ -e "$spotlight" ] || { /usr/bin/mdutil -i on /System/Volumes/Data >/dev/null 2>&1 && /usr/bin/touch "$spotlight"; } ;;
+    *) /usr/bin/mdutil -a -i off >/dev/null 2>&1; /bin/rm -f "$spotlight" ;;
+esac
 # WindowServer's crashes from the images without a GPU driver: gone once, so every report found later is from a newer image.
 if [ ! -e "$reports" ]; then
     for directory in /Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports/Retired; do

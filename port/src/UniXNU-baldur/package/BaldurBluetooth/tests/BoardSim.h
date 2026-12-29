@@ -381,7 +381,7 @@ struct Board {
   unsigned powerOns = 0, powerOffs = 0;
   bool btEn = false;
   // Faults and counts
-  unsigned unclocked = 0, overruns = 0, lineErrors = 0, seWrites = 0, writes = 0, badPinWrites = 0, votesCleared = 0;
+  unsigned unclocked = 0, overruns = 0, lineErrors = 0, seWrites = 0, writes = 0, badPinWrites = 0, votesCleared = 0, votesWithdrawn = 0;
   uint64_t cancelAtReceived = 0;
   std::vector<int> steps;
   bool ticking = false;
@@ -432,10 +432,29 @@ struct Board {
   uint32_t rxDepth() const { return (hwParam1 >> 16) & 0xff; }
   bool rfr() const
   {
-    if (pinFunction(25) != 1) return true;   // parked: its pull-down says ready
+    if (pinFunction(25) != 1) {              // a plain pin: what it is driven to, else what its pull says (parked: down, ready)
+      const auto at = [this](uint32_t off) { const auto it = tlmm.find(off); return it == tlmm.end() ? 0u : it->second; };
+      const uint32_t cfg = at(25 * kTlmmStride);
+      return cfg >> 9 & 1u ? !(at(25 * kTlmmStride + 4) >> 1 & 1u) : (cfg & 3u) != 3u;
+    }
     const uint32_t m = r(kUartManualRfr);
     if (m & kRfrManual) return !(m & kRfrNotReady);
     return rxFifo.size() < r(kRxRfrWatermark);
+  }
+  unsigned tail = 0, tailLeft = 0;         // so many bytes the chip still sends after it was told to wait
+  uint64_t lostBytes = 0;                  // sent by a running controller while nobody received
+  // The main supply went and came back: the engine knows nothing but what it is (or not even that).
+  void forget(bool alsoFirmware)
+  {
+    se.clear();
+    mActive = sActive = false;
+    txRemaining = txWordLeft = mIrq = sIrq = 0;
+    txFifo.clear();
+    rxFifo.clear();
+    lastDue = false;
+    for (uint32_t &w : rcgLive) w = 0;
+    for (unsigned i = 0; i < 4; ++i) gcc[kGccRcg + 4 + 4 * i] = 0;
+    if (alsoFirmware) fwRevision = 0;
   }
   bool ctsAsserted() const { return pinFunction(24) == 1 && chip.rts(us()); }
   static uint64_t byteNs(uint32_t speed) { return speed ? 10000000000ull / speed : 1000000; }
@@ -505,9 +524,13 @@ struct Board {
         }
       }
       // RX
+      if (chip.line.empty()) tailLeft = 0;     // only what was on its way at that moment
       if (!chip.line.empty() && chip.on) {
         const uint64_t at = rxFreeAt > ns ? rxFreeAt : ns;
-        if (at <= until && rfr()) {
+        const bool go = rfr();
+        if (go) tailLeft = tail;
+        if (at <= until && (go || tailLeft)) {
+          if (!go) --tailLeft;
           ns = at;
           const auto [speed, b] = chip.line.front();
           chip.line.pop_front();
@@ -521,6 +544,8 @@ struct Board {
             } else {
               push(b);
             }
+          } else if (chip.phase == Chip::kReady) {
+            ++lostBytes;
           }
           moved = true;
         }
@@ -591,7 +616,8 @@ struct Board {
     pass(accessNs);
     ++writes;
     if (win == kWinGcc) {
-      if (off == kGccVote && (g(kGccVote) & ~v)) ++votesCleared;
+      if (off == kGccVote && (g(kGccVote) & ~v & ~kVoteBits)) ++votesCleared;   // somebody else's
+      if (off == kGccVote && (g(kGccVote) & ~v & kVoteBits)) ++votesWithdrawn;
       if (off == kGccRcg) {
         if (v & kRcgCmdUpdate) rcgPending = 3;
         gcc[off] = v & ~kRcgCmdUpdate;
@@ -602,7 +628,8 @@ struct Board {
     }
     if (win == kWinTlmm) {
       const unsigned gpio = off / kTlmmStride;
-      if (gpio < 24 || gpio > 27 || (off % kTlmmStride) || (tlmm.count(off) && ((tlmm[off] ^ v) & ~0x3ffu))) ++badPinWrites;
+      const bool level = off == 25 * kTlmmStride + 4 && !(v & ~2u);   // RTS as a plain output
+      if (gpio < 24 || gpio > 27 || (off % kTlmmStride && !level) || (tlmm.count(off) && ((tlmm[off] ^ v) & ~0x3ffu))) ++badPinWrites;
       tlmm[off] = v;
       return;
     }
@@ -652,6 +679,11 @@ struct Board {
     if (!votesLost) write(win, off, now | bits);
     return read(win, off);
   }
+  uint32_t clearBits(unsigned win, uint32_t off, uint32_t bits)
+  {
+    write(win, off, read(win, off) & ~bits);
+    return read(win, off);
+  }
   // BaldurWcnPower's part: BT_EN low 100 ms, high, 100 ms.
   int power(bool on)
   {
@@ -687,6 +719,7 @@ inline Hw hwFor(Board &b)
   h.read = [](void *c, unsigned w, uint32_t off) { return static_cast<Board *>(c)->read(w, off); };
   h.write = [](void *c, unsigned w, uint32_t off, uint32_t v, const char *) { static_cast<Board *>(c)->write(w, off, v); };
   h.setBits = [](void *c, unsigned w, uint32_t off, uint32_t bits, const char *) { return static_cast<Board *>(c)->setBits(w, off, bits); };
+  h.clearBits = [](void *c, unsigned w, uint32_t off, uint32_t bits, const char *) { return static_cast<Board *>(c)->clearBits(w, off, bits); };
   h.udelay = [](void *c, unsigned us) { static_cast<Board *>(c)->pass(uint64_t(us) * 1000); };
   h.msleep = [](void *c, unsigned ms) { static_cast<Board *>(c)->pass(uint64_t(ms) * 1100000); };   // sleeps are never shorter
   h.nowUs = [](void *c) { return static_cast<Board *>(c)->us(); };

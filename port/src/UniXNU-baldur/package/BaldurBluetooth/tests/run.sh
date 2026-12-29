@@ -22,7 +22,8 @@ kernel="$flags -Wno-unused-parameter -Wno-missing-field-initializers -I$fakes -I
 cc -std=gnu17 $kernel -Wno-sign-compare -c "$here/../BtTty.c" -o "$out/BtTty.o"
 cc -std=gnu17 $kernel -c "$here/../BtDaemons.c" -o "$out/BtDaemons.o"
 c++ -std=c++20 $kernel -c "$here/../BaldurBluetooth.cpp" -o "$out/BaldurBluetooth.o"
-c++ -std=c++20 $kernel "$here/driver_host.cpp" "$out/BtTty.o" "$out/BtDaemons.o" "$out/BaldurBluetooth.o" -o "$out/driver_host"
+cc -std=gnu17 $kernel -c "$here/../../BaldurQcom/ClockVotes.c" -o "$out/ClockVotes.o"
+c++ -std=c++20 $kernel "$here/driver_host.cpp" "$out/BtTty.o" "$out/BtDaemons.o" "$out/BaldurBluetooth.o" "$out/ClockVotes.o" -o "$out/driver_host"
 "$out/firmware_host" "$@"
 "$out/bringup_host" ${2:+"$2"} | tail -2
 "$out/shim_host"

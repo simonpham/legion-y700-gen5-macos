@@ -45,8 +45,8 @@ Measured on the battery, lowest brightness, Wi-Fi on:
 | | |
 |---|---|
 | First day, screen dark | 3.7 W |
-| Now, screen dark and locked | about 0.6 W |
-| Now, the chip in its deepest state | about 0.4 W |
+| Now, screen dark, macOS awake | 0.6 to 0.7 W |
+| Now, macOS asleep (off by default) | 0.60 W, weighed over half an hour |
 | Android, screen dark | about 0.4 W |
 | Screen on, nothing to do | 2.2 to 2.5 W |
 

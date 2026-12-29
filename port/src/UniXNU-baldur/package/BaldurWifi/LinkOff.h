@@ -7,6 +7,7 @@
 // Order: Linux, pcie-designware-host.c (dw_pcie_suspend_noirq), pcie-qcom.c and phy-qcom-qmp-pcie.c; bits and domains: gcc-kaanapali.c.
 #pragma once
 #include <stdint.h>
+#include "ClockVotes.h"
 
 namespace baldur_link {
 
@@ -34,6 +35,11 @@ template <class Board> class LinkOff {
     Board &board_;
     void set(Area area, uint32_t at, uint32_t bits) { board_.write(area, at, board_.read(area, at) | bits); }
     void clear(Area area, uint32_t at, uint32_t bits) { board_.write(area, at, board_.read(area, at) & ~bits); }
+    void unvote(uint32_t at, uint32_t bits)
+    {
+        const BaldurClockVotes turn;                            // the other drivers' votes are in the same words
+        clear(Votes, at, bits);
+    }
 
 public:
     uint32_t state = 0, polls = 0;
@@ -67,9 +73,9 @@ public:
         board_.write(Phy, kPhyPowerDown, 0);
         set(Parf, kParfPhyCtrl, 1u);
 
-        clear(Votes, kVotesB, kVotesBBits | kPipeVote);
-        clear(Votes, kVotesA, votesA);
-        clear(Votes, kVotesC, kVotesCBits);
+        unvote(kVotesB, kVotesBBits | kPipeVote);
+        unvote(kVotesA, votesA);
+        unvote(kVotesC, kVotesCBits);
         votesGone = !(board_.read(Votes, kVotesB) & (kVotesBBits | kPipeVote)) && !(board_.read(Votes, kVotesA) & votesA) &&
                     !(board_.read(Votes, kVotesC) & kVotesCBits);
         board_.wait(10);

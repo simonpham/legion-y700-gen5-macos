@@ -11,6 +11,7 @@ and not tried (it wants an AP500U and the panel at 120 Hz).
 | `TouchNative.h`, `TouchScreenHid.h` | contacts as a HID touch screen |
 | `TouchGesture.h`, `TouchHid.h` | contacts as a pointer |
 | `TouchLatch.h` | when the controller has to be read at all |
+| `TouchLine.h` | its announcement as an interrupt |
 
 Boot arguments are listed at the top of `BaldurTouch.cpp`. The firmware comes out of the tablet's own vendor partition and is not in this repository.
 
@@ -29,6 +30,18 @@ before. Only while nobody touches the screen it is read 62 times a second instea
 always set and one that dies half way.
 
 Log: `BALDUR Touch: announcements believed: N changes announced, M not; R reads, S spared`. Off with `baldur-touch-latch=0`.
+
+## The announcement as an interrupt
+
+Looking at the bit still costs a turn of the loop: 209 a second on a lit tablet that nobody touches, each with a timer. `baldur-touch-line=1`, or live
+`debug.baldur_touch_line`, lets the pin controller tell instead (`TouchLine.h`): the pin rings at its rising edge, as Lenovo's device tree says, on the line all pins
+share (INTID 240, SPI 208, level). INTID 888 is the serial engine's own interrupt, not this one.
+
+The rest stays as it is: the bit has to prove itself with 200 reports, and a line that is mute, does not stop (another pin's bit) or whose announcements are missing is
+given up; the loop then looks at the bit again. In the test (`tests/touch_line.cpp`) the loop turns 9 times a second at rest and 251 times with a moving finger, against
+607, and a finger waits 1.3 ms at the most instead of 4.1. The line is masked while the controller sleeps with the glass.
+
+Off until it has run on the tablet. State: `sysctl debug.baldur_touch_state` ("line on, N rings, M of others"), log: `BALDUR Touch: the pin's line is on`.
 
 `baldur-touch-chunk=N` (default 64, as before; up to 4096): bytes per SRAM write of the firmware download. 4096 means one DMA transfer per
 write and saves about 290 ms of the 720 ms download (host test: 56 instead of 966 transfers); the log line `firmware ... in N ms, 4096-byte writes`

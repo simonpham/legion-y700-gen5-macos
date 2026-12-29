@@ -66,7 +66,7 @@ static void checkUp(Board &b, Route route)
   }
   // Every byte reached the chip at its speed: only the core's own speed command, sent at the old one, is garbage to it.
   CHECK(b.chip.garbage == (speed == 3200000 ? 5u : 0u) && b.chip.junk == 0 && b.chip.beforeBoot == 0);
-  CHECK(b.unclocked == 0 && b.overruns == 0 && b.badPinWrites == 0 && b.votesCleared == 0);
+  CHECK(b.unclocked == 0 && b.overruns == 0 && b.badPinWrites == 0 && b.votesCleared == 0 && b.votesWithdrawn == 0);
   CHECK(gB.port.txTimeouts == 0 && gB.port.droppedPackets <= (route == Route::peripheral ? 8u : 1u));
   for (unsigned i = kPinCts; i <= kPinRx; ++i) CHECK(b.pinFunction(kPins[i].gpio) == 1);
 }
@@ -368,6 +368,137 @@ static void testRaw()
   CHECK(b->safe());
 }
 
+// Sleeps without the engine, in the middle of everything the controller has to say: whatever the chip's main supply leaves of the engine,
+// every byte arrives, and nothing touches the engine while it has no clocks.
+static void testRest()
+{
+  for (const uint32_t speed : {3200000u, 115200u})
+    for (unsigned supply = 0; supply < 2; ++supply) {   // 0: it stayed, only the clocks went; 1: the engine has forgotten everything
+      auto b = board();
+      const Hw hw = hwFor(*b);
+      b->gcc[kGccVote] = 0x0be00000u;                   // the others' votes in the same word
+      CHECK(bringUp(gB, hw, options(speed == 3200000 ? Route::mainline : Route::slow), fwFor(*b), gNvm, sizeof gNvm) == kBtOk && gB.port.baud == speed);
+      Port &p = gB.port;
+      static uint8_t stream[4096];
+      p.boundary.reset();
+      p.rawHave = 0;
+      p.raw = stream;
+      p.rawCap = sizeof stream;
+      b->tail = 9;
+      b->chip.sentToHost.clear();
+      std::mt19937 random(11 + supply);
+      Bytes expected, got;
+      unsigned rests = 0, held = 0, commands = 0;
+      const auto take = [&] {
+        (void)portPoll(p);
+        got.insert(got.end(), stream, stream + p.rawHave);
+        p.rawHave = 0;
+      };
+      const size_t logged = b->chip.log.size();
+      const unsigned errors = b->lineErrors;            // the changes of speed in the bring-up
+      for (unsigned round = 0; round < 150; ++round) {
+        Bytes packet = {kH4Event, 0x3e, uint8_t(random() % 256)};
+        for (unsigned i = 0; i < packet[2]; ++i) packet.push_back(uint8_t(random()));
+        expected.insert(expected.end(), packet.begin(), packet.end());
+        b->chip.packets.push_back({b->chip.baud, packet});
+        for (unsigned i = random() % 200; i; --i) {
+          take();
+          hw.udelay(hw.ctx, 5);
+        }
+        if (const char *why = uartRest(gB, hw)) {
+          std::printf("rest refused: %s\n", why);
+          CHECK(false);
+          break;
+        }
+        ++rests;
+        CHECK(!p.boundary.stats().resyncs && b->g(kGccVote) == 0x0be00000u && !b->rfr() && b->pinFunction(26) == 0);
+        packet = {kH4Event, 0x05, 4, 0, 1, 0, 0x13};    // something happens meanwhile
+        expected.insert(expected.end(), packet.begin(), packet.end());
+        b->chip.packets.push_back({b->chip.baud, packet});
+        const size_t before = b->chip.line.size();
+        hw.msleep(hw.ctx, 5);
+        held += b->chip.line.size() >= before && !b->chip.line.empty();
+        if (supply) b->forget(false);
+        CHECK(!uartBack(gB, hw) && (gB.uart.forgotten != 0) == (supply != 0) && b->g(kGccVote) == (0x0be00000u | kVoteBits) && b->rfr());
+        for (unsigned i = kPinCts; i <= kPinRx; ++i) CHECK(b->pinFunction(kPins[i].gpio) == 1);
+        if (round % 3 == 0) {                           // and the other way round
+          uint8_t cmd[4];
+          CHECK(portSend(p, cmd, cmdPlain(cmd, sizeof cmd, kOpReadLocalVersion), 1000) == 0);
+          ++commands;
+        }
+      }
+      for (unsigned quiet = 0, n = 0; quiet < 50 && n < 200000; ++n) {   // at most 20 s
+        take();
+        hw.udelay(hw.ctx, 100);
+        quiet = b->chip.packets.empty() && b->chip.line.empty() ? quiet + 1 : 0;
+      }
+      CHECK(b->chip.log.size() == logged + commands && got.size() == expected.size() + 15 * commands);
+      CHECK(got == b->chip.sentToHost);
+      CHECK(rests == 150 && held == rests && b->lostBytes == 0 && b->unclocked == 0 && b->overruns == 0 && b->lineErrors == errors && b->chip.junk == 0);
+      CHECK(b->badPinWrites == 0 && p.boundary.stats().resyncs == 0 && gB.up);
+
+      // It says no, and works on, when the controller does not take what is on its way to it,
+      uint8_t cmd[4];
+      const unsigned n = cmdPlain(cmd, sizeof cmd, kOpReadLocalVersion);
+      const auto worksOn = [&] {
+        CHECK(!gB.uart.resting && b->g(kGccVote) == (0x0be00000u | kVoteBits) && b->rfr() && b->pinFunction(25) == 1 && b->pinFunction(26) == 1);
+        take();
+        got.clear();
+        CHECK(portSend(p, cmd, n, 1000) == 0);
+        for (unsigned i = 0; i < 100; ++i) {
+          take();
+          hw.udelay(hw.ctx, 100);
+        }
+        CHECK(got.size() == 15 && b->unclocked == 0 && b->lostBytes == 0);
+      };
+      detail::seWr(p, kUartTxTransLen, n, "a packet");
+      detail::seWr(p, kMCmd0, kUartStartTx << kOpcodeShift, "a packet");
+      b->chip.holdUntil = b->us() + 300000;
+      detail::seWr(p, kTxFifo, packWord(cmd, n), "a packet");
+      CHECK(uartRest(gB, hw) != nullptr);
+      hw.msleep(hw.ctx, 400);
+      for (unsigned i = 0; i < 100; ++i) take(), hw.udelay(hw.ctx, 100);
+      worksOn();
+      // when nobody takes what it has sent,
+      p.rawCap = 8;
+      p.rawHave = 4;
+      b->chip.packets.push_back({b->chip.baud, {kH4Event, 0x05, 4, 0, 1, 0, 0x13}});
+      hw.msleep(hw.ctx, 3);
+      CHECK(uartRest(gB, hw) != nullptr);
+      p.rawCap = sizeof stream;
+      worksOn();
+      // and when it does not stop sending.
+      b->tail = 1u << 30;
+      for (unsigned i = 0; i < 400; ++i) b->chip.packets.push_back({b->chip.baud, Bytes(100, 0x04)});
+      p.raw = nullptr;                                  // the decoder takes all of it
+      CHECK(uartRest(gB, hw) != nullptr && !gB.uart.resting && b->unclocked == 0);
+      b->chip.packets.clear();
+      b->chip.line.clear();
+      b->tail = 0;
+      (void)portPoll(p);
+
+      // What cannot come back is taken down safely: a clock that stays off, an engine that is no UART any more.
+      if (supply) {
+        CHECK(!uartRest(gB, hw));
+        b->forget(true);
+        CHECK(uartBack(gB, hw) != nullptr);
+      } else {
+        CHECK(!uartRest(gB, hw));
+        b->stuckBranch = true;
+        CHECK(uartBack(gB, hw) != nullptr);
+      }
+      safeOff(gB, hw);
+      CHECK(b->safe() && b->unclocked == 0 && b->badPinWrites == 0);
+      // A controller that is off leaves only the votes, and the next bring-up gives them again.
+      b->stuckBranch = false;
+      b->fwRevision = 0x0266;
+      CHECK(!uartRest(gB, hw) && b->g(kGccVote) == 0x0be00000u && !uartBack(gB, hw) && b->unclocked == 0);
+      CHECK(bringUp(gB, hw, options(Route::mainline), fwFor(*b), gNvm, sizeof gNvm) == kBtOk && b->unclocked == 0);
+      safeOff(gB, hw);
+      std::printf("rest: %u sleeps at %u, %s: %zu bytes, none lost\n", rests, speed, supply ? "the engine forgot everything" : "the engine kept its settings", b->chip.sentToHost.size());
+    }
+}
+
 // Random bytes into every parser: no crash, no read outside (the sanitizers watch), and the filter's output always frames.
 static void testFuzz()
 {
@@ -406,6 +537,7 @@ int main(int argc, char **argv)
   testFallback();
   testFaults();
   testRaw();
+  testRest();
   testFuzz();
   testAddress();
   std::printf("bringup_host: %d failure(s)%s\n", failures, gFolder ? ", with the tablet's own files" : "");

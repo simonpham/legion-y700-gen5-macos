@@ -9,6 +9,7 @@
 #include "BaldurWifiInternal.h"
 #include "BaldurPciePhyTable.h"
 #include "BaldurWcnPower.h"
+#include "ClockVotes.h"
 #include "EndpointState.h"
 #include "LinkOff.h"
 #include "LinkRest.h"
@@ -105,12 +106,11 @@ void pinWrite(unsigned pin, bool high)
 void setBits(const Region &region, uint32_t at, uint32_t bits) { wr32(region.va, at, rd32(region.va, at) | bits); }
 void clearBits(const Region &region, uint32_t at, uint32_t bits) { wr32(region.va, at, rd32(region.va, at) & ~bits); }
 
-// The vote registers are shared with the other drivers (audio votes in +8 too) and have no lock: a vote lost to one of them is repeated.
 bool vote(uint32_t at, uint32_t bits)
 {
-    for (unsigned i = 0; i < 5; ++i) {
+    {
+        const BaldurClockVotes turn;
         setBits(gVotes, at, bits);
-        IODelay(10);
         if ((rd32(gVotes.va, at) & bits) == bits) return true;
     }
     WLOG("clock votes +%#x: %#x of %#x", 0x52000u + at, rd32(gVotes.va, at) & bits, bits);
@@ -309,7 +309,10 @@ bool pciePowerUp()
         return false;
     }
     step("power domains and clocks of PCIe 0");
-    clearBits(gVotes, kDomainVotes, kDomainVoteBits);
+    {
+        const BaldurClockVotes turn;
+        clearBits(gVotes, kDomainVotes, kDomainVoteBits);
+    }
     if (!domainOn(kCoreDomain, "controller") || !domainOn(kPhyDomain, "PHY")) return false;
     gClocksOn = true;
     setBits(gTcsr, kReferenceClock, 1u);

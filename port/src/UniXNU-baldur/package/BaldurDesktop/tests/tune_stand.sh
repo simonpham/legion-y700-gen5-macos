@@ -29,7 +29,9 @@ cat > "$tmp/bin/sudo" <<'IN'
 while [ $# -gt 0 ]; do case $1 in -H) shift ;; -u) shift 2 ;; *) break ;; esac; done
 exec "$@"
 IN
-for t in pmset mdutil PlistBuddy ioreg logger readlink chmod ln cp killall sleep; do printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/$t"; done
+printf '#!/bin/bash\ncat "$P/chosen" 2>/dev/null || true\n' > "$tmp/bin/ioreg"            # the boot words
+printf '#!/bin/bash\necho "$*" >> "$P/mdutil"\n[ ! -e "$P/mdutil-fails" ]\n' > "$tmp/bin/mdutil"
+for t in pmset PlistBuddy logger readlink chmod ln cp killall sleep; do printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/$t"; done
 echo '#!/bin/sh' > "$tmp/bin/id"; echo 'echo 501' >> "$tmp/bin/id"
 for t in touch rm grep sed head cmp basename; do ln -s "$(command -v $t)" "$tmp/bin/$t"; done
 chmod +x "$tmp"/bin/{defaults,sudo,launchctl,pmset,mdutil,PlistBuddy,ioreg,logger,readlink,chmod,ln,cp,killall,sleep,id}

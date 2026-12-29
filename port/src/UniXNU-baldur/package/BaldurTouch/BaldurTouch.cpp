@@ -36,6 +36,7 @@ extern const uint8_t baldur_touch_fw[];
 extern const uint32_t baldur_touch_fw_len;
 }
 #include "BaldurTouchBoard.h"
+#include "../BaldurQcom/ClockVotes.h"
 #include "BaldurGpiSpi.h"
 #include "BaldurHidDevice.h"
 #include "TouchHid.h"
@@ -44,6 +45,7 @@ extern const uint32_t baldur_touch_fw_len;
 #include "PenReport.h"
 #include "TouchHealth.h"
 #include "TouchLatch.h"
+#include "TouchLine.h"
 #include "TouchCharger.h"
 #include "../BaldurPlatform/BaldurSwitch.h"
 #include "../BaldurGopDisplay/PanelTurn.h"
@@ -57,6 +59,7 @@ extern "C" void baldur_light_touched(void) __attribute__((weak_import));   // pa
 extern "C" int baldur_platform_usb_online(void) __attribute__((weak_import));   // the battery driver's: 1 a charger or a computer, 0 none, -1 not known yet
 extern "C" void baldur_scan_wake(void) __attribute__((weak_import));   // the display driver's: the full refresh rate again
 extern "C" uint32_t baldur_panel_turn(void);   // the display driver's: a landscape display on the upright panel
+extern "C" IOReturn armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *context), armcpu_spi_mask(uint32_t intid, bool masked);     // UniXNU ArmCpu
 
 namespace {
 
@@ -67,6 +70,9 @@ constexpr unsigned kClockDivider = 4u;   // 4.8 MHz
 uint32_t gStarted = 0, gMode = 3, gPen = 0, gLatchOn = 1, gChunk = 0;
 volatile uint32_t gRest, gResting, gRunning;                        // sleep with the glass: asked by the panel's thread; done by worker(), which is there to do it
 baldur_touch::Latch gLatch;
+baldur_touch::Line gLine;                                           // the pin's announcements as interrupts (TouchLine.h)
+volatile uint32_t gLineWanted, gLineStorm;                          // baldur-touch-line=1 or debug.baldur_touch_line: off until it has run on the tablet
+bool gLineOn;                                                       // worker()'s alone
 static_assert(baldur_pen::kFrame == NVT_FRAME_LEN && baldur_pen::kAt == NVT_COORD_BUF_LEN, "where the pen's block is");
 
 struct Region {
@@ -144,7 +150,10 @@ bool startBus()
     IOLog("BALDUR Touch: vote=%#x dfsr=%#x dfs0=%llu dfs1=%llu pin48=%#x reset ctl=%#x io=%#x irq ctl=%#x io=%#x\n", vote,
           rd32(t.gccS0.va, rcg + TB_RCG_DFSR_CMD), levelHz[0], levelHz[1], rd32(t.spiPins.va, 0), rd32(t.resetPin.va, 0),
           rd32(t.resetPin.va, 4), rd32(t.irqPin.va, 0), rd32(t.irqPin.va, 4));
-    wr32(t.gccVote.va, voteOff, vote | TB_VOTE_ALL);
+    {
+        const BaldurClockVotes turn;                            // Bluetooth's and PCIe's votes are in the same word
+        wr32(t.gccVote.va, voteOff, rd32(t.gccVote.va, voteOff) | TB_VOTE_ALL);
+    }
     const uint32_t halts[4] = {TB_HALT_M_AHB & 0xfffu, TB_HALT_S_AHB & 0xfffu, TB_HALT_CORE & 0xfffu, TB_HALT_CORE_2X & 0xfffu};
     bool on = false;
     for (unsigned n = 0; n < 200u && !on; ++n) {
@@ -164,11 +173,11 @@ bool startBus()
     wr32(t.irqPin.va, 0, tb_pin_cfg(0u, 0u));
     if (gLatchOn) {
         using namespace baldur_touch;
-        const uint32_t was = rd32(t.irqPin.va, kPinInterrupt);
-        wr32(t.irqPin.va, kPinInterrupt, latching(was));
+        const uint32_t was = rd32(t.irqPin.va, kPinInterrupt), wanted = gLineOn ? ringing(was) : latching(was);
+        wr32(t.irqPin.va, kPinInterrupt, wanted);
         wr32(t.irqPin.va, kPinStatus, 0);
         const uint32_t is = rd32(t.irqPin.va, kPinInterrupt);
-        gLatch.possible = is == latching(was);
+        gLatch.possible = is == wanted;
         IOLog("BALDUR Touch: interrupt pin %#x -> %#x, status %#x\n", was, is, rd32(t.irqPin.va, kPinStatus));
     }
     // Reset: GPIO input with the vendor's pull-up (16 mA code 7). Wait only when this released it.
@@ -192,6 +201,60 @@ void pulseReset()
     wr32(t.resetPin.va, 4, 2u);
     IOSleep(50);
     IOLog("BALDUR Touch: reset pulsed, io=%#x irq io=%#x\n", rd32(t.resetPin.va, 4), rd32(t.irqPin.va, 4));
+}
+
+// ---- the pin's line (TouchLine.h)
+
+struct TouchPin {
+    bool set() const {return rd32(gT->irqPin.va, baldur_touch::kPinStatus) & 1u;}
+    void clear() const {wr32(gT->irqPin.va, baldur_touch::kPinStatus, 0), (void)set();}      // and read, so that the line is down when the interrupt ends
+    void pause() const {IODelay(20);}
+};
+
+void pinRings(void *)                                               // the interrupt, for every pin of the pin controller
+{
+    using namespace baldur_touch;
+    const Line::Ring ring = gLine.rings(TouchPin {}, nowMs());
+    if (ring == Line::Ring::Other) return;
+    if (ring == Line::Ring::TooMany) {
+        (void)armcpu_spi_mask(kPinsLine, true);
+        __atomic_store_n(&gLineStorm, 1u, __ATOMIC_SEQ_CST);
+    }
+    thread_wakeup(&gLine.rung);
+}
+
+void useLine(bool on, const char *why)
+{
+    using namespace baldur_touch;
+    static bool attached;
+    const uintptr_t pin = gT->irqPin.va;
+    IOReturn rc = kIOReturnSuccess;
+    if (on) {
+        gLine.mute = 0;
+        __atomic_store_n(&gLineStorm, 0u, __ATOMIC_SEQ_CST);
+        const uint32_t wanted = ringing(rd32(pin, kPinInterrupt));
+        wr32(pin, kPinInterrupt, wanted);
+        wr32(pin, kPinStatus, 0);
+        if (rd32(pin, kPinInterrupt) != wanted) rc = kIOReturnNotWritable;
+        else rc = attached ? armcpu_spi_mask(kPinsLine, false) : armcpu_spi_share(kPinsLine, pinRings, nullptr);
+        attached = attached || rc == kIOReturnSuccess;
+    }
+    gLineOn = on && rc == kIOReturnSuccess;
+    if (!gLineOn) {
+        if (attached) (void)armcpu_spi_mask(kPinsLine, true);
+        wr32(pin, kPinInterrupt, latching(rd32(pin, kPinInterrupt)));
+        wr32(pin, kPinStatus, 0);
+        __atomic_store_n(&gLineWanted, 0u, __ATOMIC_RELEASE);
+    }
+    gLatch.restMs = gLineOn ? Line::kRestMs : Latch::kRestMs;
+    IOLog("BALDUR Touch: the pin's line is %s (%s, rc=%#x), pin %#x; %u rings so far, %u of other pins\n", gLineOn ? "on" : "off", why, rc, rd32(pin, kPinInterrupt),
+          gLine.ours, gLine.others);
+}
+
+void nudge()                                                        // to the thread in waitForReport()
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);                        // what was asked for before, then the look whether somebody waits
+    thread_wakeup(&gLine.rung);
 }
 
 bool identify(bool engReset)
@@ -249,7 +312,7 @@ bool loadFirmware()
     if (rc) return false;
     ++gScan.loads;
     gCharger.loaded();
-    if (gLatch.possible) wr32(t.irqPin.va, baldur_touch::kPinStatus, 0);    // what it announced while it started is no report
+    if (gLatch.possible) wr32(t.irqPin.va, baldur_touch::kPinStatus, 0), (void)gLine.take();    // what it announced while it started is no report
     rc = nvt_get_fw_info_nt36536(&c, &t.info);
     IOLog("BALDUR Touch: info rc=%d version=%02x type=%02x protocol=%02x PID=%04x range=%ux%u nodes=%ux%u\n", rc, t.info.fw_ver,
           t.info.fw_type, t.info.fw_eventbuf_prot, t.info.pid, t.info.abs_x_max, t.info.abs_y_max, t.info.x_num, t.info.y_num);
@@ -270,14 +333,25 @@ void lookAtScan()
         IOLog("BALDUR Touch: %s: state %02x, %u of %u raw bytes changed in 40 ms (load %u, wake %u)\n", changed ? "it scans" : "it does NOT scan", state, changed,
               unsigned(sizeof after), gScan.loads, gScan.wakes);
 }
+struct sysctl_oid gLineOid;
+int lineSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    uint32_t wanted;
+    int changed;
+    const int error = baldur_switch::number(oid, request, __atomic_load_n(&gLineWanted, __ATOMIC_ACQUIRE), 0, 1, &wanted, &changed);
+    if (!error && changed) __atomic_store_n(&gLineWanted, wanted, __ATOMIC_RELEASE), nudge();
+    return error;
+}
 struct sysctl_oid gScanOid;
 int scanSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
 {
-    char text[200];
+    char text[280];
     int changed = 0;
-    snprintf(text, sizeof text, "%s, state %02x, %u of 64 changed; %u loads, %u wakes, lost %u times; knows of %s", !gScan.atMs ? "not looked yet" : gScan.changed ? "scans" : "does not scan",
+    snprintf(text, sizeof text, "%s, state %02x, %u of 64 changed; %u loads, %u wakes, lost %u times; knows of %s; %u reads, %u spared, %s; line %s, %u rings, %u of others",
+             !gScan.atMs ? "not looked yet" : gScan.changed ? "scans" : "does not scan",
              gScan.state, gScan.changed, gScan.loads, gScan.wakes, gScan.lost,
-             gCharger.known() < 0 ? "nothing about a charger" : gCharger.known() ? "a charger" : "no charger");
+             gCharger.known() < 0 ? "nothing about a charger" : gCharger.known() ? "a charger" : "no charger", gLatch.reads, gLatch.spared,
+             gLatch.believed ? "believed" : gLatch.ended ? "not to be relied on" : "on trial", gLineOn ? "on" : "off", gLine.ours, gLine.others);
     return request->newptr ? EPERM : sysctl_io_string(request, text, sizeof text, 0, &changed);
 }
 void scanStart()
@@ -292,6 +366,7 @@ void scanStart()
     gScanOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gScanOid);
     baldur_switch::publish(gChargerOid, "baldur_touch_charger", chargerSysctl, "1: the touch controller is told when a charger is there", baldur_switch::Who::Screen);
+    baldur_switch::publish(gLineOid, "baldur_touch_line", lineSysctl, "1: the touch controller announces its reports by an interrupt, nobody looks for them", baldur_switch::Who::Screen);
 }
 
 void penOn()   // what Android's driver sends for its "pen support" (nvt_support_pen_set): host command 0x7b, 1
@@ -490,10 +565,19 @@ void keysStart(IOService *platform)
 // The touch controller is a part of the panel's own chip and sleeps with the glass (PanelSleep.h): told so before the glass is (host command 0x11, "deep
 // sleep"), and given its firmware again when there are pictures again, as Linux and Android do it. Nothing is read from it meanwhile.
 bool askedToRest() {return __atomic_load_n(&gRest, __ATOMIC_ACQUIRE);}
+void waitForReport(uint64_t ms)                                     // or until somebody wants this thread (nudge)
+{
+    (void)assert_wait_timeout(&gLine.rung, THREAD_UNINT, uint32_t(ms), NSEC_PER_MSEC);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);                        // that somebody waits here, then the look whether there is something already
+    if (gLine.waiting() || askedToRest() || __atomic_load_n(&gAsked, __ATOMIC_ACQUIRE) || __atomic_load_n(&gLineStorm, __ATOMIC_ACQUIRE))
+        (void)clear_wait(current_thread(), THREAD_AWAKENED);
+    (void)thread_block(THREAD_CONTINUE_NULL);
+}
 void restWithGlass()
 {
     static uint32_t rests, late;
     const int rc = nvt_write_byte(&gT->chip, gT->chip.event_buf_addr + 0x50u, 0x11);
+    if (gLineOn) (void)armcpu_spi_mask(baldur_touch::kPinsLine, true);          // nothing of the pins may disturb the tablet's sleep
     __atomic_store_n(&gResting, 1u, __ATOMIC_RELEASE);
     while (askedToRest()) {
         assert_wait(const_cast<uint32_t *>(&gRest), THREAD_UNINT);
@@ -501,6 +585,7 @@ void restWithGlass()
         (void)thread_block(THREAD_CONTINUE_NULL);
     }
     const uint64_t from = nowMs();
+    if (gLineOn) (void)armcpu_spi_mask(baldur_touch::kPinsLine, false);
     bool back = false;
     for (unsigned tries = 0; tries < 3u && !back && !askedToRest(); ++tries) {
         if (tries) pulseReset();
@@ -701,18 +786,23 @@ void worker(void *, wait_result_t)
             __atomic_store_n(&gAsked, 0u, __ATOMIC_RELEASE);
         }
         if (!down) tellCharger();
+        if (gLineOn && __atomic_load_n(&gLineStorm, __ATOMIC_ACQUIRE)) useLine(false, "it does not stop");
+        else if (gLineOn && gLatch.ended) useLine(false, "announcements not to be relied on");
+        else if (const bool wanted = __atomic_load_n(&gLineWanted, __ATOMIC_ACQUIRE); wanted != gLineOn && gLatch.possible) useLine(wanted, "asked for");
         // How long the turn before took, its sleep included: the most a finger that came meanwhile has waited for this loop (wakeNote below).
         const uint64_t turnBeganUs = nowUs(), lastTurnUs = turnUs;
         turnUs = turnBeganUs;
-        // The buffer always holds the current state, and the interrupt is a short pulse: only its latch can tell that there is something new.
+        // The buffer always holds the current state, and the announcement is a short pulse: only its latch or its interrupt can tell that there is something new.
         static uint8_t last[NVT_FRAME_LEN];
         bool fired = false;
         if (gLatch.possible) {
-            fired = rd32(gT->irqPin.va, baldur_touch::kPinStatus) & 1u;
-            if (fired) wr32(gT->irqPin.va, baldur_touch::kPinStatus, 0);       // before the report is read: one that comes meanwhile stays announced
+            bool dead = false;
+            fired = gLine.announced(TouchPin {}, gLineOn, dead);
+            if (dead) useLine(false, "mute");
             const bool busy = down || pen.here || palm || dark || health.doubt() || testing || __atomic_load_n(&gTestTap, __ATOMIC_ACQUIRE);
             if (!gLatch.look(fired, busy, nowMs()) && !again) {
-                IOSleep(gLatch.believed && !busy && baldur_screen_lit && !baldur_screen_lit() ? 20 : pace);
+                if (gLineOn) waitForReport(gLatch.rest(busy, nowMs()));
+                else IOSleep(gLatch.believed && !busy && baldur_screen_lit && !baldur_screen_lit() ? 20 : pace);
                 continue;
             }
             again = false;
@@ -849,9 +939,11 @@ void worker(void *, wait_result_t)
         // The hand that holds the pen: its touches count neither while the pen is near nor afterwards, until all of them are up.
         if (n && penDevice && pen.keepsFingersOut(now)) palm = true;
         else if (!n) palm = false;
+        // With the line, and as long as nothing has to be proved, the wait for the next report is at the beginning of the turn.
+        const auto turnOver = [&](unsigned ms) { if (!gLineOn || (!gLatch.believed && (n || pen.here))) IOSleep(ms); };
         if (palm) {
             if (down) release();
-            IOSleep(1);
+            turnOver(1);
             continue;
         }
         // On a dark screen a touch means nothing to macOS, and one that began there stays so until all fingers are up.
@@ -939,7 +1031,7 @@ void worker(void *, wait_result_t)
         wakeNote("macOS told");
         down = n != 0;
         pace = n || pen.here ? 1 : now - lastTouchMs < 10000u ? 2 : 4;     // a finger must not wait to be seen
-        IOSleep(pace);
+        turnOver(pace);
     }
 }
 
@@ -953,6 +1045,7 @@ extern "C" bool baldur_touch_test(uint32_t x, uint32_t y, uint32_t toX, uint32_t
     if (__atomic_load_n(&gTestTap, __ATOMIC_ACQUIRE)) return false;     // one writer: the tool that measures
     gTestTo = toY << 16 | toX;
     __atomic_store_n(&gTestTap, uint64_t(ms) << 32 | y << 16 | x, __ATOMIC_RELEASE);
+    nudge();
     return true;
 }
 
@@ -962,6 +1055,7 @@ extern "C" int baldur_touch_tell(uint8_t command, uint8_t value)
     if (!__atomic_load_n(&gRunning, __ATOMIC_ACQUIRE) || __atomic_load_n(&gAsked, __ATOMIC_ACQUIRE)) return NVT_ERR_PARAM;
     gToldRc = NVT_ERR_TIMEOUT;
     __atomic_store_n(&gAsked, 1u << 16 | uint32_t(command) << 8 | value, __ATOMIC_RELEASE);
+    nudge();
     for (unsigned n = 0; n < 100u && __atomic_load_n(&gAsked, __ATOMIC_ACQUIRE); ++n) IOSleep(5);
     return gToldRc;
 }
@@ -972,6 +1066,9 @@ extern "C" void baldur_touch_start(void)
     (void)PE_parse_boot_argn("baldur-pen", &gPen, sizeof(gPen));
     (void)PE_parse_boot_argn("baldur-touch-latch", &gLatchOn, sizeof(gLatchOn));
     (void)PE_parse_boot_argn("baldur-touch-chunk", &gChunk, sizeof(gChunk));
+    uint32_t line = 0;
+    (void)PE_parse_boot_argn("baldur-touch-line", &line, sizeof line);
+    gLineWanted = line == 1u;
     (void)PE_parse_boot_argn("baldur-touch-charger", &gChargerOn, sizeof(gChargerOn));
     if (gChargerOn > 1u) gChargerOn = 1u;
     if (gChunk > 4096u) gChunk = 4096u;   // and its command byte: one GPI DMA transfer (BaldurGpiSpi.cpp)
@@ -987,5 +1084,6 @@ extern "C" void baldur_touch_rest(bool on)
 {
     __atomic_store_n(&gRest, uint32_t(on), __ATOMIC_RELEASE);
     thread_wakeup(const_cast<uint32_t *>(&gRest));
+    nudge();
     for (unsigned n = 0; on && gRunning && n < 100u && !__atomic_load_n(&gResting, __ATOMIC_ACQUIRE); ++n) IOSleep(5);
 }

@@ -47,7 +47,10 @@ A hub, keyboards and a network adapter are recognised at the side connector; not
 6. Adds five driver rules for plain keyboards and pointers, which Apple's rules only match in safe mode.
 7. Holds each port at full power: a port that Apple's driver puts to sleep does not wake up on this controller.
 
-If a step fails, everything is undone and the controller stays off. Role switching at run time does not exist: host until restart.
+If a step fails, everything is undone and the controller stays off. The role changes at run time only with `baldur-usb-role` (below).
+
+Before macOS sleeps the host is taken down, and its clocks and the PHY's reference clock are switched off with it (ff8621f). Before that they went back to how the boot
+loader had left them, which was on.
 
 ## The rule for the lines (`baldur-usb-port=2`, kernel 128)
 

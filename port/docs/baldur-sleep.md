@@ -50,7 +50,7 @@ Judged by reading the code. "Freeze": what happens at level 1, and at 2 and 3 to
 |---|---|---|
 | UFS | survives: commands finish in memory, the interrupt waits | the same; no hibern8, no rail change |
 | Wi-Fi | survives; the access point may drop a long sleeper (group key) | no hooks; `onLinkLost` leads to a new join. AWDL knows sleep |
-| Bluetooth | survives, chip stays powered | no hooks; devices may have to reconnect |
+| Bluetooth | survives, chip stays powered; its line is parked when the main supply may go (stage 4) | the same; devices may have to reconnect |
 | touch | survives: polled, controller keeps power and firmware | the same |
 | display (GOP), backlight | survive: panel controller stays on, backlight off before | the same; never the black panel of Gen 4 with state 3, because nothing loses power |
 | GPU | survives | `iceland_gpu_sleep` around it |
@@ -232,7 +232,7 @@ because nobody else could have asked. Afterwards the memory's driver sends its o
 | 1 | nothing, only the witness |
 | 2 | the sound block's bus (`LP0`) |
 | 3 | the display's, video's and cameras' way to the memory (`MM0`) and the way to everybody's settings (`CN0`) too: the boot program's requests, given back as it left them |
-| 4 (written 30 December, not run) | the memory itself and the way there (`MC0 SH0 SN0`), the serial engines' way (`QUP1`), and `xo.lvl`: nothing of ours holds the main supply. Only while the storage and the graphics block rest, the radio is off and the system cache keeps its slice 12; else the sleep stays at 3 and the log says why |
+| 4 (written 30 December, not run) | the memory itself and the way there (`MC0 SH0 SN0`), the serial engines' way (`QUP1`), and `xo.lvl`: nothing of ours holds the main supply. Only while the storage and the graphics block rest, the radio is off, Bluetooth's serial line rests and the system cache keeps its slice 12; else the sleep stays at 3 and the log says why |
 
 **The memory rests too.** Until 30 December it kept the clock of the last moment awake for the whole sleep, up to 2092 MHz. Now its driver takes its own request back
 first (`baldur_memory_rest`), and the log says at what clock the memory ran when the cores went.
@@ -249,6 +249,8 @@ Read on 29 and 30 December 2026 in yzddmr6/onepluspad-2pro-macos (SM8750), where
 | the charger's processor (SOCCP) parked (here it sleeps by itself: 48 times in the first minute, by its own count, 30 December) | the boot program leaves it running without a bus request of its own. With all buses at 0 it, and the tablet, did not come back. Until it is parked, `SN3 SN0 SH1 SH0 MC0 ACV` keep a small request asleep | Android tells it "sleep" and "wake up" by bits 9 and 10 of its smp2p word (`remoteproc-soccp`, "wake-ack" answers); we send neither |
 | the storage at rest | its controller, its link and its address unit lose what they know with the main supply | `baldur-sleep-storage=1`: the last core sends the link into Hibern8 and stops the nine clocks; `=2`: the two power domains go too, with their registers kept. On the way back everything is compared before the first command; if a register is lost, the machine stops instead of writing. Written and tested against a model on 30 December, not run |
 | the graphics block at rest | its clock controller, its address unit and its clock hang on the main supply; without its settings the block would read and write memory untranslated | its controller goes into the slumber of `baldur-gpupower=4` before the cores stop; the last core notes the address unit and brings it back before anybody can draw (`GpuKept.h`). If that fails, the machine stops. The order is yzddmr6's. Written on 30 December, not run |
+| Bluetooth's serial line at rest | the engine loses its clock, and a byte the chip sends then is gone: the stream has lost its place and Bluetooth is dead until the next start | `uartRest` / `uartBack` (`BtBringup.h`), asked for by a thread before and after (`baldur_bluetooth_rest`): the chip is told to wait by a plain output that needs no engine, what it had begun is taken in, the clock votes go. Afterwards the engine gets all its settings again, whether it lost them or not; the log says how many. The controller stays on with its connections. If the line cannot rest the sleep stays at stage 3. On this Mac: 877 such sleeps under a talking client, the engine empty after each, no byte lost. Not run on the tablet |
+| touch, amplifiers, motor, backlight | their engines hang on the same supply | idle in a sleep. Linux writes their settings once at the start, so they should keep them; the lab compares (`SleepKept.h`) |
 | `mmcx.lvl` stays | the display controller forgets everything without it: a black panel after the first sleep | nothing to do |
 | `xo.lvl` 0 asleep, 3 in the waking list | else the clock has no request of ours after the first sleep | |
 | the boot program's own requests 0 asleep, its value again in the waking list | the controller keeps them for ever: here `SN0 MM0 CN0 CN1 CE0 IP0 QUP0 QUP1 QUP4 CO0 QPC0 ACV` | `requests` in the log names them |

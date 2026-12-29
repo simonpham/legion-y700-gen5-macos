@@ -8,12 +8,13 @@ namespace baldur_idle {
 struct Weight {                         // one reading
     int32_t uah, mv;                    // charge left in microampere-hours, voltage
     uint64_t ms;                        // when, by a clock that goes on in a sleep
+    int32_t full;                       // what the battery calls full, microampere-hours; 0: not known
 };
 struct Weighed {                        // what lies between readings, added up
     int64_t energy;                     // microampere-hours x millivolts
     int64_t uah;
     uint64_t ms;
-    uint32_t times;
+    uint32_t times, above;              // above: how many of them began with more in the battery than it calls full
 
     // False: no time between them, or a reading that cannot be one.
     bool add(const Weight &from, const Weight &to)
@@ -24,8 +25,11 @@ struct Weighed {                        // what lies between readings, added up
         uah += gone;
         ms += to.ms - from.ms;
         ++times;
+        above += from.full > 0 && from.uah > from.full;
         return true;
     }
+    // On a charger the counter goes above full, and up there it falls faster than the current says: such a weighing is not one.
+    bool sure() const { return times && !above; }
     int32_t milliwatts() const { return ms ? int32_t(energy * 36 / 10 / int64_t(ms)) : 0; }
 };
 

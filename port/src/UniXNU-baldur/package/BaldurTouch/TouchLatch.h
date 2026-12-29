@@ -32,6 +32,7 @@ struct Latch {
   uint32_t reads = 0, spared = 0;
   bool owed = false;                               // the last change was not announced yet: the pulse may have come just after the look
   uint64_t readAt = 0;
+  uint64_t restMs = kRestMs;                       // TouchLine.h has a longer one
 
   // One look at the pin. `fired`: the bit was set (the caller has cleared it, before reading). `busy`: a finger or a pen is there, or something
   // else has to go on by itself. True: read now.
@@ -41,11 +42,17 @@ struct Latch {
       owed = false;
       note(fired);
     }
-    const uint64_t least = believed ? (busy ? kBusyMs : kRestMs) : busy || ended ? 0 : kUnprovenRestMs;
-    const bool read = fired || now - readAt >= least;
+    const bool read = fired || now - readAt >= least(busy);
     if (read) readAt = now, ++reads;
     else ++spared;
     return read;
+  }
+
+  // How long nobody has to look, unless there is an announcement.
+  uint64_t rest(bool busy, uint64_t now) const
+  {
+    const uint64_t wait = least(busy), past = now - readAt;
+    return past < wait ? wait - past : 1;
   }
 
   // What was read: is it something else than last time? Only good reports count.
@@ -57,6 +64,7 @@ struct Latch {
   }
 
  private:
+  uint64_t least(bool busy) const { return believed ? (busy ? kBusyMs : restMs) : busy || ended ? 0 : kUnprovenRestMs; }
   void note(bool yes)
   {
     if (ended) return;

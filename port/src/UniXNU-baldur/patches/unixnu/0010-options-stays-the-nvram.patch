@@ -1,0 +1,50 @@
+Subject: [PATCH] ArmDTPlatform: /options stays the real NVRAM
+
+Programs find NVRAM by its path in the device tree (IODeviceTree:/options). The platform expert puts IODTNVRAM there, and a moment later the
+plain nubs for the top level are made, one of them from /options as well: it takes the place of IODTNVRAM in that plane. Reads go to a node
+that knows only boot-args, writes end with kIOReturnUnsupported ("nvram a=1": unsupported function).
+
+Seen on 30 December 2026: powerd cannot keep the battery's record there ("Failed to write root dict to NVRAM") and tries again every four
+seconds as long as the tablet is on, and System Settings says "Service Recommended" without a maximum capacity. On a Mac /options is
+IODTNVRAM in that plane.
+
+/options is left out of the nubs, as in Apple's own platform experts. And the variables get the whole bank, 8 KB instead of 2: a Mac used for
+a while keeps 7 KB there.
+
+What is written lasts until the next start: no controller keeps the bank yet.
+
+Test: tests/nvram_path.py. On the tablet: "ioreg -p IODeviceTree" shows IODTNVRAM at options, and system_profiler SPPowerDataType a capacity.
+---
+--- a/drivers/ArmDTPlatform/ArmDTPlatform.cpp
++++ b/drivers/ArmDTPlatform/ArmDTPlatform.cpp
+@@ -142,9 +142,15 @@
+   return "()";
+ }
+ 
++// /options must not get a plain nub. IODTPlatformExpert has put the
++// real IODTNVRAM there a moment earlier, and a nub made from an entry takes its
++// place in the device-tree plane. Programs find NVRAM by that path
++// (IODeviceTree:/options), and a nub refuses every write with
++// kIOReturnUnsupported: powerd then tries to keep the battery's history every
++// few seconds for ever, and macOS says "Service Recommended".
+ const char *ArmDTPlatform::excludeList (void)
+ {
+-  return "()";
++  return "('options')";
+ }
+ 
+ bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -33,9 +33,8 @@
+ 
+     image = bytearray(8192)
+     image[:16] = header(b'nvram', 32)
+-    image[32:48] = header(b'common', 16 + 2048)
+-    free_at = 32 + 16 + 2048
+-    image[free_at:free_at + 16] = header(b'free', len(image) - free_at)
++    # The rest of the bank is for the variables: macOS keeps 4 to 7 KB there (battery history, Bluetooth, sound volume, installer).
++    image[32:48] = header(b'common', len(image) - 32)
+     struct.pack_into('<I', image, 16, zlib.adler32(image[20:]))
+     return [('nvram-bank-size', struct.pack('<I', len(image))),
+             ('nvram-bank-count', struct.pack('<I', 1)),

@@ -110,6 +110,7 @@ _Bool native_ufs_rest_open(void) __attribute__((weak_import));                  
 const char *native_ufs_rest(_Bool domains, uint32_t *code) __attribute__((weak_import));    // the last core
 const char *native_ufs_wake(uint32_t *code) __attribute__((weak_import));
 _Bool native_ufs_resting(void) __attribute__((weak_import));
+_Bool baldur_bluetooth_rest(_Bool rest, const char **why) __attribute__((weak_import));     // package/BaldurBluetooth: its serial line
 _Bool iceland_gpu_rest(void) __attribute__((weak_import));                                  // package/adreno840: its controller stops, before the cores do
 _Bool iceland_gpu_keep(const char **why) __attribute__((weak_import));                      // the last core: its settings are noted; WHY not
 const char *iceland_gpu_back(uint32_t *lost) __attribute__((weak_import));                  // the same core afterwards; not nullptr: never use it again
@@ -346,6 +347,9 @@ void graphicsOut()
     panic("BALDUR Sleep: %s", text);
 }
 
+// Bluetooth's serial line loses its clock with that supply, and whatever the controller sends then. A thread asks before and after.
+struct { bool asked, rests; const char *why; } gSerial;
+
 // How far the sleeping list may go this time.
 uint32_t stageNow(const QcomRpmhAsked *asked, unsigned count)
 {
@@ -355,7 +359,7 @@ uint32_t stageNow(const QcomRpmhAsked *asked, unsigned count)
     if (wanted < baldur_lists::kLast) return wanted;
     bool way = !gRadioWay;                              // unknown: then it may stand
     for (unsigned i = 0; i < count; ++i) way = way || (asked[i].address == gRadioWay && (!asked[i].acknowledged || asked[i].value & baldur_lists::kTraffic));
-    gHeldBack = baldur_lists::last({gStore.rests, !way, &baldur_llcc_island && baldur_llcc_island(), gGraphics.rests});
+    gHeldBack = baldur_lists::last({gStore.rests, !way, &baldur_llcc_island && baldur_llcc_island(), gGraphics.rests, gSerial.rests});
     return gHeldBack ? baldur_lists::kLast - 1 : wanted;
 }
 
@@ -473,8 +477,12 @@ void before()               // a thread; the last chance to say something
     }
     gKeeps = gLab && gDeep && gKeptChip.open();
     gGraphics = {};
-    gGraphics.asked = gDeep && gLists && gListsProven && gListsWanted >= baldur_lists::kLast && &iceland_gpu_rest && &iceland_gpu_keep && &iceland_gpu_back;
+    const bool all = gDeep && gLists && gListsProven && gListsWanted >= baldur_lists::kLast;       // then the main supply may go
+    gGraphics.asked = all && &iceland_gpu_rest && &iceland_gpu_keep && &iceland_gpu_back;
     if (gGraphics.asked && !iceland_gpu_rest()) LOG("the graphics block does not come to rest");
+    gSerial = {};
+    gSerial.asked = all && &baldur_bluetooth_rest;
+    gSerial.rests = !&baldur_bluetooth_rest || (all && baldur_bluetooth_rest(true, &gSerial.why));
     gWitness = {};
     if (&baldur_memory_rest && !baldur_memory_rest(true, &gWitness.address, &gWitness.word)) LOG("the memory keeps its clock: its driver does not lead it");
     LOG("all cores stop now, waiting in %s; power key %s%s, limit %u s", gDeep ? "the chip's deepest state" : gRetain ? "retention" : "WFI",
@@ -670,6 +678,7 @@ int report()
     else if (gStore.wrong) LOG("the storage did NOT rest: %s (%#x)", gStore.wrong, gStore.code);
     if (gGraphics.rests && (!gQuietly || gGraphics.lost)) LOG("the graphics block rested; %u of its settings had to be written again", gGraphics.lost);
     else if (gGraphics.asked && !gGraphics.rests) LOG("the graphics block did NOT rest: %s", gGraphics.why);
+    if (gSerial.asked && !gSerial.rests) LOG("Bluetooth's serial line did NOT rest: %s", gSerial.why);
     if (gTries.count) LOG("the lab: %u of %u words went into the lists", gTried, gTries.count);
     if (!gQuietly || gWitness.in) LOG("the memory ran at %u MHz when the cores went and at %u when they came back", gWitness.before, gWitness.after);
     if (gLists && !gSent.wrong) {
@@ -695,7 +704,10 @@ void rest(bool proving)
 void rested()
 {
     if (&baldur_memory_rest) (void)baldur_memory_rest(false, nullptr, nullptr);
-    words("the memory's driver leads again, the radio is next");
+    words("the memory's driver leads again, Bluetooth's line is next");
+    const char *why = nullptr;
+    if (gSerial.asked && !baldur_bluetooth_rest(false, &why)) LOG("Bluetooth's serial line: %s", why);
+    words("Bluetooth's line is back, the radio is next");
     if (&baldur_wifi_rest) (void)baldur_wifi_rest(false);
     words("the radio is back, the sensors are next");
     if (&baldur_sensors_rest) (void)baldur_sensors_rest(false, 0);
@@ -838,10 +850,11 @@ bool weigh(baldur_idle::Weight *w)
 {
     BaldurBatteryWeight b = {};
     if (!&baldur_battery_weigh || !baldur_battery_weigh(4000, &b)) return false;
-    *w = {b.uah, b.mv, counter() * 1000 / gHz};         // the kernel's own time stands still in a sleep
-    LOG("battery: %d uAh, %d mV, %d mA taken", b.uah, b.mv, b.ma);
+    *w = {b.uah, b.mv, counter() * 1000 / gHz, b.full}; // the kernel's own time stands still in a sleep
+    LOG("battery: %d uAh of %d, %d mV, %d mA taken", b.uah, b.full, b.mv, b.ma);
     return true;
 }
+const char *sure(const baldur_idle::Weighed &w) { return !w.times || w.sure() ? "" : ", NOT TO BE TRUSTED: begun above full"; }
 template <typename Body> void weighed(uint32_t kind, Body body)
 {
     baldur_idle::Weight from = {}, to = {};
@@ -855,7 +868,7 @@ void weighedAll()
     static const char *const kName[baldur_idle::kWeighedKinds] = {"awake and dark", "asleep in WFI", "asleep in retention", "the chip's deepest state", "the same with lists"};
     for (uint32_t k = 0; k < baldur_idle::kWeighedKinds; ++k)
         if (const baldur_idle::Weighed &w = gWeighed[k]; w.times)
-            LOG("weighed: %s: %d mW (%lld uAh in %llu ms, %u times)", kName[k], w.milliwatts(), w.uah, w.ms, w.times);
+            LOG("weighed: %s: %d mW (%lld uAh in %llu ms, %u times)%s", kName[k], w.milliwatts(), w.uah, w.ms, w.times, sure(w));
 }
 
 void test()
@@ -897,7 +910,7 @@ void test()
 
 // ---- daily use ----
 
-struct {uint32_t sleeps, failed, deep, rests; uint64_t slept; char last[96];} gDaily;       // deep: the chip's own state granted; in the counter's time
+struct {uint32_t sleeps, failed, deep, rests; uint64_t slept; char last[128];} gDaily;       // deep: the chip's own state granted; in the counter's time
 constexpr uint32_t kToldInFull = 8, kDailyMost = 24 * 3600;
 
 const char *whyNot()                                    // what a sleep would break; asked once a second, open or closed
@@ -916,8 +929,8 @@ void restOver(const baldur_idle::Weight *from, uint32_t sleeps, uint64_t slept, 
     baldur_idle::Weighed w = {};
     const bool weighs = from->ms && weigh(&to) && w.add(*from, to);
     const uint32_t seconds = uint32_t((counter() - began) / gHz);
-    snprintf(gDaily.last, sizeof gDaily.last, "the last rest: %u sleeps, %llu of %u s, %d mW", gDaily.sleeps - sleeps, (gDaily.slept - slept) / gHz, seconds,
-             weighs ? w.milliwatts() : 0);
+    snprintf(gDaily.last, sizeof gDaily.last, "the last rest: %u sleeps, %llu of %u s, %d mW%s", gDaily.sleeps - sleeps, (gDaily.slept - slept) / gHz, seconds,
+             weighs ? w.milliwatts() : 0, sure(w));
     ++gDaily.rests;
     LOG("%s; the deepest state granted %u times in all", gDaily.last, gDaily.deep);
     flush();

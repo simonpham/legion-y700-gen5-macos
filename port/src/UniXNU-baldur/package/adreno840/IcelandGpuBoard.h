@@ -6,6 +6,7 @@
 #ifndef ICELAND_GPU_BOARD_H
 #define ICELAND_GPU_BOARD_H
 #include <stdint.h>
+#include "../BaldurQcom/ClockVotes.h"
 
 #define IG_GCC_GPU_PAGE 0x00171000ULL     // GCC 0x100000 + 0x71000
 #define IG_GCC_VOTE_PAGE 0x00152000ULL    // GCC 0x100000 + 0x52000
@@ -331,10 +332,14 @@ static inline void ig_gmu_clocks_on(const struct ig_io *io, struct ig_result *r,
     int e;
     o->step = 1;
     if (r->cc != IG_DONE || !ig_gdsc_on(r->cx_hwctrl) || r->io_error) {o->failed = 1; return;}
-    if (ig_rd(io, r, IG_WIN_GCC_VOTE, IG_GCC_GPLL0_VOTE, &v)) goto io;
-    if ((v & IG_GPLL0_VOTES) != IG_GPLL0_VOTES) {
-        if (ig_wr(io, r, IG_WIN_GCC_VOTE, IG_GCC_GPLL0_VOTE, v | IG_GPLL0_VOTES)) goto io;
-        ig_delay(io, 10);
+    {
+        const int turn = baldur_clock_votes_take();     // Wi-Fi's votes are in the same word, and it may be waking up too
+        e = ig_rd(io, r, IG_WIN_GCC_VOTE, IG_GCC_GPLL0_VOTE, &v);
+        const int voted = (v & IG_GPLL0_VOTES) == IG_GPLL0_VOTES;
+        if (!e && !voted) e = ig_wr(io, r, IG_WIN_GCC_VOTE, IG_GCC_GPLL0_VOTE, v | IG_GPLL0_VOTES);
+        baldur_clock_votes_give(turn);
+        if (e) goto io;
+        if (!voted) ig_delay(io, 10);
     }
     o->step = 2;
     if (ig_rd(io, r, IG_WIN_GPUCC, IG_CC_PLL0 + IG_PLL_MODE, &mode) ||

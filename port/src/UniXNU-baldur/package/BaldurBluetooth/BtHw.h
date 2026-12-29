@@ -21,7 +21,8 @@ constexpr uint32_t kSpiUart = 587;             // DT interrupts-extended <gic 0 
 // ---- GCC (clock-controller@100000) ----
 constexpr uint64_t kGcc = 0x00100000;
 // The wrapper 3 votes: one word, one bit per branch (BRANCH_HALT_VOTED). Shared with wrapper 4 (bits 22..26: the touch controller's SPI)
-// and other users; this driver only ever sets its own five bits and never takes them back.
+// and other users; this driver changes only its own five bits, under the lock that all have (ClockVotes.h), and takes them back for a sleep
+// that may leave the engine without a supply (BtBringup.h uartRest).
 constexpr uint32_t kGccVote = 0x52018;
 enum : uint32_t { kVoteMAhb = 1u << 8, kVoteSAhb = 1u << 9, kVoteCore = 1u << 10, kVoteCore2x = 1u << 11, kVoteSe = 1u << 17 };
 constexpr uint32_t kVoteBits = kVoteMAhb | kVoteSAhb | kVoteCore | kVoteCore2x | kVoteSe;

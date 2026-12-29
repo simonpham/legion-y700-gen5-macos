@@ -238,7 +238,7 @@ void rest()
     const bool dark = !resting();
     gUsbQuiet = dark && gRests >= toldInFull;
     const uint64_t from = milliseconds();
-    stop(dark ? "no display is lit and nothing is plugged in" : "macOS goes to sleep", dark);
+    stop(dark ? "no display is lit and nothing is plugged in" : "macOS goes to sleep", true);       // its clocks as well: the boot loader had left them on
     answer();
     while (resting() || (dark && mayRest() && !lit() && role() != kDevice)) {
         IOSleep(100);

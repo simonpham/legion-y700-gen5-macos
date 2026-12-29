@@ -43,12 +43,15 @@ one panic_record "$c tests/panic_record.c"
 if wanted shared_cache_peek; then
     from=$SECONDS; python3 -I tests/shared_cache_peek.py >"$out/log" 2>&1; result shared_cache_peek $? $((SECONDS - from))
 fi
+if [ -f ../UniXNU/drivers/ArmDTPlatform/ArmDTPlatform.cpp ]; then
+    if wanted nvram_path; then from=$SECONDS; python3 -I tests/nvram_path.py >"$out/log" 2>&1; result nvram_path $? $((SECONDS - from)); fi
+else skip nvram_path "needs tools/setup-sources.sh"; fi
 one BaldurWifi/link_rest "$cpp package/BaldurWifi/tests/link_rest.cpp"
 one BaldurWifi/endpoint_state "$cpp package/BaldurWifi/tests/endpoint_state.cpp"
-one BaldurWifi/link_off "$cpp package/BaldurWifi/tests/link_off.cpp"
+one BaldurWifi/link_off "$cpp -Ipackage/BaldurQcom package/BaldurWifi/tests/link_off.cpp -x c++ package/BaldurQcom/ClockVotes.c"
 one BaldurBacklight/backlight_host "$cpp package/BaldurBacklight/tests/backlight_host.cpp"
 one BaldurClock/clock_host "$c package/BaldurClock/tests/clock_host.c"
-for t in swap_kind panel_color panel_night panel_modes panel_timing quiet_bar panel_pace panel_tiles panel_turn panel_sleep; do one BaldurGopDisplay/$t "$cpp -I$panel $panel/tests/$t.cpp"; done
+for t in swap_kind panel_color panel_night panel_modes panel_rate panel_timing quiet_bar panel_pace panel_tiles panel_turn panel_sleep; do one BaldurGopDisplay/$t "$cpp -I$panel $panel/tests/$t.cpp"; done
 one BaldurGopDisplay/panel_turn_ways "$cpp -I$panel/tests/stub $panel/tests/panel_turn_ways.cpp"
 one BaldurGopDisplay/panel_scan "$cpp -O1 -Wno-bitwise-op-parentheses -Wno-missing-field-initializers -I$panel/tests/stub_scan -I$panel -Ipackage/BaldurQcom $panel/tests/panel_scan.cpp -x c++ package/BaldurQcom/QcomRpmh.c package/BaldurQcom/RpmhTurn.c package/BaldurQcom/PmicBus.c"
 one BaldurGopDisplay/panel_hold "$cpp -DBALDUR_HOLD_API -I$panel/tests/stub_hold $panel/tests/panel_hold.cpp"
@@ -86,6 +89,7 @@ for t in load_policy memory_policy bandwidth_counter llcc_slices more_pages; do 
 sed -n '/^+++ b\/osfmk\/arm64\/baldur_more_memory.h/,/^--- /p' patches/xnu-12377/0135-baldur-more-memory.patch | sed -n 's/^+//p' | sed 1d >"$out/baldur_more_memory.h"
 one BaldurPower/more_memory "$c -I$out package/BaldurPower/tests/more_memory.c"
 one BaldurTouch/touch_latch "$cpp package/BaldurTouch/tests/touch_latch.cpp"
+one BaldurTouch/touch_line "$cpp package/BaldurTouch/tests/touch_line.cpp"
 one BaldurTouch/touch_charger "$cpp -Ipackage/BaldurTouch package/BaldurTouch/tests/touch_charger.cpp"
 one BaldurTouch/touch_health "$cpp package/BaldurTouch/tests/touch_health.cpp"
 firmware=$(ls "$lab"/local/touch-fw/*.bin 2>/dev/null | head -1)
@@ -103,6 +107,7 @@ one BaldurQcom/scmi "$cpp -Ipackage/BaldurQcom package/BaldurQcom/tests/scmi.cpp
 one BaldurQcom/aop "$cpp -Ipackage/BaldurQcom package/BaldurQcom/tests/aop.cpp -x c++ -Wno-missing-field-initializers package/BaldurQcom/QcomAop.c package/BaldurQcom/QcomQmp.c"
 one BaldurQcom/trail "$c -std=c11 -Ipackage/BaldurQcom package/BaldurQcom/tests/trail.c package/BaldurQcom/Trail.c"
 one BaldurQcom/pmic_bus "$cpp -Ipackage/BaldurQcom package/BaldurQcom/tests/pmic_bus.cpp -x c++ package/BaldurQcom/PmicBus.c"
+one BaldurQcom/clock_votes "$cpp -Ipackage/BaldurQcom package/BaldurQcom/tests/clock_votes.cpp -x c++ package/BaldurQcom/ClockVotes.c"
 one BaldurQcom/pmic_pin "$cpp -Ipackage/BaldurQcom package/BaldurQcom/tests/pmic_pin.cpp"
 one adreno840/hfi_tables "$cpp package/adreno840/tests/hfi_tables.cpp -x c++ package/adreno840/IcelandHfi.c"
 one adreno840/gmu_start "$cpp package/adreno840/tests/gmu_start.cpp -x c++ package/adreno840/IcelandGmu.c"
@@ -134,7 +139,7 @@ one BaldurDesktop/try_switches "$c -I$desk/menu $desk/tests/try_switches.c"
 one BaldurDesktop/lid_rest "$c -I$desk/menu $desk/tests/lid_rest.c"
 one BaldurDesktop/idle_rest "$c -I$desk/menu $desk/tests/idle_rest.c"
 one BaldurMacos27Services/key_store_record "$cpp -Ipackage/BaldurMacos27Services/tests/stub package/BaldurMacos27Services/tests/key_store_record.cpp package/BaldurMacos27Services/AppleKeyStoreHooks.cpp"
-for t in tune_airdrop tune_jobs; do
+for t in tune_airdrop tune_jobs tune_spotlight; do
     wanted BaldurDesktop/$t || continue
     from=$SECONDS; bash $desk/tests/$t.sh >"$out/log" 2>&1; result BaldurDesktop/$t $? $((SECONDS - from))
 done

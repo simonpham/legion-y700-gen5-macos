@@ -106,7 +106,7 @@ void baldur_battery_news(void);           // its thread looks at once
 extern "C" bool baldur_bell_listen(uint32_t client, uint32_t signals, volatile uint32_t *news);
 extern "C" uint32_t baldur_bell_rang(uint32_t client);
 void baldur_bell_off(void);
-struct BaldurBatteryWeight {int32_t uah, mv, ma;};                   // charge left, voltage, current (positive: taken out), when
+struct BaldurBatteryWeight {int32_t uah, mv, ma, full;};             // charge left, voltage, current (positive: taken out), what it calls full
 extern "C" bool baldur_battery_weigh(uint32_t wait_ms, BaldurBatteryWeight *out) __attribute__((weak_import));
 extern "C" void baldur_battery_alone(uint32_t seconds) __attribute__((weak_import));
 void baldur_platform_battery(uint32_t level);

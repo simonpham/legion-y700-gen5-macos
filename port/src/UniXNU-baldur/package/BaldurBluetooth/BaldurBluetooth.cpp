@@ -44,6 +44,7 @@
 void *operator new(size_t, void *) noexcept;
 #endif
 #include "BaldurWcnPower.h"
+#include "../BaldurQcom/ClockVotes.h"
 #include "../BaldurPlatform/Patience.h"
 #include "BtAddress.h"
 #include "BtBringup.h"
@@ -159,6 +160,11 @@ struct Driver {
 };
 Driver *gD;
 uint32_t gStarted, gGo;
+// A sleep in which the serial engine may lose its clocks: asked for by package/BaldurIdle, carried out by the worker, who alone uses the line.
+enum : uint32_t { kRestNone, kRestIs, kRestRefused, kRestReturns };
+uint32_t gWorking, gRestAsked, gRest;
+const char *gRestWhy;
+uint64_t gRestLook;                       // while it rests it looks so often whether it still should: a lost wake-up costs 20 ms
 
 bool detailed() { return gD->runs <= kDetailedRuns; }
 
@@ -218,28 +224,24 @@ void hwWrite(void *, unsigned win, uint32_t off, uint32_t value, const char *wha
   else note("write %s+%#x = %08x: %s", kWinName[win], off, value, what);
 }
 
-// The GCC vote word 0x152018 is one register for all QUP wrappers and more: the touch driver and the PCIe code set bits of their own in it.
-// Read and written with interrupts off, looked at again a little later, and once more if another CPU's write took ours away.
-uint32_t hwSetBits(void *, unsigned win, uint32_t off, uint32_t bits, const char *what)
+// Only for the GCC vote word 0x152018: the touch driver and the PCIe code have votes of their own in it (ClockVotes.h).
+uint32_t voteWord(unsigned win, uint32_t off, uint32_t add, uint32_t take, const char *what)
 {
   if (!inside(win, off)) return 0;
   const uintptr_t at = gD->win[win] + off;
-  uint32_t before = 0, now = 0;
-  unsigned tries = 0;
-  for (; tries < 8; ++tries) {
-    const boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
-    const uint32_t word = rd32(at);
-    wr32(at, word | bits);
-    (void)ml_set_interrupts_enabled(interrupts);
-    if (!tries) before = word;
-    ++gD->writes;
-    IODelay(20);
+  uint32_t before, now;
+  {
+    const BaldurClockVotes turn;
+    before = rd32(at);
+    wr32(at, (before | add) & ~take);
     now = rd32(at);
-    if ((now & bits) == bits) break;
   }
-  note("write %s+%#x = %08x | %08x -> %08x (%u tries): %s", kWinName[win], off, before, bits, now, tries + 1, what);
+  ++gD->writes;
+  if (!gRestAsked) note("write %s+%#x = %08x | %08x -> %08x: %s", kWinName[win], off, before, add, now, what);
   return now;
 }
+uint32_t hwSetBits(void *, unsigned win, uint32_t off, uint32_t bits, const char *what) { return voteWord(win, off, bits, 0, what); }
+uint32_t hwClearBits(void *, unsigned win, uint32_t off, uint32_t bits, const char *what) { return voteWord(win, off, 0, bits, what); }
 void hwUdelay(void *, unsigned us) { IODelay(us); }
 void hwMsleep(void *, unsigned ms) { IOSleep(ms); }
 uint64_t hwNow(void *) { return nowUs(); }
@@ -265,7 +267,7 @@ int hwPower(void *, bool on)
   }
   return rc;
 }
-const Hw kHw = {nullptr, hwRead, hwWrite, hwSetBits, hwUdelay, hwMsleep, hwNow, hwPower, nullptr, hwStep};
+const Hw kHw = {nullptr, hwRead, hwWrite, hwSetBits, hwClearBits, hwUdelay, hwMsleep, hwNow, hwPower, nullptr, hwStep};
 
 // ------------------------------------------------------------------------------------------------------------ the firmware
 void fwDrop()
@@ -897,14 +899,45 @@ uint32_t awaited(const Port &p)
   return rest <= 1 || most <= 1 ? 1u : uint32_t(rest < most ? rest : most);
 }
 
+// The lock is held. Between two rounds of the worker: nothing of the driver's is on its way through the line.
+void restIfAsked()
+{
+  Driver &d = *gD;
+  const auto asked = [] { return __atomic_load_n(&gRestAsked, __ATOMIC_SEQ_CST) != 0; };
+  if (!asked()) {
+    if (gRest) __atomic_store_n(&gRest, kRestNone, __ATOMIC_SEQ_CST);
+    return;
+  }
+  if (gRest) return;                       // it said no: the line works on
+  const bool bound = d.irq.seVa != 0;
+  d.irq.mask(true);                        // the interrupt's handler must not look at an engine without clocks
+  const char *why = uartRest(d.b, kHw);
+  gRestWhy = why;
+  __atomic_store_n(&gRest, why ? kRestRefused : kRestIs, __ATOMIC_SEQ_CST);
+  while (!why && asked()) IOLockSleepDeadline(d.lock, &d.want, mach_absolute_time() + gRestLook, THREAD_UNINT);
+  if (!why) __atomic_store_n(&gRest, kRestReturns, __ATOMIC_SEQ_CST);   // whoever asks again now has to wait for the next round
+  const char *wrong = why ? nullptr : uartBack(d.b, kHw);
+  if (wrong) {
+    takeDown(wrong);
+  } else if (bound) {
+    uint32_t seen = 0;
+    (void)d.irq.bindAndAttach(d.win[kWinSe], seen);
+  }
+  if (d.b.uart.forgotten) note("the serial engine came back without %u of its settings; it has them again", d.b.uart.forgotten);
+  if (!why) __atomic_store_n(&gRest, kRestNone, __ATOMIC_SEQ_CST);
+}
+
 // The worker: one bring-up, then rounds; it sleeps until the receive interrupt, a client or 250 ms.
 void work()
 {
   Driver &d = *gD;
+  nanoseconds_to_absolutetime(20000000, &gRestLook);
   IOLockLock(d.lock);
   d.want = true;
+  __atomic_store_n(&gWorking, 1u, __ATOMIC_SEQ_CST);
   for (;;) {
-    while (!d.want && !d.powerRequest && d.bootError) {
+    restIfAsked();
+    while (!d.want && !d.powerRequest && d.bootError && !__atomic_load_n(&gRestAsked, __ATOMIC_SEQ_CST)) {
       if (!baldur_bluetooth_tty_active()) baldur_bluetooth_tty_finish_close();
       IOLockSleep(d.lock, &d.want, THREAD_UNINT);
     }
@@ -916,7 +949,10 @@ void work()
       d.powerRequest = false;
       transportResult();
     }
-    if (d.bootError) continue;
+    if (d.bootError) {
+      if (__atomic_load_n(&gRestAsked, __ATOMIC_SEQ_CST)) IOLockSleepDeadline(d.lock, &d.want, mach_absolute_time() + gRestLook, THREAD_UNINT);
+      continue;
+    }
     const uint32_t seen = d.irq.wake.load();
     const uint64_t rx = d.b.port.rxBytes, tx = d.txPackets, out = d.delivered, answers = d.shim.vscCount;
     pump();
@@ -1023,4 +1059,27 @@ extern "C" void baldur_bluetooth_start(void)
 {
   __atomic_store_n(&gGo, 1u, __ATOMIC_RELEASE);
   startOnce(1);
+}
+
+// Before and after a sleep in which the chip's main supply may go (package/BaldurIdle), from a thread. true: nobody touches the serial line until
+// baldur_bluetooth_rest(false), and what the controller has to say waits in the controller. false: the line works on, WHY not.
+extern "C" bool baldur_bluetooth_rest(bool rest, const char **why)
+{
+  if (why) *why = nullptr;
+  __atomic_store_n(&gRestAsked, rest ? 1u : 0u, __ATOMIC_SEQ_CST);
+  if (!__atomic_load_n(&gWorking, __ATOMIC_SEQ_CST)) return true;   // nobody has begun; whoever does finds the word above first
+  for (unsigned n = 0; n < 300; ++n) {
+    const uint32_t is = __atomic_load_n(&gRest, __ATOMIC_SEQ_CST);
+    if (is == (rest ? kRestIs : kRestNone)) return true;
+    if (rest && is == kRestRefused) {
+      if (why) *why = gRestWhy;
+      __atomic_store_n(&gRestAsked, 0u, __ATOMIC_SEQ_CST);
+      return false;
+    }
+    gD->irq.kick();
+    IOSleep(1);
+  }
+  if (why) *why = rest ? "its worker is busy" : "its worker does not come back";
+  __atomic_store_n(&gRestAsked, 0u, __ATOMIC_SEQ_CST);
+  return false;
 }

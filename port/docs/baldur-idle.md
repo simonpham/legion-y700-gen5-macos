@@ -261,6 +261,20 @@ Below 4 GiB there are four more runs that Android uses as ordinary memory, 802 M
 buffers (sound 0xac000000, Wi-Fi 0xb0000000, the panel 0xba000000, the monitor 0xbe000000). Word 5 tests the four and gives none, 4 tests, then gives them; the same two
 conditions. **The kernel with these words starts (29 December); the words themselves are not yet run.**
 
+## A still picture does not need 120 refreshes
+
+Lit, idle, lowest brightness (28 December 2026): 2.75 W at 120 Hz, 2.24 W at 60. The display driver has slowed the panel to 60 and 30 Hz from the beginning, but only after
+two seconds without any picture, and never while a program has macOS's frame clock. In the long runs that was 0 to 5 % of the time: one graph a second, a cursor or a
+program with a `CADisplayLink` is enough to hold 120 Hz.
+
+`baldur-idle=2`, or live `debug.baldur_panel_rate` (Y700.app, "Try Out", "Refresh a Still Screen Less Often"), looks at how the pictures come (`PanelRate.h`): three in a
+row, each within 60 ms of the one before, or a finger, are motion and get the full rate, for 0.7 s after the last picture and 2 s after the finger. Everything else is shown at
+60 Hz, and the rate does not jump up and down with each lone picture. A film has a picture every 42 ms at the slowest, so it keeps the full rate. 30 Hz stays for a
+screen on which nothing happens for 30 s and whose frame clock is off: macOS makes up for a refresh that is missing for 25 ms.
+
+macOS is told the chosen rate all the time; only the refreshes it hears of become fewer. Tests: `panel_rate.cpp` (the rule, eight situations, before and after),
+`panel_scan.cpp` (the driver with a display controller made up for it). Not yet seen: whether a change of the rate shows on the glass. So 1, the old rule, stays the default.
+
 ## Dark by the power key: macOS went on drawing
 
 29 December, image `clock1`, tablet dark by the key, at the charger, quiet:

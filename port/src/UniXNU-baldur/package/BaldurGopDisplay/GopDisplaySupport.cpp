@@ -561,7 +561,7 @@ extern "C" bool native_legacy_surface_picture(OSObject *surface, baldur_packed::
 }
 
 extern "C" bool baldur_panel_depth(uint32_t *depth, bool tell);
-extern "C" uint32_t baldur_panel_anew(const uint32_t *tell);
+extern "C" uint32_t baldur_panel_anew(const uint32_t *tell), baldur_panel_rate(const uint32_t *tell);
 
 /* Whether macOS may draw compressed pictures for the panel (IOMFBCompressionSupport): baldur-fbc on the boot line, bit 0 the panel, bit 1 the monitor
  * (BaldurDpDisplay.cpp), or debug.baldur_panel_fbc. macOS asks when its window server starts, so a change counts from the next login on. */
@@ -606,6 +606,15 @@ int panelStartSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req
     if (!error && changed) (void)baldur_panel_anew(&wanted);
     return error;
 }
+struct sysctl_oid gPanelRateOid;
+int panelRateSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    uint32_t wanted;
+    int changed;
+    const int error = baldur_switch::number(oid, request, baldur_panel_rate(nullptr), 0, 2, &wanted, &changed);
+    if (!error && changed) (void)baldur_panel_rate(&wanted);
+    return error;
+}
 }
 extern "C" uint32_t native_legacy_panel_packs(IOService *display)
 {
@@ -618,6 +627,8 @@ extern "C" uint32_t native_legacy_panel_packs(IOService *display)
                            "2 its links' clocks stand still as well, 3 the display controller's too, 4 their transmitters are off, 5 the controller's generators and supplies go down, 6 its way to the memory is given back", baldur_switch::Who::Screen);
     baldur_switch::publish(gPanelStartOid, "baldur_panel_start", panelStartSysctl, "The panel wakes up: 0 out of its sleep, 1 from its reset, with everything Android's start has",
                            baldur_switch::Who::Screen);
+    baldur_switch::publish(gPanelRateOid, "baldur_panel_rate", panelRateSysctl, "The panel's refreshes: 0 always all of them, 1 fewer when nothing at all is drawn, "
+                           "2 all of them only for motion and fingers", baldur_switch::Who::Screen);
     baldur_switch::publish(gPanelPacksOid, "baldur_panel_fbc", panelPacksSysctl, "Pictures for the panel: 0 plain, 1 compressed, from the next login on",
                            baldur_switch::Who::Screen);
     return gPanelPacks;

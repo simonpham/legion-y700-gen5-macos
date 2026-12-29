@@ -42,7 +42,10 @@ extern const uint32_t baldur_touch_fw_len;
 #include "TouchGesture.h"
 #include "TouchNative.h"
 #include "PenReport.h"
+#include "TouchHealth.h"
 #include "TouchLatch.h"
+#include "TouchCharger.h"
+#include "../BaldurPlatform/BaldurSwitch.h"
 #include "../BaldurGopDisplay/PanelTurn.h"
 #include "../BaldurGopDisplay/PanelHold.h"
 
@@ -51,6 +54,7 @@ extern "C" void iceland_gpu_input_boost(uint32_t ms) __attribute__((weak_import)
 extern "C" void baldur_scan_touched(uint32_t kind) __attribute__((weak_import));
 extern "C" void baldur_idle_touched(void) __attribute__((weak_import));   // package/BaldurIdle: no slow wake-ups for a while
 extern "C" void baldur_light_touched(void) __attribute__((weak_import));   // package/BaldurSensors: a hand over the sensor is not the evening
+extern "C" int baldur_platform_usb_online(void) __attribute__((weak_import));   // the battery driver's: 1 a charger or a computer, 0 none, -1 not known yet
 extern "C" void baldur_scan_wake(void) __attribute__((weak_import));   // the display driver's: the full refresh rate again
 extern "C" uint32_t baldur_panel_turn(void);   // the display driver's: a landscape display on the upright panel
 
@@ -59,9 +63,9 @@ namespace {
 constexpr int32_t kPanelW = 1904, kPanelH = 3040;
 constexpr uint64_t kCrystalHz = 19200000ull;
 constexpr unsigned kClockDivider = 4u;   // 4.8 MHz
-constexpr unsigned kMaxReloads = 5u;
 
 uint32_t gStarted = 0, gMode = 3, gPen = 0, gLatchOn = 1, gChunk = 0;
+volatile uint32_t gRest, gResting, gRunning;                        // sleep with the glass: asked by the panel's thread; done by worker(), which is there to do it
 baldur_touch::Latch gLatch;
 static_assert(baldur_pen::kFrame == NVT_FRAME_LEN && baldur_pen::kAt == NVT_COORD_BUF_LEN, "where the pen's block is");
 
@@ -199,6 +203,40 @@ bool identify(bool engReset)
     return rc == 0;
 }
 
+// Whether the controller scans. A finger is no proof that one can ask for, but the electrodes' raw values are never twice the same while it does (RAW_PIPE0_ADDR
+// in Novatek's map of the NT36536). Looked at once after each load, and told by sysctl debug.baldur_touch_state.
+struct Scan {
+    uint32_t loads, wakes, lost, state, changed;                    // state: the firmware's own word (0xa0 started, 0xa1 its reference is taken)
+    uint64_t atMs;                                                  // the last look
+} gScan;
+
+// The controller and the charger (TouchCharger.h). baldur-touch-charger=1 or debug.baldur_touch_charger: off until somebody has used the screen with it.
+uint32_t gChargerOn;
+baldur_touch::Charger gCharger;
+void tellCharger()
+{
+    static uint32_t told;
+    const int there = baldur_platform_usb_online ? baldur_platform_usb_online() : -1;
+    const bool on = __atomic_load_n(&gChargerOn, __ATOMIC_ACQUIRE);
+    if (!on && gCharger.known() < 1) return;                                // turned off again: it has to forget a charger it was told of
+    const uint8_t command = gCharger.next(on ? there : 0, nowMs());
+    if (!command) return;
+    const int rc = nvt_tell(&gT->chip, command, 0);
+    if (!rc) gCharger.taken();
+    if (++told <= 40u || rc)
+        IOLog("BALDUR Touch: told the controller: %s, rc=%d%s\n", command == baldur_touch::Charger::kPlugged ? "a charger" : "no charger", rc,
+              gCharger.givenUp() ? ", given up" : "");
+}
+struct sysctl_oid gChargerOid;
+int chargerSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    uint32_t wanted;
+    int changed;
+    const int error = baldur_switch::number(oid, request, __atomic_load_n(&gChargerOn, __ATOMIC_ACQUIRE), 0, 1, &wanted, &changed);
+    if (!error && changed) __atomic_store_n(&gChargerOn, wanted, __ATOMIC_RELEASE);
+    return error;
+}
+
 bool loadFirmware()
 {
     Touch &t = *gT;
@@ -209,17 +247,57 @@ bool loadFirmware()
           rc, c.dl_attempt, c.dl_stage, c.dl_polls, c.dl_reset_state[0], c.crc_flags, c.crc_golden[0], c.crc_result[0], c.crc_golden[1],
           c.crc_result[1], nowMs() - start, c.dl_chunk);
     if (rc) return false;
+    ++gScan.loads;
+    gCharger.loaded();
+    if (gLatch.possible) wr32(t.irqPin.va, baldur_touch::kPinStatus, 0);    // what it announced while it started is no report
     rc = nvt_get_fw_info_nt36536(&c, &t.info);
     IOLog("BALDUR Touch: info rc=%d version=%02x type=%02x protocol=%02x PID=%04x range=%ux%u nodes=%ux%u\n", rc, t.info.fw_ver,
           t.info.fw_type, t.info.fw_eventbuf_prot, t.info.pid, t.info.abs_x_max, t.info.abs_y_max, t.info.x_num, t.info.y_num);
     return true;
 }
 
+void lookAtScan()
+{
+    constexpr uint32_t kRaw = 0x10BAA0u;
+    uint8_t before[64], after[64], state = 0;
+    if (nvt_read(&gT->chip, kRaw, before, sizeof before)) return;
+    IOSleep(40);
+    if (nvt_read(&gT->chip, kRaw, after, sizeof after) || nvt_read(&gT->chip, gT->chip.event_buf_addr + 0x60u, &state, 1)) return;
+    uint32_t changed = 0;
+    for (unsigned i = 0; i < sizeof after; ++i) changed += before[i] != after[i];
+    gScan.state = state, gScan.changed = changed, gScan.atMs = nowMs();
+    if (gScan.loads <= 40u || !changed)
+        IOLog("BALDUR Touch: %s: state %02x, %u of %u raw bytes changed in 40 ms (load %u, wake %u)\n", changed ? "it scans" : "it does NOT scan", state, changed,
+              unsigned(sizeof after), gScan.loads, gScan.wakes);
+}
+struct sysctl_oid gScanOid;
+int scanSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
+{
+    char text[200];
+    int changed = 0;
+    snprintf(text, sizeof text, "%s, state %02x, %u of 64 changed; %u loads, %u wakes, lost %u times; knows of %s", !gScan.atMs ? "not looked yet" : gScan.changed ? "scans" : "does not scan",
+             gScan.state, gScan.changed, gScan.loads, gScan.wakes, gScan.lost,
+             gCharger.known() < 0 ? "nothing about a charger" : gCharger.known() ? "a charger" : "no charger");
+    return request->newptr ? EPERM : sysctl_io_string(request, text, sizeof text, 0, &changed);
+}
+void scanStart()
+{
+    gScanOid.oid_parent = &sysctl__debug_children;
+    gScanOid.oid_number = OID_AUTO;
+    gScanOid.oid_kind = CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gScanOid.oid_name = "baldur_touch_state";
+    gScanOid.oid_handler = scanSysctl;
+    gScanOid.oid_fmt = "A";
+    gScanOid.oid_descr = "whether the touch controller scans, looked at after each start of its firmware";
+    gScanOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gScanOid);
+    baldur_switch::publish(gChargerOid, "baldur_touch_charger", chargerSysctl, "1: the touch controller is told when a charger is there", baldur_switch::Who::Screen);
+}
+
 void penOn()   // what Android's driver sends for its "pen support" (nvt_support_pen_set): host command 0x7b, 1
 {
     if (gPen < 3) return;
-    const uint8_t command[2] = {0x7b, 1};
-    const int rc = nvt_write(&gT->chip, gT->chip.event_buf_addr + 0x50u, command, sizeof command);
+    const int rc = nvt_tell(&gT->chip, 0x7b, 1);
     IOLog("BALDUR Touch: pen: the controller was told to look for pens, rc=%d\n", rc);
 }
 
@@ -264,6 +342,18 @@ bool checksumOk(const uint8_t *raw)   // bytes 0..63 and their negated sum
     for (unsigned i = 0; i < NVT_COORD_BUF_LEN; ++i) sum = uint8_t(sum + raw[i]);
     return sum == 0;
 }
+// What the firmware wrote down about itself before it hung, 2 x 64 bytes; Lenovo's driver logs it at the same moment (MMAP_HISTORY_EVENT0/1 of the cascade map).
+// Its meaning is Novatek's, but the same or another history after the next wake says whether it is the same hang.
+void firmwareHistory()
+{
+    uint8_t bytes[128];
+    if (nvt_read(&gT->chip, 0x124D7Cu, bytes, 64u) || nvt_read(&gT->chip, 0x124DBCu, bytes + 64, 64u)) return;
+    for (unsigned row = 0; row < sizeof bytes; row += 32) {
+        char text[2 * 32 + 1];
+        for (unsigned i = 0; i < 32; ++i) snprintf(text + 2 * i, 3, "%02x", bytes[row + i]);
+        IOLog("BALDUR Touch: the firmware's history %u: %s\n", row / 32, text);
+    }
+}
 bool firmwareLost(const uint8_t *raw)   // the patterns Novatek's driver treats as a restarted or hung controller
 {
     bool restarted = true, hung = true;
@@ -305,10 +395,13 @@ bool displayUuid(char out[37])
 void quit(const char *why)
 {
     IOLog("BALDUR Touch: stopped: %s\n", why);
+    __atomic_store_n(&gRunning, 0u, __ATOMIC_RELEASE);
     (void)thread_terminate(current_thread());
 }
 
 uint64_t gTestTap;           // x | y << 16 | milliseconds << 32; 0: none
+uint32_t gAsked;             // a setting for the firmware, from the power lab: command << 8 | value | 1 << 16; 0: none, or it has been told
+int gToldRc;
 uint32_t gTestTo;            // x | y << 16: where that finger moves to, and back; the same place: it rests. Written before gTestTap
 
 // ---- the lock screen's keys: a keyboard of the kernel's own, fed through sysctl debug.baldur_key (HID usage | modifier byte << 8, one press and
@@ -392,6 +485,31 @@ void keysStart(IOService *platform)
         sysctl_register_oid(&gKeysOid);
     }
     IOLog("BALDUR Touch: keys: %s\n", gKeys ? "device published, debug.baldur_key" : "device FAILED");
+}
+
+// The touch controller is a part of the panel's own chip and sleeps with the glass (PanelSleep.h): told so before the glass is (host command 0x11, "deep
+// sleep"), and given its firmware again when there are pictures again, as Linux and Android do it. Nothing is read from it meanwhile.
+bool askedToRest() {return __atomic_load_n(&gRest, __ATOMIC_ACQUIRE);}
+void restWithGlass()
+{
+    static uint32_t rests, late;
+    const int rc = nvt_write_byte(&gT->chip, gT->chip.event_buf_addr + 0x50u, 0x11);
+    __atomic_store_n(&gResting, 1u, __ATOMIC_RELEASE);
+    while (askedToRest()) {
+        assert_wait(const_cast<uint32_t *>(&gRest), THREAD_UNINT);
+        if (!askedToRest()) thread_wakeup(const_cast<uint32_t *>(&gRest));
+        (void)thread_block(THREAD_CONTINUE_NULL);
+    }
+    const uint64_t from = nowMs();
+    bool back = false;
+    for (unsigned tries = 0; tries < 3u && !back && !askedToRest(); ++tries) {
+        if (tries) pulseReset();
+        back = identify(false) && loadFirmware();
+        if (!back) ++late;
+    }
+    if (back) penOn(), ++gScan.wakes;
+    __atomic_store_n(&gResting, 0u, __ATOMIC_RELEASE);
+    if (++rests <= 20u || !back) IOLog("BALDUR Touch: slept with the glass (rc=%d), %s after %llu ms; %u times, %u tries more\n", rc, back ? "back" : "NOT back", nowMs() - from, rests, late);
 }
 
 void worker(void *, wait_result_t)
@@ -486,6 +604,7 @@ void worker(void *, wait_result_t)
     }
     if (gPen) IOLog("BALDUR Touch: pen: level %u, %s\n", gPen, gPen < 2 ? "only looking" : penDevice ? "device published" : "device FAILED");
     keysStart(platform);
+    scanStart();
     baldur_pen::Tracker &pen = gT->pen;
     IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withCapacity(pianotouch::kPointerBytes, kIODirectionOut, false);
     if (!hid || !report || !screenReport) return quit("HID device");
@@ -506,7 +625,9 @@ void worker(void *, wait_result_t)
     pianotouch::gestureReset(gesture, gestureCfg);
 
     uint32_t slotFrames[NVT_MAX_FINGERS + 1] = {};
-    uint32_t reports = 0, reportErrors = 0, readErrors = 0, sumErrors = 0, sumGood = 0, touches = 0, reloads = 0, lost = 0, errRun = 0;
+    uint32_t reports = 0, reportErrors = 0, readErrors = 0, sumErrors = 0, sumGood = 0, touches = 0, reloads = 0, settled = 0;
+    baldur_touch::Health health;
+    uint64_t loadedMs = nowMs(), scanSeen = 0;              // the firmware, last; and the load that was looked at (lookAtScan)
     bool useSum = true, down = false, dark = false, palm = false;
     bool testing = false, again = false;                    // again: what was read is not dealt with yet, so read once more whatever the pin says
     unsigned pace = 4;
@@ -563,9 +684,23 @@ void worker(void *, wait_result_t)
         pen.leave(ms, baldur_hold::shown(turn, desktop), out);
         sendPen(out);
     };
+    __atomic_store_n(&gRunning, 1u, __ATOMIC_RELEASE);
     IOLog("BALDUR Touch: ready (%s, irq=%u)\n", direct ? "direct touch" : "pointer", rd32(gT->irqPin.va, 4) & 1u);
 
     for (;;) {
+        if (askedToRest()) {
+            if (down) release();
+            penLeaves(nowMs());
+            restWithGlass();
+            health = {}, loadedMs = nowMs(), dark = palm = false, turnUs = 0;
+            memset(slotFrames, 0, sizeof slotFrames);
+            continue;
+        }
+        if (const uint32_t asked = __atomic_load_n(&gAsked, __ATOMIC_ACQUIRE)) {
+            gToldRc = nvt_tell(&gT->chip, uint8_t(asked >> 8), uint8_t(asked));
+            __atomic_store_n(&gAsked, 0u, __ATOMIC_RELEASE);
+        }
+        if (!down) tellCharger();
         // How long the turn before took, its sleep included: the most a finger that came meanwhile has waited for this loop (wakeNote below).
         const uint64_t turnBeganUs = nowUs(), lastTurnUs = turnUs;
         turnUs = turnBeganUs;
@@ -575,7 +710,7 @@ void worker(void *, wait_result_t)
         if (gLatch.possible) {
             fired = rd32(gT->irqPin.va, baldur_touch::kPinStatus) & 1u;
             if (fired) wr32(gT->irqPin.va, baldur_touch::kPinStatus, 0);       // before the report is read: one that comes meanwhile stays announced
-            const bool busy = down || pen.here || palm || dark || lost || errRun || testing || __atomic_load_n(&gTestTap, __ATOMIC_ACQUIRE);
+            const bool busy = down || pen.here || palm || dark || health.doubt() || testing || __atomic_load_n(&gTestTap, __ATOMIC_ACQUIRE);
             if (!gLatch.look(fired, busy, nowMs()) && !again) {
                 IOSleep(gLatch.believed && !busy && baldur_screen_lit && !baldur_screen_lit() ? 20 : pace);
                 continue;
@@ -587,8 +722,9 @@ void worker(void *, wait_result_t)
         unsigned count = 0;
         const int rc = nvt_read_frame_nt36536(&gT->chip, fingers, &count, raw, gPen ? NVT_FRAME_LEN : NVT_COORD_BUF_LEN);
         const uint64_t now = nowMs();
-        lost = !rc && firmwareLost(raw) ? lost + 1u : 0u;
-        if (gLatch.possible && !rc && !lost) {
+        using baldur_touch::Report;
+        const Report state = rc ? Report::Error : firmwareLost(raw) ? Report::Gone : Report::Good;
+        if (gLatch.possible && state == Report::Good) {
             const bool was = gLatch.believed, over = gLatch.ended;
             gLatch.result(fired, memcmp(raw, last, sizeof raw) != 0);
             memcpy(last, raw, sizeof last);
@@ -600,25 +736,33 @@ void worker(void *, wait_result_t)
                 toldMs = now;
             }
         }
-        errRun = rc ? errRun + 1u : 0u;
         if (rc && ++readErrors <= 5u) IOLog("BALDUR Touch: read error %d\n", rc);
-        if (lost >= 5u || errRun >= 50u) {
+        const uint64_t stood = health.stands(now);
+        const uint32_t announced = health.announced();
+        if (health.see(state, fired, now)) {
             if (down) release();
             penLeaves(now);
-            if (++reloads > kMaxReloads) return quit("controller keeps failing");
-            IOLog("BALDUR Touch: reload %u (%s, first byte %02x)\n", reloads, lost ? "firmware lost" : "read errors", raw[0]);
-            if (!startBus() || !identify(false) || !loadFirmware()) IOSleep(1000);
-            else penOn();
-            lost = errRun = 0;
+            ++gScan.lost;
+            if (++reloads <= 20u)
+                IOLog("BALDUR Touch: reload %u, %u in a row (%s, first byte %02x, for %llu ms, announced %u times)\n", reloads, health.reloads + 1u,
+                      rc ? "read errors" : "firmware lost", raw[0], health.stands(now), health.announced());
+            if (!rc && reloads <= 5u) firmwareHistory();
+            if (health.reloads) pulseReset();               // the last time did not help: from further back
+            if ((!rc || startBus()) && identify(false) && loadFirmware()) penOn();
+            health.loaded(loadedMs = nowMs());
             continue;
         }
+        if (stood && state == Report::Good && ++settled <= 20u)
+            IOLog("BALDUR Touch: the controller said for %llu ms that it hangs, announced %u times, until %llu ms after its firmware; then it went on\n", stood,
+                  announced, now - loadedMs);
         if (const uint32_t held = baldur_panel_turn(), mac = baldur_panel_desktop(); held != turn || mac != desktop) {   // the tablet was turned round
             if (down) release();
             penLeaves(now);
             turn = held;
             desktop = mac;
         }
-        bool good = !rc && !lost;
+        if (scanSeen != loadedMs && !down && now - loadedMs >= 300u) scanSeen = loadedMs, lookAtScan();
+        bool good = state == Report::Good;
         if (good && useSum) {
             if (checksumOk(raw)) {
                 if (count) ++sumGood;
@@ -641,7 +785,7 @@ void worker(void *, wait_result_t)
                 pen.quiet(now, baldur_hold::shown(turn, desktop), false, out);
                 sendPen(out);
             }
-            IOSleep(4);
+            IOSleep(health.stands(now) > 100u ? 20 : 4);
             continue;
         }
         lastGoodMs = now;
@@ -812,16 +956,36 @@ extern "C" bool baldur_touch_test(uint32_t x, uint32_t y, uint32_t toX, uint32_t
     return true;
 }
 
+// For the power lab (BaldurPowerLab.cpp) alone: a setting for the firmware, told by the thread that has the bus. 0: taken.
+extern "C" int baldur_touch_tell(uint8_t command, uint8_t value)
+{
+    if (!__atomic_load_n(&gRunning, __ATOMIC_ACQUIRE) || __atomic_load_n(&gAsked, __ATOMIC_ACQUIRE)) return NVT_ERR_PARAM;
+    gToldRc = NVT_ERR_TIMEOUT;
+    __atomic_store_n(&gAsked, 1u << 16 | uint32_t(command) << 8 | value, __ATOMIC_RELEASE);
+    for (unsigned n = 0; n < 100u && __atomic_load_n(&gAsked, __ATOMIC_ACQUIRE); ++n) IOSleep(5);
+    return gToldRc;
+}
+
 extern "C" void baldur_touch_start(void)
 {
     (void)PE_parse_boot_argn("baldur-touch", &gMode, sizeof(gMode));
     (void)PE_parse_boot_argn("baldur-pen", &gPen, sizeof(gPen));
     (void)PE_parse_boot_argn("baldur-touch-latch", &gLatchOn, sizeof(gLatchOn));
     (void)PE_parse_boot_argn("baldur-touch-chunk", &gChunk, sizeof(gChunk));
+    (void)PE_parse_boot_argn("baldur-touch-charger", &gChargerOn, sizeof(gChargerOn));
+    if (gChargerOn > 1u) gChargerOn = 1u;
     if (gChunk > 4096u) gChunk = 4096u;   // and its command byte: one GPI DMA transfer (BaldurGpiSpi.cpp)
     if (!gMode || __atomic_exchange_n(&gStarted, 1u, __ATOMIC_ACQ_REL)) return;
     thread_t thread = nullptr;
     const kern_return_t kr = kernel_thread_start(worker, nullptr, &thread);
     if (kr == KERN_SUCCESS) thread_deallocate(thread);
     IOLog("BALDUR Touch: worker start %d (mode %u)\n", kr, gMode);
+}
+
+// From the panel's thread (PanelScan.cpp): the glass is about to sleep, or shows pictures again. Going down it waits until the controller has been told.
+extern "C" void baldur_touch_rest(bool on)
+{
+    __atomic_store_n(&gRest, uint32_t(on), __ATOMIC_RELEASE);
+    thread_wakeup(const_cast<uint32_t *>(&gRest));
+    for (unsigned n = 0; on && gRunning && n < 100u && !__atomic_load_n(&gResting, __ATOMIC_ACQUIRE); ++n) IOSleep(5);
 }

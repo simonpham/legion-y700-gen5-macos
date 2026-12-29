@@ -348,10 +348,12 @@ public:
     {
         const uint32_t top = csid_.get(TopStatus), buf = csid_.get(BufStatus), rdi = csid_.get(RdiStatus), rx = csid_.get(RxStatus);
         if (top | buf | rdi | rx) {
-            if (top) csid_.put(TopClear, top);
-            if (buf) csid_.put(BufClear, buf);
-            if (rdi) csid_.put(RdiClear, rdi);
-            if (rx) csid_.put(RxClear, rx);
+            // All four, also the zeros, as Linux does it: the command takes back what each of them says, and one that still held the last picture's
+            // "stored" took back the next one's unseen when that came just now.
+            csid_.put(TopClear, top);
+            csid_.put(BufClear, buf);
+            csid_.put(RdiClear, rdi);
+            csid_.put(RxClear, rx);
             csid_.put(IrqCommand, 1);
         }
         return {(rdi & 1u << 12) != 0, (rdi & 1u << 9) != 0, (buf & Rdi0Done) != 0, rx};

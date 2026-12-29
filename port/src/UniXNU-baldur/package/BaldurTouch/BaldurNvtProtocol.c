@@ -102,6 +102,20 @@ int nvt_read(struct nvt_chip *c, uint32_t addr, uint8_t *out, size_t len) {
     return read_at(c, addr & 0x7fu, out, len);
 }
 
+int nvt_tell(struct nvt_chip *c, uint8_t command, uint8_t value) {
+    const uint8_t setting[2] = {command, value};
+    for (unsigned i = 0; i < 20u; ++i) {
+        uint8_t left = 0xffu;
+        int r = nvt_write(c, c->event_buf_addr + 0x50u, setting, sizeof setting);
+        if (r) return r;
+        delay_ms(c, 1u);
+        r = nvt_read(c, c->event_buf_addr + 0x50u, &left, 1u);
+        if (r) return r;
+        if (!left) return 0;
+    }
+    return NVT_ERR_TIMEOUT;
+}
+
 uint32_t nvt_crc32_words(const uint8_t *data, size_t len, size_t avail) {
     uint32_t checksum = 0xffffffffu;
     size_t words = (len + 4u) / 4u;
@@ -316,6 +330,8 @@ int nvt_download_firmware_nt36536(struct nvt_chip *c, const struct nvt_fw *fw) {
         {
             uint8_t clear[7] = {0};
             (void)nvt_write(c, m->event_buf + EVENT_RESET_COMPLETE, clear, sizeof(clear));
+            // And the beginning of the report: what the firmware before left there ("I hang", 0xfd) must not be taken for this one's word.
+            (void)nvt_write(c, m->event_buf, clear, sizeof(clear));
             (void)nvt_write_byte(c, m->event_buf + EVENT_HOST_CMD, HOST_CMD_ENABLE_FW_CRC);
         }
 

@@ -20,11 +20,14 @@ clang++ -std=c++20 $flags -Wno-unused-parameter -Wno-missing-field-initializers 
     -o "$out/whole" "$here/whole_host.cpp" "$out"/Sensors*.o "$out"/Qcom*.o
 
 for h in IOKit/IOLib.h IOKit/IOPlatformExpert.h IOKit/IOService.h kern/clock.h libkern/OSKextLib.h libkern/c++/OSArray.h libkern/c++/OSBoolean.h \
-         libkern/c++/OSDictionary.h libkern/c++/OSNumber.h libkern/c++/OSString.h libkern/c++/OSSymbol.h mach/kmod.h pexpert/pexpert.h BaldurLightSlots.h; do
+         libkern/c++/OSDictionary.h libkern/c++/OSNumber.h libkern/c++/OSString.h libkern/c++/OSSymbol.h mach/kmod.h pexpert/pexpert.h kern/thread.h ptrauth.h BaldurEventSlots.h; do
     mkdir -p "$out/light/$(dirname $h)"; echo '#include "mock_light.h"' > "$out/light/$h"
 done
+echo '#include_next <ptrauth.h>' > "$out/light/ptrauth.h"
 clang++ -std=c++20 $flags -Wno-unused-parameter -I"$out/light" -I"$here" -o "$out/lighthost" "$here/light_host.cpp"
 for level in 1 2 3 4 "2 wrong" "2 calm"; do "$out/lighthost" $level; done
+clang++ -std=c++20 $flags -Wno-unused-parameter -I"$out/light" -I"$here" -o "$out/heathost" "$here/heat_host.cpp"
+for on in 0 1 "1 wrong"; do "$out/heathost" $on; done
 
 # Made-up files in the shape the build script wants, and what it must refuse.
 fw=$out/fw; mkdir -p "$fw/vendor/etc/sensors/config" "$fw/mnt/vendor/persist/sensors/registry/registry"
@@ -44,6 +47,8 @@ if grep -q serial_number "$out/made.pack"; then echo "the serial number got into
 "$out/whole" "$out/made.pack" 2
 PORTRAIT=1 "$out/whole" "$out/made.pack" 2
 LIGHT=1 "$out/whole" "$out/made.pack" 2
+COVER=1 "$out/whole" "$out/made.pack" 2
+LIGHT=1 COVER=1 "$out/whole" "$out/made.pack" 2
 if [ -n "${BALDUR_SENSORS_FW_DIR:-}" ]; then
     python3 -B "$build" --pack "$out/real.pack"
     "$out/whole" "$out/real.pack" 2

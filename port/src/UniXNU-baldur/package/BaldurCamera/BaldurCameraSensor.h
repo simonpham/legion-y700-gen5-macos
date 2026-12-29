@@ -53,7 +53,7 @@ public:
         clock_ = {b.clockPin, false, 0, 0, 0, 0};
         powered_ = 0;
         touched_ = true;
-        if (!reset_.take(rails.pmic) || !clock_.take(rails.pmic)) return failed("its pins at the PMIC are not free");
+        if (!reset_.take(rails.pmic) || !clock_.take(rails.pmic)) return failed("its pins at the PMIC cannot be taken");
         if (!reset_.output(rails.pmic, 0x00)) return failed("its reset cannot be held");
         for (const Step *step = b.power; step->what != StepEnd; ++step) {
             switch (step->what) {

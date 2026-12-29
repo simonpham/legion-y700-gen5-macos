@@ -236,12 +236,14 @@ bool baldur_gpi_spi_start(volatile uint32_t *se, unsigned dfsLevel, unsigned div
         IOLog("BALDUR Touch: serial engine not SPI or busy (fw=%#x status=%#x)\n", rd(gSe, 0x68), rd(gSe, 0x40));
         return false;
     }
-    gGpi = mapWindow(kGpiBase, 0x4000);
-    gSmmu = mapWindow(kSmmuBase, 0x1000);
+    if (!gGpi) gGpi = mapWindow(kGpiBase, 0x4000);              // once, like the memory: it is started again after failures
+    if (!gSmmu) gSmmu = mapWindow(kSmmuBase, 0x1000);
     if (!gGpi || !gSmmu) return false;
+    gDead = false, gFailures = 0;
     next("SMMU");
     if (!smmuStreams()) return false;
-    IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+    static IOBufferMemoryDescriptor *memory;
+    if (!memory) memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), kDmaSize, 0x0000000ffffff000ull);
     if (!memory) return false;
     gDma = static_cast<volatile uint8_t *>(memory->getBytesNoCopy());   // cacheable: an uncached page hung wuji

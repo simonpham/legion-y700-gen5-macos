@@ -23,6 +23,9 @@ struct Latch {
   static constexpr uint32_t kDoubts = 3;           // unannounced changes in a row that end the belief
   static constexpr uint64_t kBusyMs = 8;           // read at least so often with a finger down (a resting one is told 60 times a second)
   static constexpr uint64_t kRestMs = 48;          // and with none: also how the driver learns that the firmware is gone
+  // With no finger, before the pin has proved itself or failed: a touch waits for as long at the most, should the pin be mute. Without this a tablet that
+  // nobody touches after its start is read 250 times a second for ever, because only fingers can bring the proof (29 December: 3,591 wake-ups a second).
+  static constexpr uint64_t kUnprovenRestMs = 16;
 
   bool possible = false, believed = false, ended = false;
   uint32_t announced = 0, missed = 0, row = 0;     // changes
@@ -38,7 +41,8 @@ struct Latch {
       owed = false;
       note(fired);
     }
-    const bool read = !believed || fired || now - readAt >= (busy ? kBusyMs : kRestMs);
+    const uint64_t least = believed ? (busy ? kBusyMs : kRestMs) : busy || ended ? 0 : kUnprovenRestMs;
+    const bool read = fired || now - readAt >= least;
     if (read) readAt = now, ++reads;
     else ++spared;
     return read;

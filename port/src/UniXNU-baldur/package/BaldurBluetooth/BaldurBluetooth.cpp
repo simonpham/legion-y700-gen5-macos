@@ -22,6 +22,8 @@
 //   baldur-bt-nvm=<id>       this board id's NVM file instead of the reported one (0: brhbtnv20.bin)
 //   baldur-bt-raw=1          no HCI shim, transport-encoding 1: for a host stack that speaks Qualcomm (QcaBluetooth's Type 0 bluetoothd)
 //   baldur-bt-delay=<s>      seconds to wait before the hardware is touched
+//   baldur-bt-fix=1          the HCI shim's corrections of 27 December 2026: a scan's duplicate filter from its own byte, LE Connection
+//                            Update Complete always in the event mask, a refused scan stop leaves the scan on (UPSTREAM)
 //   icebt_le_fast=0          leaves the connection intervals that macOS asks LE devices for (BtLeAssist.h)
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -42,6 +44,7 @@
 void *operator new(size_t, void *) noexcept;
 #endif
 #include "BaldurWcnPower.h"
+#include "../BaldurPlatform/Patience.h"
 #include "BtAddress.h"
 #include "BtBringup.h"
 #include "BtDaemons.h"
@@ -95,7 +98,6 @@ uint64_t nowUs()
   return ns / 1000;
 }
 
-constexpr unsigned kMaxFailures = 3;      // climbs in a row that ended without a controller; then the driver stays off
 constexpr unsigned kDetailedRuns = 3;     // climbs that are logged step by step
 constexpr unsigned kKinds = 96;
 constexpr unsigned kMaxDaemons = 6;
@@ -117,6 +119,9 @@ struct Driver {
   bool want = false, powerRequest = false;
   int bootError = EAGAIN;                 // EAGAIN: a bring-up is due or runs; 0: up; else why it is down
   unsigned runs = 0, failures = 0;
+  // Climbs in a row that ended without a controller. After three it stays off for a minute, then two, up to a quarter of an hour: the daemons open the
+  // device every ten seconds and must not keep the chip busy, but what was wrong may have passed.
+  baldur::Patience patience{3, 60000, 900000};
   bool transport = false;
   IOService *radio = nullptr;
   Daemon old[kMaxDaemons] = {};           // the Bluetooth daemons that ran before the service was described
@@ -569,7 +574,7 @@ int transportPower(void *, bool on)
   if (!on) return ENOTSUP;
   IOLockLock(d.lock);
   int rc = 0;
-  if (d.bootError && d.bootError != EAGAIN && d.failures >= kMaxFailures) {
+  if (d.bootError && d.bootError != EAGAIN && !d.patience.ask(nowUs() / 1000)) {
     rc = ENXIO;
   } else if (d.bootError && d.bootError != EAGAIN) {
     d.want = true;
@@ -660,11 +665,13 @@ void bringUpController()
   char state[120];
   if (rc) {
     ++d.failures;
+    (void)d.patience.heard(false, nowUs() / 1000);
     snprintf(state, sizeof state, "failed at step %d: %s", -d.b.step, bringupErrorName(rc));
-    note("%s; %llu ms, %u failed bring-ups in a row%s", state, (nowUs() - t0) / 1000, d.failures,
-         d.failures >= kMaxFailures ? ": Bluetooth stays off until the next start" : "");
+    note("%s; %llu ms, %u failed bring-ups in a row; the next may be tried in %u s", state, (nowUs() - t0) / 1000, d.failures,
+         d.patience.left(nowUs() / 1000) / 1000);
   } else {
     d.failures = 0;
+    (void)d.patience.heard(true, nowUs() / 1000);
     d.route = climbing.first;
     d.bootError = 0;
     snprintf(state, sizeof state, "up: %s, %u baud, NVM %s", d.b.setup.build, d.b.setup.baud, d.b.setup.nvm);
@@ -943,6 +950,8 @@ bool prepare()
   if (PE_parse_boot_argn("baldur-bt-try", &value, sizeof value) && value >= 1 && value <= kRouteCount) d.only = int(value) - 1;
   if (PE_parse_boot_argn("icebt_le_fast", &value, sizeof value)) d.le.fast = value != 0;
   d.shim.passThrough = d.raw;
+  d.shim.fix = PE_parse_boot_argn("baldur-bt-fix", &value, sizeof value) && value;
+  if (d.shim.fix) note("baldur-bt-fix=1: the corrections of the HCI shim are on");
   d.nvm = static_cast<uint8_t *>(IOMallocZeroData(kNvmMaxBytes));
   d.stream = static_cast<uint8_t *>(IOMallocZeroData(BALDUR_BT_TTY_FIFO_BYTES));
   d.lock = IOLockAlloc();

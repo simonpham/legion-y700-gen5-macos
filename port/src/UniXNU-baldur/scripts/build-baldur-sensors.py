@@ -114,7 +114,7 @@ def main() -> None:
         pack_archive_and_invalidate,
         resolve_context,
     )
-    from baldur_light_abi import emit_light_slots
+    from baldur_event_abi import emit_event_slots
 
     device, tree, framework, lock = resolve_context()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
@@ -125,7 +125,7 @@ def main() -> None:
 
     output = tree / "build/baldur-sensors"
     output.mkdir(parents=True, exist_ok=True)
-    emit_light_slots(framework, device, lock, output / "BaldurLightSlots.h")
+    emit_event_slots(framework, device, lock, output / "BaldurEventSlots.h")
     rows = "\n".join(",".join(str(b) for b in data[i:i + 32]) + "," for i in range(0, len(data), 32)) or "0,"
     (output / "BaldurSensorsPack.c").write_text(
         "#include <stdint.h>\n"
@@ -142,6 +142,8 @@ def main() -> None:
         (c, output / "BaldurSensorsPack.c"),
         (cxx, SOURCE / "BaldurSensors.cpp"),
         (cxx, SOURCE / "BaldurLight.cpp"),
+        (cxx, SOURCE / "BaldurHeat.cpp"),
+        (cxx, SOURCE / "EventService.cpp"),
     ):
         obj, c_only = output / (path.stem + ".o"), record is c
         command = build_compile_cmd(record, path, obj, includes, c_flags if c_only else cxx_flags, c_only=c_only)

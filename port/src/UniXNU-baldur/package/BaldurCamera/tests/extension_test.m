@@ -15,7 +15,7 @@ enum { kSlot = 0xf00000 };
 static struct {
     _Atomic(int) open, on;
     _Atomic(uint32_t) starts, frames;
-    int busy, refuse, dieAfter, nonsense;
+    int busy, refuse, refused, dieAfter, nonsense;
     uint32_t camera;
     uint8_t *memory;
 } k;
@@ -53,7 +53,7 @@ static kern_return_t playedCall(io_connect_t c, uint32_t selector, const uint64_
     }
     case kBaldurCameraStart:
         CHECK(inCount == 1 && in[0] < 2 && !k.on);
-        if (k.refuse) return kIOReturnNotResponding;
+        if (k.refuse) return --k.refuse, ++k.refused, kIOReturnNotResponding;
         if (k.busy) return --k.busy, kIOReturnBusy;
         k.camera = (uint32_t)in[0];
         k.on = 1;
@@ -163,10 +163,17 @@ int main(void)
             until(&sink->count, before + 3);
             CHECK([s stopStreamAndReturnError:&error] && !k.on && !k.open);
 
-            k.refuse = 1;                                           // no camera: no pictures, no endless attempts
+            k.refuse = 1;                                           // one start fails: the next one is on its way
+            const uint32_t seen = sink->count;
             CHECK([s startStreamAndReturnError:&error]);
-            usleep(200000);
-            CHECK(!k.open && !k.on);
+            until(&sink->count, seen + 3);
+            CHECK([s stopStreamAndReturnError:&error] && !k.on && !k.open);
+
+            k.refuse = 1000;                                        // no camera: no pictures, no endless attempts
+            k.refused = 0;
+            CHECK([s startStreamAndReturnError:&error]);
+            usleep(2600000);
+            CHECK(!k.open && !k.on && k.refused == 4);
             k.refuse = 0;
 
             const uint32_t starts = k.starts, count = sink->count;  // the sensor dies once: it is started again

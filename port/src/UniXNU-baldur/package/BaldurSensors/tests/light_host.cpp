@@ -5,51 +5,10 @@
 #include <stdlib.h>
 #define CHECK(x) ((x) ? (void)0 : (printf("%s:%d: %s\n", __FILE__, __LINE__, #x), exit(1)))
 
-struct Event : OSObject {uint32_t lux;};
-struct IOHIDEventService : IOService {
-    std::vector<uint32_t> told;
-    bool start(IOService *p) override {CHECK(p == provider && getMetaClass()); registered = true; return true;}
-    virtual OSObject *copyEvent(uint32_t, OSObject *, IOOptionBits) {return nullptr;}           // 8
-    virtual void dispatchEvent(OSObject *event, IOOptionBits) {told.push_back(static_cast<Event *>(event)->lux);}
-    virtual OSObject *copyMatchingEvent(OSDictionary *) {return nullptr;}                       // 10
-    virtual void last() {}
-};
-struct AppleClass : OSMetaClass {using OSMetaClass::OSMetaClass; OSObject *alloc() const override {return nullptr;}};
-bool gWrong;
-const OSMetaClass *appleClass()
-{
-    alignas(0x4000) static uint8_t at[sizeof(AppleClass)];
-    static const OSMetaClass *made = new (at) AppleClass("IOHIDEventService", nullptr, unsigned(sizeof(IOHIDEventService)) + gWrong);
-    return made;
-}
-IOHIDEventService gPattern;
-IOHIDEventService *gMade;
-void construct(void *at, const OSMetaClass *meta) {CHECK(meta && !strcmp(meta->name, "BaldurLightSensor")); gMade = new (at) IOHIDEventService;}
-OSObject *event(uint64_t time, uint32_t lux, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t options)
-{
-    CHECK(time && !a && !b && !c && !d && !options);
-    Event *e = new Event;
-    e->lux = lux;
-    return e;
-}
-#define BALDUR_LIGHT_METACLASS_VA reinterpret_cast<uintptr_t>(appleClass())
-#define BALDUR_LIGHT_C2_VA reinterpret_cast<uint64_t>(&construct)
-#define BALDUR_LIGHT_MAKE_EVENT_VA reinterpret_cast<uint64_t>(&event)
-#define BALDUR_LIGHT_VTABLE_VA (*reinterpret_cast<uint64_t *>(&gPattern))
-#define BALDUR_LIGHT_INSTANCE_SIZE sizeof(IOHIDEventService)
-#define BALDUR_LIGHT_SLOT_COUNT 12u
-#define BALDUR_LIGHT_SLOT_GET_METACLASS 2u
-#define BALDUR_LIGHT_SLOT_COPY_EVENT 8u
-#define BALDUR_LIGHT_SLOT_DISPATCH 9u
-#define BALDUR_LIGHT_SLOT_COPY_MATCHING 10u
-static const uint16_t kBaldurLightDiversity[12] = {};
+#include "mock_events.h"
 #include "../BaldurLight.cpp"
 
-OSBoolean gTrue;
-OSBoolean *const kOSBooleanTrue = &gTrue;
-kmod_info_t g_kernel_kmod_info = {"k"};
 void baldur_light_meta_init(void) {}
-const OSMetaClass *OSMetaClass::getMetaClassWithName(const OSSymbol *s) {return s->s == "IOHIDEventService" ? appleClass() : nullptr;}
 uint32_t gArgument, gCalmArgument;                                 // the calm one: 0 unless it is what is tested
 bool PE_parse_boot_argn(const char *name, void *value, int bytes)
 {
@@ -126,12 +85,12 @@ int main(int argc, char **argv)
         CHECK(gLines <= 60);
     } else if (level == 2) {
         CHECK(baldur_light_tick(ms, true) == 500 && gMade && gSensor == gMade && gMade->registered && gMade->provider == gNub && !gNub->registered);
-        CHECK(!strcmp(gSensor->getMetaClass()->name, "BaldurLightSensor") && gMade->told == std::vector<uint32_t>{100} && !gScreen.writes);
+        CHECK(!strcmp(gSensor->getMetaClass()->name, "BaldurLightSensor") && gMade->told == std::vector<int64_t>{100} && !gScreen.writes);
         CHECK(static_cast<OSString *>(gSensor->getProperty("kUSBContainerID"))->s[7] == '7' && gSensor->getProperty("Built-In") == kOSBooleanTrue);
         CHECK(static_cast<OSArray *>(gNub->getProperty("DeviceUsagePairs"))->all.size() == 1);
         IOHIDEventService *volatile through = gMade;                // the table, not what the compiler knows
-        CHECK(static_cast<Event *>(through->copyEvent(12, nullptr, 0))->lux == 100 && !through->copyEvent(3, nullptr, 0));
-        CHECK(static_cast<Event *>(through->copyMatchingEvent(nullptr))->lux == 100);
+        CHECK(static_cast<Event *>(through->copyEvent(12, nullptr, 0))->value == 100 && !through->copyEvent(3, nullptr, 0));
+        CHECK(static_cast<Event *>(through->copyMatchingEvent(nullptr))->value == 100);
         baldur_light_sample(250000);
         (void)baldur_light_tick(ms + 50, true);
         CHECK(gMade->told.size() == 1);
@@ -145,10 +104,10 @@ int main(int argc, char **argv)
             const auto last = [&] {return gMade->told.empty() ? 0 : gMade->told.back();};
             const auto wait = [&](unsigned times) {for (unsigned i = 0; i < times; ++i) (void)baldur_light_tick(ms += 100, true);};
             for (int i = 0; i < 300; ++i) baldur_light_sample(i % 3 ? 210000 : 300000), wait(1);        // near enough to 250
-            CHECK(last() == 250 && gMade->told.size() == 15 && static_cast<Event *>(through->copyEvent(12, nullptr, 0))->lux == 250);
+            CHECK(last() == 250 && gMade->told.size() == 15 && static_cast<Event *>(through->copyEvent(12, nullptr, 0))->value == 250);
             baldur_light_sample(20000);
             for (int i = 0; i < 100; ++i) baldur_light_touched(), wait(1);                              // a hand over the glass
-            CHECK(last() == 250 && static_cast<Event *>(through->copyEvent(12, nullptr, 0))->lux == 250);
+            CHECK(last() == 250 && static_cast<Event *>(through->copyEvent(12, nullptr, 0))->value == 250);
             baldur_light_sample(250000);
             wait(50);
             CHECK(last() == 250);
@@ -156,7 +115,7 @@ int main(int argc, char **argv)
             wait(29);
             CHECK(last() == 250);
             wait(5);
-            CHECK(last() == 20 && static_cast<Event *>(through->copyEvent(12, nullptr, 0))->lux == 20);
+            CHECK(last() == 20 && static_cast<Event *>(through->copyEvent(12, nullptr, 0))->value == 20);
         }
         (void)baldur_light_tick(ms, false);
         CHECK(!through->copyEvent(12, nullptr, 0));                 // dark: it knows nothing

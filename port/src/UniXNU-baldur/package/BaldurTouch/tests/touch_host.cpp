@@ -16,6 +16,8 @@ extern "C" {
 static std::vector<uint8_t> mem(1u << 23);
 static uint32_t page;
 static unsigned long engReset, transfers;
+static unsigned told, takes = 1;
+static uint8_t taken[2];
 static const uint32_t kEvent = 0x130900, kAuto = 0x1FC825, kReady = 0x1FB50D, kTrim = 0x1FB104;
 
 static int xfer(void *, const uint8_t *tx, uint8_t *rx, size_t len)
@@ -28,6 +30,10 @@ static int xfer(void *, const uint8_t *tx, uint8_t *rx, size_t len)
         memcpy(&mem[at], tx + 1, len - 1);
         if (at == 0x7FFF80) ++engReset;
         if (at == kTrim) { const uint8_t id[6] = {0x15, 0x0e, 0, 0x23, 0x65, 3}; memcpy(&mem[kTrim], id, 6); }
+        if (at == kEvent + 0x50) {                        // the running firmware takes a setting when it comes to it
+            ++told;
+            if (takes && told >= takes) memcpy(taken, &mem[at], 2), mem[at] = 0;
+        }
         if (at == kReady) {   // the firmware starts
             mem[kEvent + 0x60] = 0xa1;
             uint8_t *info = &mem[kEvent + 0x78];
@@ -91,17 +97,26 @@ int main(int argc, char **argv)
     unsigned long counted[2] = {};
     for (unsigned way = 0; way < 2; ++way) {              // as before, then in 4 KiB writes across the pages (baldur-touch-chunk=4096)
         std::fill(mem.begin(), mem.end(), 0);
+        memset(&mem[kEvent], 0xfd, 7);                    // the firmware before hung and said so
         transfers = 0;
         chip.dl_chunk_first = way ? 4096u : 0u;
         assert(!nvt_download_firmware_nt36536(&chip, &fw) && chip.dl_attempt == 1 && chip.dl_chunk == (way ? 4096u : 64u));
         for (unsigned i = 0; i < fw.count; ++i)
             assert(!memcmp(&mem[fw.part[i].sram_addr], &file[fw.part[i].bin_addr], fw.part[i].size));
+        for (unsigned i = 0; i < 7; ++i) assert(!mem[kEvent + i]);                           // and its word is gone
         counted[way] = transfers;
     }
     assert(counted[1] * 8 < counted[0]);
     nvt_fw_info info;
     assert(!nvt_get_fw_info_nt36536(&chip, &info) && info.abs_x_max == 19040 && info.abs_y_max == 30400 && info.pid == 0x609f);
     printf("download: %lu transfers in 64-byte writes, %lu in 4 KiB ones, every part in place both times\n", counted[0], counted[1]);
+
+    // A setting is told again until the firmware has taken it; one that never does is not waited for longer than 20 times.
+    takes = 3, told = 0;
+    assert(!nvt_tell(&chip, 0x7b, 0) && told == 3 && taken[0] == 0x7b && taken[1] == 0);
+    takes = 0, told = 0;
+    assert(nvt_tell(&chip, 0x76, 1) == NVT_ERR_TIMEOUT && told == 20 && taken[0] == 0x7b);
+    takes = 1;
 
     // One finger at 9520, 15200 (the middle), then lifted.
     const uint8_t finger[6] = {(1 << 3) | 1, 9520 >> 8, 9520 & 255, 15200 >> 8, 15200 & 255, 20};

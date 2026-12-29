@@ -76,8 +76,14 @@ struct Model {
     double light = 1;
     // write master
     std::vector<uint32_t> fifo;
-    uint32_t writing = 0, stored = 0, reads = 0;
+    uint32_t writing = 0, stored = 0, reads = 0, writes = 0, dropped = 0;
+    // The PMIC arbiter has one engine for all channels: a command takes 3 us, the next one meanwhile is dropped, and the answer stands in every channel. Now and
+    // then one is refused although nobody else is there. Whoever comes to a channel without PmicBus.h's lock meets the other drivers.
+    struct Command {uint64_t block = 0, until = 0; uint32_t command = 0;} underWay;
+    uint32_t pmicAnswer = 0;
     bool inFrame = false;
+    // "Stored" comes a little after "the frame has ended": never while the driver looks, or right after it has read the one and seen the other.
+    bool between = false, onItsWay = false;
     uint64_t frameStart = 0, frameNumber = 0;
     std::vector<uint8_t> memory;                                    // frames
     std::vector<uint64_t> tables;
@@ -335,9 +341,36 @@ struct Model {
         return spmi[peripheral << 8 | reg];
     }
 
+    void arbiter()                                                  // what has come through by now
+    {
+        if (!underWay.block || us < underWay.until) return;
+        const uint64_t block = underWay.block;
+        const uint8_t reg = uint8_t(underWay.command >> 4);
+        if (in(block, 0x0c900000, 0x400000)) {
+            spmi[uint32_t(channelOf(uint32_t(block - 0x0c900000) / 0x200)) << 8 | reg] = uint8_t(r[block + 0x10]);
+            sensorsLive();
+        } else {
+            pmicAnswer = pmicRead(uint32_t(channelOf(uint32_t(block - 0x0c4c0000) / 0x20)), reg);
+        }
+        r[block + 8] = 1;
+        underWay.block = 0;
+    }
+    void pmicCommand(uint64_t block, uint32_t command, bool refuse)
+    {
+        CHECK(!underWay.block);
+        r[block + 8] = refuse ? 1 | 1u << 3 : 0;
+        if (refuse) ++dropped;
+        else underWay = {block, us + 3, command};
+    }
+
     uint32_t load(uint64_t at)
     {
         mayTouch(at);
+        arbiter();
+        if (in(at, 0x0c4c0000, 0x40000) || in(at, 0x0c900000, 0x400000)) {
+            CHECK(baldur_pmic_busy);
+            if ((at & 0x1f) == 0x18) return pmicAnswer;
+        }
         if (at == 0x0c400000) return 0x80010000;
         if (at == 0x0c400004) return uint32_t(peripherals.size());
         if (in(at, 0x0c403000, 0x8000)) {const int p = channelOf(uint32_t(at - 0x0c403000) / 4); return p < 0 ? 0 : uint32_t(p) | 0x80000000u;}
@@ -356,6 +389,11 @@ struct Model {
             if (reg == 0x20060 || reg == 0x2005c || reg == 0x20080 || reg == 0x2007c) return off(reg);
         }
         if (at == kCsidPa || at == kVfePa) return 0x80000001;
+        if (at == kCsidPa + 0x1a0) {
+            const uint32_t now = r[at];
+            if (onItsWay) onItsWay = false, r[at] |= 1u << 16;
+            return now;
+        }
         if (at == kCsidPa + 0x180) return r[at] | (r[kCsidPa + 0x1a0] ? 4 : 0);
         return r[at];
     }
@@ -397,25 +435,20 @@ struct Model {
         mayTouch(at);
         if (in(at, 0x0c4c0000, 0x40000)) {
             const uint64_t block = at & ~0x1full;
-            CHECK(at == block && (v >> 27) == 1);
-            if (!(++reads % 37)) {                                  // the odd wrong answer
-                r[block + 0x18] = 0x10;
-                r[block + 8] = 1;
-                return;
-            }
-            r[block + 0x18] = pmicRead(uint32_t(channelOf(uint32_t(block - 0x0c4c0000) / 0x20)), uint8_t(v >> 4));
-            r[block + 8] = 1;
+            CHECK(at == block && (v >> 27) == 1 && baldur_pmic_busy);
+            arbiter();
+            pmicCommand(block, v, !(++reads % 37));
             return;
         }
         if (in(at, 0x0c900000, 0x400000)) {
             const uint64_t block = at & ~0x1ffull;
+            CHECK(baldur_pmic_busy);
+            arbiter();
             r[at] = v;
             if (at != block) return;
             const uint32_t p = uint32_t(channelOf(uint32_t(block - 0x0c900000) / 0x200));
             CHECK(p == 0x893 || p == 0x892 || p == 0x0bf || p == 0x0b8);        // only pins, never a supply
-            spmi[p << 8 | (v >> 4 & 0xff)] = uint8_t(r[block + 0x10]);
-            r[block + 8] = 1;
-            sensorsLive();
+            pmicCommand(block, v, !(++writes % 7));
             return;
         }
         r[at] = v;
@@ -439,8 +472,9 @@ struct Model {
             if (reg >= 0x1000 * 16 && (reg & 0xfff) == 0x58) r[at] = 0;                 // fault status: cleared by writing
         }
         if (at == kCsidPa + 0x10c && v == 5) r[kCsidPa + 0x180] |= resetDead ? 0 : 1;
-        for (auto [clear, status] : std::map<uint32_t, uint32_t>{{0x188, 0x180}, {0x1a8, 0x1a0}, {0x1b8, 0x1b0}, {0x22c, 0x224}})
-            if (at == kCsidPa + clear) r[kCsidPa + status] &= ~v;
+        if (at == kCsidPa + 0x110 && (v & 1))                       // the command takes back what all of these say, whenever it was written there
+            for (auto [clear, status] : std::map<uint32_t, uint32_t>{{0x188, 0x180}, {0x1a8, 0x1a0}, {0x1b8, 0x1b0}, {0x22c, 0x224}})
+                r[kCsidPa + status] &= ~r[kCsidPa + clear];
         if (at == kVfePa + 0x2c04) {
             CHECK(fifo.size() < 4);
             fifo.push_back(v << 8);
@@ -534,6 +568,7 @@ struct Model {
                         frame(i);
                         ++frameNumber;
                         if (dropDone) --dropDone;
+                        else if (between) onItsWay = true;
                         else r[kCsidPa + 0x1a0] |= 1u << 16;
                     }
                     inFrame = false;
@@ -678,6 +713,23 @@ static void levelOne()
     b.model.cold(__LINE__);
 }
 
+// Whatever the arbiter refuses, a camera starts and its pins go back to what they were.
+static void arbiter()
+{
+    uint32_t dropped = 0;
+    for (unsigned first = 0; first < 37; ++first) for (unsigned camera = 0; camera < 2; ++camera) {
+        Bench b;
+        b.model.reads = first;
+        b.model.writes = first;
+        CHECK(b.start(camera));
+        CHECK(!said("cannot be read") && !said("does not take"));
+        b.end(__LINE__);
+        CHECK(!said("not back as it was"));
+        dropped += b.model.dropped;
+    }
+    CHECK(dropped > 20);
+}
+
 static void bars()
 {
     for (unsigned camera = 0; camera < 2; ++camera) {
@@ -759,6 +811,20 @@ static void focus()
     CHECK(b.start(1));
     CHECK(b.run(500) > 12 && said("fixed focus"));
     b.end(__LINE__);
+}
+
+// The message "stored" always comes while the driver answers the one before it: none is lost.
+static void together()
+{
+    for (unsigned camera = 0; camera < 2; ++camera) {
+        Bench b;
+        b.model.between = true;
+        CHECK(b.start(camera));
+        const uint32_t n = b.run(3000);
+        if (verbose) printf("  %u: %u pictures, %u lost\n", camera, n, b.engine.lost());
+        CHECK(n >= 86 && !b.engine.lost() && !said("no frame for"));
+        b.end(__LINE__);
+    }
 }
 
 // Merged messages, frames cut short, a sensor that stops: the stream goes on or ends, and nothing stays on.
@@ -916,10 +982,12 @@ int main(int argc, char **argv)
     ring();
     turns();
     levelOne();
+    arbiter();
     bars();
     program();
     light();
     focus();
+    together();
     trouble();
     failures();
     votes();

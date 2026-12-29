@@ -102,6 +102,9 @@ int nvt_fw_parse_nt36536(struct nvt_fw *fw, const uint8_t *data, size_t size);
 int nvt_identify_nt36536(struct nvt_chip *c, int eng_reset);
 int nvt_download_firmware_nt36536(struct nvt_chip *c, const struct nvt_fw *fw);
 int nvt_get_fw_info_nt36536(struct nvt_chip *c, struct nvt_fw_info *info);
+// One of the running firmware's settings (Lenovo's driver, nvt_cmd_store): written until the firmware has taken it, which it shows by clearing the
+// command, for 20 ms at the most. NVT_ERR_TIMEOUT: it never did.
+int nvt_tell(struct nvt_chip *c, uint8_t command, uint8_t value);
 int nvt_read_coords_nt36536(struct nvt_chip *c, struct nvt_finger out[NVT_MAX_FINGERS], unsigned *out_count, uint8_t raw[NVT_COORD_BUF_LEN]);
 // The same with length bytes (NVT_COORD_BUF_LEN or NVT_FRAME_LEN) in one transfer: fingers and pen of one moment.
 int nvt_read_frame_nt36536(struct nvt_chip *c, struct nvt_finger out[NVT_MAX_FINGERS], unsigned *out_count, uint8_t *raw, size_t length);

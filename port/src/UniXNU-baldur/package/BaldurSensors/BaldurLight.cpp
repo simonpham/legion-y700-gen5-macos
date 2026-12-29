@@ -6,27 +6,22 @@
 //                    baldur-light-calm=<percent>: how far the light has to move, and to stay there for a while, before macOS hears of it (40;
 //                    0: every value, as it comes). Every change is a fade in which each refresh costs a whole picture: class Calm
 //   baldur-light=3   instead of that a loop of our own sets the brightness; "BaldurAutoBrightness" 0/1 on the service BaldurLight switches it
-// For level 2 an object of Apple's own class IOHIDEventService is made at run time, as BaldurTouch does for IOHIDDevice: the class is not in
-// any kext we can link, its table is taken from the running one and two entries are replaced. What CoreBrightness wants to see on it is from
+// For level 2 it is an object of Apple's own class IOHIDEventService (EventService.h). What CoreBrightness wants to see on it is from
 // UniXNU-babylon (same build of macOS) and from its disassembly; the values without colour, because this sensor has none (docs/baldur-light.md).
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
-#include <libkern/OSKextLib.h>
-#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
-#include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
-#include <ptrauth.h>
 
 #include "BaldurLight.h"
 #include "BaldurLightLogic.h"
-#include "BaldurLightSlots.h"                                       // scripts/baldur_light_abi.py: Apple's class in the pinned kernel collection
+#include "EventService.h"
 
 #define BL_LOG(format, ...) IOLog("BALDUR Light: " format "\n", ##__VA_ARGS__)
 
@@ -46,7 +41,6 @@ namespace {
 
 using namespace baldur_light;
 
-constexpr uint16_t kObjectDiversity = 0xcda1;                       // of an OSObject's table pointer
 constexpr uint32_t kEventType = 12;                                 // kIOHIDEventTypeAmbientLightSensor
 constexpr uint32_t kUsagePage = 0xff00, kUsage = 4;                 // Apple's, of its light sensors
 constexpr uint32_t kNoLight = ~0u;
@@ -66,99 +60,14 @@ uint32_t gCalmPercent = 40, gTouched, gChanges;
 [[clang::require_constant_initialization]] Loop gLoop;
 uint32_t gGiven = kNoLight;                                         // lux macOS has; read by other threads
 
-struct Sensor {uint8_t bytes[BALDUR_LIGHT_INSTANCE_SIZE];};
-const OSMetaClass *gSensorClass;
-const uint64_t *gApple;                                             // the running class's table
-uintptr_t gSlide;
-uint64_t gTable[BALDUR_LIGHT_SLOT_COUNT];
-
-class SensorClass final : public OSMetaClass {
-public:
-    static void *operator new(size_t, void *p) noexcept {return p;}
-    SensorClass(const OSMetaClass *super) : OSMetaClass("BaldurLightSensor", super, sizeof(Sensor)) {}
-    OSObject *alloc() const override {return nullptr;}
-};
-alignas(SensorClass) uint8_t gSensorClassAt[sizeof(SensorClass)];
-
-template <typename F> F function(uint64_t va)
-{
-    return reinterpret_cast<F>(ptrauth_sign_unauthenticated(reinterpret_cast<void *>(va + gSlide), ptrauth_key_function_pointer, 0));
-}
-template <typename F> F appleSlot(unsigned slot)
-{
-    return reinterpret_cast<F>(ptrauth_auth_and_resign(reinterpret_cast<void *>(gApple[slot]), ptrauth_key_function_pointer,
-                                                       ptrauth_blend_discriminator(&gApple[slot], kBaldurLightDiversity[slot]),
-                                                       ptrauth_key_function_pointer, 0));
-}
-void replace(unsigned slot, void *with)
-{
-    gTable[slot] = reinterpret_cast<uint64_t>(ptrauth_sign_unauthenticated(ptrauth_strip(with, ptrauth_key_function_pointer), ptrauth_key_function_pointer,
-                                                                           ptrauth_blend_discriminator(&gTable[slot], kBaldurLightDiversity[slot])));
-}
-
-// ---- Apple's class ----
-
-// IOHIDEvent::ambientLightSensorEvent(time, level, four channels, options). The level is whole lux; no colour is claimed.
-OSObject *makeEvent(uint32_t lux)
-{
-    using Make = OSObject *(*)(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    return function<Make>(BALDUR_LIGHT_MAKE_EVENT_VA)(mach_absolute_time(), lux, 0, 0, 0, 0, 0);
-}
-const OSMetaClass *sensorMetaClass(const void *) {return gSensorClass;}
-OSObject *sensorCopyEvent(void *, uint32_t type, OSObject *, IOOptionBits)      // asked when the display wakes
+OSObject *copyLight(const void *, uint32_t type)                   // asked when the display wakes
 {
     const uint32_t given = __atomic_load_n(&gGiven, __ATOMIC_ACQUIRE), lux = given != kNoLight ? given : __atomic_load_n(&gLight, __ATOMIC_ACQUIRE);
-    return type == kEventType && lux != kNoLight ? makeEvent(lux) : nullptr;
+    return type == kEventType && lux != kNoLight ? baldur_events::lightEvent(lux) : nullptr;
 }
-OSObject *sensorCopyMatchingEvent(void *self, OSDictionary *wanted)
-{
-    const OSNumber *type = wanted ? OSDynamicCast(OSNumber, wanted->getObject("EventType")) : nullptr;
-    return sensorCopyEvent(self, type ? type->unsigned32BitValue() : kEventType, nullptr, 0);
-}
-
-const OSMetaClass *findClass(const char *name)
-{
-    const OSSymbol *symbol = OSSymbol::withCString(name);
-    const OSMetaClass *found = symbol ? OSMetaClass::getMetaClassWithName(symbol) : nullptr;
-    OSSafeReleaseNULL(symbol);
-    return found;
-}
-
-// Nothing is called before everything about it has been compared with the table this driver was built with.
-const char *adopt(const OSMetaClass **apple)
-{
-    const OSMetaClass *meta = findClass("IOHIDEventService");
-    if (!meta && !OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily")) meta = findClass("IOHIDEventService");
-    if (!meta) return "IOHIDEventService is not there";
-    if (meta->getClassSize() != BALDUR_LIGHT_INSTANCE_SIZE) return "IOHIDEventService has another size";
-    gSlide = reinterpret_cast<uintptr_t>(meta) - BALDUR_LIGHT_METACLASS_VA;
-    if (gSlide & 0x3fff) return "IOHIDEventService is somewhere else";
-    gApple = reinterpret_cast<const uint64_t *>(BALDUR_LIGHT_VTABLE_VA + gSlide);
-    for (unsigned i = 0; i < BALDUR_LIGHT_SLOT_COUNT; ++i) {
-        const uintptr_t at = reinterpret_cast<uintptr_t>(ptrauth_strip(reinterpret_cast<void *>(gApple[i]), ptrauth_key_function_pointer));
-        if (at >> 48 != BALDUR_LIGHT_VTABLE_VA >> 48 || at & 3) return "IOHIDEventService's table is not where it should be";
-    }
-    for (unsigned i = 0; i < BALDUR_LIGHT_SLOT_COUNT; ++i) {
-        gTable[i] = reinterpret_cast<uint64_t>(ptrauth_auth_and_resign(
-            reinterpret_cast<void *>(gApple[i]), ptrauth_key_function_pointer, ptrauth_blend_discriminator(&gApple[i], kBaldurLightDiversity[i]),
-            ptrauth_key_function_pointer, ptrauth_blend_discriminator(&gTable[i], kBaldurLightDiversity[i])));
-    }
-    replace(BALDUR_LIGHT_SLOT_GET_METACLASS, reinterpret_cast<void *>(&sensorMetaClass));
-    replace(BALDUR_LIGHT_SLOT_COPY_EVENT, reinterpret_cast<void *>(&sensorCopyEvent));
-    replace(BALDUR_LIGHT_SLOT_COPY_MATCHING, reinterpret_cast<void *>(&sensorCopyMatchingEvent));
-    *apple = meta;
-    return nullptr;
-}
+constexpr baldur_events::Answers kAnswers = {"BaldurLightSensor", kEventType, copyLight};
 
 // ---- the services ----
-
-void setText(IOService *service, const char *key, const char *text)
-{
-    if (OSString *s = OSString::withCString(text)) {
-        service->setProperty(key, s);
-        s->release();
-    }
-}
 
 // As BaldurTouch finds it: WindowServer and CoreBrightness know a display's belongings by this text.
 bool displayUuidOf(OSDictionary *match, char out[37])
@@ -186,40 +95,20 @@ bool displayUuid(char out[37])
            displayUuidOf(IOService::nameMatching("IOMobileFramebuffer"), out);
 }
 
-// IOHIDEventService asks its provider for all of this.
+// What a light sensor has besides that. "ADSP" and "Apple" as on a Mac: what UniXNU-babylon has seen accepted.
 bool describe(IOService *nub)
 {
-    static constexpr struct {const char *key; uint32_t value;} kPair[] = {{"DeviceUsagePage", kUsagePage}, {"DeviceUsage", kUsage}};
-    OSDictionary *pair = OSDictionary::withCapacity(2);
-    OSArray *pairs = OSArray::withCapacity(1);
-    bool good = pair && pairs;
-    for (unsigned i = 0; good && i < 2; ++i) {
-        OSNumber *n = OSNumber::withNumber(kPair[i].value, 32);
-        good = n && pair->setObject(kPair[i].key, n);
-        OSSafeReleaseNULL(n);
-    }
-    good = good && pairs->setObject(pair) && nub->setProperty("DeviceUsagePairs", pairs);
-    OSSafeReleaseNULL(pair);
-    OSSafeReleaseNULL(pairs);
-    nub->setProperty("Built-In", kOSBooleanTrue);
-    setText(nub, "Transport", "ADSP");
-    setText(nub, "Product", "als");
-    setText(nub, "Manufacturer", "Apple");                          // both as on a Mac: what UniXNU-babylon has seen accepted
+    baldur_events::setText(nub, "Transport", "ADSP");
+    baldur_events::setText(nub, "Manufacturer", "Apple");
     static constexpr struct {const char *key; uint32_t value;} kNumbers[] = {{"LocationID", 5}, {"VendorID", 0}, {"ProductID", 0}, {"ReportInterval", 200000}};
     for (const auto &n : kNumbers) nub->setProperty(n.key, n.value, 32);
-    return good;
+    return baldur_events::describe(nub, kUsagePage, kUsage, "als");
 }
 
 IOService *makeSensor()
 {
-    void *at = OSObject::operator new(sizeof(Sensor));
-    if (!at) return nullptr;
-    memset(at, 0, sizeof(Sensor));
-    function<void (*)(void *, const OSMetaClass *)>(BALDUR_LIGHT_C2_VA)(at, gSensorClass);
-    void *table = ptrauth_sign_unauthenticated(static_cast<void *>(gTable), ptrauth_key_cxx_vtable_pointer, ptrauth_blend_discriminator(at, kObjectDiversity));
-    memcpy(at, &table, sizeof table);
-    IOService *sensor = static_cast<IOService *>(at);
-    if (!sensor->init()) return nullptr;                            // left alone, as every half-made one: nobody else has it
+    IOService *sensor = baldur_events::make(baldur_events::kLight);
+    if (!sensor) return nullptr;
     static constexpr struct {const char *key; uint32_t value;} kNumbers[] = {
         {"crgb", 0}, {"Orientation", 1}, {"Placement", 1}, {"ALSSensorType", 7}, {"ALSFastIntegrationTime", 100000}, {"ALSSuperFastIntegrationTime", 99000},
         {"ALSSlowIntegrationTime", 250000}, {"ReportInterval", 200000}};
@@ -227,12 +116,8 @@ IOService *makeSensor()
     sensor->setProperty("Built-In", kOSBooleanTrue);
     sensor->setProperty("Calibrated", kOSBooleanTrue);
     sensor->setProperty("HIDServiceSupport", kOSBooleanTrue);
-    if (*gUuid) setText(sensor, "kUSBContainerID", gUuid);
-    if (!sensor->attach(gNub)) return nullptr;
-    if (!sensor->start(gNub)) {                                     // it registers itself for matching
-        sensor->detach(gNub);
-        return nullptr;
-    }
+    if (*gUuid) baldur_events::setText(sensor, "kUSBContainerID", gUuid);
+    if (!baldur_events::join(sensor, gNub)) return nullptr;
     BL_LOG("macOS has a light sensor now, %s", *gUuid ? "belonging to the built-in display" : "but the display told no UUID: built-in only by its flag");
     return sensor;
 }
@@ -240,8 +125,7 @@ IOService *makeSensor()
 // Once, with the first value: no light sensor, no switch in the settings.
 void publish(uint32_t level)
 {
-    const OSMetaClass *apple = nullptr;
-    const char *const wrong = level == 2 ? adopt(&apple) : nullptr;
+    const char *const wrong = level == 2 ? baldur_events::adopt(baldur_events::kLight, kAnswers) : nullptr;
     if (wrong) {
         BL_LOG("off: %s; this macOS is not the one the driver was built for", wrong);
         return;
@@ -249,7 +133,7 @@ void publish(uint32_t level)
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) return BL_LOG("off: no class can be registered");
     baldur_light_meta_init();
-    if (apple) gSensorClass = new (gSensorClassAt) SensorClass(apple);
+    if (level == 2) baldur_events::enlist(baldur_events::kLight);
     if (OSMetaClass::postModLoad(handle) != kOSReturnSuccess) return BL_LOG("off: the class was not taken");
     IOService *platform = IOService::getPlatform();
     BaldurLight *nub = OSTypeAlloc(BaldurLight);
@@ -270,10 +154,10 @@ void publish(uint32_t level)
 
 void tell(uint32_t lux)
 {
-    OSObject *event = makeEvent(lux);
+    OSObject *event = baldur_events::lightEvent(lux);
     if (!event) return;
     gSensor->setProperty("CurrentLux", lux, 32);
-    appleSlot<void (*)(void *, OSObject *, IOOptionBits)>(BALDUR_LIGHT_SLOT_DISPATCH)(gSensor, event, 0);
+    baldur_events::dispatch(gSensor, event);
     event->release();
     if (++gTold == 1) BL_LOG("macOS was told %u lux", lux);
     if (__atomic_exchange_n(&gGiven, lux, __ATOMIC_ACQ_REL) != lux && gChanges++ % 50 == 49) BL_LOG("%u changes told, of %u values", gChanges, gSamples);

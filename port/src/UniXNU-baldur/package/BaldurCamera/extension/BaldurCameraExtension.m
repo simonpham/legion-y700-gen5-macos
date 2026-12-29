@@ -219,7 +219,7 @@ static BOOL sound(const BaldurCameraFrame *f, size_t size, mach_vm_size_t mapped
     return NULL;
 }
 
-// From one start of the sensor to its stop. YES: it ended by itself and may be tried again.
+// From one start of the sensor to its stop. YES: it did not come on, or ended by itself, and may be tried again.
 - (BOOL)session:(uint64_t)run last:(uint64_t *)last
 {
     const io_connect_t camera = openCamera();
@@ -241,7 +241,9 @@ static BOOL sound(const BaldurCameraFrame *f, size_t size, mach_vm_size_t mapped
 
     IspState state = {.begun = 0};
     uint32_t sequence = 0, sent = 0, left = 0;
-    BOOL missing = NO, again = NO;
+    // CoreMediaIO takes the stream as running from the start on and does not ask again: without another try the program would show the last
+    // picture of the other camera for ever.
+    BOOL missing = NO, again = result == kIOReturnNotResponding || result == kIOReturnTimeout || result == kIOReturnBusy;
     while (!result && [self runs:run]) {
         @autoreleasepool {
             BaldurCameraFrame f = {0};

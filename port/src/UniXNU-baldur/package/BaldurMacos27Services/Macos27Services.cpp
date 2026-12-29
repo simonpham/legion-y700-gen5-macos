@@ -26,9 +26,11 @@ extern "C" void baldur_ethernet_probe(void) __attribute__((weak_import));
 extern "C" void native_baldur_gop_display_start(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_display_state __attribute__((weak_import));      // XNU patch 0126
 extern "C" void baldur_quiet_start(void) __attribute__((weak_import));      // package/BaldurGopDisplay/QuietStart.cpp
+extern "C" void baldur_llcc_start(void) __attribute__((weak_import));
 extern "C" struct vnode *rootvnode;
 extern "C" void baldur_touch_start(void) __attribute__((weak_import));
 extern "C" void baldur_cpufreq_start(void) __attribute__((weak_import));
+extern "C" void baldur_more_pages_start(void) __attribute__((weak_import));
 extern "C" void baldur_lab_start(void);
 extern "C" void baldur_drivers_start(void);
 extern "C" bool baldur_wifi_ethernet_start(void);
@@ -279,6 +281,11 @@ extern "C" void native_baldur_services_start(void)
         }
     }
 
+    /* The system cache's slices (baldur-llcc): before the GPU, which asks for its slice, and long before the audio DSP. */
+    if (baldur_llcc_start) {
+        baldur_llcc_start();
+    }
+
     /* baldur-gpu=2: the Adreno driver publishes the accelerator, or calls baldur_gpu_result to get the software one. */
     unsigned gpu = 0;
     (void)PE_parse_boot_argn("baldur-gpu", &gpu, sizeof(gpu));
@@ -302,6 +309,9 @@ extern "C" void native_baldur_services_start(void)
     }
 
     baldur_lab_start();
+    if (baldur_more_pages_start) {
+        baldur_more_pages_start();      /* baldur-more-memory */
+    }
     if (baldur_cpufreq_start) {
         baldur_cpufreq_start();
     }

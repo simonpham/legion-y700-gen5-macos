@@ -12,6 +12,7 @@
 #include <pexpert/pexpert.h>
 
 #include "BaldurDrivers.h"
+#include "../BaldurPlatform/BaldurWarmth.h"
 
 extern "C" void boot_log_flush_now(void) __attribute__((weak_import));
 extern "C" int32_t baldur_platform_battery_temp_deci(void);
@@ -41,6 +42,7 @@ const Driver kDrivers[] = {
     {"sd", baldur_sd_start, {"baldur-sd"}, 10, true},
     {"video", baldur_video_start, {"baldur-video"}, 5, true},
     {"torch", baldur_torch_start, {"baldur-torch"}, 2, true},
+    {"temperatures", baldur_heat_start, {"baldur-heat-sensors"}, 1, true},   // for programs that show them
 };
 
 uint32_t gBegin = 45, gLate, gGap = 60;
@@ -87,11 +89,11 @@ void startThread(void *, wait_result_t)
 
 }  // namespace
 
-// What the GPU driver's temperature control asks for (tenths of a degree); 25.0 is its own value for "not known".
+// What the GPU driver's temperature control and the processors' clocks ask for (tenths of a degree).
 extern "C" int32_t iceland_battery_temp_deci(void)
 {
-    const int32_t t = baldur_platform_battery_temp_deci();
-    return t > -1000 ? t : 250;
+    static baldur_warmth::Warmth warmth;
+    return warmth.of(baldur_platform_battery_temp_deci(), seconds());
 }
 
 void baldur_drivers_start(void)

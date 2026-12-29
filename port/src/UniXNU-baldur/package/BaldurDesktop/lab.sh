@@ -47,6 +47,12 @@ desktop_there() {
     sleep 15
 }
 
+memory_modes() {   # name of the report
+    [ -x /private/var/ngpu/bin/baldur-membench ] && report "$1" 80 'b=/private/var/ngpu/bin/baldur-membench
+        was=$(sysctl -n debug.baldur_mem 2>/dev/null); [ "${was:-0}" -gt 0 ] || { $b; exit; }
+        for m in 1 2 3; do echo "baldur_mem=$m"; sysctl debug.baldur_mem=$m >/dev/null; sleep 1; $b; done; sysctl debug.baldur_mem=$was'
+}
+
 exercise() {
     desktop_there || return
     console_user || return
@@ -76,9 +82,7 @@ exercise() {
     done
     # How fast the processors reach the memory. The same program runs under Android for comparison.
     # With baldur-mem=1 to 3 once without requests for the memory's clock, once following the work and once at the highest.
-    [ -x /private/var/ngpu/bin/baldur-membench ] && report memory.txt 80 'b=/private/var/ngpu/bin/baldur-membench
-        was=$(sysctl -n debug.baldur_mem 2>/dev/null) || { $b; exit; }
-        for m in 1 2 3; do echo "baldur_mem=$m"; sysctl debug.baldur_mem=$m >/dev/null; sleep 1; $b; done; sysctl debug.baldur_mem=$was'
+    memory_modes memory.txt
     # How fast the disk is, whether what was written comes back, and what the storage driver counted (coh=1: without cache maintenance).
     [ -x /private/var/ngpu/bin/baldur-diskbench ] && report disk.txt 90 'sysctl -n debug.baldur_ufs; /private/var/ngpu/bin/baldur-diskbench; sysctl -n debug.baldur_ufs'
     launchctl asuser "$uid" sudo -H -u "$user" afplay -v 0.3 /System/Library/Sounds/Glass.aiff     # the log then has the speakers' figures
@@ -171,30 +175,37 @@ soak() {   # seconds of the whole test
 }
 
 collect() {
-    [ "$lab" -gt 900 ] && report soak.txt 5 "cat $note"
+    [ "$lab" -gt 900 ] && [ "$work" -eq 0 ] && report soak.txt 5 "cat $note"
     report system.txt 20 'uptime; sw_vers; sysctl kern.bootsessionuuid hw.memsize vm.swapusage vm.loadavg kern.boottime; date; vm_stat; df -h; mount
         pmset -g; pmset -g batt; ifconfig -a; ls -la /Library/GPUBundles /private/var/tmp/NMAdrenoMetal.cache | head -40
         ls -la /System/Library/Frameworks/CoreImage.framework/Versions/A/Headers/CIKernelMetalLib.h
         ls /private/var/tmp/NMAdrenoMetal.cache/air-v3 2>/dev/null | wc -l; launchctl list | grep -v "^-.0"'
     report processes.txt 10 'ps axo pid,ppid,uid,%cpu,%mem,rss,state,etime,time,command'
-    report top.txt 20 'top -l 2 -n 30 -s 4 -o cpu -stats pid,command,cpu,time,threads,mem,state'
-    report windowserver-sample.txt 40 'sample WindowServer 3 5 -mayDie -file /dev/stdout'
-    # What the kernel's own threads do with their time: kernel_task took half a core in log 49.
-    report kernel-threads.txt 20 '/private/var/ngpu/bin/baldur-threads 6 0'
-    report ioreg.txt.gz 40 'ioreg -lw0 | gzip -1'
-    console_user && report colours.txt 15 "launchctl asuser $uid sudo -H -u $user /Applications/Y700.app/Contents/MacOS/Y700 --colours"
+    report gpu-programs.txt 5 'sysctl -n debug.baldur_gpu_programs'      # read by tools/gpu-programs.py
+    # What the GPU was running when it hung. Only the kernel's own buffer has these lines, `log show` does not. Read with tools/read-gpu-hang.py.
+    report gpu-hangs.txt 10 "dmesg | grep -F 'BALDUR Gpu'"
     report hardware.txt 40 'system_profiler SPDisplaysDataType SPAudioDataType SPUSBDataType SPBluetoothDataType SPPowerDataType SPNetworkDataType'
     report bluetooth.txt 60 '/private/var/ngpu/bin/baldur-bt-status'
     report crashes.tar.gz 20 'boot=$(sysctl -n kern.bootsessionuuid)
         find /Library/Logs/DiagnosticReports /Users/*/Library/Logs/DiagnosticReports -name "*.ips" -exec grep -li "$boot" {} + 2>/dev/null |
             head -60 | tar czf - -T - 2>/dev/null'
     [ -e /private/var/tmp/baldur-portrait.txt ] && report portrait.txt 5 'cat /private/var/tmp/baldur-portrait.txt'
+    # Everything from here to the log is a test that costs the processor, the GPU or the video decoder for up to three minutes. Somebody using the
+    # tablet (no baldur-lab=) got all of it every five minutes, with the flashing window of docs/corner-block.md: now only tests nobody watches do.
+    if [ "$lab" -gt 0 ] && [ "$work" -eq 0 ]; then
+    report top.txt 20 'top -l 2 -n 30 -s 4 -o cpu -stats pid,command,cpu,time,threads,mem,state'
+    report windowserver-sample.txt 40 'sample WindowServer 3 5 -mayDie -file /dev/stdout'
+    # What the kernel's own threads do with their time: kernel_task took half a core in log 49.
+    report kernel-threads.txt 20 '/private/var/ngpu/bin/baldur-threads 6 0'
+    report ioreg.txt.gz 40 'ioreg -lw0 | gzip -1'
+    console_user && report colours.txt 15 "launchctl asuser $uid sudo -H -u $user /Applications/Y700.app/Contents/MacOS/Y700 --colours"
     [ -x /private/var/ngpu/bin/baldur-video-test ] && report video.txt 170 '/private/var/ngpu/bin/baldur-video-test --limit 150'
     # Does OpenGL work, and does the GPU do it (baldur-gl=1)? No window; ends by itself within 20 s. The last line is the verdict.
     [ -x /private/var/ngpu/bin/baldur-gl-test ] && console_user &&
         report opengl.txt 30 "launchctl asuser $uid sudo -H -u $user /private/var/ngpu/bin/baldur-gl-test"
-    # The same in windows, as games open them: a small one for about two seconds.
-    [ -x /private/var/ngpu/bin/baldur-gl-window ] && console_user &&
+    # The same in windows, as games open them: a small one for about two seconds, flashing orange and dark green at the bottom left. Only in tests nobody
+    # watches: whoever is at the tablet saw it every five minutes and took it for a fault of the display (docs/corner-block.md).
+    [ "$lab" -gt 0 ] && [ -x /private/var/ngpu/bin/baldur-gl-window ] && console_user &&
         report opengl-window.txt 25 "launchctl asuser $uid sudo -H -u $user /private/var/ngpu/bin/baldur-gl-window --colours"
     # Where the time goes when a program works in small steps with the GPU (settings pages, icons, screenshots); only in tests nobody watches. The first
     # picture's colours are too fine for the video decoder, so the processor decodes it, the second one's are not.
@@ -210,8 +221,12 @@ collect() {
     fi
     # Says whether a place was found and how exactly, never the place. With Location Services off it ends at once.
     [ -x /private/var/ngpu/bin/baldur-location ] && report location.txt 75 '/private/var/ngpu/bin/baldur-location test 60'
+    fi
+    # The log since the start for the one collection of a test; a slice when it is made every ten minutes (the whole log was 175 MB after
+    # four minutes of day104, and would have been read again and again).
     last=boot
     [ "$lab" -gt 900 ] && last=8m
+    [ "$lab" -eq 0 ] && last=11m
     report log.txt.gz 100 "log show --last $last --info --debug --style compact | gzip -1"
 }
 
@@ -301,7 +316,9 @@ animations() {
     for app in "System Settings" TextEdit Safari; do $as_user open -a "$app"; sleep 6; done
     sleep 15
     report drag-wide.txt 100 "$smooth --drag 2 --wide 1"           # a Safari-sized window, the tablet alone: frosted glass, opaque, opaque without a shadow
+    report prof-glass.txt.gz 20 "dmesg | grep -F 'WindowServer:' | gzip -1"        # the plug-in's pass profiler, when nm-prof=1 (stderr-log=1 mirrors WindowServer's stderr into the kernel log)
     report drag-wide-plain.txt 100 "$smooth --drag 2 --wide 1 --plain 1"
+    report prof-plain.txt.gz 20 "dmesg | grep -F 'WindowServer:' | gzip -1"
     report drag-wide-bare.txt 100 "$smooth --drag 2 --wide 1 --plain 2"
     # The same two with the processors' boost (both clusters at the top level while pictures keep coming): round 81 found WindowServer's main thread
     # busy 5 ms a picture of the large window on the processor, at the clusters' middle levels.
@@ -317,7 +334,7 @@ animations() {
     report dmesg.txt.gz 20 "dmesg | gzip -1"
     # WindowServer's Metal plug-in counts the processor time of each of its commits (nmv2-commit-time, patch 0042 of the series).
     report commit-time.txt 40 "log show --last 4m --info --style compact --predicate 'subsystem == \"org.unixnu.nativemetal\"' | grep -a 'nmv2-commit' | tail -8"
-    cpu=$(sysctl -n debug.baldur_cpu_load 2>/dev/null); mem=$(sysctl -n debug.baldur_mem 2>/dev/null); boost=$(sysctl -n debug.baldur_cpu_boost 2>/dev/null)
+    cpu=$(sysctl -n debug.baldur_cpu_load 2>/dev/null); mem=$(sysctl -n debug.baldur_mem 2>/dev/null); [ "${mem:-0}" -gt 0 ] || mem=; boost=$(sysctl -n debug.baldur_cpu_boost 2>/dev/null)
     # name, freeing later, pool, rounds, processor clock policy (0: cores count as busy, the highest clocks), memory clock mode (3: always the highest),
     # boost (1: the highest clocks while a finger or pictures are there)
     for round in "first 1 128 2 ${cpu:-2} ${mem:-2} ${boost:-0}" "boost 1 128 2 ${cpu:-2} ${mem:-2} 1" "clocks 1 128 2 0 3 ${boost:-0}" "again 1 128 1 ${cpu:-2} ${mem:-2} ${boost:-0}"; do
@@ -363,6 +380,23 @@ animations() {
     report screens-log.txt 40 "log show --last 4m --info --style compact --predicate 'process == \"WindowServer\" && eventMessage CONTAINS \"Display:\"' | grep -i 'mode\|config\|refresh' | tail -40"
 }
 
+# baldur-lab=880: the memory path and nothing else (docs/performance.md, "The memory path"): what the processors reach with the memory's clock not asked
+# for, following the work and at the highest, then the Safari-sized window of frosted glass, moved by the program and by a finger. All of it twice.
+memory_path() {
+    desktop_there && console_user || return
+    as_user="launchctl asuser $uid sudo -H -u $user"
+    for app in "System Settings" TextEdit Safari; do $as_user open -a "$app"; sleep 6; done      # behind the window, as in the other drag tests
+    sleep 15
+    for pass in 1 2; do
+        memory_modes "memory-$pass.txt"
+        sleep 10
+        [ -c /dev/baldurpace ] && report "drag-wide-$pass.txt" 100 "launchctl asuser $uid /private/var/ngpu/bin/baldur-smooth --user $uid --drag 2 --wide 1"
+        sleep 10
+    done
+    report dmesg.txt.gz 20 "dmesg | gzip -1"
+    for app in "System Settings" TextEdit Safari; do pkill -x "$app"; done
+}
+
 # baldur-lab=1750: the idle desktop's power, 300 s each: as it is, lower clock floors, hardly any, lower floors at 60 Hz, as it is at 60 Hz. The
 # kernel's Load and Idle lines (every 60 s) carry the battery's power; with baldur-cpuidle-ab=150 the retention state changes inside each stretch.
 heat() {
@@ -381,21 +415,97 @@ heat() {
     $as_user /private/var/ngpu/bin/baldur-screens --rate 165 >/dev/null 2>&1
 }
 
+# baldur-lab=1140: power and smoothness while things move, the same movements at seven settings (docs/baldur-idle.md, "Heat"). The first setting comes
+# again at the end: the tablet gets warmer meanwhile. Needs baldur-pace=1 and baldur-gpu-turn=2. Off the cable, or the battery's figures are the charger's.
+moving() {   # what, command: runs it and prints the mean of what the tablet took meanwhile, without the first seconds
+    rm -f /private/var/tmp/cool.w
+    { sleep 6; while :; do sysctl -n debug.baldur_draw; sleep 2; done; } >/private/var/tmp/cool.w 2>/dev/null &
+    watcher=$!
+    limited 100 /bin/sh -c "$2"
+    kill "$watcher" 2>/dev/null
+    awk -v what="$1" '$1 > 0 { sum += $1; n++ } END { printf "%s: %d mW on average of %d looks\n", what, n ? sum / n : 0, n }' /private/var/tmp/cool.w
+}
+cool() {
+    desktop_there && console_user || return
+    as_user="launchctl asuser $uid sudo -H -u $user"
+    smooth="launchctl asuser $uid /private/var/ngpu/bin/baldur-smooth --user $uid"
+    [ -c /dev/baldurpace ] || return
+    caffeinate -d -i -t 1100 3<&- &
+    for app in "System Settings" Safari; do $as_user open -a "$app"; sleep 6; done
+    sleep 90          # macOS is busy in the first minutes after login
+    for stretch in "1-as-it-is 0 0 0" "2-lower-cpu 1 0 1" "3-both-lower 1 1 1" "4-as-it-is 0 0 0"; do     # 223 s each (m3-log13)
+        set -- $stretch
+        sysctl debug.baldur_cpu_floors="$2" debug.baldur_gpu_floors="$3" debug.baldur_gpu_turn="$4" >/dev/null 2>&1
+        { echo "cool-$1.txt"
+          sysctl debug.baldur_cpu_floors debug.baldur_gpu_floors debug.baldur_gpu_turn
+          moving "a large window" "$smooth --drag 4 --wide 1" 2>&1
+          moving "a small window" "$smooth --drag 3" 2>&1
+          moving "what macOS animates" "$smooth --all 1" 2>&1
+          pmset -g batt | tail -1
+          dmesg | grep -a 'BALDUR Load:\|iceland-gpu\] live\|BALDUR Turn:' | tail -9; } 3<&- >/private/var/tmp/cool.txt 2>&1
+        cat /private/var/tmp/cool.txt >/dev/baldurlab.report
+    done
+    sysctl debug.baldur_cpu_floors=0 debug.baldur_gpu_floors=0 debug.baldur_gpu_turn=1 >/dev/null 2>&1
+}
+
+# baldur-lab-work=<minutes>: the benchmark for work (baldur-workbench, docs/performance.md) for so long and nothing else of a test, also with
+# baldur-lab-apps=0. The word stands on the boot line that only the kernel's drivers read, so it comes from the device tree, as in tune.sh.
+work=$({ sysctl -n kern.bootargs; ioreg -p IODeviceTree -n chosen -r -d 1 -w 0; } 2>/dev/null | sed -n 's/.*baldur-lab-work=\([0-9][0-9]*\).*/\1/p' | head -1)
+work=${work:-0}
+
+workbench() {
+    tool=/private/var/ngpu/bin/baldur-workbench
+    desktop_there && console_user && [ -x "$tool" ] || return
+    # The video decoder comes about 110 s after macOS; a program that asks for it earlier stays with the processors.
+    while [ $(($(date +%s) - started)) -lt 120 ]; do sleep 2; done
+    caffeinate -d -i -t $((work * 60 + 120)) 3<&- &
+    out=/private/var/tmp/baldur-work.txt
+    seen=/private/var/tmp/baldur-work-kernel.txt
+    rm -f "$out" "$seen"
+    : >"$seen"
+    limited $((work * 60 + 45)) launchctl asuser "$uid" sudo -H -u "$user" "$tool" --steady "$work" --kernel-log "$seen" >"$out" 2>"$out.plug-in" &
+    job=$!
+    n=0
+    while kill -0 "$job" 2>/dev/null; do
+        # The GPU's clock and temperatures and its restarts are in the kernel's log only, which the tool, run by the user, may not read.
+        lines=$(dmesg | grep -a 'iceland-gpu\] live L\|GpuRecover: ')
+        for one in 'live L' 'GpuRecover: hang #' 'the device is lost'; do echo "$lines" | grep -a "$one" | tail -1; done >"$seen.new"
+        chmod 644 "$seen.new"
+        mv "$seen.new" "$seen"
+        sleep 10
+        n=$((n + 1))
+        [ $((n % 30)) -eq 0 ] && report "work-so-far-$((n / 6)).txt" 5 "cat $out"      # should macOS end before the test does
+    done
+    wait "$job"
+    report work.txt 10 "cat $out"
+    report work-kernel.txt 20 "dmesg | grep -a 'iceland-gpu\] live L\|iceland-gpu\] cap\|GpuRecover: \|GpuHang: \|thermal: \|BALDUR Load' | cut -c1-600"
+    report work-plug-in.txt.gz 20 "{ head -c 200000 $out.plug-in; echo; echo ...; tail -c 1000000 $out.plug-in; } | gzip -1"
+    rm -f "$out" "$out.plug-in" "$seen"
+}
+
 lab=0
 started=0
+bench=
 while read -r word value <&3; do
     case $word in
     mode)
         lab=$value
         started=$(date +%s)
-        if [ "$value" -eq 340 ]; then           # an earlier session's log and the keyboard on the lock screen, nothing else: under six minutes
+        if [ "$work" -gt 0 ]; then
+            workbench 3<&- &
+            bench=$!
+        elif [ "$value" -eq 340 ]; then         # an earlier session's log and the keyboard on the lock screen, nothing else: under six minutes
             :
         elif [ "$value" -eq 430 ] || [ "$value" -eq 620 ]; then      # 620: with a film of the animations (baldur-pace=1)
             screens_and_keys 3<&- &
         elif [ "$value" -eq 760 ] || [ "$value" -eq 900 ] || [ "$value" -eq 1800 ]; then      # 900: with the boost round as well; 1800: waits for a real monitor
             animations 3<&- &
+        elif [ "$value" -eq 880 ]; then
+            memory_path 3<&- &
         elif [ "$value" -eq 1750 ]; then
             heat 3<&- &
+        elif [ "$value" -eq 1140 ]; then
+            cool 3<&- &
         elif [ "$value" -gt 900 ]; then
             { exercise; showcase; soak "$value"; } 3<&- &
         elif [ "$value" -eq 450 ]; then         # the pictures for the README and nothing else: eight minutes
@@ -404,8 +514,9 @@ while read -r word value <&3; do
             exercise 3<&- &
         fi ;;
     collect)
+        [ -n "$bench" ] && wait "$bench"        # one report at a time, and nothing beside the benchmark
         began=$(date +%s)
-        [ "$lab" -eq 430 ] || [ "$lab" -eq 620 ] || [ "$lab" -eq 760 ] || [ "$lab" -eq 900 ] || [ "$lab" -eq 1750 ] || [ "$lab" -eq 1800 ] && continue
+        [ "$lab" -eq 430 ] || [ "$lab" -eq 620 ] || [ "$lab" -eq 760 ] || [ "$lab" -eq 900 ] || [ "$lab" -eq 1140 ] || [ "$lab" -eq 1750 ] || [ "$lab" -eq 1800 ] && continue
         if [ "$lab" -eq 340 ]; then earlier; else collect; fi
         if [ "$lab" -gt 900 ] || [ "$lab" -eq 340 ]; then lock_screen $((lab - value)) "$began"
         elif [ "$lab" -gt 0 ]; then power_key $((lab - value)) "$began"; fi ;;

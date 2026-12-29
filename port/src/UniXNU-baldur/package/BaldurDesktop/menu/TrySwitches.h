@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// What is built but not proven on a tablet yet, to turn on and off by a tap (Y700.app, "Try Out") instead of `sudo sysctl` in Terminal, which is
+// hard to type without a keyboard. Off after every start, but for what the boot line turns on (baldur-lid=2). What has proven itself becomes the default in its driver and leaves this list.
+#pragma once
+#include "KernelSwitch.h"
+
+struct TrySwitch {
+    const char *name;               // debug.NAME
+    uint8_t off, on;
+    const char *en, *zh;
+};
+static const struct TrySwitch kTrySwitches[] = {
+    {"baldur_gpu_floors", 0, 1, "Lower Graphics Speed (cooler)", "降低图形频率（更凉）"},
+    {"baldur_wifi_ps", 0, 2, "Let Wi-Fi Sleep When Idle", "Wi-Fi 空闲时休眠"},
+    {"baldur_dp_direct", 0, 1, "Monitor: Show Pictures Without Copying Them (cooler)", "外接显示器：不复制画面直接显示（更凉）"},
+    {"baldur_dp_rest", 0, 1, "Monitor: Sleep When Nobody Is There", "外接显示器：无人时休眠"},
+    {"baldur_lid", 0, 2, "Power Button Closes the Lid", "电源键如同合盖"},
+    {"baldur_sleep_after", 0, 60, "Sleep a Minute After Closing (power button or cover)", "合上一分钟后睡眠（电源键或保护盖）"},
+    {"baldur_cover", 0, 1, "Magnetic Cover Turns the Screen Off", "磁吸保护盖：合上熄屏，打开亮屏"},
+    {"baldur_touch_charger", 0, 1, "Tell the Touch Screen About the Charger", "触摸屏：告知正在充电"},
+    {"baldur_charge_heat", 0, 2, "Charge Slower When Warm", "电池温热时放慢充电"},
+};
+enum { kTryCount = sizeof kTrySwitches / sizeof kTrySwitches[0] };
+// 1 on, 0 off (or at a number in between, set in Terminal), -1: this kernel has no such switch.
+static inline int try_state(int i) {
+    const int now = kernel_switch(kTrySwitches[i].name, kTrySwitches[i].on);
+    return now < 0 ? -1 : now == kTrySwitches[i].on;
+}
+// 0, or why not.
+static inline int try_set(int i, int on) { return kernel_switch_set(kTrySwitches[i].name, on ? kTrySwitches[i].on : kTrySwitches[i].off); }

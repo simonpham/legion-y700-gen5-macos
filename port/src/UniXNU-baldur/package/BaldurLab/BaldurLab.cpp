@@ -21,12 +21,20 @@
 #include <sys/fcntl.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
+#include "LogShelf.h"
+#include "ReportTimes.h"
+
+extern "C" bool baldur_screen_lit(void) __attribute__((weak_import));    // package/BaldurPlatform
 
 extern "C" {
 void baldur_lab_start(void);
 uint64_t native_ufs_export_blocks(void) __attribute__((weak_import));
 int native_ufs_export_write(uint64_t rel, uint32_t blocks, const void *src) __attribute__((weak_import));
 int native_ufs_log_sync(void) __attribute__((weak_import));
+int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst) __attribute__((weak_import));
+extern uint8_t *volatile boot_log_prev __attribute__((weak_import));            // BootLog.c: the run before this one, there when boot_log_state is 2
+extern volatile uint32_t boot_log_prev_bytes __attribute__((weak_import)), boot_log_state __attribute__((weak_import));
+extern volatile uint64_t boot_log_first_lba __attribute__((weak_import));
 void native_ufs_stats_text(char *text, size_t size) __attribute__((weak_import));
 void native_ufs_pinned_text(char *text, size_t size) __attribute__((weak_import));
 const volatile void *baldur_scan_picture(void) __attribute__((weak_import));
@@ -61,7 +69,7 @@ static_assert(sizeof(Head) <= kHeadBlocks * kBlock, "header blocks");
 IOLock *gLock, *gWriteLock;   // readers and events; the head and the region
 Head *gHead;
 uint8_t *gStage;
-uint32_t gLab, gCollect = 125, gApps = 1, gShotEvery = 10, gShotsUntil = 0, gRegion, gNextBlock = kFirstReport, gStageUsed, gWritten;
+uint32_t gLab, gCollect = 125, gApps = 1, gShotEvery = 10, gShotsUntil = 0, gRegion, gShelves, gNextBlock = kFirstReport, gStageUsed, gWritten;
 bool gReportOpen, gReportBad, gModeSent;
 uint32_t gAsked, gServed;
 char gText[48];
@@ -88,7 +96,11 @@ bool waitForRegion()
     if (!&native_ufs_export_blocks || !&native_ufs_export_write || !&native_ufs_log_sync) return false;
     for (unsigned n = 0; n < 240; ++n) {
         gRegion = uint32_t(native_ufs_export_blocks());
-        if (gRegion) return gRegion > kFirstReport;
+        if (gRegion) {
+            gShelves = gRegion - kLogShelvesBlocks;
+            gRegion = gShelves;             // the reports end where the shelves begin
+            return gRegion > kFirstReport;
+        }
         IOSleep(500);
     }
     return false;
@@ -214,9 +226,11 @@ void orderlyRestart(void *, wait_result_t)
 void timeThread(void *, wait_result_t)
 {
     if (!gLab) {   // someone is at the tablet and will switch it off without warning: collect now and then
-        for (uint32_t at = 150;; at += 300) {
-            while (seconds() < at) IOSleep(1000);
-            collect();
+        uint32_t every = ReportTimes::kEvery;
+        (void)PE_parse_boot_argn("baldur-reports", &every, sizeof every);
+        for (ReportTimes times(every);; IOSleep(5000)) {
+            const bool room = gHead->reports < kReports && gNextBlock < gRegion;
+            if (times.due(seconds(), !baldur_screen_lit || baldur_screen_lit(), room)) collect();
         }
     }
     // The reports take about 75 s; the drivers that wait for baldur-drivers-late start after them, so one that stops the machine costs none.
@@ -432,6 +446,28 @@ void storageCounters()
     sysctl_register_oid(&gStorageOid);
 }
 
+struct Shelves {
+    bool read(uint32_t block, uint32_t blocks, void *to)
+    {
+        return native_ufs_part_read(0, boot_log_first_lba - native_ufs_export_blocks() + gShelves + block, blocks, to);
+    }
+    bool write(uint32_t block, uint32_t blocks, const void *from) { return native_ufs_export_write(gShelves + block, blocks, from); }
+    bool sync() { return native_ufs_log_sync(); }
+};
+
+void keepEarlierLog()
+{
+    if (!&boot_log_prev || !&native_ufs_part_read) return;
+    while (boot_log_state < 2) IOSleep(100);        // the copy is being made
+    void *scratch = boot_log_prev ? IOMallocAligned(kBlock, kBlock) : nullptr;
+    if (!scratch) return;                           // the first start ever, or a log that was not readable
+    Shelves store;
+    const uint32_t number = shelveLog(store, boot_log_prev, boot_log_prev_bytes, scratch);
+    IOFreeAligned(scratch, kBlock);
+    if (number) IOLog("BALDUR Lab: the run before is kept as log %u\n", number);
+    else IOLog("BALDUR Lab: the run before is NOT kept (%u bytes)\n", boot_log_prev_bytes);
+}
+
 void startThread(void *, wait_result_t)
 {
     if (!waitForRegion()) {
@@ -443,6 +479,7 @@ void startThread(void *, wait_result_t)
         IOLockLock(gWriteLock);
         writeHead();
         IOLockUnlock(gWriteLock);
+        keepEarlierLog();
         if (gShotEvery && kernel_thread_start(shotThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
         const int major = cdevsw_add(-1, &kDevice);
         if (major >= 0) {

@@ -13,10 +13,8 @@ for film in "/Library/Application Support/UniXNU/Desktop"/*.mp4; do
     [ -f "$film" ] || continue
     /usr/bin/cmp -s "$film" "/Users/Shared/$(/usr/bin/basename "$film")" || { /bin/cp "$film" /Users/Shared/ && /bin/chmod 644 "/Users/Shared/$(/usr/bin/basename "$film")"; }
 done
-# System services are switched off in the kernel (package/BootWatchdogPolicy.c), which writes launchd's list before launchd reads it.
-/bin/launchctl disable "gui/$uid/com.apple.ModelCatalogAgent"
-# At every login it opens a window about old crash reports; the reports themselves are still written.
-/bin/launchctl disable "gui/$uid/com.apple.DiagnosticsReporter"
+# Apple's own services for hardware that is not here (prngseedd, modelcatalogd, ModelCatalogAgent) cannot be switched off: macOS protects them.
+# launchd takes the wish, and at the next start it writes "Ignoring enabled state due to rootless restrictions" and runs them (29 December 2026).
 # The template keeps the display on with "caffeinate -d -i -s", which would also hide from Y700.app whether a film keeps it on. Y700.app turns
 # the panel dark when nobody is there; macOS's own display sleep and its screen saver stay off, because both lock the screen and there is no
 # keyboard to type the password on. The system does not sleep, unless the image was started with baldur-sleep=2 or 3: without it the board
@@ -36,8 +34,6 @@ if [ ! -e "$power" ]; then
     /usr/bin/touch "$power"
 fi
 /usr/bin/mdutil -a -i off >/dev/null 2>&1   # Spotlight indexing, as UniXNU's own default
-# Left behind by a screen locked at shutdown, it sends the next automatic login to the lock screen (seen on the Y700 Gen 4).
-/usr/bin/defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked 2>/dev/null
 # WindowServer's crashes from the images without a GPU driver: gone once, so every report found later is from a newer image.
 if [ ! -e "$reports" ]; then
     for directory in /Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports/Retired; do
@@ -71,10 +67,9 @@ if [ ! -e "$apps" ]; then
 fi
 if [ "$(as /usr/bin/defaults read com.apple.loginwindow TALLogoutSavesState 2>/dev/null)" != 1 ]; then
     as /usr/bin/defaults -currentHost delete com.apple.loginwindow TALAppsToRelaunchAtLogin 2>/dev/null
-    # UniXNU's own helper keeps a second list and opened Messages and Notes at every login (test 47).
-    /bin/launchctl disable "gui/$uid/org.unixnu.session-restorer"
+    restorer=disable    # UniXNU's own helper keeps a second list and opened Messages and Notes at every login (test 47).
 else
-    /bin/launchctl enable "gui/$uid/org.unixnu.session-restorer"
+    restorer=enable
 fi
 # A long press of the power key opens macOS's window with Restart, Sleep and Shut Down after a second and a quarter (loginwindow reads this at
 # every press; package/BaldurPlatform/PowerKey.h). With yes, as on Apple's laptops, it would put the tablet to sleep, which cannot wake from that.
@@ -82,10 +77,28 @@ if [ ! -e "$powerkey" ]; then
     /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow PowerButtonSleepsSystem -bool false &&
         as /usr/bin/defaults write com.apple.loginwindow PowerButtonSleepsSystem -bool false && /usr/bin/touch "$powerkey"
 fi
-[ -e "$done" ] && exit 0
-as /usr/bin/defaults write com.apple.CrashReporter DialogType none
-as /usr/bin/defaults write -g NSAutomaticWindowAnimationsEnabled -bool false
-as /usr/bin/defaults write com.apple.dock launchanim -bool false
-as /usr/bin/defaults write com.apple.dock expose-animation-duration -float 0
-/usr/bin/touch "$done"
-/usr/bin/logger -t BaldurDesktop "tuned for $user"
+# AirDrop between two devices that know pairing codes (macOS 27) goes through the account's list of devices, and joining that takes a Secure Enclave.
+# So this tablet found the other device on the radio and dropped it: "supports PIN pair, so it should be discovered over Rapport". Without codes it
+# asks the device itself, as before macOS 27. Written only if nobody has chosen; to have codes again: the same command with true. (From
+# yzddmr6/onepluspad-2pro-macos and MiaM1ku/Y700-5th-Gen-macOS.)
+/usr/bin/defaults read /Library/Preferences/com.apple.Sharing PINPairingAirDrop >/dev/null 2>&1 ||
+    /usr/bin/defaults write /Library/Preferences/com.apple.Sharing PINPairingAirDrop -bool false
+if [ ! -e "$done" ]; then
+    as /usr/bin/defaults write com.apple.CrashReporter DialogType none
+    as /usr/bin/defaults write -g NSAutomaticWindowAnimationsEnabled -bool false
+    as /usr/bin/defaults write com.apple.dock launchanim -bool false
+    as /usr/bin/defaults write com.apple.dock expose-animation-duration -float 0
+    /usr/bin/touch "$done"
+    /usr/bin/logger -t BaldurDesktop "tuned for $user"
+fi
+# The jobs of the user's session. launchd knows that session only from the login on, a few seconds after this script starts; before that it answers
+# "could not find domain" and forgets the wish. DiagnosticsReporter, which macOS does not protect, opens a window about old crash reports at every
+# login; the reports themselves are still written.
+waited=0
+until /bin/launchctl print "gui/$uid" >/dev/null 2>&1; do
+    [ "$waited" -lt 120 ] || exit 0
+    /bin/sleep 2
+    waited=$((waited + 2))
+done
+/bin/launchctl disable "gui/$uid/com.apple.DiagnosticsReporter"
+/bin/launchctl "$restorer" "gui/$uid/org.unixnu.session-restorer"

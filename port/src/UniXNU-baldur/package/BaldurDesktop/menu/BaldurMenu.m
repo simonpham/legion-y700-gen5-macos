@@ -7,8 +7,11 @@
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <notify.h>
 #include "HardwareGpu.h"
+#include "IdleRest.h"
+#include "LidRest.h"
 #include "PanelProfile.h"
 #include "TorchSwitch.h"
+#include "TrySwitches.h"
 #include "rotate/Portrait.h"
 
 static NSString *say(NSString *en, NSString *zh) {
@@ -135,7 +138,7 @@ static NSPanel *keyboardButton(void (^pressed)(void)) {
         NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorIgnoresCycle;
     panel.opaque = NO;
     panel.backgroundColor = NSColor.clearColor;
-    panel.hasShadow = YES;
+    panel.hasShadow = NO;       // the window server blurs the shadow of such a shape anew for every picture on this screen: 13 passes instead of 3
     panel.hidesOnDeactivate = NO;
     panel.becomesKeyOnlyIfNeeded = YES;
     KeyboardButton *button = [[KeyboardButton alloc] initWithFrame:NSMakeRect(0, 0, kSize, kSize)];
@@ -190,8 +193,7 @@ static BOOL tellBattery(NSString *name, id value) {
     return result == KERN_SUCCESS;
 }
 
-// Dark when nobody has touched anything for a while. Not macOS's own display sleep: that locks the screen, and there is no keyboard to type
-// the password on. A film or a call keeps the panel lit, as it does on every Mac.
+// A film or a call: the panel stays lit (IdleRest.h), as on every Mac.
 static BOOL somethingPlays(void) {
     CFDictionaryRef found = NULL;
     if (IOPMCopyAssertionsStatus(&found) != kIOReturnSuccess || !found) return NO;
@@ -202,16 +204,19 @@ static BOOL somethingPlays(void) {
 @interface BaldurMenu : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property(strong) NSStatusItem *item;
 @property(strong) NSMenu *angles;
-@property(strong) NSMenuItem *automatic, *floating, *apple, *bySensor, *portrait, *white, *torch;
+@property(strong) NSMenuItem *automatic, *floating, *apple, *bySensor, *portrait, *white, *torch, *tryOut;
 @property(strong) NSMenu *sounds, *clicks;
 @property(strong) NSMenuItem *charge, *chargeState, *rest;
 @property(strong) NSMenu *minutes;
+@property(strong) NSMenuItem *restsLater;
 @property(strong) NSTimer *watch;
 @property BOOL dark, told, clicksTold;
 @property(strong) NSPanel *button;
 @end
 
-@implementation BaldurMenu
+@implementation BaldurMenu {
+    struct IdleRest _idleRest;
+}
 - (void)run:(NSString *)tool args:(NSArray<NSString *> *)args {
     NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:[@"/private/var/ngpu/bin/" stringByAppendingString:tool]];
@@ -251,6 +256,8 @@ static BOOL somethingPlays(void) {
     NSNumber *kept = [NSUserDefaults.standardUserDefaults objectForKey:@"DarkAfterMinutes"];
     return kept ? kept.integerValue : 5;
 }
+- (BOOL)restsWhenIdle { return ![NSUserDefaults.standardUserDefaults boolForKey:@"IdleKeepsDisplay"]; }
+- (void)rests:(id)sender { (void)sender; [NSUserDefaults.standardUserDefaults setBool:self.restsWhenIdle forKey:@"IdleKeepsDisplay"]; }
 - (void)chooseMinutes:(NSMenuItem *)sender { [NSUserDefaults.standardUserDefaults setInteger:sender.tag forKey:@"DarkAfterMinutes"]; }
 - (void)look:(NSTimer *)timer {
     (void)timer;
@@ -263,8 +270,16 @@ static BOOL somethingPlays(void) {
         if (self.told && self.sound != 2) tellKernel(@"BaldurSound", @(self.sound));
     }
     // The kernel lights the panel itself at a touch; this is for keyboards and mice, which it does not see.
-    const BOOL dark = minutes && idle >= minutes * 60 && (self.dark || !somethingPlays());
+    // Then macOS's display sleeps too; a touch or the power key wakes both, the kernel sends macOS a key for it. Twice a second in the dark: so the power
+    // manager and the window server are only asked while the answer decides something.
+    const BOOL away = minutes && idle >= minutes * 60, late = away && idle >= minutes * 60 + kIdleRestsAfter && !CGDisplayIsAsleep(CGMainDisplayID());
+    const BOOL plays = away && (!self.dark || late) && somethingPlays(), dark = idle_dark(self.dark, idle, minutes, plays);
     if (dark != self.dark && tellKernel(@"BaldurIdleDark", @(dark))) self.dark = dark;
+    if (idle_rests(&_idleRest, NSProcessInfo.processInfo.systemUptime, self.dark && self.restsWhenIdle, idle, minutes, !late,
+                   plays || gLidRest.rests || (late && monitorThere()))) {
+        NSLog(@"Y700: nobody there, display to sleep");
+        displaySleeps();
+    }
     self.watch = [NSTimer scheduledTimerWithTimeInterval:self.dark ? 0.5 : 5 target:self selector:@selector(look:) userInfo:nil repeats:NO];
     self.watch.tolerance = self.dark ? 0.1 : 2;
 }
@@ -331,11 +346,31 @@ static BOOL somethingPlays(void) {
     self.torch.state = level > 0 ? NSControlStateValueOn : NSControlStateValueOff;
     for (NSMenuItem *entry in self.torch.submenu.itemArray) entry.state = entry.tag == level ? NSControlStateValueOn : NSControlStateValueOff;
 }
+- (void)chooseTry:(NSMenuItem *)sender {
+    const int i = (int)sender.tag, error = try_set(i, try_state(i) != 1);
+    if (!error) return;
+    NSLog(@"BaldurMenu: %s -> %s", kTrySwitches[i].name, strerror(error));
+    NSBeep();
+}
+// Not kept: every start begins with all of them off.
+- (void)showTry {
+    int there = 0, on = 0;
+    for (NSMenuItem *entry in self.tryOut.submenu.itemArray) {
+        const int state = try_state((int)entry.tag);
+        entry.hidden = state < 0;
+        entry.state = state == 1 ? NSControlStateValueOn : NSControlStateValueOff;
+        there += state >= 0;
+        on += state == 1;
+    }
+    self.tryOut.hidden = !there;
+    self.tryOut.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+}
 - (void)pair:(id)sender { (void)sender; [self run:@"baldur-bt-pair" args:@[]]; }
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     (void)menu;
     [self showCharge];
     [self showTorch];
+    [self showTry];
     self.automatic.state = self.keyboardIsAutomatic ? NSControlStateValueOn : NSControlStateValueOff;
     self.apple.state = self.keyboardIsApple ? NSControlStateValueOn : NSControlStateValueOff;
     for (NSMenuItem *entry in self.sounds.itemArray) entry.state = entry.tag == self.sound ? NSControlStateValueOn : NSControlStateValueOff;
@@ -345,6 +380,7 @@ static BOOL somethingPlays(void) {
     self.portrait.hidden = !portraitPossible();
     self.portrait.state = portraitAllowed() ? NSControlStateValueOn : NSControlStateValueOff;
     for (NSMenuItem *entry in self.minutes.itemArray) entry.state = entry.tag == self.darkAfter ? NSControlStateValueOn : NSControlStateValueOff;
+    self.restsLater.state = self.restsWhenIdle ? NSControlStateValueOn : NSControlStateValueOff;
     self.floating.state = self.buttonWanted ? NSControlStateValueOn : NSControlStateValueOff;
     int shown = (int)(CGDisplayRotation(CGMainDisplayID()) + 0.5) % 360;
     CGRect bounds = CGDisplayBounds(CGMainDisplayID());
@@ -380,6 +416,10 @@ static BOOL somethingPlays(void) {
         entry.target = self;
         entry.tag = n.intValue;
     }
+    [self.minutes addItem:NSMenuItem.separatorItem];
+    self.restsLater = [self.minutes addItemWithTitle:say(@"5 min Later Rest Like a Closed Lid", @"再过 5 分钟如合盖般休息") action:@selector(rests:) keyEquivalent:@""];
+    self.restsLater.target = self;
+    self.restsLater.tag = -1;
     [menu addItemWithTitle:say(@"Screen Off When Idle", @"闲置时熄屏") action:nil keyEquivalent:@""].submenu = self.minutes;
     self.white = [menu addItemWithTitle:say(@"Standard White (D65)", @"标准白色（D65，偏暖更准）") action:@selector(white:) keyEquivalent:@""];
     self.white.target = self;
@@ -423,11 +463,20 @@ static BOOL somethingPlays(void) {
     }
     [menu addItemWithTitle:say(@"Keyboard Vibration", @"键盘振动") action:nil keyEquivalent:@""].submenu = self.clicks;
     [menu addItemWithTitle:say(@"Pair Bluetooth Keyboard/Mouse", @"配对蓝牙键盘/鼠标") action:@selector(pair:) keyEquivalent:@""].target = self;
+    NSMenu *tries = [NSMenu new];
+    for (int i = 0; i < kTryCount; ++i) {
+        NSMenuItem *entry = [tries addItemWithTitle:say(@(kTrySwitches[i].en), @(kTrySwitches[i].zh)) action:@selector(chooseTry:) keyEquivalent:@""];
+        entry.tag = i;
+        entry.target = self;
+    }
+    self.tryOut = [menu addItemWithTitle:say(@"Try Out", @"试用功能") action:nil keyEquivalent:@""];
+    self.tryOut.submenu = tries;
     self.item.menu = menu;
     [self showButton];
     panelProfile();
     [self sensor:nil];
     [self look:nil];
+    lidRestStart();
     // Turned or resized: back into the picture.
     [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:NSOperationQueue.mainQueue
                                                 usingBlock:^(NSNotification *changed) {

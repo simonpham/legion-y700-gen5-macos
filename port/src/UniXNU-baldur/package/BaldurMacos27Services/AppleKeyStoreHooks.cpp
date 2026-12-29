@@ -1,22 +1,27 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// BALDUR board hooks for UniXNU/AppleKeyStoreState (NativeKeyStoreEvents.cpp).
+// BALDUR board hooks for UniXNU/AppleKeyStoreState (NativeKeyStoreEvents.cpp), and the record of what macOS asks of the key store and what it is told:
+// `sysctl -n kern.unixnu_aks_diag` (BootDiagExport.c reads the counters below by their names). Only numbers of calls and their results, never a key.
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IORegistryEntry.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+#include "../AksDiagExport.h"
 
 extern "C" {
-volatile uint32_t baldur_aks_opens = 0;
-volatile uint32_t baldur_aks_refused = 0;
-volatile uint32_t baldur_aks_calls = 0;
-volatile uint32_t baldur_aks_last_sel = 0;
-volatile int32_t baldur_aks_last_rc = 0;
+int proc_selfpid(void);
+volatile uint32_t native_aks_opens, native_keyevents_refused_opens, native_aks_calls, native_aks_user_calls, native_aks_overflow_calls, native_aks_last_overflow_sel;
+volatile uint32_t native_aks_sel_count[SHENG_AKS_DIAG_SELECTORS], native_aks_user_sel_count[SHENG_AKS_DIAG_SELECTORS];
+volatile int32_t native_aks_sel_rc[SHENG_AKS_DIAG_SELECTORS], native_aks_user_sel_rc[SHENG_AKS_DIAG_SELECTORS];
+volatile uint32_t native_aks_ring_seq;
+struct sheng_aks_ring_entry native_aks_ring[SHENG_AKS_DIAG_RING];
+
+static inline void count(volatile uint32_t &what) { __atomic_fetch_add(&what, 1u, __ATOMIC_RELAXED); }
 
 void native_keyevents_open_refused(void)
 {
-    __atomic_fetch_add(&baldur_aks_refused, 1u, __ATOMIC_RELAXED);
+    count(native_keyevents_refused_opens);
 }
 
 bool native_aks_state_enabled(void)
@@ -34,9 +39,15 @@ uint32_t native_aks_lock_state(void)
 
 void native_aks_call(uint32_t selector, int32_t result)
 {
-    __atomic_fetch_add(&baldur_aks_calls, 1u, __ATOMIC_RELAXED);
-    baldur_aks_last_sel = selector;
-    baldur_aks_last_rc = result;
+    count(native_aks_calls);
+    if (selector >= SHENG_AKS_DIAG_SELECTORS) {
+        count(native_aks_overflow_calls);
+        __atomic_store_n(&native_aks_last_overflow_sel, selector, __ATOMIC_RELAXED);
+        return;
+    }
+    count(native_aks_sel_count[selector]);
+    // A refusal stays readable: a later good answer to the same question does not hide it.
+    if (result || !__atomic_load_n(&native_aks_sel_rc[selector], __ATOMIC_RELAXED)) __atomic_store_n(&native_aks_sel_rc[selector], result, __ATOMIC_RELAXED);
 }
 
 int native_aks_per_user_not_found(void)
@@ -61,15 +72,28 @@ int native_aks_secure_token_enabled(void)
 
 void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_t scalar_in0, int32_t result)
 {
-    (void)selector;
-    (void)scalar_in_count;
-    (void)scalar_in0;
-    (void)result;
+    const int32_t handle = (int32_t)scalar_in0;
+    if (scalar_in_count && handle < -3 && selector < SHENG_AKS_DIAG_SELECTORS) {            // a user's own bag of keys
+        count(native_aks_user_calls);
+        count(native_aks_user_sel_count[selector]);
+        __atomic_store_n(&native_aks_user_sel_rc[selector], result, __ATOMIC_RELAXED);
+    }
+    if (selector == 10 || selector == 11) return;                                           // wrapping and unwrapping keys: far too many for the last 32
+    const uint32_t seq = __atomic_add_fetch(&native_aks_ring_seq, 1u, __ATOMIC_ACQ_REL);
+    struct sheng_aks_ring_entry &e = native_aks_ring[(seq - 1u) % SHENG_AKS_DIAG_RING];
+    __atomic_store_n(&e.seq, 0u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&e.pid, (int32_t)proc_selfpid(), __ATOMIC_RELAXED);
+    __atomic_store_n(&e.selector, selector, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.in_count, scalar_in_count, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.in0_i32, handle, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.rc, result, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.seq, seq, __ATOMIC_RELEASE);
 }
 
 void native_aks_opened(void)
 {
-    __atomic_fetch_add(&baldur_aks_opens, 1u, __ATOMIC_RELAXED);
+    count(native_aks_opens);
 }
 
 size_t native_aks_device_id(uint8_t *out, size_t capacity)

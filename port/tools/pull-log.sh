@@ -6,4 +6,5 @@ adb shell -n "su -c '/data/local/tmp/pinfile readat /data/local/tmp/macos-root.i
 mkdir -p $L/logs
 adb pull /data/local/tmp/log.bin $L/logs/m3-log$N.bin </dev/null
 cd $L/src/UniXNU-sheng; $L/venv/bin/python scripts/read-sheng-log.py --decode $L/logs/m3-log$N.bin --out $L/logs/m3-log$N >/dev/null
+python3 -I $L/tools/pull-earlier-logs.py $L/logs/earlier      # of the runs before it, those not fetched yet
 ls -d $L/logs/m3-log$N/*/

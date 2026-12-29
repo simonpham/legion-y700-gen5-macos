@@ -12,7 +12,7 @@ how well it is known:
 | **[not tried]** | put together from the code and from what was done by hand; never run in this form |
 | **[others]** | other people's work and tests; we only link to it |
 
-If you repeat it, please tell us how it went, also when it fails: [CONTRIBUTING.md](../CONTRIBUTING.md).
+If you repeat it, please tell us how it went, also when it fails: [CONTRIBUTING.md](../../CONTRIBUTING.md).
 
 ## What can go wrong
 

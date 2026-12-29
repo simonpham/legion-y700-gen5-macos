@@ -34,8 +34,8 @@ retry() { local n; for n in 1 2 3 4 5 6; do "$@" && return 0; echo "retry $n: $1
 mkdir -p "$W"; cd "$W"
 
 step "host tools"
-# Homebrew does not put its rustup in the path.
-command -v rustup > /dev/null || export PATH=$(brew --prefix rustup)/bin:$PATH
+# Homebrew does not put its rustup in the path, or links rustup alone, without cargo.
+command -v rustup > /dev/null && command -v cargo > /dev/null || export PATH=$(brew --prefix rustup)/bin:$PATH
 retry rustup toolchain install "$RUST" --profile minimal --component rust-src --component llvm-tools --no-self-update
 retry python3 -m pip install --quiet 'meson==1.7.2' 'mako==1.3.10' pyyaml packaging
 [ -x /opt/homebrew/opt/bison/bin/bison ] || retry brew install bison
@@ -70,12 +70,14 @@ fi
 git -C mesa checkout -q -f HEAD && git -C mesa clean -qfd
 [ "$(git -C mesa rev-parse HEAD)" = "$mesa_base" ]
 [ "$(git -C mesa rev-parse 'HEAD^{tree}')" = "$mesa_tree" ]
-for p in nm/patches/000*.patch; do echo "mesa: $p"; patch -s -d mesa -p1 < "$p"; done
-NM_BUILD_TAG=$(python3 -I ci/scripts/nm-build-tag.py "$NM_COMMIT" ci)
+for p in nm/patches/[0-9]*.patch; do echo "mesa: $p"; patch -s -d mesa -p1 < "$p"; done
+# The tag ends the key of every shader kept on disk. Theirs knows only their patches: with one of ours in the compiler, macOS went on with the shaders
+# from before it. So ours that change the compiler are in it too; the others are not, or every new driver would compile all shaders again.
+NM_BUILD_TAG=$("$L/tools/nm-tag.sh" "$(python3 -I ci/scripts/nm-build-tag.py "$NM_COMMIT" ci)" "$P")
 [[ "$NM_BUILD_TAG" =~ ^[0-9a-f]{12}$ ]]
 echo "build tag $NM_BUILD_TAG"; echo "$NM_BUILD_TAG" > build-tag.txt
 
-key=$(cat nm/patches/000*.patch <(echo "$MESA_OPTS $MESA_LIBS $TARGET $mesa_tree $(xcodebuild -version | tr -d '\n')") | shasum -a 256 | cut -c1-16)
+key=$(cat nm/patches/[0-9]*.patch <(echo "$MESA_OPTS $MESA_LIBS $TARGET $mesa_tree $(xcodebuild -version | tr -d '\n')") | shasum -a 256 | cut -c1-16)
 if [ ! -f "build-mesa/.done-$key" ]; then
   step "Mesa compiler libraries"
   cat > cross.ini <<EOF
@@ -136,7 +138,7 @@ xcrun clang -target $TARGET -isysroot "$SDK_PATH" -O2 -c $N/objc/NativeAdrenoMet
 xcrun clang++ -target $TARGET -isysroot "$SDK_PATH" -std=c++20 -O3 -DNDEBUG -fobjc-arc -fno-exceptions \
   -fno-cxx-exceptions -fno-objc-exceptions -fno-objc-arc-exceptions -fno-rtti -fvisibility-inlines-hidden \
   -fno-objc-msgsend-selector-stubs -Wno-deprecated-declarations \
-  -I$N/schema/include -I$N/objc/NativeAdrenoMetalV2 -I$N/cpp/air-to-nir/include -I$N/cpp/pm4-a740/include \
+  -I"$L/src/UniXNU-baldur/package/adreno840" -I$N/schema/include -I$N/objc/NativeAdrenoMetalV2 -I$N/cpp/air-to-nir/include -I$N/cpp/pm4-a740/include \
   -I$N/cpp/pm4-a740/third_party/mesa-registers/generated -I$N/cpp/pm4-a8xx/include \
   -c $N/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o objs/nmv2.o > $out/objc-compile.txt 2>&1 || { tail -60 $out/objc-compile.txt; exit 1; }
 rust_a=$N/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a

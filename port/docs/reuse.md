@@ -45,7 +45,7 @@ State on this tablet: **works**; **partly** (see README); **unproven** (runs, bu
 | `BaldurWifi` | WCN7860 on PCIe with Linux's ath12k core; also the power sequence that Bluetooth uses | sources of Ath12kWifi (`tools/setup-sources.sh`), kernel patch 0114 | `baldur-wifi`: 1 look, 3 link, 4 firmware and a scan, **2 everything**; `baldur-awdl=1` AirDrop's interface | works, AirDrop too | mixed: BSD-2-Clause-Patent, ath12k BSD-3-Clause-Clear, mac80211, cfg80211, MHI and QRTR GPL-2.0. **A kernel with it is for private use** |
 | `BaldurBluetooth` | WCN7860 over a GENI UART (HCI H4); answers the vendor commands Apple's own bluetoothd sends to a Broadcom chip | `BaldurWifi` (power) | `baldur-bt` (3 goes on after a refused rail), `vmm-hide=bluetoothd,BlueTool` | works | BSD-2-Clause-Patent |
 | `BaldurAudio` | Audio DSP (loader through TrustZone, GLINK, GPR, AudioReach), two Awinic AW88461 on I2C, I2S; microphones on WCD9395 over SoundWire; sound to a monitor (not run yet) | none; the monitor: `BaldurDp` | `baldur-audio` (3: amplifiers held in reset), `baldur-adsp` stops early, `baldur-mic`, `baldur-dp-audio` | speakers work; microphones partly | BSD-2-Clause-Patent |
-| `BaldurSensors` | Accelerometer and light sensor behind the DSP's sensor domain (FastRPC file service, QRTR, SSC) | `BaldurAudio` (starts the DSP and owns its link), `BaldurGopDisplay` | `baldur-sensors`, `baldur-light` (3: own loop) | works | BSD-2-Clause-Patent |
+| `BaldurSensors` | Accelerometer, light sensor and the cover's magnet sensor behind the DSP's sensor domain (FastRPC file service, QRTR, SSC) | `BaldurAudio` (starts the DSP and owns its link), `BaldurGopDisplay` | `baldur-sensors`, `baldur-light` (3: own loop) | works | BSD-2-Clause-Patent |
 | `BaldurHaptics` | Two Awinic AW86937 on I2C | called by the on-screen keyboard | `baldur-haptics`, `baldur-haptics-test=1` | works | BSD-2-Clause-Patent |
 | `BaldurTorch` | Flash LED block of the PMH0101 over the SPMI arbiter version 8 | none; switched from `BaldurDesktop`'s menu | `baldur-torch`: 1 looks only, 2 switch | **unproven: not run yet** | BSD-2-Clause-Patent |
 | `BaldurBacklight` | Awinic AW99706 on two bit-banged pins; Apple's backlight service | none; tells `BaldurGopDisplay` and `BaldurPlatform` | `baldur-backlight` | works | BSD-2-Clause-Patent |
@@ -93,7 +93,7 @@ then `dtc -I dtb -O dts live.dtb`. It holds serial numbers: keep it private.
 | `BaldurVideo` | `BaldurVideo/VideoHw.h`, `BaldurVideo/BaldurVideo.cpp` | Two profiles: SM8750 and SM8850; interrupt 174 + 32, TrustZone number 9 | `vpu40_2v.mbn`, compared with a fixed checksum |
 | `BaldurCamera` | `BaldurCamera/BaldurCameraBoard.h` | Both sensors, their rails and pins, CSID 0x09253000, TFE 0x09151000, clocks 0x0956d000 | none |
 | `BaldurSd` | `BaldurSd/BaldurSdBoard.h` | Controller 0x08804000, SMMU stream 0x540, card pin 55, rails `L9B_E0` and `L8B_E0` | none |
-| `BaldurIdle` | `BaldurIdle/BaldurIdle.cpp`, `BaldurIdle/IdlePolicy.h` | PSCI number 0x00000004 and the times of the state | none |
+| `BaldurIdle` | `BaldurIdle/BaldurIdle.cpp`, `BaldurIdle/IdlePolicy.h`, `BaldurIdle/BaldurDepth.cpp`, `BaldurIdle/ChipDepth.h` | PSCI number 0x00000004 and the times of the state; shared memory 0x81d00000, SCMI mailbox 0x18830000 with its area 0x1d838000, the areas 0x81200000 and 0x81f00000 | none |
 
 Things all of them share on this chip, to be changed together: pin registers at 0x0f100000, clock controller 0x00100000, power firmware's request
 block 0x18920000 with its three slots (0 USB, video, camera, card; 1 audio; 2 Wi-Fi), command database 0x81c60000, system SMMU 0x15000000.
@@ -158,7 +158,7 @@ itself off:
 | --- | --- |
 | `scripts/legacy-display-26C5035r.json` | the display class our display replaces; also used by `BaldurDp` |
 | `scripts/net-ether-26C5035r.json` | the Ethernet class for `en0` and `awdl0` |
-| `scripts/baldur_hid_abi.py`, `scripts/baldur_light_abi.py` | read the HID classes out of the kernel file at build time |
+| `scripts/baldur_hid_abi.py`, `scripts/baldur_event_abi.py` | read the HID classes out of the kernel file at build time |
 | `BaldurVideo/iosurface-26C5035r.json` | IOSurface |
 | `BaldurDp/BaldurDpDisplay.cpp` | the place of one display function |
 | `src/UniXNU-baldur/board.toml`, `text_fixups` | two places in WindowServer's libraries |

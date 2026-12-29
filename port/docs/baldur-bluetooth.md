@@ -26,6 +26,7 @@ its repository does not have. Its UART and firmware findings are in here.
 | `baldur-bt-try=1..4` | one way of starting the chip only: 1 as Linux, 2 iceland's, 3 the Gen 4's (8 Mbit/s), 4 slow (115200, 30 s). Default: 1, then the others |
 | `baldur-bt-nvm=<id>` | this board id's NVM file instead of the reported one, if the range is bad: 0 = `brhbtnv20.bin` (what Linux uses here), 0x2e, 0x34 ... |
 | `baldur-bt-raw=1` | no shim, for the patched bluetoothd (last section) |
+| `baldur-bt-fix=1` | three corrections from yzddmr6's tree (kernel 124, not run yet; absent: as before): a scan's filter for repeated devices is read from its own byte (the byte beside it was the scan's priority), "connection updated" always stays among the events the chip reports when it reports connections (after a sleep macOS left it out, and a mouse that came back stayed at its slow interval), a refused scan stop leaves the scan on. Details: `UPSTREAM` |
 | `baldur-bt-delay=<s>` | wait before the hardware is touched (at most 120) |
 | `icebt_le_fast=0` | leave the connection intervals macOS asks for (default: 7.5 to 8.75 ms, for less lag of keyboards and mice) |
 
@@ -104,7 +105,7 @@ AppleBluetoothMultitouch, which is not in our prelink closure; pointer and butto
 ## After a failure
 
 The driver logs the step and the chip's last answer, takes BT_EN low, parks the pins, and leaves Bluetooth off. The next program that opens the device
-starts it again; after three failed starts in a row it stays off. "WARNING: nobody has opened /dev/cu.BLTH" means that the chip is up and macOS does
+starts it again; after three failed starts in a row it stays off for a minute, then for two, and so on up to a quarter of an hour. "WARNING: nobody has opened /dev/cu.BLTH" means that the chip is up and macOS does
 not come: look at `vmm-hide` and at the daemons in `baldur-bt-status`.
 
 ## Not verified

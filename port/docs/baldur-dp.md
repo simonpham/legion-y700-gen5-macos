@@ -63,6 +63,37 @@ Package `package/BaldurDp`, archive `libBaldurDp.a`, build `scripts/build-baldur
 | `baldur-dp-pretend=<s>` | after so many seconds a pretended 4K monitor without a cable (macOS's side only: modes, hot plug, `baldur-screens --list/--try`) |
 | `baldur-dp-pretend-cycle=<s>` | the pretended monitor pulled and plugged again every so many seconds (unplug/replug on macOS's side; build 87) |
 
+**Less work with a monitor on** (off): `sudo sysctl debug.baldur_dp_wait=2`, `=1` back, at any time; `baldur-dp-wait=2` from the start. For each picture the copying thread waits for the GPU
+and then for the monitor's refresh. With 1 it asks again and again, which keeps a processor busy for up to a whole refresh; with 2 it sleeps until the GPU's interrupt and
+until the time the line counter gives for the refresh (`BaldurDpWait.h`). In the author's model of a film at 60 pictures a second: 68 % of the time against 0.1 %. Measured on
+28 December 2026 at 4K with compressed pictures, whole tablet: 11.9 % with 1, 12.0 % with 2, so it stays at 1. With nothing moving there are no pictures and no difference. The log says every 300 pictures `a processor busy for .. us each`, with 1 as well, so the two compare;
+with 2 also `asleep: ..`. There, `the line counter STANDS STILL`, or many `not at the first one`: go back to 1.
+
+**The monitor sleeps when nobody is there** (off, not run on a tablet yet): Y700.app, "Try Out", or `sysctl debug.baldur_dp_rest=1`, `=0` back, at any time;
+`baldur-dp-rest=1` from the start. When Y700.app darkens the tablet's screen after its minutes without input (a film keeps it lit), or macOS turns its displays off,
+the monitor is told to sleep (DPCD 0x600 = 2) and the link, its PHY and the display controller's half go off, as if the plug were pulled. macOS is not told: it keeps its
+display, no window moves, and what it draws meanwhile goes into the two pictures in memory. A key, the mouse or a touch starts the link again with the newest
+picture. The power key alone does not count: it turns off the tablet's own screen, and work goes on at the monitor, as with a Mac whose lid is closed. A monitor may let go of its
+hot plug line in standby; it has 3 s to take it back, then it counts as unplugged. Log: `nobody is there: the monitor sleeps`, `the monitor is awake after .. ms`. Tests:
+`BaldurDp/tests/dp_model.cpp`, `asleep()`.
+
+**Nothing is copied** (off, not run on this tablet yet): Y700.app, "Try Out", or `sysctl debug.baldur_dp_direct=1`, `=0` back, at any time; `baldur-dp-direct=1` from the
+start. The monitor blinks for a second. The display controller then reads the picture where macOS drew it. Its addresses have 32 bits and macOS's memory lies higher, so its
+stream in the SMMU gets a bank and a table of its own: everything above 2 GiB as it is (the panel's buffers), and four windows of 64 MiB for the pictures (`BaldurDpDirect.h`,
+`BaldurDpSmmu.h`). From the port's author, whose tablet is the same: on a 4K monitor 0.3 instead of 4.7 ms of a processor for each picture. Changed here: the switch works while
+macOS runs; compressed pictures are off as long as it is on (the pipes are set to plain rows); a monitor that wakes from its rest shows the newest picture; a panel that starts
+after the monitor asks this driver whether the bank is its own (`baldur_dp_passes_low`). Once moved, the stream stays moved until the next start. A picture that is not the whole
+screen, a fault, three underruns or a picture taken up late: copied as before, and the log says why (`scanned directly: .. copied: ..`).
+
+**Compressed pictures** (off): `sysctl debug.baldur_dp_fbc=1`, see baldur-gpu-display.md. The GPU copies those in any case.
+
+**The GPU copies** (off): `sysctl debug.baldur_dp_gpu=1`, `=0` back, at any time and without `sudo` for the user at the screen; `baldur-dp-gpu=1` from the start. Every
+picture for the monitor is 33 MB at 4K; the processors copy it (0.4 to 0.9 of a core for WindowServer's 60 a second, measured on 27 December 2026).
+With the switch the 2D engine does, the same job that turns the panel's pictures (`package/adreno840/BaldurGpuTurn.inc`, one state per display).
+Only for a picture of the monitor's own size; scaled and half-float ones stay with the processors. `BaldurDpCopy.h` has the rule: busy or lost, the
+processors copy; late, nobody draws until its end has been seen, so that an old picture never lands on a newer one; the first 16 pictures and every
+64th are compared at 64 places, and a wrong one ends it for good. Log: `the GPU has copied its first picture`.
+
 `baldur-battery=2` is needed: the battery driver owns the channel on which the connector reports.
 
 ## Test rounds

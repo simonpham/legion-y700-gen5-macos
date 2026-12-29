@@ -42,7 +42,14 @@ links without them.
 | `baldur-sleep-max=<s>` | wakes by itself (0: only by the power key). Default 30 with `-test`, 45 with `baldur-sensors=2`, else 120 |
 | `baldur-sleep-test=<s>` | sleeps by itself, so long after the driver's start; at level 1 first in WFI, from the second time in retention |
 | `baldur-sleep-count=<n>`, `baldur-sleep-gap=<s>` | so many times (1), so far apart (60) |
-| `baldur-sleep-dark=<s>` | daily use: sleeps once the panel has been dark for so long and no sound plays (0: never) |
+| `baldur-sleep-deep=1` | needs `baldur-cpuidle`. The firmware is told that the system coordinates the cores; in a sleep the last core then asks for the chip's own deepest state (SS3): at level 1 from the fifth sleep of a test on, with `baldur-sleep-line=1`, at level 3 always. Not run yet |
+| `baldur-sleep-weigh=1` | level 1 in a test, best with `baldur-sleep-max=40`: the tablet runs on its battery for as long as the test takes, cable or not, and the battery's own charge counter is read before and after each sleep, and around the same time awake with the screen dark. The log ends with what each kind took: `weighed: ...` On 29 December, eight sleeps of 41 s: awake and dark 994 mW, asleep in retention about 1,400 (three sleeps, one of them odd), **in the chip's deepest state 380 mW** (four sleeps, 170 s; one step of the battery's counter is 95 mW there). That image still timed the sleeps by the clock that stands still, so its own lines are wrong |
+| `baldur-sleep-lists=1` | needs `baldur-sleep-deep`. The power controller's sleeping and waking lists carry our bus requests, unchanged; `=2`: once that is proven, the sound block's goes while asleep (docs/baldur-sleep.md) |
+| `armcpu-idle-latency-us=<n>` | how long a core needs to leave idle, told to the kernel when the cores are registered; `sysctl debug.baldur_idle_latency` (kernel patch 0141) changes it while macOS runs, 0 to 200. **Without it every short delay of a driver sleeps**: `IODelay(1)` sets a timer, switches the thread out and wakes a core again, because XNU spins only through a delay shorter than this. On 29 December the touch driver, which waits for its bus that way, was woken 3,591 times a second. The other side of it: an idle core's timer is set earlier by as much, and the rest is waited out awake |
+| no word needed | `sysctl debug.baldur_woke`: which interrupt lines ended the waits of all cores, as line:times. The first look starts the counting; before it nothing is counted |
+| no word needed | `sysctl debug.baldur_wakers` (kernel patch 0140): the same by name, a line each: `t` threads that an interrupt made run (`program/thread`; a nameless one of the kernel: `+` the function it goes on with, or `@` the places it was called from), `c` functions a timer's thread was called for, `d` functions of drivers' timers, with their addresses in the kernel file |
+| `baldur-depth=1` | asks the control processor once, at the start, where it keeps its table of how deep each core, cluster and the whole block rested (docs/baldur-sleep.md). `sysctl debug.baldur_depth` tells it any time; without the word only the whole block's count from the shared memory |
+| `baldur-sleep-dark=<s>` | daily use: a tablet closed by its power key or a cover sleeps after so long, unless a sound plays, a monitor is on or something uses the USB port (0: never). `sysctl debug.baldur_sleep_after` changes it while macOS runs, `debug.baldur_sleeps` says how it went. A rest is a row of sleeps of 45 s with a breath of 2 s between them, because the audio DSP wants to be served (`SleepDaily.h`); after each start the first ones are lighter, as in a test. Not run on the tablet yet |
 
 `sysctl debug.baldur_cpuidle=<0..3>` (root) changes the level while macOS runs, also back to 0. The last report is the property `BaldurIdle` of the
 platform expert in the IORegistry; the log has three lines a minute, after fifteen reports every ten minutes.
@@ -79,11 +86,11 @@ counters (`ram@c3f0000`) before and after, which shows it.
 
 ## Missing
 
-- GPU slumber and IFPC. Our driver holds the GMU's OOB vote for ever, so GX never loses power. It takes: release the vote, `PREPARE_SLUMBER`, GX's
-  GDSC off, and the whole a8xx start again at the next submission. No SM8850 port has it.
 - Polling threads (touch 8 ms lit and 40 ms dark, buttons 20 to 50 ms, GPU clock 8 and 24 ms, battery) should become interrupts. mzakamin's port gained more
   from that than from any state.
-- The display's own idle (the panel controller stays on when the backlight is off).
+
+No longer missing: the GPU loses its power in the dark ("GPU sleep" in [baldur-gpu-display.md](baldur-gpu-display.md)), and the panel with its controller sleeps
+("The panel in the dark" below).
 
 ## Clocks that follow the work
 
@@ -101,6 +108,54 @@ second from the busiest core of each cluster, with the idle times this package c
 | `iceland-gpu-burst-busy=<percent>` | the GPU does the same: moving pictures raise its clock only when it is that busy, or after a finger |
 
 Not measured on the tablet yet.
+
+## Heat: what a moving desktop takes
+
+In use this tablet takes 9 to 16 W against 4 W at rest (m3-log12): a finger or pictures in a row hold the GPU at 902 MHz, the memory at full speed and
+the processors at 78 % of their top, whatever there is to do. Switches of a running system, all 0 (as always) by default:
+
+| switch | meaning |
+|---|---|
+| `debug.baldur_cpu_floors` (`baldur-cpu-floors`) | 0 to 2, see above |
+| `debug.baldur_gpu_floors` (`baldur-gpu-floors`) | 0: 902 MHz and the memory at full speed while something moves, the top clock from 60 % busy. 1: 646 MHz, memory by need, top from 85 %. 2: 342 MHz, top from 90 % |
+| `debug.baldur_gpu_turn` | with `baldur-gpu-turn=2` only: 0 the processors turn the pictures, 1 the GPU |
+| `debug.baldur_draw` | read only: milliwatts the tablet takes |
+
+`baldur-lab=1140` with `baldur-pace=1 baldur-gpu-turn=2` compares settings in one start (`cool` in `lab.sh`): the same windows move, and each report has
+the power and the late pictures. First run (m3-log13, on the battery, 165 Hz; each figure is one run of about a minute):
+
+| setting (processors, GPU, who turns) | large window | small window | macOS's own animations | large window by a finger | small window by a finger |
+|---|---|---|---|---|---|
+| 0, 0, processors (as it was) | 13.2 W | 8.2 W | 8.4 W | 118 a second | 165 a second |
+| 0, 0, GPU | 11.8 W | 8.6 W | 6.4 W | 111 | 165 |
+| 0, 1, GPU | 11.9 W | 7.2 W | 6.1 W | 112 | 165 |
+| **1, 0, GPU** | **7.9 W** | **7.6 W** | **6.9 W** | **109** | **165** |
+
+The first row ran right after login, while macOS was still busy starting, so it probably looks worse than it is; the second and the fourth differ in the processors'
+floors only. By the program the large window went from 133 to 110 a second between them. The run ended in the fifth of seven settings (223 s each instead of
+150), so nothing was measured with both floors lowered; the mode now waits 90 s and compares four, the first one twice. Chosen for every day:
+`baldur-gpu-turn=2 baldur-cpu-floors=1`. Back while it runs: `sudo sysctl debug.baldur_cpu_floors=0`.
+
+**Switches by a tap** (`package/BaldurPlatform/BaldurSwitch.h`, `package/BaldurDesktop/menu/TrySwitches.h`): Y700.app, "Try Out" (试用功能), turns on and off what is built
+but not proven yet: `baldur_gpu_floors`, `baldur_wifi_ps`, `baldur_dp_rest`, `baldur_lid`, `baldur_cover`, `baldur_charge_heat`. The kernel takes these from
+root and from the user whose desktop is on the screen; every start begins with all of them off. Each change leaves a line `BALDUR Switch: NAME 1, was 0` in the log, so watts
+before and after can be told apart. What has proven itself becomes the default in its driver and leaves the list, and so does what turned out not to help: `baldur_gpu_hang_rule`
+(a stuck job then holds the whole GPU for up to 10 s; still there with `sudo sysctl`), `baldur_dp_wait` (compressed pictures wait asleep already)
+and `baldur_awdl_resend` (AirDrop is as fast without). `baldur_awdl_slots` is the default now. Tests: `BaldurPlatform/kernel_switches`, `BaldurDesktop/try_switches`.
+
+**Which part takes how much** (m3-log8, 9, 12, 13, 14: 60 minutes of Load lines, read on 2026-12-27; `tools/watts.py LOG...` makes the table). Taken alone, how often
+pictures come explains 70 % of the differences between minutes and the GPU's average clock 54 %: about 4 W with pictures in 0 % of the looks, 12 W at 100 %.
+WindowServer took 110 s of processor time in 300 s of everyday use (m3-log14, 750 s to 1050 s) for some 13,400 pictures, about 8 ms each. By an estimate, not
+a measurement, that is well under 1 W. Most of it is QuartzCore's own (performance.md, round 81), so fewer pictures save more than cheaper ones.
+
+`baldur-modes=1` is in the everyday settings since then: System Settings, Displays offers 120, 90 and 60 Hz; 165 Hz stays what macOS takes by itself. At 120 Hz
+a scrolling page or a moving window draws 27 % fewer pictures. Its watts in motion have not been measured yet. At rest 60 Hz took more than 165, see below.
+
+**The order of a change** (`setTiming`, 28 December 2026). The engines keep new values back until the flush and the end of the picture. A DSI link only does so while
+`DSI_TIMING_DB_MODE` (0x1e8) is 1, and takes them at the end of the picture once `DSI_TIMING_FLUSH` (0x1e4) was written; then the hold ends (Qualcomm's `dsi_ctrl_async_timing_update`,
+`dsi_ctrl_timing_db_update`). Ours never wrote 0x1e4 and let go at once: for the rest of that picture the link had another length of a line than its engine. At 90 Hz
+every frame came late from then on, at 120 Hz too; 120 and 60 Hz have lines of the same length (424 clocks), 165 Hz has 336, and the change from it to 120 went well all the same; 90 Hz
+has 616. In the right order (image `lab13`, the same day): 23 changes between the four rates, none refused, no late frame, also while a page scrolled at 90 and at 165 Hz. The host test `panel_scan` imitates a link that is not held and counts the looks at which link and engine disagree.
 
 ## Heat: what the idle desktop takes
 
@@ -132,3 +187,88 @@ the battery full on the cable, the chip at 40 to 45 C:
 - The 5.9 W of round 70 against 3.9 W here: the difference is what moves on the desktop (repaints, the clocks they pull up, the GPU).
   The heat in use is composition and the picture path, not the idle policy; the window-drag work in performance.md is the lever.
 
+## The panel in the dark
+
+Until December 2026 a dark panel only had its light off: the controller read a picture 120 times a second and sent it to a glass nobody saw. `baldur-panelsleep`,
+live `debug.baldur_panelsleep`, says how deep it goes two seconds after the light is off (`PanelSleep.h`, in the order of Linux `msm_dsi`; host tests `panel_sleep`, `panel_scan`):
+
+| depth | what rests | on battery, screen dark |
+| --- | --- | --- |
+| 0 | the light only | 2,860 mW |
+| 1 | the glass sleeps, the two timing engines stand still | 2,386 mW |
+| 2 | + the clocks of the two links | |
+| 3 | + the controller's own clocks. The board's default | 2,076 mW |
+| 4 | + both transmitters (DSI PHYs) and the clock generator in them (`PanelSenders.h`) | nothing measurable on 28 December, with the memory still at 3.2 GHz (`baldur-memory-clock.md`); off |
+| 5 | + the display's two clock generators, and less voltage for it (`PanelSource.h`, `PanelPower.h`) | the same; off |
+| 6 | + the display's way to the memory, the bus `MM0`: small instead of what the boot program asks for (`PanelPower.h`) | not measured yet, off |
+
+The tablet's own device tree rates a transmitter at 98 mA on the 0.88 V supply while it is on and 0.1 mA while it is off, and says that this panel may lose it
+(`qcom,panel-allow-phy-poweroff`). In Android's dark clock list both generators are off. The transmitter forgets everything, so its registers are read once, before the
+first time off, and written back in Linux's order (`dsi_7nm_phy_enable`, then the generator, then the clock's way out). If its reference or the generator does not
+come back, the glass stays asleep, no link's clock is started, and it is tried again every two seconds. With a monitor connected depth 2 is the deepest.
+
+Depth 5 puts the controller's and the bus's clock back to the crystal, stops both generators and asks for level 56 instead of 384 on mmcx and mxc. Android asks for
+nothing at all there; 56 keeps the registers, and logic still runs at it from the crystal. The display is one of several that ask for these supplies: the highest need
+counts (`BaldurQcom/Sm8750MmVotes.h`), so the cameras and the video core get theirs in the dark as well. All requests of all drivers to the power controller now take
+turns (`BaldurQcom/RpmhTurn.h`): USB, Wi-Fi and the display had shared its request slots without asking each other. If a supply or a generator does not answer on the
+way up, no clock of the controller is started, and it is tried again every two seconds.
+
+### Waking up: the picture is not everything
+
+The glass and the touch controller are one chip (NT36523/NT36536). "Sleep out" and "display on" bring the picture back, because the glass keeps its registers. The touch
+half does not come back with them. In three logs with several wakes (22, 24, 46) its firmware loads without an error every time, and then: after the first wake it never
+gets past "started" (`a0`, its reference scan does not end, our wait of half a second runs out), and from the second wake on its watchdog says 24 to 48 ms later that it hangs
+(`fd`). Loading it again, twice as slowly each time, and its own reset line change nothing, so it is not the touch half that is in the wrong state.
+
+Lenovo's description of the panel in this tablet's device tree (`mdss_dsi_baldur_nt36523_csot_3k_dsc_vid`) starts the glass from its reset at every wake: reset line low 11 ms,
+high 1, low 3, high 10; 24 commands; sleep out, 105 ms; display on, 40 ms; the touch firmware after that. Linux's driver sends the same. Some of the commands are about the
+picture, others (register pages 0x23, 0x27, 0xe0, 0xf0) are not. `baldur-panel-start=1`, live `debug.baldur_panel_start`, does it here (`PanelStart.h`). The reset line is pin 10
+of the power chip number 5 (`BaldurQcom/PmicPin.h`); it is only used after the pin has said that it is an output, enabled and high, as the boot loader leaves it.
+
+`sysctl debug.baldur_touch_state` tells whether the touch controller scans, without a finger: the electrodes' raw values are read twice, 40 ms apart, 0.3 s after each load.
+While it scans they are never the same.
+
+## USB in the dark
+
+The USB controller, its PHY and five clocks run from the start on, whether something is plugged in or not; both PHYs are kept from suspending on purpose
+(`keepPhysAwake`), and Android switches all of it off. `baldur-usb-rest=1`, live `debug.baldur_usb_rest`: after a dark minute with nothing plugged in the host goes, as it
+does before a sleep of macOS, and the controller loses its clocks and its power. It starts again when a display is lit, so a keyboard plugged in while it was dark is found
+then, as under a closed lid. With something plugged in it never rests: a USB key can wake the display. The supplies stay on (audio shares one of them). About 4 KB of
+Apple's host object stay in memory each time, hence the minute. The second start of the host has **never run on the tablet**; the default is 0 until it has, and until the
+watts before and after are measured.
+
+## Why macOS says 12 GB on a 16 GB tablet, and `baldur-more-memory`
+
+macOS manages one run of memory, 12.98 GiB from 0x8c0000000 up, and Activity Monitor rounds that down. Android itself has 15.0 GiB: 2 GiB below 4 GiB of address
+space belong to the hypervisor, TrustZone, the modem, the DSPs and the drivers' fixed buffers. Between the two lie 892 MiB that Android uses as ordinary memory:
+
+| addresses | size | |
+| --- | --- | --- |
+| 0x880000000 to 0x886000000 | 96 MiB | `lcp_dare_region`: the hypervisor lends it to protected owners. Never touched |
+| 0x886000000 to 0x8af600000 | 662 MiB | nobody's |
+| 0x8af600000 to 0x8b0000000 | 10 MiB | the firmware's and the boot loader's |
+| 0x8b0000000 to 0x8b8500000 | 133 MiB | nobody's. The port's author has tested it for 13 minutes (his round 121) |
+| 0x8b8500000 to 0x8c0000000 | 123 MiB | the boot loader does not list it as memory |
+
+Boot argument `baldur-more-memory` (kernel patch 0135 and `BaldurMorePages.cpp`, after the author's commit cb4e867; his version left out the first run as a whole):
+absent or 0 nothing at all; 1 tests the pages of both runs and gives macOS none; 2 tests, then gives it the 133 MiB; 3 tests, then gives it both, 795 MiB. A run is
+taken only if the firmware's own map at that start calls all of it free, and only after a pattern has stayed in every page for 60 s. **3 is the everyday setting since 29 December:** 13.76 GiB; two hours on the tablet, 9,000 MB and twice 10,000 MB
+filled and read back without one wrong word. Not seen yet with a real monitor.
+
+Below 4 GiB there are four more runs that Android uses as ordinary memory, 802 MiB together: 0x9d000000 to 0x9fc00000 (44 MiB), 0xa5a00000 to 0xac000000 (102), 0xc2200000 to
+0xd7800000 (342) and 0xdfe00000 to 0xf3800000 (314). MiaM1ku's port for the same tablet gives macOS runs like these. The gaps hold the DSPs' memory and our drivers' fixed
+buffers (sound 0xac000000, Wi-Fi 0xb0000000, the panel 0xba000000, the monitor 0xbe000000). Word 5 tests the four and gives none, 4 tests, then gives them; the same two
+conditions. **The kernel with these words starts (29 December); the words themselves are not yet run.**
+
+## Dark by the power key: macOS went on drawing
+
+29 December, image `clock1`, tablet dark by the key, at the charger, quiet:
+
+| state | wake-ups a second | power |
+|---|---|---|
+| panel dark, macOS knows nothing | 607 (kernel 327, WindowServer 206, Chrome 52) | 610 mW |
+| the same, macOS's own display sleep as well | 163 to 181 (WindowServer 0) | 472 to 512 mW |
+
+Tried first and taken out again (529dd61): our display driver's frame clock slowed to 10 a second in the dark. It changed nothing: macOS makes its beat for
+programs (`CADisplayLink`) itself and went on at 120 (`tools/frameclock` in the notes' repository). What helps is that macOS knows: `baldur-lid=2`, see
+[baldur-platform.md](baldur-platform.md). Now and then macOS's own housekeeping (`StorageManagementService`, `dasd`) takes 0.8 to 1.3 W for some seconds.

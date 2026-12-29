@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test of the kernel's half of the sleep: the section "baldur sleep" is cut out of the patched osfmk/arm64/cpu.c (run.sh) and runs
-// here with eight threads as cores. An IPI is a flag that ends a wait; the counter is the Mac's clock at 19.2 MHz, XNU's clock is 5/4 of it.
+// here with eight threads as cores. An IPI is a flag that ends a wait, and so is a device's interrupt, which stays until the board makes it fall; the counter is the Mac's clock at 19.2 MHz, XNU's clock is 5/4 of it.
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -22,6 +22,8 @@ static struct { pthread_mutex_t lock; pthread_cond_t ring; int pending; uint64_t
 static __thread int me = 0, masked = 0;
 static uint64_t rtclock_base_abstime, commpage;
 static atomic_int strayTo = -1;
+static atomic_ullong deviceAt;                                 // the boot core's device interrupt is up from then on; 0: never
+static bool device(int cpu) { const uint64_t at = atomic_load(&deviceAt); return cpu == 0 && at && ticks() >= at; }
 
 #define os_atomic_load(p, m) atomic_load(p)
 #define os_atomic_store(p, v, m) atomic_store(p, v)
@@ -39,9 +41,9 @@ static uint64_t rsr(const char *name)
     if (!strcmp(name, "CNTV_CTL_EL0")) return core[me].control;
     pthread_mutex_lock(&core[me].lock);
     const int pending = core[me].pending;
-    if (!strcmp(name, "S3_0_C12_C12_0")) core[me].pending = 0, atomic_fetch_add(&core[me].taken, pending);
+    if (!strcmp(name, "S3_0_C12_C12_0")) { CHECK(pending); core[me].pending = 0; atomic_fetch_add(&core[me].taken, 1); }      // a device is never answered here
     pthread_mutex_unlock(&core[me].lock);
-    return pending ? 0 : 1023;
+    return pending ? 0 : device(me) ? 778 : 1023;
 }
 static void wsr(const char *name, uint64_t value)
 {
@@ -149,7 +151,9 @@ static void ClearIdlePop(boolean_t wfi) { CHECK(!wfi && masked); }
 #include "section.inc"
 
 // ---- the board ----
-static int lookFor, looked, linesOff, linesCalls, awakeWhy;
+static int lookFor, looked, linesOff, linesCalls, awakeWhy, devices;
+static bool deaf;                                              // the board cannot make the line fall
+static uint32_t waitMs = 5;
 static void before(void) { }
 static void lines(bool off) { linesOff = off; ++linesCalls; }
 static void boardWait(int cpu)
@@ -157,7 +161,7 @@ static void boardWait(int cpu)
     CHECK(masked && cpu == me && atomic_load(&core[me].preemption) > 0);
     pthread_mutex_lock(&core[cpu].lock);
     const bool own = core[cpu].control == 1;
-    while (!core[cpu].pending && !(own && ticks() >= core[cpu].timer)) {
+    while (!core[cpu].pending && !device(cpu) && !(own && ticks() >= core[cpu].timer)) {
         if (!own) { pthread_cond_wait(&core[cpu].ring, &core[cpu].lock); continue; }
         struct timespec at = {0, 200000};
         pthread_cond_timedwait_relative_np(&core[cpu].ring, &core[cpu].lock, &at);
@@ -165,16 +169,18 @@ static void boardWait(int cpu)
     pthread_mutex_unlock(&core[cpu].lock);
     if (rand() % 8 == 0) return;                              // a state may end for no reason
 }
-static int look(bool first)
+static int look(bool first, uint32_t *wait)
 {
+    *wait = waitMs;
     CHECK(me == 0 && masked && linesOff && atomic_load(&baldur_park_at[BALDUR_STOP]) == 0xfe);
     if (first) looked = 0;
+    if (device(0)) { ++devices; if (!deaf) atomic_store(&deviceAt, 0); }
     const int to = atomic_exchange(&strayTo, -1);
     if (to >= 0) cpu_signal(&cpus[to], SIGPnop, NULL, NULL);
     return ++looked > lookFor ? 7 : 0;
 }
 static void awake(int why) { awakeWhy = why; }
-static const struct baldur_sleep_board board = {sizeof board, 5, before, lines, boardWait, look, awake};
+static const struct baldur_sleep_board board = {sizeof board, BALDUR_BOARD, before, lines, boardWait, look, awake};
 
 static int entered, left;
 static void quiesce(void) { CHECK(masked); ++entered; }
@@ -189,6 +195,8 @@ int main(void)
     uint64_t slept = 0;
     CHECK(baldur_sleep_run(NULL, NULL) == BALDUR_NO_BOARD && !baldur_sleep_allowed(false) && !baldur_sleep_take(&slept));
     struct baldur_sleep_board other = board; other.size = 8;
+    CHECK(baldur_sleep_arm(&other, 1) == BALDUR_NO_BOARD && !baldur_sleep_allowed(false));
+    other = board; other.version = 50;                          // the old kind, which had its pace here
     CHECK(baldur_sleep_arm(&other, 1) == BALDUR_NO_BOARD && !baldur_sleep_allowed(false));
     CHECK(baldur_sleep_arm(&board, 0) == 0 && !baldur_sleep_allowed(false));
     CHECK(baldur_sleep_arm(&board, 1) == 0 && baldur_sleep_allowed(false) && !baldur_sleep_allowed(true));
@@ -227,6 +235,24 @@ int main(void)
     for (int n = 0; n < 20; ++n) CHECK(baldur_sleep_run(quiesce, active) == 7);
     baldur_sleep_last(&t, sizeof t);
     CHECK(t.runs == 221 && t.missing == 0 && !masked);
+
+    // The board waits long and leaves a device's interrupt on: it is asked as soon as that comes, and not again and again while it is quiet.
+    waitMs = 5000, lookFor = 1;
+    for (int n = 0; n < 20; ++n) {
+        const uint64_t begin = ticks();
+        devices = 0;
+        atomic_store(&deviceAt, begin + 19200 * (uint64_t)(n % 8 + 1));
+        if (n % 3 == 0) atomic_store(&strayTo, 0);
+        CHECK(baldur_sleep_run(quiesce, active) == 7 && ticks() - begin < 19200000);
+        baldur_sleep_last(&t, sizeof t);
+        CHECK(t.looks == 1 && devices == 1 && !atomic_load(&deviceAt));
+    }
+    // One that nobody can make fall does not keep the board from being asked.
+    deaf = true, lookFor = 50, devices = 0;
+    atomic_store(&deviceAt, 1);
+    CHECK(baldur_sleep_run(quiesce, active) == 7 && devices == 51);
+    baldur_sleep_last(&t, sizeof t);
+    CHECK(t.line == 778 && t.looks == 50 && t.missing == 0 && !masked);
     printf("sleep protocol: all right (%u + %u stray calls taken, last: %u + %u us in, %u us out)\n", strays, taken, t.park_us, t.stop_us, t.back_us);
     return 0;
 }

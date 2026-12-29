@@ -63,3 +63,17 @@ State: `ioreg -p IODeviceTree -n chosen`, "baldur-sensors", ends with `light 123
 Proximity: the same chip has it (on-change, "proximity"). Nothing in macOS on a tablet would use it, so it is not asked for.
 
 Tests: `package/BaldurSensors/tests/run.sh` (the hub's second client, both uses of the value, taking over a class's table, level 0 to 3).
+
+## Temperatures for programs (`baldur-heat-sensors=1`, off)
+
+A Mac offers its temperatures to programs in the same way as its light: one IOHIDEventService each, page 0xff00, usage 5. The tablet had none, so Stats and the like show
+nothing, and 3DMark is said to crash (MiaM1ku, 8a14d7c; the idea is theirs, the code is not). `BaldurHeat.cpp` offers four, under the names that such programs know:
+
+| name | what |
+|---|---|
+| `eACC MTR Temp Sensor0` | the hottest sensor of cpu0 to cpu5 |
+| `pACC MTR Temp Sensor0` | of cpu6 and cpu7 |
+| `GPU MTR Temp Sensor0` | of the graphics chip |
+| `gas gauge battery` | the battery |
+
+The chip is read when a program asks and at no other time. `tools/heatsensors` of the notes lists them. Light and temperatures come from one place now, `EventService.cpp`.

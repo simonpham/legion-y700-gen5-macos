@@ -92,7 +92,8 @@ Y700.app has "Torch" (手电筒) with Off, Low, Middle, High. It is hidden while
 
 ## Shared with other drivers
 
-Nothing. The arbiter gives each peripheral channels of its own, and nobody else writes to this one. BaldurCamera does not use the LED.
+The way to the PMICs: the arbiter does one command at a time for all drivers (`package/BaldurQcom/PmicBus.h`, `docs/baldur-platform.md`). Nobody else writes to
+this block, and BaldurCamera does not use the LED.
 
 ## Not verified
 

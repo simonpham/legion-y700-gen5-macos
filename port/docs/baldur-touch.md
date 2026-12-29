@@ -25,7 +25,7 @@ The interrupt itself stays disabled, so nobody has to handle one. The loop looks
 it is set. At least every 8 ms with a finger down and every 48 ms without one it reads anyway.
 
 It does not take this on trust. Until 200 changed reports were announced by the bit, with at most one in a hundred that was not, everything is read as
-before. Three unannounced changes in a row later on switch it off until the next start. `tests/touch_latch.cpp` plays a good pin, a dead one, one whose bit is
+before. Only while nobody touches the screen it is read 62 times a second instead of 250: fingers alone can bring the proof, and a tablet nobody touches after its start would be read at full pace for ever. Should the bit be mute, a touch then begins 16 ms late at the most. Three unannounced changes in a row later on switch it off until the next start. `tests/touch_latch.cpp` plays a good pin, a dead one, one whose bit is
 always set and one that dies half way.
 
 Log: `BALDUR Touch: announcements believed: N changes announced, M not; R reads, S spared`. Off with `baldur-touch-latch=0`.
@@ -48,3 +48,25 @@ showed it on the lock screen, and the owner confirmed on the tablet that the pas
 
 The kernel keyboard's first key opened Keyboard Setup Assistant ("Your Novatek device cannot be identified") until tune.sh seeded
 `/Library/Preferences/com.apple.keyboardtype.plist` with `20566-6900-0` and `20566-6900-33` = 40 (ANSI), keyed product-vendor-country code.
+
+## When the firmware is loaded again
+
+The controller has no memory of its own for its firmware: it is loaded at the start and after every sleep of the glass, since the touch controller is a part of the panel's
+chip. It is loaded again when it hangs, and `TouchHealth.h` decides that. The controller's watchdog writes 0xfd or 0xfe into the report and announces it. Lenovo's driver
+(`nvt_36xxx.ko`, read as code) loads the firmware again after more than ten such announcements in a row, and so does this one now. For a silent hang it waits three seconds.
+
+Before 2026-12-28 five *readings* were enough, 20 ms, whether announced or not, and after five reloads the driver stopped for good. In logs 22 and 24 that happened at the
+second wake: the new firmware had started (state 0xa1), the first five readings brought the pattern (left from before or its own, the logs cannot tell), five reloads followed
+within four seconds, and touch was gone until the next start.
+Now the old report is cleared before the firmware starts, every further try waits twice as long (one second to one minute), and it never stops trying. A sleep of the glass begins
+afresh. In the log: `reload N, M in a row`, and `the controller said for N ms that it hangs` when it went on by itself.
+Each start of the transfer engine also took new memory and new windows, and after 200 failed transfers it stayed dead for good, restarted or not. Both are gone.
+
+## The charger
+
+A charger moves the tablet's ground, and the panel's sensors see that as touches. The controller's firmware measures in another way once it is told that a charger
+is there. This tablet's Android tells it at each change (`nvt_set_charger` in `nvt_36xxx.ko`: host command `0x53` plugged in, `0x51` taken out); until 29 December
+this port never did, and neither do the other ports. minghangfeng's port saw phantom touches with noisy chargers and drops every reading with seven fingers or more.
+
+`baldur-touch-charger=1`, or live `sysctl debug.baldur_touch_charger=1` (Y700 menu, "Try Out"), tells it after each start of its firmware and at each change, until it
+has been taken (`TouchCharger.h`). `sysctl debug.baldur_touch_state` ends with what it knows. Off until somebody has used the screen with it, with a charger and without.

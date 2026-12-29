@@ -1,0 +1,19 @@
+#!/bin/bash
+# tools/test-nm.sh [TREE]: the Metal driver's own tests on this Mac, without a tablet (a stand-in for the kernel driver). TREE: default work/nm213/nm, as
+# tools/build-nm-bundle.sh leaves it with our patches. About half a minute; ends with "exit 0" when all passed.
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd); tree=${1:-$here/work/nm213/nm}
+command -v rustup > /dev/null || export PATH=$(brew --prefix rustup)/bin:$PATH
+PATH=$(dirname "$(rustup which --toolchain 1.98.0 cargo)"):$PATH; export PATH
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$tree/target} CPLUS_INCLUDE_PATH=$here/src/UniXNU-baldur/package/adreno840 OBJCPLUS_INCLUDE_PATH=$here/src/UniXNU-baldur/package/adreno840
+air=$tree/cpp/air-to-nir; out=$(mktemp -d "${TMPDIR:-/tmp}/nm-tests.XXXXXX"); trap 'rm -r "$out"' EXIT; code=0; libs=/System/Library
+# The shader's key on macOS's own libraries. The compiler itself is not linked: this test never calls it.
+clang++ -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -DNM_ICELAND_BUILD_TAG='"aaaaaaaaaaaa"' -I "$air/include" -I "$air/src" "$here/tools/nm-tests/shader_index.cpp" \
+  "$air"/src/{air_cache,mtlb_parser,bitcode_reader,air_metadata,air_to_nir_cabi}.cpp -Wl,-undefined,dynamic_lookup -o "$out/shader_index" &&
+  "$out/shader_index" $libs/PrivateFrameworks/{CoreMaterial3D,HDRProcessing}.framework/Versions/A/Resources/default.metallib $libs/Frameworks/ImageIO.framework/Versions/A/Resources/default.metallib || code=1
+"$here/tools/nm-tag.sh" --test || code=1
+# How a program's branches are laid out, on random graphs.
+clang++ -std=c++20 -O2 -Wall -Wextra -fsanitize=address,undefined -I "$air/src" "$air/tests/test_structured_cfg.cpp" -o "$out/structured_cfg" && "$out/structured_cfg" || code=1
+# The rules that live in a file of their own (nm_*.h).
+for t in "$tree"/objc/NativeAdrenoMetalV2/tests/nm_*_test.cpp; do clang++ -std=c++20 -O2 -Wall -Wextra "$t" -o "$out/rule" && "$out/rule" || { echo "failed: $(basename "$t")"; code=1; }; done
+cd "$tree" && python3 -I tools/run_objc_tests.py || code=1; echo "exit $code"; exit $code

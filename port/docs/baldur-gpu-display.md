@@ -21,8 +21,31 @@ thread (26 % of that thread's time), while `baldur-gpu-turn=2` takes it off the 
 (3.9 against 4.1 to 4.5 ms on average), leaves fewer pictures late (10.9 % against 11.6 to 19.5 %) and saves 30 % of a processor while
 anything moves (kernel_task 37 % to 8 %). From day104 the everyday image carries `baldur-gpu-turn=2`.
 
-Log: two `BALDUR Turn:` lines every 10 s at first, then every 5 minutes; `BALDUR GpuTurn: ...` for the GPU. After a lost, wrong or late picture the
-processors take over for the rest of that start.
+Log: two `BALDUR Turn:` lines every 10 s at first, then every 5 minutes; `BALDUR GpuTurn: ...` for the GPU. A late or lost picture is
+drawn by the processors and the GPU gets the next one; the third within a minute, or a wrong one, leaves the turning to the processors for the rest of
+that start. A hang of some other program's restarts the GPU, and the driver then gives the picture to it again under the same fence, so it is waited for.
+Before 2026-12-27 any restart counted as "lost for good": in m3-log14 a page in Chrome hung the GPU at 1074 s, and the processors turned all 9,189
+pictures of the next 100 s (4.3 ms each), at 11 to 13 W. Tests: `BaldurGopDisplay/panel_turn_ways`, `adreno840/gpu_turn_driver`.
+
+## Compressed screen pictures
+
+Off. `sysctl debug.baldur_dp_fbc=1` for the monitor, at once (it blinks for a second or two, because macOS asks a monitor only when it is plugged in);
+`debug.baldur_panel_fbc=1` for the panel, from the next login on; no `sudo` for the user at the screen. `baldur-fbc=1` panel, `2` monitor, `3` both from the start.
+
+WindowServer drew every picture of the screen into plain memory. Compressed ones (the Adreno's UBWC) take less than half of the memory traffic: 3840x2160 with
+our driver 0.44 ms instead of 0.85 for the whole screen, 0.43 instead of 0.75 to read it (27 December 2026). Three things kept macOS from it:
+
+- the displays said `IOMFBCompressionSupport = 0`. That is the switch now.
+- "a virtual machine" (`kern.hv_vmm_present`) rules compression out for any display. `text_fixups` takes that one branch out of
+  `AppleDisplay::compressed_pixel_format`; the display's answer alone decides.
+- nobody had said what is in such a surface. `package/adreno840/PackedPicture.h` does, for the Metal driver (patch `0044`) and the kernel alike: the
+  Adreno's flags and tiles in a `&BGA` surface if they fit, plain rows otherwise and in every `&RhA` one.
+
+The processors cannot read the tiles. The GPU's 2D engine turns or copies such a picture in every mode of `baldur-gpu-turn` and `baldur_dp_gpu`; for scaled
+ones, and any that fails, it unpacks it into memory of its own and the processors go on from there. If that fails too the last picture stays and the swap
+ends. Three hangs of its own within a minute cost it its address space; it takes a new one after ten seconds. Log: `first compressed picture given to the GPU`,
+`BALDUR Turn: a compressed picture ..`, `BALDUR Dp: display: .. compressed ..`. Tests: `adreno840/packed_picture`, `gpu_turn_packets`, `gpu_turn_driver`,
+`BaldurGopDisplay/panel_turn_ways` (packed), `BaldurDp/copy`.
 
 ## GPU sleep
 
@@ -30,7 +53,33 @@ processors take over for the rest of that start.
 dark, 3 also while it is lit, 4 also stops its controller on a dark panel. Levels 2 to 4 need `baldur-gpuidle=1` for the panel's state.
 
 Level 3 in tests 45 and 46: the GPU lost its power whenever nothing moved for 0.2 s, was back after 0.2 ms each time (0.24 ms at most), and no picture came
-later for it. In test 41 it had slept only once per start: the driver took the last picture for unfinished work for ever. What it saves is not measured yet.
+later for it. In test 41 it had slept only once per start: the driver took the last picture for unfinished work for ever. On 28 December, on battery with the screen dark, level 2 brought the tablet from 2,076 to 1,809 mW (with `baldur-gpuidle=1`,
+the cores resting, the flash link still awake). Level 2 is the everyday setting. MiaM1ku's port has the same as `gpu-ifpc=1`, lit and dark.
+
+## What the chip's maker protects it with (`baldur-gpu-guard`, `baldur-gpu-limits`)
+
+Android's driver (KGSL) and, since November 2026, Linux (1c3ce33b3d) tell the GPU's controller about three protections. macOS had none of them. `baldur-gpu-guard` is the sum of:
+
+| part | what it does |
+|---|---|
+| 1 | the current limits of both supplies (CLX with IFF and PCLX). The secure world has to allow it first, then the controller gets the numbers |
+| 2 | the battery's current limit (BCL), the same way, with counters of what it throttled |
+| 4 | the clock follows a dip of the voltage (ACD), with this tablet's own value for each speed from its device tree. The always-on processor is told before the GPU gets its power, and told again if the controller refuses |
+
+What the secure world or the controller refuses is left out, the rest stays. Log: `BALDUR GpuGuard: asked 7, on N`. The always-on processor has one mailbox, and the sound's driver uses it
+as well: `package/BaldurQcom/QcomAop.c` lets one speak at a time (`BaldurQcom/aop`: 800 lines of two drivers at once).
+
+`baldur-gpu-limits=1` gives every access to one of the GPU's registers an end after 1.7 ms. Without it a lost access waits for the bus, and that ends in the state only a long press of the power
+key leaves. `tools/gpu-values.py` compares our start-up values with the maker's list.
+
+`sysctl debug.baldur_gpu_clock` tells the clock, what the heat allows, the memory's level, the protections and the temperatures, and two totals whose differences give the average clock between two
+readings. **Watts at two different clocks are not to be compared:** from 40.5 C in the battery on our own rule (`GpuClock.h`, `allowed()`) holds the clock at 902 MHz instead of 1200, and the
+same work then takes a third less and draws a fifth fewer pictures.
+
+**On since 29 December 2026** (`baldur-gpu-guard=7 baldur-gpu-limits=1`). The secure world and the controller took all three (`protections 7`). 38 minutes with a WebGL page at
+the highest clock, films' sounds and an idle desktop: no hang, no late picture (m3-log73). They protect, they hardly save: the same WebGL page from the same temperature, 4 minutes on
+battery each, 1200 MHz: 10.44 W without them, 10.23 with (one run each, 60.3 and 56.8 pictures a second in the last 600). A first run with them looked like 7.1 W; there the tablet
+had started warm and our own rule held 902 MHz.
 
 ## Even pictures
 
@@ -95,6 +144,44 @@ piece of work, everything else goes on (`patches/nm/0002-lost-fence.patch` in th
 `BALDUR GpuRecover: restart done ...`, then `hang test verdict: ... PASS`.
 
 Test 40 with level 2: the hang was noticed after 1.4 s and the GPU ran again 22 ms after that. WindowServer, the programs and the video decoder went on.
+
+### What counts as a hang
+
+`baldur-gpuhang-mode=2` on the boot line, or `sudo sysctl debug.baldur_gpu_hang_rule=2` in a running system (0 goes back; the default). Code:
+`package/adreno840/BaldurGpuHang.h`, taken over from the port author's 074ea44 (the idea is counhopig's). Not tried on this tablet yet.
+
+| Rule | A job is a hang when | After it |
+|---|---|---|
+| 0 | the command processor stands at the same place for 0.5 to 1.5 s, however busy the rest of the GPU is | that one job is lost |
+| 2 | 10 s have gone while the GPU works, or 0.5 s in which nothing works | the waiting jobs of the same queue are lost too, so that the next one cannot take another 10 s |
+
+Why: on 2026-12-27 (m3-log14, 1074 s) a page with WebGL in Chrome was stopped by rule 0. The status word, 0x00ec2405, says that the slices, where pixels
+are shaded, and the second level cache were at work, with no geometry left to do and no fault. That fits a long shader as well as an endless one; the log
+could not tell. The second address in that log, 0x0020108000000a06, was read from the wrong registers (A8xx has the size of each list between them): it was
+0x100201080, its list read to the end. With rule 2 a job that was only slow ends with
+
+`BALDUR GpuHang: fence N finished after more than N ms, ... the old rule would have restarted the GPU`.
+
+The price of rule 2: the desktop stands still for up to 10 s when a job really never ends.
+
+At each hang the log now has the process, its queue and, for the first three of a start, the words of both command lists up to the place where the
+command processor stands. `python3 -I tools/read-gpu-hang.py logs/m3-logN/*/msgbuf.txt` shows them by name. Tests: `adreno840/gpu_hang_rule`,
+`gpu_hang_driver` (the patched driver on a model of the GPU), `gpu_recover`.
+
+**Who uses the GPU.** `sysctl -n debug.baldur_gpu_programs` lists each program's GPU time since the start (`package/adreno840/GpuUse.h`), also of programs that
+write nothing in the log. `lab.sh` saves it with each round; `tools/gpu-programs.py EARLIER LATER` shows the shares between two of them. The times are the driver's
+clock: jobs found finished together count for the first of them. `gpu-timeline=1` uses the GPU's own stamps (read by this driver since kernel 142; before,
+the word did nothing here). `tools/check-words.py` tells which boot words of the docs and of `board.toml` nothing in a build reads.
+`sysctl -n debug.baldur_gpu_long` lists the eight jobs that held the GPU longest since the start and the newest sixteen over 8 ms: when, how long, the time from
+the program's call to the end, fence, parts and bytes of the command stream, clock level, and the program. UniXNU's driver always kept these rows; only a crash
+record showed them. The fence is the one in the Metal driver's own reports, so a long job can be looked up there.
+
+**Activity Monitor shows it too** (menu Window, GPU History; columns "% GPU" and "GPU Time"). It asks `SafeEjectGPU.framework`, and that reads the registry: the
+accelerator's `PerformanceStatistics` ("Device Utilization %") and, on every program's connection, `IOUserClientCreator` and `AppUsage` with `accumulatedGPUTime` in
+ns. The driver works both out when somebody reads them (`GpuUse.cpp`; the calls come in with `scripts/build-baldur-adreno840.py`). Two things to know: a program
+with several connections would be counted several times, so only its first one tells; and the framework skips every connection whose class does not descend from
+`IOGPUDeviceUserClient`, a class of Apple's IOGPUFamily, which is not on this kernel, so the driver brings it, empty. Checked with `tools/live/gpureport.sh` and
+`tools/gpuseen` in the notes' repository: the same numbers as our own meter.
 
 ## Page tables
 

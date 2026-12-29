@@ -6,7 +6,7 @@
 set -u
 L=$(cd "$(dirname "$0")/.." && pwd); I=$1; N=$2; TRIES=${3:-15}; MINUTES=${4:-20}
 [ -f "$I" ] || { echo "no image $I"; exit 1; }
-[ -e "$L/logs/m3-log$N.bin" ] && { echo "log $N exists"; exit 1; }
+ls "$L/logs/m3-log$N.bin"* >/dev/null 2>&1 && { echo "log $N exists"; exit 1; }
 booted() { [ "$(timeout 8 adb shell -n getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; }
 rooted() { [ "$(timeout 8 adb shell -n "su -c 'id -u; ls /data/local/tmp/pinfile'" 2>/dev/null | tr -d '\r' | tr '\n' ' ')" = "0 /data/local/tmp/pinfile " ]; }
 infastboot() { fastboot devices 2>/dev/null | grep -q fastboot; }

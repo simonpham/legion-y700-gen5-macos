@@ -28,7 +28,7 @@ Gain comes later, when drivers give up their votes. The log compares the chip's 
 | `=3` | the same, cores in retention |
 | `baldur-sleep-max=<s>` | wakes by itself. Default 30 with `-test`, 45 with `baldur-sensors=2`, else 120. 0: only by the key; never more than 60 s when the key cannot be read |
 | `baldur-sleep-test=<s>`, `-count=<n>`, `-gap=<s>` | sleeps by itself, first after s seconds, n times (1), so far apart (60) |
-| `baldur-sleep-dark=<s>` | daily use: sleeps when the panel was dark that long and no sound plays (0: never) |
+| `baldur-sleep-dark=<s>` | daily use: a tablet closed by its key or a cover sleeps after so long; docs/baldur-idle.md (0: never) |
 
 Level 2 or 3 falls back to 1 while `baldur-usb` is 2 or 3 and `BaldurUsb` is one that does not take its host down.
 
@@ -83,6 +83,64 @@ In the log, in this order (`BALDUR Sleep:`):
 | 6 | level 1, `baldur-sleep-max=60`, then `90` | does the sensor DSP survive longer than a minute |
 | 7 | `baldur-sleep-dark=300` for a night, battery level before and after, against a night without | is it worth it |
 
+## The chip's deepest state (`baldur-sleep-deep=1`, not run yet)
+
+A step towards a sleep in which the chip's main supply (CX) goes off and the memory refreshes itself. PSCI is told once, at the start, that the system
+coordinates (`SET_SUSPEND_MODE` 1). In a sleep every core asks for retention (`0x4`), the last of the two big ones for its cluster (`0x01000054`), and the
+boot core, once all others are on their way, for the chip (`0x0200c354`). All of them come back like a function: nothing has to be restored. A refusal
+means retention or WFI for that round. `Descent` in `IdlePolicy.h` has the rules; its test runs eight threads against a firmware that refuses as the
+specification says.
+
+Only in a system sleep. While macOS runs, these states stay forbidden: Linux on this tablet reset twice in 78 minutes of ordinary idling with them, and
+never in its s2idle, which uses them too (joonhoekim). PiPiGaui's port on this model asked for the chip's state 56 times, by the clock, and came back
+56 times (R175s); there the other cores had been switched off.
+
+**It works on this tablet model** (PiPiGaui/UniXNU-baldur, records R177 to R177p of 28 December 2026, `devices/baldur/records/`): the same `0x0200c354`, the same
+way of asking (the system coordinates), 12 and 60 s at a time, 24 to 120 entries each, no error and no early return; the core's own timer woke it every time, all
+eight cores, the panel and SSH came back. The processors' own counter agrees with the calls, 99 % of the time in the state. The counters for CX and the memory stood
+still there too. Different there: the other cores are switched off (`CPU_OFF`), here they rest. Wi-Fi came back by itself but often lost its connection first (reason 6).
+
+Test, with somebody beside the tablet: `baldur-sleep=1 baldur-sleep-deep=1 baldur-sleep-line=1 baldur-sleep-test=90 baldur-sleep-count=6 baldur-sleep-gap=30
+baldur-sleep-max=20`. Sleep 1 is WFI, 2 retention, 3 and 4 the same with the wake line, 5 and 6 the deepest state. **The deepest state always has two alarms**, the core's
+timer and the power chips' clock, and it is only entered when that clock has just ended two lighter sleeps without a fault (`IdlePolicy.h`, `testSleep`). The log then says `the chip's deepest state: granted N times`. The counters of `ram@c3f0000` are
+expected to stand still: our drivers' requests to the power controller hold for the sleeping chip as well, because they are only ever sent for the
+running one.
+
+**The wake comes before the requests are taken back.** Once CX is down, a core's timer no longer reaches it: the twenty looks a second, the pings and the time
+limit all stop, and Gunyah's watchdog ends it after 30 s (yzddmr6 lost a tablet's sleep that way, 2026-12-10). Only what is wired to the wake controller (PDC,
+`0x0b220000`) brings the chip back. On this tablet the power chips' interrupt is its line 1 (interrupt 778): the power key, the charger and the alarm of the power
+chips' clock, which then also has to stand in for the time limit and for the pings. That is `baldur-sleep-line=1`, below. Taking the requests back is the step after it.
+
+Until then the deepest state is only asked for while a request of ours, acknowledged, keeps CX on (`SleepRequests.h`; usually `SN4`, the Wi-Fi chip's way to the
+memory, and `SN2`, USB's). Without one the cores only rest in retention, and the log says so.
+
+### The wake line (`baldur-sleep-line=1`)
+
+`WakeLine.h` sets the power key's interrupt and the clock's alarm (`rtc@6100`, block `0x62`) to ring, opens line 1 of the wake controller for them and puts all
+of it back afterwards, an alarm of Android's included. In a sleep the boot core then takes interrupt 778 and nothing else: the alarm comes every 8 s for the
+watchdog and the time limit, the key at once, and the core's own timer stays as a reserve every 10 s. The log says how often that was needed (0 is good).
+Somebody else's interrupt on the same line cannot be answered here: after three of those the line is closed and the key is looked at 20 times a second again.
+MiaM1ku's port wakes the same tablet over the same line (`baldur-sm8850-s2idle.patch`); the registers were read there and in Linux, the code is new.
+
+**First run on the tablet (kernel 137, 29 December 2026, log 101): six sleeps of 20 s, six wakes, no error; touch, sound, Wi-Fi, Bluetooth and films worked afterwards.** But the
+core that watches never rested: 7 to 9 million waits a second, all ended by line 27, the core's own timer. An interrupt that the hypervisor has handed to a core stays
+pending until the core acknowledges it, whatever the source does since, and nobody acknowledged this one. The wake line stayed up for the same reason after its first
+alarm, was taken for somebody else's and switched off, so the deepest state was never asked for. Since then `baldur_take()` takes the timer and the board's line, and
+the log also counts how often the other cores came out of their wait. `tests/sleep_wait.py` runs that part of the patch against such a controller.
+
+**Second run (kernel 152, log 103): six of six again, the last two in the chip's deepest state (`0x0200c354`), granted 12 times, 0 refusals, back in 1.7 ms.** The watching
+core came out of its wait 5 to 12 times in 20 s, the others never (in plain WFI 416 times), and the wake line's alarm ended every wait. The counters of the always-on
+block, CX and the memory did not move: our drivers' requests keep the main supply on.
+
+**It can be tried while macOS runs, without any sleep:** `sysctl debug.baldur_wake_line=5` lets the alarm ring in 5 s and once more 3 s later;
+Tried on the tablet on 29 December 2026, three times out of three: 5 s asked for, awake after 5.7 s; 12 and 12.7; 3 and 3.7. `sysctl debug.baldur_wake_told` says how it went, for instance `alarm after 4310 ms (5 s asked for); alarm after 2990 ms (3 s asked for); all put back`.
+A press of the power key meanwhile is told too. The first try on the tablet (29 December) set nothing: the clock's block belongs to another
+processor. It is only read, and every processor may read every block. In a test at level 1 the line is used from the third sleep on.
+
+Before the first sleep of a test the log lists what stands (`requests: …`): ours by name and value; what the boot program sent in our name and left in the request
+slots; and the buses that neither names. A bus of the third kind must not be switched off blindly: nobody could put it back. `QcomRpmh.c` remembers ours, all
+drivers but the video core go through it; the video core's three are in the words it shares and are printed too.
+
 ## If it does not wake
 
 1. The time limit wakes it: the boot core compares the raw counter itself, no interrupt of a device and no thread needed.
@@ -128,3 +186,43 @@ Everything here is written anew; no code was copied. BSD-2-Clause-Patent, except
 | Nothing1024/y700-gen3-macos 49a592c | BSD-2-Clause-Patent | nothing: its "s2idle" is a counter in a screen-off state machine, no core is parked |
 | joonhoekim/tb323fu-linux | GPL-2.0 | facts only: s2idle works on this tablet, cluster states at run time reset it |
 | Linux s2idle | GPL-2.0 | the idea only |
+
+### Giving the requests back for the time asleep (`baldur-sleep-lists=1`, `=2`)
+
+The power controller has two lists of its own per sender: slots 3 and 4 of drv-2 for the sleeping state, 5 and 6 for the waking one (`qcom,tcs-config`). It sends the
+first when the last core has gone and the second before a core is back, so nothing of ours has to run while a supply is away. Linux (`rpmh_flush`) and yzddmr6's port
+do it this way. The boot program leaves all four empty here.
+
+| stage | what the lists carry | what it can break |
+|---|---|---|
+| 1 (`=1`; first run 29 December, log 105: the lists stayed empty, see below) | the buses our drivers asked for and the controller acknowledged (SN4, LP0), the same value in both | nothing changes. The status of each command (`+0x40`, bit 8 sent, bit 16 answered) shows whether the lists are used at all |
+| 2a (`=2`, written, not run) | after a sleep in which both lists were sent and answered in full: LP0, the sound block's bus, at 0 while asleep | sound after the sleep |
+| 2 | the multimedia, sound and boot program's bus requests at 0 while asleep; SN4 stays and holds CX | whoever works through them during a sleep |
+| 3 | every bus at 0, `xo.lvl` too: CX may go | UFS, PCIe with Wi-Fi, USB, the serial engines and the SMMU lose state. Each driver has to be able to stop and start again first |
+
+Linux marks CN0, MC0, QUP0 to QUP4, SH0 and SN0 as "keepalive" on this chip: at 0 **only** in the sleeping list, never while a core runs. MMCX and MXC stay on for the
+display controller's registers, as in yzddmr6's port. That port reports CX off for 98 to 99 % of a sleep, on the Pad 2 Pro (SM8750); for this tablet nobody has shown it yet.
+
+`SleepLists.h` fills the lists on the last core with all others stopped, and empties them on waking. It leaves them empty when a driver was stopped with a request under
+way, when somebody else's words are in them, or when they do not read back; the taking list is never on without the giving one. The test uses them from the second deep sleep
+on. Host test: `BaldurIdle/sleep_lists`.
+
+**First run (`sleep14`, kernel 153, log 105): seven sleeps of seven, the deepest state granted 18 times, but both lists stayed empty.** The code took the controller only
+for version 3, and this chip has a newer one with the same registers: Linux uses that layout for "3 or later". Now the layout alone decides (`qcom_rsc_layout`, which has the
+status register too), the host test runs versions 2.7 to 5, and the log names the version.
+
+**Second run (`sleep15`, kernel 154, log 107): eight sleeps of eight, the deepest state granted 16 times, both lists filled (three requests each), and the controller sent neither.**
+Not one command had the mark "issued", so nothing was taken away and the sound block's bus stayed on. The controller is version 4.3 with 8 slots of 16 commands. Linux writes the
+next wake-up time into the controller only where it has a slot for that (`CONTROL_TCS`); this tablet's device tree gives it none, so that is not what is missing.
+
+### Did the block really sleep? (`baldur-depth=1`, `debug.baldur_depth`)
+
+"Granted" is the hypervisor's word: it took the wish. The chip counts for itself, in two places, and both can be read without touching anything:
+
+- **the shared memory's item 631** ("apss" of Linux's `qcom_stats.c`): how often the whole block slept and for how long;
+- **the control processor's table** (`qcom,cpuss-telemetry`): 62 counters with names, `c4ent_20` to `c4tnr_27` for the cores, `cl5ent_1N` for the clusters, `ss3ent_0` for the
+  block; `ent` is how often, `tnr` how many milliseconds. One SCMI message (protocol 0x80, GET_PARAM) tells its address.
+
+**Android on this tablet, dark, cable in, half a minute after its start** (`tools/live/android-sleep-run.sh` of the notes, 29 December): in 25 s the block slept 236 times and 2.8 s,
+the small cores' cluster 287 times, the large ones' 72 times. Both places agree. The counters of the always-on block, CX and the memory stayed at 0 there too. So the block can
+sleep with CX on and USB in use, and nothing has to be given back first. The next sleep says which level we reach: a core, a cluster or the block.

@@ -1,0 +1,50 @@
+<!doctype html><meta charset="utf-8"><title>load</title>
+<!-- tools/live/load.html: always the same work for browser, compositor and graphics chip, so that two images can be compared. No network, no chance:
+     every frame is made from its number. Weighed on a real page as it was on 2026-12-27: a see-through full-window canvas (?only=flat: nine
+     full-size masks, then 70 blended meshes) and one below the fold (?only=round: 102 draws, 1.09 million vertices, multisampled) on a page
+     with text and a moving picture. ?fps=60 limits it, ?layers=N adds large canvases. load.sh runs it and takes the numbers. -->
+<style>
+ html{background:#fd3}body{margin:0;font:20px/1.5 -apple-system,sans-serif;color:#321}canvas{position:absolute;pointer-events:none}
+ #flat{left:0;top:0;width:100vw;height:100vh;z-index:2}#round{left:23vw;top:100vh;width:76vw;height:100vh}main{height:220vh;padding:6vh 8vw}
+ #m{position:fixed;right:4vw;bottom:4vh;width:180px;height:180px;border-radius:40px;background:linear-gradient(45deg,#f60,#06f);animation:t 6s linear infinite}
+ @keyframes t{to{transform:rotate(360deg)}}
+</style><main><h1>Always the same work</h1><p id="text"></p></main><div id="m"></div><canvas id="flat"></canvas><canvas id="round"></canvas>
+<script>
+const q=new URLSearchParams(location.search),only=q.get('only'),cap=Number(q.get('fps')||0),dpr=devicePixelRatio;
+text.textContent='The quick brown fox jumps over the lazy dog. '.repeat(60);
+let seed=7;const rnd=()=>(seed=(seed*1103515245+12345)&0x7fffffff)/0x7fffffff;
+const program=(g,v,f)=>{const p=g.createProgram();for(const[t,s]of[[g.VERTEX_SHADER,v],[g.FRAGMENT_SHADER,f]]){const x=g.createShader(t);g.shaderSource(x,s);g.compileShader(x);
+  if(!g.getShaderParameter(x,g.COMPILE_STATUS))throw g.getShaderInfoLog(x);g.attachShader(p,x)}g.bindAttribLocation(p,0,'a');g.linkProgram(p);
+  const u={};for(let i=0,n=g.getProgramParameter(p,g.ACTIVE_UNIFORMS);i<n;++i){const a=g.getActiveUniform(p,i);u[a.name]=g.getUniformLocation(p,a.name)}return{p,u}};
+const picture=g=>{const n=2048,d=new Uint8Array(n*n*4);for(let y=0,i=0;y<n;++y)for(let x=0;x<n;++x,i+=4){const e=Math.hypot(x-1024,y-1024)<1000?255:0;d[i]=x>>3;d[i+1]=(x^y)&255;d[i+2]=y>>3;d[i+3]=e}
+  const t=g.createTexture();g.bindTexture(g.TEXTURE_2D,t);g.texImage2D(g.TEXTURE_2D,0,g.RGBA,n,n,0,g.RGBA,g.UNSIGNED_BYTE,d);g.generateMipmap(g.TEXTURE_2D);g.texParameteri(g.TEXTURE_2D,g.TEXTURE_MIN_FILTER,g.LINEAR_MIPMAP_LINEAR);return t};
+const mesh=(g,n)=>{const v=[];for(let y=0;y<n;++y)for(let x=0;x<n;++x){const a=x/n,b=y/n,c=(x+1)/n,d=(y+1)/n;v.push(a,b,c,b,a,d,c,b,c,d,a,d)}
+  const o=g.createBuffer();g.bindBuffer(g.ARRAY_BUFFER,o);g.bufferData(g.ARRAY_BUFFER,new Float32Array(v),g.STATIC_DRAW);g.enableVertexAttribArray(0);g.vertexAttribPointer(0,2,g.FLOAT,false,0,0);return n*n*6};
+function makeFlat(c){c.width=Math.round(c.clientWidth*dpr);c.height=Math.round(c.clientHeight*dpr);
+  const g=c.getContext('webgl',{alpha:true,premultipliedAlpha:true,antialias:false});const V='attribute vec2 a;uniform vec4 r;uniform float w;varying vec2 t;void main(){t=a;vec2 p=r.xy+a*r.zw+vec2(sin(a.y*6.+w),cos(a.x*6.+w))*.01;gl_Position=vec4(p*2.-1.,0.,1.);}';
+  const M=program(g,V,'precision mediump float;varying vec2 t;uniform sampler2D s;void main(){gl_FragColor=vec4(texture2D(s,t).a);}');
+  const D=program(g,V,'precision mediump float;varying vec2 t;uniform sampler2D s;uniform sampler2D k;uniform vec2 z;uniform float o;void main(){vec4 c=texture2D(s,t);float m=mix(1.,texture2D(k,gl_FragCoord.xy/z).a,o);gl_FragColor=vec4(c.rgb*c.a,c.a)*m*.9;}');
+  const n=mesh(g,12),tex=picture(g),masks=[];for(let i=0;i<9;++i){const t=g.createTexture();g.bindTexture(g.TEXTURE_2D,t);g.texImage2D(g.TEXTURE_2D,0,g.RGBA,c.width,c.height,0,g.RGBA,g.UNSIGNED_BYTE,null);
+    for(const[a,b]of[[g.TEXTURE_MIN_FILTER,g.LINEAR],[g.TEXTURE_MAG_FILTER,g.LINEAR],[g.TEXTURE_WRAP_S,g.CLAMP_TO_EDGE],[g.TEXTURE_WRAP_T,g.CLAMP_TO_EDGE]])g.texParameteri(g.TEXTURE_2D,a,b);
+    const f=g.createFramebuffer();g.bindFramebuffer(g.FRAMEBUFFER,f);g.framebufferTexture2D(g.FRAMEBUFFER,g.COLOR_ATTACHMENT0,g.TEXTURE_2D,t,0);masks.push({t,f})}
+  const parts=[...Array(70)].map((_,i)=>[.3+rnd()*.25,.05+rnd()*.5,.08+rnd()*.16,.12+rnd()*.3,rnd()*6,i%5?-1:i/5%9|0]);
+  return k=>{g.viewport(0,0,c.width,c.height);g.disable(g.BLEND);g.useProgram(M.p);g.activeTexture(g.TEXTURE0);g.bindTexture(g.TEXTURE_2D,tex);
+    masks.forEach((m,i)=>{g.bindFramebuffer(g.FRAMEBUFFER,m.f);g.clearColor(0,0,0,0);g.clear(g.COLOR_BUFFER_BIT);g.uniform4f(M.u.r,.3+i*.03,.1+i*.05,.25,.35);g.uniform1f(M.u.w,k*.03+i);g.drawArrays(g.TRIANGLES,0,n)});
+    g.bindFramebuffer(g.FRAMEBUFFER,null);g.clear(g.COLOR_BUFFER_BIT);g.enable(g.BLEND);g.blendFunc(g.ONE,g.ONE_MINUS_SRC_ALPHA);g.useProgram(D.p);g.uniform1i(D.u.k,1);g.uniform2f(D.u.z,c.width,c.height);
+    for(const p of parts){g.activeTexture(g.TEXTURE1);g.bindTexture(g.TEXTURE_2D,masks[Math.max(0,p[5])].t);g.uniform1f(D.u.o,p[5]<0?0:1);g.uniform4f(D.u.r,p[0],p[1],p[2],p[3]);g.uniform1f(D.u.w,k*.03+p[4]);g.drawArrays(g.TRIANGLES,0,n)}}}
+function makeRound(c){c.width=Math.round(c.clientWidth*dpr);c.height=Math.round(c.clientHeight*dpr);const g=c.getContext('webgl2',{alpha:true,antialias:true,depth:true});
+  const R=program(g,`attribute vec2 a;uniform vec4 r;uniform float w;varying vec3 n;varying vec2 t;void main(){float u=a.x*6.2832+w,v=a.y*3.1416;n=vec3(sin(v)*cos(u),cos(v),sin(v)*sin(u));t=a;vec3 p=r.xyz+n*r.w*(1.+.1*sin(u*5.));gl_Position=vec4(p.xy,p.z*.4+.5,1.);}`,
+    `precision highp float;varying vec3 n;varying vec2 t;uniform sampler2D s;void main(){vec3 m=normalize(n);float d=max(dot(m,vec3(.4,.7,-.6)),0.);gl_FragColor=vec4(texture2D(s,t).rgb*(.25+d)+pow(d,24.),1.);}`);
+  const n=mesh(g,42),tex=picture(g),parts=[...Array(102)].map(()=>[rnd()*1.4-.7,rnd()*1.6-.8,rnd()*.8-.4,.06+rnd()*.14,rnd()*6]);g.enable(g.DEPTH_TEST);window.vertices=n*102;
+  return k=>{g.viewport(0,0,c.width,c.height);g.clearColor(0,0,0,0);g.clear(g.COLOR_BUFFER_BIT|g.DEPTH_BUFFER_BIT);g.useProgram(R.p);g.bindTexture(g.TEXTURE_2D,tex);for(const p of parts){g.uniform4f(R.u.r,p[0],p[1],p[2],p[3]);g.uniform1f(R.u.w,k*.02+p[4]);g.drawArrays(g.TRIANGLES,0,n)}}}
+// ?layers=N: N more see-through canvases of the window's size, each with a moving bar: hardly any drawing, but many large shared pictures.
+const makeBar=(c,i)=>{c.width=Math.round(innerWidth*dpr);c.height=Math.round(innerHeight*dpr);c.style.cssText=`left:0;top:0;width:100vw;height:100vh;z-index:${3+i}`;
+  const g=c.getContext('webgl',{alpha:true,antialias:false});g.enable(g.SCISSOR_TEST);return k=>{g.scissor(0,0,c.width,c.height);g.clearColor(0,0,0,0);g.clear(g.COLOR_BUFFER_BIT);
+    g.scissor((k*7+i*400)%c.width,i*200,300,150);g.clearColor(.1*i,.5,.4,.5);g.clear(g.COLOR_BUFFER_BIT)}};
+const work=[];if(only!=='round'&&only!=='page')work.push(makeFlat(flat));if(only!=='flat'&&only!=='page')work.push(makeRound(round));
+for(let i=0;i<Number(q.get('layers')||0);++i)work.push(makeBar(document.body.appendChild(document.createElement('canvas')),i));
+let frame=0,last=0,drawn=0;const times=[];const run=t=>{requestAnimationFrame(run);if(cap&&t-drawn<1000/cap-2)return;drawn=t;if(last)times.push(t-last);last=t;for(const w of work)w(frame);++frame;
+  if(times.length&&times.length%600===0)console.log(window.numbers())};
+window.numbers=()=>{const s=times.slice(-600).sort((a,b)=>a-b),a=s.reduce((x,y)=>x+y,0)/s.length;return`${frame} pictures, last ${s.length}: ${(1000/a).toFixed(1)} a second, half within ${s[s.length>>1].toFixed(1)} ms, 99 % within ${s[Math.floor(s.length*.99)].toFixed(1)} ms`};
+addEventListener('error',e=>console.log('ERROR',e.message));requestAnimationFrame(run);
+</script>

@@ -1,0 +1,22 @@
+540 RGB8_420_2P: pipeline yes
+  one colour               Y  128  Cb   64  Cr  191  planes 25b69dc5 48cd1dc5
+  gradient                 Y    3  Cb    2  Cr    5  planes fddd7d27 455f19c5
+  half, over a clear       Y    3  Cb    2  Cr    5  planes 4c8e42b8 3bcccdc5
+  half, over the picture   Y    3  Cb    2  Cr    5  planes 36d519e0 e26192ec
+  clear alone              Y  153  Cb  229  Cr   51  planes f54f1dc5 93019dc5
+  read: 0.20 0.60 0.90 1.00
+543 RGB10_420_2P: pipeline yes
+  one colour               Y  512  Cb  256  Cr  767  planes f2509dc5 69699dc5
+  gradient                 Y   13  Cb    8  Cr   20  planes 93b81a0d e6c901c5
+  half, over a clear       Y   13  Cb    8  Cr   20  planes 8bcc507e 3c68a9c5
+  half, over the picture   Y   13  Cb    8  Cr   20  planes 8d284874 51d7b03c
+  clear alone              Y  614  Cb  921  Cr  205  planes d6d29dc5 dff99dc5
+  read: 0.20 0.60 0.90 1.00
+541 RGB8_422_2P: pipeline yes
+542 RGB8_444_2P: pipeline yes
+544 RGB10_422_2P: pipeline yes
+545 RGB10_444_2P: pipeline yes
+546 RGB10_420_2P_PACKED: pipeline yes
+588 R10Unorm_PACKED: pipeline yes
+589 RG10Unorm_PACKED: pipeline yes
+0 wrong

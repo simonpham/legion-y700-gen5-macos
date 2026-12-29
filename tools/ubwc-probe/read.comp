@@ -1,0 +1,5 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D image;
+layout(binding = 1, std430) writeonly buffer Out { vec4 pixel[]; };
+void main() { pixel[gl_GlobalInvocationID.y * 256u + gl_GlobalInvocationID.x] = texelFetch(image, ivec2(gl_GlobalInvocationID.xy), 0); }

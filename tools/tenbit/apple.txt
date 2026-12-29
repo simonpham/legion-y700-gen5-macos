@@ -1,0 +1,41 @@
+576 R10_X6 of x420: texture yes, pipeline yes
+  read: 0 of 12288 samples wrong, farthest 0.0000
+  clear:                 0 of 12288 samples wrong, farthest 0 of 1023
+  a part drawn over it:  0 of 12288 samples wrong, farthest 1 of 1023
+  kernel writes:         0 of 12288 samples wrong, farthest 0 of 1023
+578 RG10_X12 of x420: texture yes, pipeline yes
+  read: 0 of 6144 samples wrong, farthest 0.0000
+  clear:                 0 of 6144 samples wrong, farthest 0 of 1023
+  a part drawn over it:  0 of 6144 samples wrong, farthest 1 of 1023
+  kernel writes:         0 of 6144 samples wrong, farthest 0 of 1023
+576 R10_X6 of xf20: texture yes, pipeline yes
+  read: 0 of 12288 samples wrong, farthest 0.0000
+  clear:                 0 of 12288 samples wrong, farthest 0 of 1023
+  a part drawn over it:  0 of 12288 samples wrong, farthest 1 of 1023
+  kernel writes:         0 of 12288 samples wrong, farthest 0 of 1023
+578 RG10_X12 of xf20: texture yes, pipeline yes
+  read: 0 of 6144 samples wrong, farthest 0.0000
+  clear:                 0 of 6144 samples wrong, farthest 0 of 1023
+  a part drawn over it:  0 of 6144 samples wrong, farthest 1 of 1023
+  kernel writes:         0 of 6144 samples wrong, farthest 0 of 1023
+588 R10_PACKED of pf20: texture yes, pipeline yes
+  read: 0 of 12288 samples wrong, farthest 0.0000
+  clear:                 12217 of 12288 samples wrong, farthest 767 of 1023  ERROR
+  a part drawn over it:  12224 of 12288 samples wrong, farthest 904 of 1023  ERROR
+  kernel writes:         12274 of 12288 samples wrong, farthest 1006 of 1023
+589 RG10_PACKED of pf20: texture yes, pipeline yes
+  read: 0 of 6144 samples wrong, farthest 0.0000
+  clear:                 6128 of 6144 samples wrong, farthest 767 of 1023  ERROR
+  a part drawn over it:  6126 of 6144 samples wrong, farthest 960 of 1023  ERROR
+  kernel writes:         6123 of 6144 samples wrong, farthest 989 of 1023
+588 R10_PACKED of p420: texture yes, pipeline yes
+  read: 0 of 12288 samples wrong, farthest 0.0000
+  clear:                 12217 of 12288 samples wrong, farthest 767 of 1023  ERROR
+  a part drawn over it:  12218 of 12288 samples wrong, farthest 904 of 1023  ERROR
+  kernel writes:         12273 of 12288 samples wrong, farthest 1006 of 1023
+589 RG10_PACKED of p420: texture yes, pipeline yes
+  read: 0 of 6144 samples wrong, farthest 0.0000
+  clear:                 6128 of 6144 samples wrong, farthest 767 of 1023  ERROR
+  a part drawn over it:  6126 of 6144 samples wrong, farthest 960 of 1023  ERROR
+  kernel writes:         6123 of 6144 samples wrong, farthest 989 of 1023
+tenbit: 12 wrong

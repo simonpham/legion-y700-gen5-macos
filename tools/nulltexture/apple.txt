@@ -1,0 +1,17 @@
+Apple M1 Pro
+kernel, left empty 00                          empty 00, value 0.251
+kernel, left empty ff                          empty ff, value 1.000
+kernel, left empty 01                          empty 01, value 0.251
+kernel, left empty 04                          empty 04, value 1.000
+kernel, left empty 55                          empty 55, value 1.000
+kernel, left empty aa                          empty aa, value 0.251
+kernel, left empty fb                          empty fb, value 0.251
+argument buffer, left empty 00                 empty 00, value 0.251
+argument buffer, left empty 01                 empty 01, value 0.251
+argument buffer, left empty 04                 empty 04, value 1.000
+argument buffer, left empty 05                 empty 05, value 1.000
+fragment, left empty 00                        empty 00, value 0.251
+fragment, left empty 01                        empty 01, value 0.251
+fragment, left empty 04                        empty 04, value 1.000
+fragment, left empty 05                        empty 05, value 1.000
+nulltexture: 0 wrong

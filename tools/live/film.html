@@ -1,0 +1,8 @@
+<!doctype html>
+<!-- One of decstart's clips in a loop, with the pictures shown and dropped since the page was opened in the title: what a film in a browser costs, without a network. -->
+<meta charset="utf-8"><title>film</title>
+<body style="margin:0;background:#222;color:#999;font:14px system-ui"><video id="v" muted loop autoplay playsinline style="display:block;margin:40px auto;width:1200px"></video><p id="t" style="text-align:center"></p>
+<script>
+v.src = 'dec/' + (new URLSearchParams(location.search).get('clip') || 'av1-1080p60.mp4');
+setInterval(() => { const q = v.getVideoPlaybackQuality(); document.title = q.totalVideoFrames + ' shown, ' + q.droppedVideoFrames + ' dropped, ' + performance.now().toFixed(0) + ' ms'; }, 1000);
+</script>

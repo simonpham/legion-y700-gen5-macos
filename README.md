@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/getting-started.md">Get started</a> · <a href="docs/the-tablet.md">The tablet</a> · <a href="ROADMAP.md">Roadmap</a> · <a href="port/docs">Driver docs</a> · <a href="CONTRIBUTING.md">Contribute</a>
+  <a href="docs/getting-started.md">Get started</a> · <a href="docs/the-tablet.md">The tablet</a> · <a href="ROADMAP.md">Roadmap</a> · <a href="port/docs">Driver docs</a> · <a href="CONTRIBUTING.md">Contribute</a> · <a href="https://lumide.dev">🦊 Lumide</a>
 </p>
 
 Hi folks 👋
@@ -34,7 +34,7 @@ This repo puts **macOS** on it.
 
 ## 🚦 What works, what doesn't
 
-Last update: 29 December 2026.
+Last update: 30 December 2026.
 
 ✅ works, by hand or in a test on the tablet
 🟡 works with a catch, or not fully checked yet
@@ -62,14 +62,14 @@ Last update: 29 December 2026.
 | ✅ | Display, brightness, automatic brightness | |
 | ✅ | Rotation | Turns over by itself. Upright too, if you allow it in Y700.app |
 | ✅ | Refresh rate | 60, 90, 120 and 165 Hz, all four used by hand |
-| ✅ | Metal on the Adreno 840 | Safari, Chrome, WebGL: 96 of 96 drawing tests right |
+| ✅ | Metal on the Adreno 840 | Safari, Chrome, [Lumide](https://lumide.dev). WebGL: 96 of 96 drawing tests right |
 | ✅ | Recovery from a graphics hang | The desktop and all programs stay |
 | 🟡 | Special graphics programs | Mesh shaders and indirect command buffers are missing |
 | 🟡 | HDR films | They play. Whether the colours are right is not judged yet |
 | 🟡 | Text recognition in photos | Works, on the processors |
 | ❌ | True Tone | |
 | ❌ | Neural Engine | There is none for macOS here |
-| ⬜ | OpenGL on the graphics chip | Off, the processors draw it |
+| 🟡 | OpenGL | Works, but the processors draw it, and that is slow. The fast way through the graphics chip is built and waits for its test on the tablet |
 
 ### Touch, keyboard, buttons
 

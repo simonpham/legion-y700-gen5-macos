@@ -17,7 +17,7 @@
 
 Hi folks 👋
 
-The Lenovo Legion Y700 Gen 5 (also sold as Legion Tab, model **TB323FU**) has 16 GB of memory, a 165 Hz screen and one of the fastest mobile chips there is. Out of the box it runs phone apps.
+The Lenovo Legion Y700 Gen 5 (also sold as Legion Tab Gen 5, model **TB323FU**, code name **baldur**) has 16 GB of memory, a 165 Hz screen and one of the fastest mobile chips there is. Out of the box it runs phone apps.
 
 This repo puts **macOS** on it.
 

@@ -12,6 +12,10 @@
 </p>
 
 <p align="center">
+  English | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
   <a href="docs/getting-started.md">Get started</a> · <a href="docs/the-tablet.md">The tablet</a> · <a href="ROADMAP.md">Roadmap</a> · <a href="port/docs">Driver docs</a> · <a href="CONTRIBUTING.md">Contribute</a> · <a href="https://lumide.dev">🦊 Lumide</a>
 </p>
 

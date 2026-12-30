@@ -69,7 +69,8 @@ Cập nhật: 30/12/2026.
 | ✅ | Xoay màn hình | Lật ngược máy là tự xoay. Muốn xoay dọc thì bật trong Y700.app |
 | ✅ | Tần số quét | 60, 90, 120 và 165 Hz, mình đã dùng cả bốn mức |
 | ✅ | Metal trên Adreno 840 | Safari, Chrome, [Lumide](https://lumide.dev). WebGL: qua 96/96 bài test. Khử răng cưa (MSAA) chạy đúng 630/630 trường hợp |
-| ✅ | OpenGL | Render bằng GPU, qua đủ 18 bài test. Tiếp theo là thử game thật |
+| ✅ | OpenGL | Render bằng GPU, qua đủ 18 bài test |
+| 🟡 | Chơi game | Một game 3D viết bằng Flutter chạy 120 FPS. Tiếp theo là Steam và các engine lớn |
 | ✅ | Tự phục hồi khi GPU bị treo | Desktop và app đang mở vẫn còn nguyên |
 | 🟡 | Tính năng đồ họa nâng cao | Chưa có mesh shader, tessellation và indirect command buffer |
 | 🟡 | Phim HDR | Xem được. Màu chuẩn chưa thì mình chưa đánh giá |

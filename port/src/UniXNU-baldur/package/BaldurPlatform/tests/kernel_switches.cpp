@@ -9,7 +9,9 @@
 #include "../../BaldurDesktop/menu/TrySwitches.h"
 
 extern "C" {
-volatile uint32_t baldur_gputurn_paused, baldur_gpu_hang_rule;
+volatile uint32_t baldur_gputurn_paused, baldur_gpu_hang_rule, baldur_gpu_order;
+void baldur_gpu_order_set(uint32_t on) { baldur_gpu_order = on; }
+int baldur_gpu_order_text(char *out, uint32_t bytes) { return snprintf(out, bytes, "order %u: tells", baldur_gpu_order); }
 }
 sysctl_oid_list sysctl__debug_children;
 static std::map<std::string, sysctl_oid *> gThere;
@@ -47,7 +49,7 @@ static long long shows(const char *name)
 int main(int argc, char **argv)
 {
     baldur_gpu_clock_start();
-    is("switches", (long long)gThere.size(), 5);
+    is("switches", (long long)gThere.size(), 7);
     const char *floors = "baldur_gpu_floors", *hang = "baldur_gpu_hang_rule", *turns = "baldur_gpu_turn";
     is("a stranger", turn(floors, 1), EPERM), is("stays", baldur_gpu_floors, 0), is("a stranger reads", shows(floors), 0);
     gConsole = true;
@@ -56,6 +58,9 @@ int main(int argc, char **argv)
     is("again the same", turn(floors, 1), 0), is("not in the log", gLines - before, 1);
     is("too high", turn(floors, 3), EINVAL), is("negative", turn(floors, -1), EINVAL), is("stays at 1", baldur_gpu_floors, 1), is("no line", gLines - before, 1);
     is("the hang rule", turn(hang, 2), 0), is("taken", baldur_gpu_hang_rule, 2), is("1 is no rule", turn(hang, 1), EINVAL), is("stays", baldur_gpu_hang_rule, 2);
+    is("the order of the jobs", turn("baldur_gpu_order", 1), 0), is("taken", baldur_gpu_order, 1), is("2 is no order", turn("baldur_gpu_order", 2), EINVAL);
+    sysctl_req waits = {};
+    is("its text", gThere.at("baldur_gpu_waits")->oid_handler(nullptr, nullptr, 0, &waits), 0), is("told", strcmp(waits.text, "order 1: tells"), 0);
     sysctl_req clock = {};
     is("the clock, a text", gThere.at("baldur_gpu_clock")->oid_handler(nullptr, nullptr, 0, &clock), 0), is("told", strncmp(clock.text, "902 MHz,", 8), 0);
     is("back", turn(hang, 0), 0), is("taken back", baldur_gpu_hang_rule, 0);

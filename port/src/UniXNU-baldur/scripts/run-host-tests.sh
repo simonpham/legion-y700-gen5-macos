@@ -123,6 +123,8 @@ if wanted adreno840/gpu_programs; then
     from=$SECONDS; python3 -I package/adreno840/tests/gpu_programs.py >"$out/log" 2>&1; result adreno840/gpu_programs $? $((SECONDS - from))
 fi
 one adreno840/gpu_hang_rule "$cpp package/adreno840/tests/gpu_hang_rule.cpp"
+one adreno840/job_order "$cpp package/adreno840/tests/job_order.cpp"
+one adreno840/job_order_wait "$cpp package/adreno840/tests/job_order_wait.cpp"
 for t in gpu_turn_driver gpu_hang_driver; do
     wanted "adreno840/$t" || continue
     from=$SECONDS; code=0; bash package/adreno840/tests/driver.sh $t >"$out/log" 2>&1 || code=$?

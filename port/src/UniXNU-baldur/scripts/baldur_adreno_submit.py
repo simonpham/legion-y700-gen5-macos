@@ -10,7 +10,8 @@ EDITS = (
     ('extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);\n',
      'extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);\n'
      '#include "BaldurGpuHang.inc"\n'
-     'extern "C" void baldur_gpu_use_note(int32_t pid,uint64_t us);\n'),
+     'extern "C" {void baldur_gpu_use_note(int32_t pid,uint64_t us);void baldur_job_given(uint32_t fence,int32_t pid,uint64_t now);\n'
+     'void baldur_job_took(uint32_t fence,int32_t pid,uint64_t us,uint64_t all_us,uint64_t now,bool desktop);}\n'),
     # A hang that the GPU recovery cannot replay is thrown away, and the restart writes its fence word so that everything behind it still runs: the
     # process that submitted it would otherwise be told its work was done. wait() answers kIOReturnAborted for such a fence, which NativeMetal
     # turns into an error on that one command buffer (patches/nm213/0002-lost-fence.patch).
@@ -43,10 +44,13 @@ EDITS = (
      '    if(!attached_ || poisoned_)return kIOReturnNotReady;\n'
      '    if(native_adreno_board_wake)native_adreno_board_wake();\n'
      '    /* msm_ioctl_gem_submit refuses a VM a hang made unusable. */\n'),
-    # Whose time the GPU spent (GpuUse.h).
+    # Whose time the GPU spent (GpuUse.h), and what the line in front of it holds (JobOrder.h).
     ('    const uint32_t n=native_adreno_job_time[0];\n    native_adreno_job_time[0]=n+1;\n',
      '    baldur_gpu_use_note(job.owner,us);\n'
+     '    baldur_job_took(job.fence,job.owner,us,now>job.submit_us && job.submit_us?now-job.submit_us:us,now,job.is_ws);\n'
      '    const uint32_t n=native_adreno_job_time[0];\n    native_adreno_job_time[0]=n+1;\n'),
+    ('    job->is_ws=is_ws;\n    job->write_count=0;\n',
+     '    job->is_ws=is_ws;\n    baldur_job_given(value,job->owner,job->submit_us);\n    job->write_count=0;\n'),
     # Who hung the GPU, and where in its commands (BaldurGpuHangReport.inc).
     ('IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)\n',
      '#include "BaldurGpuHangReport.inc"\n'

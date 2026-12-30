@@ -141,9 +141,8 @@ floors only. By the program the large window went from 133 to 110 a second betwe
 **Switches by a tap** (`package/BaldurPlatform/BaldurSwitch.h`, `package/BaldurDesktop/menu/TrySwitches.h`): Y700.app, "Try Out" (试用功能), turns on and off what is built
 but not proven yet: `baldur_gpu_floors`, `baldur_wifi_ps`, `baldur_dp_rest`, `baldur_lid`, `baldur_cover`, `baldur_charge_heat`. The kernel takes these from
 root and from the user whose desktop is on the screen; every start begins with all of them off. Each change leaves a line `BALDUR Switch: NAME 1, was 0` in the log, so watts
-before and after can be told apart. What has proven itself becomes the default in its driver and leaves the list, and so does what turned out not to help: `baldur_gpu_hang_rule`
-(a stuck job then holds the whole GPU for up to 10 s; still there with `sudo sysctl`), `baldur_dp_wait` (compressed pictures wait asleep already)
-and `baldur_awdl_resend` (AirDrop is as fast without). `baldur_awdl_slots` is the default now. Tests: `BaldurPlatform/kernel_switches`, `BaldurDesktop/try_switches`.
+before and after can be told apart. What has proven itself becomes the default in its driver and leaves the list, and so does what turned out not to help: `baldur_dp_wait` (compressed pictures wait asleep already)
+and `baldur_awdl_resend` (AirDrop is as fast without). `baldur_awdl_slots` and `baldur_gpu_hang_rule` 2 are the default now. Tests: `BaldurPlatform/kernel_switches`, `BaldurDesktop/try_switches`.
 
 **Which part takes how much** (m3-log8, 9, 12, 13, 14: 60 minutes of Load lines, read on 2026-12-27; `tools/watts.py LOG...` makes the table). Taken alone, how often
 pictures come explains 70 % of the differences between minutes and the GPU's average clock 54 %: about 4 W with pictures in 0 % of the looks, 12 W at 100 %.

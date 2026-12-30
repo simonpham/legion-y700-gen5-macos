@@ -4,7 +4,7 @@ What I'm working on, in order. What works today is in the [README](README.md#-wh
 
 ## Now
 
-- 🎮 **Games.** Metal and OpenGL so complete that real games run, and keep their speed. OpenGL runs on the graphics chip, and antialiasing got up to 3 times faster. Next: a smooth desktop next to heavy programs, then real games.
+- 🎮 **Games.** Metal and OpenGL so complete that real games run, and keep their speed. OpenGL runs on the graphics chip, antialiasing got up to 3 times faster, and the desktop stays smooth next to heavy programs. The first real game went from 23 to 120 frames per second. Next: Steam and the big engines.
 
 ## Next
 

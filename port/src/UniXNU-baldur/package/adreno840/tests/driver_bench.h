@@ -16,6 +16,9 @@ std::string gLog;                                         // what the driver wro
 void testLog(const char *format,...) {char line[400];va_list a;va_start(a,format);vsnprintf(line,sizeof line,format,a);va_end(a);gLog+=line;}
 std::map<int,std::pair<unsigned,uint64_t>> gUse;          // jobs and us by process, as the driver reports them to GpuUse.cpp
 extern "C" void baldur_gpu_use_note(int32_t pid,uint64_t us) {++gUse[pid].first;gUse[pid].second+=us;}
+static std::map<uint32_t,int32_t> gInLine;                  // JobOrder.h's view: the jobs given and not yet taken, by fence
+extern "C" void baldur_job_given(uint32_t fence,int32_t pid,uint64_t) {gInLine[fence]=pid;}
+extern "C" void baldur_job_took(uint32_t fence,int32_t pid,uint64_t us,uint64_t all_us,uint64_t,bool) {CHECK(gInLine.count(fence) && gInLine[fence]==pid && all_us>=us);gInLine.erase(fence);}
 extern "C" void proc_name(int pid,char *name,int bytes) {snprintf(name,size_t(bytes),"program %d",pid);}
 
 struct NativeAdrenoProcessVm {

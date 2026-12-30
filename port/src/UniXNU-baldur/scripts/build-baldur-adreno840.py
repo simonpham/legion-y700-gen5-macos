@@ -399,6 +399,16 @@ def main():
                       'void AGXDeviceUserClient::free()\n{\n    baldur_gpu_use_forget(this,pid_);\n')):
         require(publish.count(old) == 1, f'NativeAdrenoPublish.cpp changed: {old!r}')
         publish = publish.replace(old, new)
+    # A program's job waits until the GPU has almost run out of work, so WindowServer's never stands behind many (JobOrder.h).
+    for old, new in (('static IOReturn dispatchWithScanoutWait(', '#include "BaldurJobOrder.inc"\nstatic IOReturn dispatchWithScanoutWait('),
+                     ('        status=dispatchWithScanoutWait(connection->live_,connection->core_,method,',
+                      '        if(is_submit)orderTakeTurn(connection->live_,proc_selfpid(),connection->kernel_ || isRenderServer(connection->name_,sizeof connection->name_),lockWait);\n'
+                      '        status=dispatchWithScanoutWait(connection->live_,connection->core_,method,'),
+                     ('void fencePass(bool periodic)\n', 'void orderWakeFirst();\nvoid fencePass(bool periodic)\n'),
+                     ('(after.triggers-before.triggers)+(after.completed-before.completed);\n    IOLockUnlock(g.lock);\n',
+                      '(after.triggers-before.triggers)+(after.completed-before.completed);\n    orderWakeFirst();\n    IOLockUnlock(g.lock);\n')):
+        require(publish.count(old) == 1, f'NativeAdrenoPublish.cpp changed: {old!r}')
+        publish = publish.replace(old, new)
     # baldur-gpu-turn: the display lets the GPU turn its pictures. Needs that file's globals, so it is compiled as its end.
     publish += '\n#include "BaldurGpuTurn.inc"\n'
     patched = objs_dir / 'patched/NativeAdrenoPublish.cpp'

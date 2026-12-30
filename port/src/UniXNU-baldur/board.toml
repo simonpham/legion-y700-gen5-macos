@@ -413,13 +413,15 @@ kernel_args = [
   # The loader takes exactly owned_memory_size (payload.adt below).
   "window-auto=0",
   # The Metal driver: argument buffers of tier 2, and the waits between steps that use pointers (patches/nm213/0056); real samples (0069);
-  # a program gets no more command buffers at a time than its queue has (0067); hidden parts skipped early with several samples, too (0070).
-  "nm-argbuf=1", "nm-msaa=1", "nm-queue-limit=1", "nm-msaa-lrz=1",
+  # a program gets no more command buffers at a time than its queue has (0067); hidden parts skipped early with several samples, too (0070);
+  # a job goes into the kernel without the lock that a program's other threads need.
+  "nm-argbuf=1", "nm-msaa=1", "nm-queue-limit=1", "nm-msaa-lrz=1", "nm-unlocked-submit=1",
 ]
 
 # The second boot argument line (patches/xnu-12377/0112): only the board's own kernel drivers read it. The line above is almost full
 # (1000 bytes) and is the only one user space sees (kern.bootargs, which NMAdrenoMetal's nm-* switches come from).
 # baldur-gpu=2: start the Adreno 840 and hand it to Metal once its self test passed, else the CPU draws (1: self test only; 0: off).
+# baldur-gpu-order=1: programs' jobs wait their turn, the desktop's do not. baldur-gpuhang-mode=2: a job may take 10 s while the chip works.
 # baldur-sgx=1: the graphics chip where Unreal Engine looks for it. baldur-gl=1: OpenGL on the graphics chip. baldur-video-enc=1: the video chip encodes, too.
 # baldur-shots=<s>: pictures of the panel every so often for tools/pull-lab.py; baldur-lab=<s>: restart (into Android) after that time.
 # baldur-return=<s>: restart into Android then unless the desktop came up: for images nobody has seen run, when nobody can hold the power key.
@@ -430,7 +432,7 @@ kernel_args = [
 # MiaM1ku's port, also without Android's adaptive clock distribution). The driver steps down from 82 C.
 # FIRST START on this tablet: the careful line of docs/from-zero.md, step 11. The author's own line, to go back to one driver at a time:
 # baldur-boot-args = "baldur-gpu=2 iceland-gpu-perf=14 iceland-gpu-dcvs-min=5 iceland-gpu-dcvs-max=18 baldur-clock=2 baldur-backlight=2 baldur-battery=2 baldur-buttons=2 baldur-poweroff=2 baldur-syscfg=2 baldur-thermal=2 baldur-usb=2 baldur-bt=2 vmm-hide=adid,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,bluetoothd,BlueTool,AppleIDSettings,accountsd,appleaccountd,cdpd baldur-wifi=2 baldur-awdl=1 awdl=1 baldur-audio=2 baldur-sensors=2 baldur-dp=2 baldur-haptics=2 baldur-charge=2 baldur-sd=1 baldur-light=2 baldur-portrait=1 baldur-video=2 baldur-mic=2 baldur-gpurecover=2 baldur-drivers=8 baldur-drivers-gap=2 baldur-camera=2 baldur-shots=0"
-baldur-boot-args = "baldur-gpu=2 iceland-gpu-perf=14 iceland-gpu-dcvs-min=5 baldur-clock=2 baldur-backlight=2 vmm-hide=adid,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,bluetoothd,BlueTool,AppleIDSettings,accountsd,appleaccountd,cdpd baldur-battery=2 baldur-buttons=2 baldur-poweroff=2 baldur-syscfg=2 baldur-thermal=2 baldur-cpuidle=3 baldur-gpuidle=1 baldur-cpu-load=2 baldur-usb=2 baldur-bt=2 baldur-wifi=2 baldur-wifi-ps=1 baldur-awdl=1 baldur-awdl-xfer=2 awdl=1 baldur-audio=2 baldur-sensors=2 baldur-dp=2 baldur-haptics=2 baldur-charge=2 baldur-sd=1 baldur-light=2 baldur-portrait=1 baldur-video=2 baldur-video-step=5 baldur-mic=2 baldur-gpurecover=2 baldur-drivers=8 baldur-drivers-gap=2 baldur-camera=2 baldur-shots=0 baldur-gpu-turn=2 baldur-cpu-floors=1 baldur-modes=1 baldur-fbc=3 baldur-gpupower=2 baldur-panelsleep=6 baldur-panel-start=1 baldur-mem=2 baldur-mem-base=1 baldur-gpu-dark=1 native-ufs-ah8=10 baldur-hang=2 baldur-video-fix=1 baldur-gpu-floors=1 baldur-gpu-limits=1 baldur-gpu-guard=7 baldur-more-memory=3 baldur-touch-chunk=4096 baldur-lid=2 baldur-sgx=1 baldur-gl=1 baldur-video-enc=1"
+baldur-boot-args = "baldur-gpu=2 iceland-gpu-perf=14 iceland-gpu-dcvs-min=5 baldur-clock=2 baldur-backlight=2 vmm-hide=adid,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,bluetoothd,BlueTool,AppleIDSettings,accountsd,appleaccountd,cdpd baldur-battery=2 baldur-buttons=2 baldur-poweroff=2 baldur-syscfg=2 baldur-thermal=2 baldur-cpuidle=3 baldur-gpuidle=1 baldur-cpu-load=2 baldur-usb=2 baldur-bt=2 baldur-wifi=2 baldur-wifi-ps=1 baldur-awdl=1 baldur-awdl-xfer=2 awdl=1 baldur-audio=2 baldur-sensors=2 baldur-dp=2 baldur-haptics=2 baldur-charge=2 baldur-sd=1 baldur-light=2 baldur-portrait=1 baldur-video=2 baldur-video-step=5 baldur-mic=2 baldur-gpurecover=2 baldur-drivers=8 baldur-drivers-gap=2 baldur-camera=2 baldur-shots=0 baldur-gpu-turn=2 baldur-cpu-floors=1 baldur-modes=1 baldur-fbc=3 baldur-gpupower=2 baldur-panelsleep=6 baldur-panel-start=1 baldur-mem=2 baldur-mem-base=1 baldur-gpu-dark=1 native-ufs-ah8=10 baldur-hang=2 baldur-video-fix=1 baldur-gpu-floors=1 baldur-gpu-limits=1 baldur-gpu-guard=7 baldur-more-memory=3 baldur-touch-chunk=4096 baldur-lid=2 baldur-sgx=1 baldur-gl=1 baldur-video-enc=1 baldur-gpu-order=1 baldur-gpuhang-mode=2"
 
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 chip_id = "6050"

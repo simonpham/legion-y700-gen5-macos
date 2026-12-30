@@ -64,15 +64,19 @@ static int play(double ms, double seconds, unsigned ahead)
     printf("playing\n"); fflush(stdout);
     const double end = now() + seconds * 1e3;
     unsigned jobs = 0;
+    std::vector<double> stood;                                                               // how long the program stood in each commit
     while (now() < end) @autoreleasepool {
         dispatch_semaphore_wait(places, DISPATCH_TIME_FOREVER);
         id<MTLCommandBuffer> c = chip.job(rounds, 65536);
         [c addCompletedHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(places); }];
+        const double from = now();
         [c commit]; ++jobs;
+        stood.push_back(now() - from);
     }
     for (unsigned n = 0; n < ahead; ++n) dispatch_semaphore_wait(places, DISPATCH_TIME_FOREVER);
     for (unsigned n = 0; n < ahead; ++n) dispatch_semaphore_signal(places);
-    printf("%u jobs\n", jobs);
+    std::sort(stood.begin(), stood.end());
+    printf("%u jobs %f %f\n", jobs, stood[stood.size() / 2], stood[stood.size() * 99 / 100]);
     return 0;
 }
 
@@ -110,11 +114,11 @@ int main(int count, char **words)
                 took.push_back(t);
                 if (t < 8) usleep(useconds_t((8 - t) * 1000));
             }
-            unsigned jobs = 0;
-            if (child) { char line[128]; while (fgets(line, sizeof line, said)) sscanf(line, "%u jobs", &jobs); fclose(said); int status; waitpid(child, &status, 0); }
+            unsigned jobs = 0; double half = 0, most = 0;
+            if (child) { char line[128]; while (fgets(line, sizeof line, said)) sscanf(line, "%u jobs %lf %lf", &jobs, &half, &most); fclose(said); int status; waitpid(child, &status, 0); }
             std::sort(took.begin(), took.end());
-            printf("%3u ahead: half of them within %6.1f ms, 99 of 100 within %6.1f, the longest %6.1f; the game did %3.0f jobs a second\n", ahead, took[took.size() / 2],
-                   took[took.size() * 99 / 100], took.back(), jobs / (seconds + 0.5));
+            printf("%3u ahead: half of them within %6.1f ms, 99 of 100 within %6.1f, the longest %6.1f; the game did %3.0f jobs a second and stood %.2f ms in commit (99 of 100: %.2f)\n", ahead, took[took.size() / 2],
+                   took[took.size() * 99 / 100], took.back(), jobs / (seconds + 0.5), half, most);
             fflush(stdout);
         }
     }

@@ -4,6 +4,8 @@
 //   debug.baldur_gpu_dark     1 the GPU stops asking for the panel's share of the memory while no picture is shown; the boot word baldur-gpu-dark
 //   debug.baldur_gpu_turn     1 the GPU turns the pictures (only with baldur-gpu-turn on the boot line), 0 the processors do
 //   debug.baldur_gpu_hang_rule 0 or 2, see BaldurGpuHang.h; the boot word baldur-gpuhang-mode sets it at the start
+//   debug.baldur_gpu_order    1 programs' jobs wait until the GPU has almost run out of work, see JobOrder.h; the boot word baldur-gpu-order. What came of
+//                             it since the switch was written last: debug.baldur_gpu_waits
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
 #include "../BaldurPlatform/BaldurSwitch.h"
@@ -15,6 +17,9 @@ volatile uint32_t baldur_gpu_floors;
 volatile uint32_t baldur_gpu_dark;
 extern volatile uint32_t baldur_gputurn_paused;             // BaldurGpuTurn.inc
 extern volatile uint32_t baldur_gpu_hang_rule;              // BaldurGpuHang.inc
+extern volatile uint32_t baldur_gpu_order;                  // BaldurJobOrder.inc
+void baldur_gpu_order_set(uint32_t on);
+int baldur_gpu_order_text(char *out, uint32_t bytes);
 }
 
 namespace {
@@ -64,7 +69,23 @@ int clockSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
     return SYSCTL_OUT(request, text, size_t(length < int(sizeof text) ? length : int(sizeof text) - 1) + 1);
 }
 
-struct sysctl_oid gFloorsOid, gDarkOid, gTurnOid, gHangOid, gClockOid;
+int orderSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    int changed;
+    uint32_t wanted;
+    const int error = baldur_switch::number(oid, request, baldur_gpu_order, 0, 1, &wanted, &changed);
+    if (!error && changed) baldur_gpu_order_set(wanted);
+    return error;
+}
+
+int waitsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
+{
+    char text[320];
+    const int length = baldur_gpu_order_text(text, sizeof text);
+    return SYSCTL_OUT(request, text, size_t(length < int(sizeof text) ? length : int(sizeof text) - 1) + 1);
+}
+
+struct sysctl_oid gFloorsOid, gDarkOid, gTurnOid, gHangOid, gClockOid, gOrderOid, gWaitsOid;
 
 }  // namespace
 
@@ -84,6 +105,11 @@ void baldur_gpu_clock_start()
     if (PE_parse_boot_argn("baldur-gpuhang-mode", &rule, sizeof rule) && rule == BGH_MODE_BUSY) baldur_gpu_hang_rule = rule;
     baldur_switch::publish(gHangOid, "baldur_gpu_hang_rule", hangSysctl, "When a job of the GPU counts as hung: 0 after 0.5 to 1.5 s, 2 after 10 s while the GPU works",
                            baldur_switch::Who::Screen);
+    uint32_t order = 0;
+    if (PE_parse_boot_argn("baldur-gpu-order", &order, sizeof order) && order <= 1) baldur_gpu_order = order;
+    baldur_switch::publish(gOrderOid, "baldur_gpu_order", orderSysctl, "1: programs' jobs wait until the GPU has almost run out of work, so the desktop's come soon",
+                           baldur_switch::Who::Screen);
+    baldur_switch::publishText(gWaitsOid, "baldur_gpu_waits", waitsSysctl, "How long programs' jobs waited for that, and the desktop's took, since baldur_gpu_order was written last");
     baldur_switch::publishText(gClockOid, "baldur_gpu_clock", clockSysctl, "The GPU's clock, what the heat allows, temperatures, and totals for an average");
     if (baldur_gpu_floors) IOLog("iceland-gpu: clock floors %u: %u MHz while something moves\n", baldur_gpu_floors, baldur_gpu_clock::rule(baldur_gpu_floors).floorMHz);
 }

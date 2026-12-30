@@ -1,0 +1,115 @@
+A pipeline with a color format in a pass that has none hung the graphics chip
+
+Metal allows a render pipeline that writes colors in a pass without that color picture: passes for depth only (shadows) do it. Apple's chips drop the colors.
+Ours wrote them through address 0: the chip hung, and after three such passes the program got no graphics any more.
+
+The driver had the way out since NativeMetal's pull request 92 was taken over, behind NATIVE_METAL_UNBOUND_MRT=1: such an output is emitted as "no format".
+Nobody had tried it on the tablet. tools/edgetest: 30 of 31 cases wrong without, 0 with it; 16 scenes of tools/passbench cost the same and look the same.
+So it is on now for the Adreno 840. NATIVE_METAL_UNBOUND_MRT=0 turns it off for a comparison; the boot word nm-unbound-mrt is gone.
+
+diff --color -ru a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp	2026-12-30 13:13:50
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp	2026-12-30 13:14:07
+@@ -653,7 +653,7 @@
+     const NmRenderPipelineExt2Payload *ext2 = nullptr);
+ // W7 G28: NATIVE_METAL_BINVS_STRIP=1 (boot word nm-binvs-strip=1), read once; always false on A7XX.
+ bool binvs_strip_enabled();
+-bool unbound_mrt_enabled();                  // T1 R1 (NATIVE_METAL_UNBOUND_MRT=1, A840 only)
++bool unbound_mrt_enabled();                  // T1 R1 (A840; NATIVE_METAL_UNBOUND_MRT=0: off)
+ bool bindless_safe_enabled();                // T1 R2 (NATIVE_METAL_BINDLESS_SAFE=1, A840 only)
+ void bindless_safe_count_restore(uint32_t slots);  // T1 R2 counter
+ void unbound_mrt_count_bind(bool had_sds);   // T1 R1 counter
+diff --color -ru a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp	2026-12-30 13:13:50
++++ b/cpp/pm4-a740/src/emitter.cpp	2026-12-30 13:14:07
+@@ -1844,10 +1844,10 @@
+                     std::memcpy(&ext2, cur_pipe_ptr + off_ext2, sizeof(ext2));
+                     ext2_ptr = &ext2;
+                 }
+-                // T1 R1 (nm-unbound-mrt): a pipeline colour output whose attachment the pass leaves nil is emitted as
++                // T1 R1: a pipeline colour output whose attachment the pass leaves nil is emitted as
+                 // "no format" (the MRT's output mask, component enable and SP output register go off), and the pipeline is
+                 // emitted inline instead of through its pre-baked SDS, which has the writes on. Binning runs no fragment
+-                // shader. Word off: color_mask is 0xFF, nothing here changes.
++                // shader. Switched off: color_mask is 0xFF, nothing here changes.
+                 bool mask_unbound = false;
+                 if (!pstate.binning_only && pstate.color_mask != 0xFFu) {
+                     if (mrt_ext_ptr != nullptr) {
+diff --color -ru a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp	2026-12-30 13:13:50
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp	2026-12-30 13:14:07
+@@ -5251,16 +5251,16 @@
+ 
+ // T1 R1 (UniXNU/NativeMetal PR #92, BSD-2-Clause-Patent, method; written fresh): a pipeline colour output whose
+ // attachment the render pass leaves nil is emitted as "no format" (inline, never through its pre-baked SDS) instead of
+-// letting the fragment shader write through RB_MRT base 0. A840 only; code default 0; NATIVE_METAL_UNBOUND_MRT=1 (boot
+-// word nm-unbound-mrt=1, bridged in the ObjC runtime) turns it on. Off, and on every A7XX stream, the stream is the old
+-// stream byte for byte.
++// letting the fragment shader write through RB_MRT base 0: that hangs the A840 (tools/edgetest, 30 December 2026: one
++// depth-only pass with such a pipeline, and the program lost the GPU). On for the A840; NATIVE_METAL_UNBOUND_MRT=0 turns
++// it off for a comparison. Off, and on every A7XX stream, the stream is the old stream byte for byte.
+ bool unbound_mrt_enabled() {
+     if constexpr (!nm::kPm4Gen8) {
+         return false;
+     } else {
+         static const bool enabled = []() {
+             const char *env = std::getenv("NATIVE_METAL_UNBOUND_MRT");
+-            return env && env[0] == '1';
++            return !env || env[0] != '0';
+         }();
+         return enabled;
+     }
+diff --color -ru a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h	2026-12-30 13:14:07
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h	2026-12-30 13:14:07
+@@ -155,7 +155,7 @@
+ } NmPm4BinvsStats;
+ void nm_pm4_a8xx_get_binvs_stats(NmPm4BinvsStats *out_stats);
+ /* T1 R1: pipeline colour outputs whose attachment the render pass leaves nil. unbound_mrt_enabled:
+- * NATIVE_METAL_UNBOUND_MRT=1 (boot word nm-unbound-mrt=1; default 0). unbound_mrt_binds: pipeline binds that emitted at
++ * on unless NATIVE_METAL_UNBOUND_MRT=0. unbound_mrt_binds: pipeline binds that emitted at
+  * least one such output as "no format"; unbound_mrt_sds_skips: of those, binds whose pre-baked draw-state group was
+  * replaced by inline state. T1 R2: bindless_safe_enabled: NATIVE_METAL_BINDLESS_SAFE=1 (boot word nm-bindless-safe=1);
+  * bindless_restores: continuation IB1 segments that wrote the pass's graphics bindless bases again; bindless_slots_restored:
+diff --color -ru a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp	2026-12-30 13:13:50
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp	2026-12-30 13:14:07
+@@ -4862,8 +4862,8 @@
+                 sds_binds_with, bin_binds, tex_plain, tex_with, pscntl_inl, pscntl_sds);
+ }
+ 
+-// T1 R1 pipeline colour outputs the render pass leaves nil (NATIVE_METAL_UNBOUND_MRT=1, boot word nm-unbound-mrt=1;
+-// default off). A BGRA8 pipeline in a pass whose colour_count is 0 (Metal allows a nil texture where the pipeline has a
++// T1 R1 pipeline colour outputs the render pass leaves nil (on; NATIVE_METAL_UNBOUND_MRT=0
++// turns it off). A BGRA8 pipeline in a pass whose colour_count is 0 (Metal allows a nil texture where the pipeline has a
+ // colour format; Apple GPUs drop those writes): word on, the pipeline is emitted with MRT0 as "no format" (RB / SP
+ // output masks 0) and inline, its pre-baked SDS (writes on) is not bound; with the colour attachment present, or with
+ // the word off, nothing changes. Register numbers of RB_PS_OUTPUT_MASK / SP_PS_OUTPUT_MASK are the ones the emitter's
+@@ -5709,8 +5709,8 @@
+                              : "segment refused, inline_args[4] ignored, stream identical, counters unchanged");
+         return 0;
+     }
+-    // T1 R1: unmrt-on / unmrt-off run only the nil-colour-attachment cases (the caller sets NATIVE_METAL_UNBOUND_MRT=1
+-    // for unmrt-on; read once per process).
++    // T1 R1: unmrt-on / unmrt-off run only the nil-colour-attachment cases (the caller sets NATIVE_METAL_UNBOUND_MRT=0
++    // for unmrt-off; read once per process).
+     const bool unmrt_on = std::strcmp(argv[1], "unmrt-on") == 0;
+     if (unmrt_on || std::strcmp(argv[1], "unmrt-off") == 0) {
+         test_unbound_mrt(unmrt_on);
+diff --color -ru a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-30 13:13:50
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-30 13:14:07
+@@ -4067,13 +4067,6 @@
+     if (getenv("NATIVE_METAL_REFUSE_ENC") == nullptr && nm_v2_boot_word_present("nm-refuse-enc=1"))
+         setenv("NATIVE_METAL_REFUSE_ENC", "1", 0);
+ }
+-// T1 R1 pipeline colour outputs the render pass leaves nil (UniXNU/NativeMetal PR #92, BSD-2-Clause-Patent, method; read by the
+-// A840 PM4 instance). Default off until the tablet passes: on with the boot word nm-unbound-mrt=1 ->
+-// NATIVE_METAL_UNBOUND_MRT=1 at dylib load, or that env var for one process.
+-__attribute__((constructor)) static void nm_v2_unbound_mrt_bridge(void) {
+-    if (getenv("NATIVE_METAL_UNBOUND_MRT") == nullptr && nm_v2_boot_word_present("nm-unbound-mrt=1"))
+-        setenv("NATIVE_METAL_UNBOUND_MRT", "1", 0);
+-}
+ // T1 R3b the specialisation cache keeps its first entry (UniXNU/NativeMetal 2c77683, BSD-2-Clause-Patent, method). Default
+ // off until the tablet passes: on with the boot word nm-spec-keep=1 -> NATIVE_METAL_SPEC_KEEP=1 at dylib load, or that env
+ // var for one process.

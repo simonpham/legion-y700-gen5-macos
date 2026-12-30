@@ -1,0 +1,894 @@
+A game that makes its pictures anew for every frame waited 20 ms for each
+
+A game made with Flutter makes two textures with four samples for every frame, 2736x1434: 63 MB of colors, 79 MB of depth and stencil. On
+Apple's chips they live in the chip's tile memory and cost nothing. Here every one was new memory from the kernel, wiped and mapped, and went back
+after the frame: 11.2 + 8.9 ms (tools/texspy), under the lock the rest of the driver waits for. The pool for used textures took none above 32 MB.
+
+1. The pool takes textures up to 256 MB, 384 MB in all (WindowServer keeps its own rule). 1.5 s after their last use they go, or when memory is short.
+2. Memory from the pool was wiped by the processor, as slow as new memory. A private texture to draw in that only the graphics chip can read (several
+   samples, or tiled depth) is now marked instead: the core wipes it at the commit of the first job that would see the old picture. A job that begins
+   by clearing it whole, as games do, needs no wipe. Loaded, "don't care", a smaller pass, a stencil that is not cleared, a view, a copy: wiped as before.
+
+nm-rt-pool=0 or NATIVE_METAL_DISABLE_RT_POOL=1: as it was. old_wiped= and old_cleared= on the nmv2-pass-emit line count both ways.
+
+diff --color -ru a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-30 13:58:50
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm	2026-12-30 14:10:37
+@@ -2782,10 +2782,21 @@
+     static const bool enabled = nm_v2_is_window_server_proc() && nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_WS_POOL", "nm-ws-pool=0");
+     return enabled;
+ }
++// baldur: a game may make its pictures anew for every frame. A game made with Flutter does: 2736x1434 with four samples, 63 MB of colors
++// and 79 MB of depth and stencil. Neither fitted in here, so 142 MB went to the kernel and came back wiped and mapped 25 times a second:
++// 20 ms a frame. Now they fit, with room for two frames; 1.5 s after their last use they go, and at once when memory is short. The pool is
++// the program's own: WindowServer has its rule above. Such a texture is not wiped here, see nm_v2_give_old_picture.
++// nm-rt-pool=0 on the boot line or NATIVE_METAL_DISABLE_RT_POOL=1: 32 MB each and 64 MB in all, always wiped.
++static bool nm_v2_rt_pool_enabled(void) {
++    static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RT_POOL", "nm-rt-pool=0");
++    return enabled;
++}
+ static inline uint64_t nm_v2_owned_tex_pool_max_bytes(void) {
+-    return (nm_v2_ws_pool_enabled() ? 128ULL : 64ULL) * 1024ULL * 1024ULL;
++    if (nm_v2_is_window_server_proc()) return (nm_v2_ws_pool_enabled() ? 128ULL : 64ULL) * 1024ULL * 1024ULL;
++    return (nm_v2_rt_pool_enabled() ? 384ULL : 64ULL) * 1024ULL * 1024ULL;
+ }
+ static inline uint64_t nm_v2_owned_tex_pool_max_single_bytes(void) {
++    if (!nm_v2_is_window_server_proc() && nm_v2_rt_pool_enabled()) return 256ULL * 1024ULL * 1024ULL;
+     const uint64_t maxPool = nm_v2_owned_tex_pool_max_bytes();
+     return (kNMV2OwnedTexPoolMaxSingleBytes < maxPool) ? kNMV2OwnedTexPoolMaxSingleBytes : maxPool;
+ }
+@@ -9109,6 +9120,8 @@
+             const uint64_t poolStale = self->_diagPoolStaleN.load(std::memory_order_relaxed);
+             const uint64_t poolH = self->_diagOwnedPoolHits.load(std::memory_order_relaxed);
+             const uint64_t poolM = self->_diagOwnedPoolMisses.load(std::memory_order_relaxed);
++            uint64_t oldWiped = 0ULL, oldCleared = 0ULL;
++            if (self->_dev) nm_v2_device_old_picture_counts(self->_dev, &oldWiped, &oldCleared);
+             const uint64_t stageA = self->_diagStagingBoAllocs.load(std::memory_order_relaxed);
+             const uint64_t transH = self->_diagTransientPoolHits.load(std::memory_order_relaxed);
+             const uint64_t transM = self->_diagTransientPoolMisses.load(std::memory_order_relaxed);
+@@ -9134,7 +9147,7 @@
+                    "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
+                    "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu "
+                    "a840_small=%llu a840_fsync=%llu a840_ubwc=%llu a840_comp=%llu a840_lrz=%llu bo_trim_n=%llu bo_trim_b=%llu "
+-                   "pool_ri=%llu pool_ri_b=%llu pool_stale=%llu fbd=%llu",
++                   "pool_ri=%llu pool_ri_b=%llu pool_stale=%llu old_wiped=%llu old_cleared=%llu fbd=%llu",
+                    n,
+                    (unsigned long long)ps.gmem_emitted,
+                    (unsigned long long)ps.sysmem_emitted,
+@@ -9168,6 +9181,8 @@
+                    (unsigned long long)poolRi,
+                    (unsigned long long)poolRiB,
+                    (unsigned long long)poolStale,
++                   (unsigned long long)oldWiped,
++                   (unsigned long long)oldCleared,
+                    (unsigned long long)a840Fbd.drained_draws);
+             // iceland NMPERF (0041): the Adreno 840 sysmem-first rule (emitter.cpp a840_sysmem_first_mode), on its
+             // own line at the nmv2-pass-emit cadence so the rules anchored at that line's end stay valid:
+@@ -11299,6 +11314,7 @@
+     uint16_t _nmPixelFormat;
+     uint16_t _layout;
+     uint32_t _hwSampleCount;
++    BOOL _gaveOldPicture; // its memory was given with a used texture's picture in it, see nm_v2_give_old_picture
+     BOOL _gpuReadOnly;
+     BOOL _isImmutableGpuRo; // #912 P0-1: inherited from immutable-RO parent buffer (blocks BOTH GPU & CPU writes)
+     BOOL _aliasable;
+@@ -11332,6 +11348,30 @@
+ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
+ @end
+ 
++// baldur: memory from the pool for a texture whose pixels only the graphics chip can read or write: private, a picture to draw in, and with
++// several samples or tiled (depth, stencil). The core wipes it before a job sees the old picture, and not at all when that job begins
++// with a pass that clears it, which is what a game does. YES: do not wipe it here.
++static BOOL nm_v2_give_old_picture(NmV2Device *dev, const NmV2ResourceInfo *info, MTLTextureDescriptor *desc, uint16_t fmt,
++                                   uint16_t layout, NSUInteger sampleCount, uint64_t bytes) {
++    if (!nm_v2_rt_pool_enabled() || (desc.usage & MTLTextureUsageRenderTarget) == 0 ||
++        (desc.storageMode != MTLStorageModePrivate && desc.storageMode != MTLStorageModeMemoryless) ||
++        (sampleCount < 2 && layout != NM_LAYOUT_TILED_6_3)) {
++        return NO;
++    }
++    const BOOL stencil = (fmt == NM_FMT_STENCIL8 || fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 || fmt == NM_FMT_DEPTH24_STENCIL8);
++    return nm_v2_resource_holds_old_picture(dev, info, bytes, (uint32_t)desc.width, (uint32_t)desc.height, fmt != NM_FMT_STENCIL8,
++                                            stencil) == NM_V2_OK;
++}
++// The CPU is about to copy from or to the texture outside a job.
++static inline void nm_v2_settle_old_picture(NMV2Texture *tex) {
++    if (__builtin_expect(!tex->_gaveOldPicture, 1)) return;
++    tex->_gaveOldPicture = NO;
++    NmV2Device *dev = nm_v2_dev_ptr(tex->_device, tex->_backendBox);
++    if (dev) {
++        nm_v2_resource_settle_old_picture(dev, tex->_res.token_id, tex->_res.token_generation, tex->_res.token_kind, tex->_res.token_flags);
++    }
++}
++
+ static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
+     if (!tex) return 1u;
+     if (tex->_hwSampleCount != 0u) return tex->_hwSampleCount;
+@@ -28786,6 +28826,8 @@
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
++    nm_v2_settle_old_picture(s);
++    nm_v2_settle_old_picture(d);
+     if (d->_isImmutableGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+@@ -37299,6 +37341,7 @@
+         uint64_t poolEpoch = 0ULL;
+         const BOOL poolEligible = (layers == 1 &&
+             tiled.total_bo_bytes >= kNMV2OwnedPoolTexMinBytes && tiled.total_bo_bytes <= nm_v2_owned_tex_pool_max_single_bytes());
++        BOOL gaveOld = NO;
+         BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+                                                  allocBytes:tiled.total_bo_bytes
+                                                      layout:NM_LAYOUT_TILED_6_3
+@@ -37349,13 +37392,14 @@
+             const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
+                 ? info.size_bytes
+                 : tiled.total_bo_bytes;
+-            if (!skipPoolZero) {
++            gaveOld = !skipPoolZero && nm_v2_give_old_picture(st->_dev, &info, desc, fmt, NM_LAYOUT_TILED_6_3, sampleCount, zeroBytes);
++            if (!skipPoolZero && !gaveOld) {
+                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+                 if (poolReinit) nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);
+                 nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                                 info.token_kind, info.token_flags);
+             }
+-            [st _notePoolTextureReuseBytes:zeroBytes ubwc:NO reinitialised:!skipPoolZero];
++            if (!gaveOld) [st _notePoolTextureReuseBytes:zeroBytes ubwc:NO reinitialised:!skipPoolZero];
+         }
+         if (sampleCount > 1) {
+             const int32_t scRc = nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
+@@ -37378,6 +37422,7 @@
+         tex->_nmPixelFormat = fmt;
+         tex->_layout = NM_LAYOUT_TILED_6_3;
+         tex->_hwSampleCount = (uint32_t)sampleCount;
++        tex->_gaveOldPicture = gaveOld;
+         if (poolEligible && poolEpoch != 0ULL) {
+             tex->_ownedPoolEpoch = poolEpoch;
+             tex->_ownedPoolAllocBytes = tiled.total_bo_bytes;
+@@ -37568,6 +37613,7 @@
+         totalBytes >= kNMV2OwnedPoolTexMinBytes && totalBytes <= nm_v2_owned_tex_pool_max_single_bytes());
+     NmV2ResourceInfo info{};
+     uint64_t poolEpoch = 0ULL;
++    BOOL gaveOld = NO;
+     BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+                                              allocBytes:totalBytes
+                                                  layout:NM_LAYOUT_LINEAR
+@@ -37616,13 +37662,14 @@
+         const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < totalBytes)
+             ? info.size_bytes
+             : totalBytes;
+-        if (!skipPoolZero) {
++        gaveOld = !skipPoolZero && nm_v2_give_old_picture(st->_dev, &info, desc, fmt, NM_LAYOUT_LINEAR, sampleCount, zeroBytes);
++        if (!skipPoolZero && !gaveOld) {
+             memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+             if (poolReinit) nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);
+             nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                             info.token_kind, info.token_flags);
+         }
+-        [st _notePoolTextureReuseBytes:zeroBytes ubwc:NO reinitialised:!skipPoolZero];
++        if (!gaveOld) [st _notePoolTextureReuseBytes:zeroBytes ubwc:NO reinitialised:!skipPoolZero];
+     }
+     if (sampleCount > 1) {
+         const int32_t scRc = nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
+@@ -37644,6 +37691,7 @@
+     tex->_bufferOffset = offset;
+     tex->_nmPixelFormat = fmt;
+     tex->_hwSampleCount = (uint32_t)sampleCount;
++    tex->_gaveOldPicture = gaveOld;
+     if (poolEligible && poolEpoch != 0ULL) {
+         tex->_ownedPoolEpoch = poolEpoch;
+         tex->_ownedPoolAllocBytes = totalBytes;
+@@ -43502,6 +43550,11 @@
+         cnt = (uint64_t)st->_idleOwnedTexBos.size();
+     }
+     return cnt;
++}
++
++extern "C" void nm_v2_host_test_old_picture_counts(id<MTLDevice> device, uint64_t *outWiped, uint64_t *outCleared) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    if (st && st->_dev) nm_v2_device_old_picture_counts(st->_dev, outWiped, outCleared);
+ }
+ 
+ extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex) {
+diff --color -ru a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h	2026-12-30 13:58:50
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h	2026-12-30 14:10:37
+@@ -262,6 +262,14 @@
+ int32_t nm_v2_resource_mark_cpu_written(NmV2Device *dev, uint64_t token_id,
+                                         uint32_t token_generation, uint16_t token_kind,
+                                         uint16_t token_flags);
++/* Memory of a used texture for a new one that only the GPU reads and writes: wiped before a job sees the old picture (picture: colors or
++ * depth, stencil), not at all when the job's first use of it is a pass that clears it whole. */
++int32_t nm_v2_resource_holds_old_picture(NmV2Device *dev, const NmV2ResourceInfo *info, uint64_t bytes, uint32_t width,
++                                         uint32_t height, uint32_t picture, uint32_t stencil);
++/* Before the CPU copies from or to it: wipe the old picture now, if there is one. */
++int32_t nm_v2_resource_settle_old_picture(NmV2Device *dev, uint64_t token_id, uint32_t token_generation,
++                                          uint16_t token_kind, uint16_t token_flags);
++int32_t nm_v2_device_old_picture_counts(NmV2Device *dev, uint64_t *out_wiped, uint64_t *out_cleared);
+ int32_t nm_v2_resources_mark_cpu_written_batch(NmV2Device *dev, const NmV2ResourceInfo *infos,
+                                                size_t count);
+ int32_t nm_v2_resource_mark_cpu_written_range(NmV2Device *dev, uint64_t token_id,
+diff --color -ru a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-30 14:06:07
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm	2026-12-30 14:10:37
+@@ -169,6 +169,7 @@
+ extern "C" BOOL nm_v2_host_test_has_air_compiler(id<MTLDevice> device);
+ extern "C" BOOL nm_v2_host_test_touch_air_compiler(id<MTLDevice> device);
+ extern "C" uint64_t nm_v2_host_test_owned_tex_pool_count(id<MTLDevice> device);
++extern "C" void nm_v2_host_test_old_picture_counts(id<MTLDevice> device, uint64_t *outWiped, uint64_t *outCleared);
+ #include <CommonCrypto/CommonDigest.h>
+ extern "C" NSData *nm_v2_host_test_wrap_air_bitcode_as_mtlb(const uint8_t *bytes, size_t len,
+                                                             NSString *name, MTLFunctionType fnType);
+@@ -3383,9 +3384,8 @@
+         unsetenv("NATIVE_METAL_IOSURFACE_ALLOW_RO");
+     }
+ 
+-    // 3. Owned tex pool (R9: 32 MiB single / 32 MiB total cap with 1.0s idle TTL):
+-    //    6 MiB RT AND 20 MiB Chrome-sized RT both pool without evicting each other, while a
+-    //    40 MiB (>32 MiB single-RT cap) RT MUST NOT enter or evict existing pooled RTs!
++    // 3. Owned tex pool (256 MiB single / 384 MiB total): 6 MiB, 20 MiB and 40 MiB RTs pool without evicting each other, one above
++    //    256 MiB must not enter or evict them.
+     MTLTextureDescriptor *medTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:1536
+                                                                                     height:1024
+@@ -3425,13 +3425,92 @@
+         assert(h1 != nil);
+         h1 = nil;
+     }
+-    assert(nm_v2_host_test_owned_tex_pool_count(dev) == poolCountAfterChromeRt);
++    const char *rtOff = getenv("NATIVE_METAL_DISABLE_RT_POOL");
++    const uint64_t poolCountAfterHuge = poolCountAfterChromeRt + ((rtOff && rtOff[0] == '1') ? 0 : 1);
++    assert(nm_v2_host_test_owned_tex_pool_count(dev) == poolCountAfterHuge);
++    hugeTd.width = 8192;
++    hugeTd.height = 8256;
++    @autoreleasepool {
++        id<MTLTexture> h2 = [dev newTextureWithDescriptor:hugeTd];
++        assert(h2 != nil);
++        h2 = nil;
++    }
++    assert(nm_v2_host_test_owned_tex_pool_count(dev) == poolCountAfterHuge);
+ 
+     ((void (*)(id, SEL))objc_msgSend)(dev, unloadSel);
+     assert(nm_v2_host_test_owned_tex_pool_count(dev) == 0);
+     printf("PASS: test_r5_unload_shader_caches_and_iosurface_lru\n");
+ }
+ 
++// A game makes its pictures anew for every frame: 2736x1434 with four samples, depth and stencil. From the second frame on nothing is
++// taken from the kernel and nothing is wiped; a pass that looks at such a picture first finds it empty.
++static void test_pictures_made_anew(id<MTLDevice> dev) {
++    const char *off = getenv("NATIVE_METAL_DISABLE_RT_POOL");
++    if (off && off[0] == '1') return;
++    id<MTLCommandQueue> queue = [dev newCommandQueue];
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:2736 height:1434 mipmapped:NO];
++    td.storageMode = MTLStorageModePrivate;
++    td.usage = MTLTextureUsageRenderTarget;
++    id<MTLTexture> shown = [dev newTextureWithDescriptor:td];
++    td.textureType = MTLTextureType2DMultisample;
++    td.sampleCount = 4;
++    MTLTextureDescriptor *dd = [td copy];
++    dd.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
++    // The bytes of the depth picture as the frame gets it: 0 unknown, 1 all empty, 2 the old ones. After the frame the same.
++    auto look = [](id<MTLTexture> t) -> int {
++        uint64_t n = 0;
++        const uint8_t *p = (const uint8_t *)nm_v2_host_test_texture_bo_bytes(t, &n);
++        if (!p || n == 0) return 0;
++        uint64_t old = 0;
++        for (uint64_t i = 0; i < n; i += 61) old += (p[i] == 0xA5);
++        return old == 0 ? 1 : 2;
++    };
++    auto frame = [&](MTLLoadAction load, int *before, int *after) {
++        @autoreleasepool {
++            id<MTLTexture> c = [dev newTextureWithDescriptor:td], d = [dev newTextureWithDescriptor:dd];
++            assert(c != nil && d != nil);
++            *before = look(d);
++            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++            rp.colorAttachments[0].texture = c;
++            rp.colorAttachments[0].resolveTexture = shown;
++            rp.colorAttachments[0].loadAction = load;
++            rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
++            rp.depthAttachment.texture = d;
++            rp.depthAttachment.loadAction = load;
++            rp.stencilAttachment.texture = d;
++            rp.stencilAttachment.loadAction = load;
++            id<MTLCommandBuffer> cb = [queue commandBuffer];
++            [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
++            [cb commit];
++            [cb waitUntilCompleted];
++            assert(cb.status == MTLCommandBufferStatusCompleted);
++            *after = look(d);
++            uint64_t n = 0;
++            for (id<MTLTexture> t : {c, d}) if (void *p = nm_v2_host_test_texture_bo_bytes(t, &n)) memset(p, 0xA5, (size_t)n);
++        }
++    };
++    int before = 0, after = 0;
++    frame(MTLLoadActionClear, &before, &after);
++    uint64_t hits0 = 0, misses0 = 0, hits = 0, misses = 0, x = 0, wiped0 = 0, cleared0 = 0, wiped = 0, cleared = 0;
++    nm_v2_host_test_owned_pool_stats(dev, &hits0, &misses0, &x, &x);
++    nm_v2_host_test_old_picture_counts(dev, &wiped0, &cleared0);
++    for (int i = 0; i < 3; ++i) {
++        frame(MTLLoadActionClear, &before, &after);
++        assert(before == 2 && after == 2);
++    }
++    nm_v2_host_test_owned_pool_stats(dev, &hits, &misses, &x, &x);
++    nm_v2_host_test_old_picture_counts(dev, &wiped, &cleared);
++    assert(hits >= hits0 + 6 && misses == misses0);
++    assert(wiped == wiped0 && cleared >= cleared0 + 3);
++    frame(MTLLoadActionLoad, &before, &after);
++    assert(before == 2 && after == 1);
++    frame(MTLLoadActionDontCare, &before, &after);
++    assert(before == 2 && after == 1);
++    nm_v2_host_test_old_picture_counts(dev, &wiped0, &cleared0);
++    assert(wiped0 >= wiped + 2 && cleared0 == cleared);
++    printf("PASS: test_pictures_made_anew\n");
++}
++
+ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     const char *origEnv = getenv("NATIVE_METAL_SINGLE_SAMPLE");
+     std::string savedEnv = origEnv ? std::string(origEnv) : std::string();
+@@ -3846,9 +3925,14 @@
+ // on that BO and hold no 0xA5 byte. With NATIVE_METAL_DISABLE_POOL_REINIT=1 (upstream's "R7 Fix 2"): the linear and
+ // TILE6_3 targets keep the 0xA5 bytes and are counted as stale; UBWC is still reset by the back end (upstream), and
+ // nothing is counted as re-initialised.
++// baldur (0072): the depth target is not wiped when it is made but before the first job sees it, so a pass loads it before its bytes are
++// read, and it is not in the counts. NATIVE_METAL_DISABLE_RT_POOL=1: wiped when it is made, and counted.
+ static void test_prst_pool_reinit_zeroes_recycled_textures(id<MTLDevice> dev) {
+     const char *offEnv = getenv("NATIVE_METAL_DISABLE_POOL_REINIT");
+     const bool reinitOff = (offEnv != nullptr && offEnv[0] == '1');
++    const char *rtOffEnv = getenv("NATIVE_METAL_DISABLE_RT_POOL");
++    const bool wipedLater = !reinitOff && !(rtOffEnv != nullptr && rtOffEnv[0] == '1');
++    id<MTLCommandQueue> queue = [dev newCommandQueue];
+     uint64_t n0 = 0, u0 = 0, b0 = 0, s0 = 0;
+     nm_v2_host_test_pool_reinit_stats(dev, &n0, &u0, &b0, &s0);
+     uint64_t expectBytes = 0;
+@@ -3881,8 +3965,20 @@
+                        (unsigned long long)h0, (unsigned long long)h1);
+                 assert(false);
+             }
++            const bool depth = (td.pixelFormat == MTLPixelFormatDepth32Float);
++            if (depth) {
++                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++                rp.depthAttachment.texture = b;
++                rp.depthAttachment.loadAction = MTLLoadActionLoad;
++                rp.depthAttachment.storeAction = MTLStoreActionStore;
++                id<MTLCommandBuffer> cb = [queue commandBuffer];
++                [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
++                [cb commit];
++                [cb waitUntilCompleted];
++                assert(cb.status == MTLCommandBufferStatusCompleted);
++            }
+             for (uint64_t i = 0; i < len; ++i) stale += (p[i] == 0xA5) ? 1u : 0u;
+-            expectBytes += len;
++            if (!depth || !wipedLater) expectBytes += len;
+             b = nil;
+         }
+         printf("  %s: %llu of %llu bytes still 0xA5\n", what, (unsigned long long)stale, (unsigned long long)firstLen);
+@@ -3920,7 +4016,7 @@
+         assert(s1 == s0 + 2);
+     } else {
+         assert(linStale == 0 && depthStale == 0);
+-        assert(n1 == n0 + 3 && u1 == u0 + 1 && b1 == b0 + expectBytes);
++        assert(n1 == n0 + (wipedLater ? 2 : 3) && u1 == u0 + 1 && b1 == b0 + expectBytes);
+         assert(s1 == s0);
+     }
+     printf("PASS: test_prst_pool_reinit_zeroes_recycled_textures (%s: reinit %llu, ubwc %llu, bytes %llu, stale %llu)\n",
+@@ -6965,6 +7061,7 @@
+         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
+         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
+         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
++        NMV2_RUN_TEST(test_pictures_made_anew, dev);
+         NMV2_RUN_TEST(test_iosurface_written_while_another_texture_reads_it, dev);
+         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
+         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
+diff --color -ru a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+--- a/rust/backend-xnu-adreno/src/lib.rs	2026-12-30 13:58:50
++++ b/rust/backend-xnu-adreno/src/lib.rs	2026-12-30 14:10:37
+@@ -366,7 +366,7 @@
+ }
+ 
+ #[inline]
+-fn arm64_clean_invalidate_dcache_range(ptr: *const u8, len: usize) {
++pub fn arm64_clean_invalidate_dcache_range(ptr: *const u8, len: usize) {
+     #[cfg(target_arch = "aarch64")]
+     unsafe {
+         if ptr.is_null() || len == 0 {
+diff --color -ru a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs	2026-12-30 13:58:50
++++ b/rust/metal-plan/src/batch_builder.rs	2026-12-30 14:10:37
+@@ -683,6 +683,17 @@
+     })
+ }
+ 
++/// A texture whose first use in the plan is a pass that clears it, see `CommandPlan::first_use_clears`.
++#[derive(Debug, Clone, Copy)]
++struct ClearedFirst {
++    key: (u64, u32),
++    width: u32,
++    height: u32,
++    /// The colors or the depth.
++    picture: bool,
++    stencil: bool,
++}
++
+ /// Per-command-buffer arena plan built on the encoding thread with ZERO per-draw FFI (Contract 4).
+ #[derive(Debug)]
+ pub struct CommandPlan {
+@@ -706,6 +717,7 @@
+     /// Pass-scoped separate stencil attachments (`(pass_id, attachment)`) when a render pass
+     /// pairs distinct depth and stencil textures. Empty on combined/depth-only/stencil-only passes.
+     pass_separate_stencil: Vec<(u32, RenderPassAttachment)>,
++    cleared_first: Vec<ClearedFirst>,
+     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
+     oq_scratch: Option<(NmResourceToken, u64, u32)>,
+     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
+@@ -733,6 +745,7 @@
+             pass_use_resources: BTreeMap::new(),
+             pass_visibility: Vec::new(),
+             pass_separate_stencil: Vec::new(),
++            cleared_first: Vec::new(),
+             oq_scratch: None,
+             max_ib_dwords: 16384,
+             max_ib_bo_refs: 256,
+@@ -765,6 +778,7 @@
+             pass_use_resources: BTreeMap::new(),
+             pass_visibility: Vec::new(),
+             pass_separate_stencil: Vec::new(),
++            cleared_first: Vec::new(),
+             oq_scratch: None,
+             max_ib_dwords: 16384,
+             max_ib_bo_refs: 256,
+@@ -801,6 +815,7 @@
+         self.pass_use_resources.clear();
+         self.pass_visibility.clear();
+         self.pass_separate_stencil.clear();
++        self.cleared_first.clear();
+         self.oq_scratch = None;
+         self.committed = false;
+     }
+@@ -1068,16 +1083,22 @@
+         if desc.color_attachments.len() > 8 {
+             return Err(EmitStatus::InvalidArgument.into());
+         }
++        let (width, height) = if array_len <= 1 { (desc.render_width, desc.render_height) } else { (0, 0) };
+         for att in &desc.color_attachments {
+             if att.texture.id == 0 {
+                 continue;
+             }
++            self.note_cleared_first(att.texture, width, height, att.load_action == LoadAction::Clear, false);
+             self.explicit_leases.add(att.texture, ACCESS_READ | ACCESS_WRITE);
+             if let Some(res_tex) = att.resolve_texture {
+                 self.explicit_leases.add(res_tex, ACCESS_WRITE);
+             }
+         }
+         if let Some(ds) = desc.depth_stencil_attachment {
++            use native_metal_schema::attachment_flags as af;
++            let stencil = (desc.stencil_flags & af::HAS_STENCIL_ACTIONS) != 0
++                && ((desc.stencil_flags >> af::STENCIL_LOAD_SHIFT) & af::STENCIL_LOAD_MASK) == LoadAction::Clear as u32;
++            self.note_cleared_first(ds.texture, width, height, ds.load_action == LoadAction::Clear, stencil);
+             self.explicit_leases.add(ds.texture, ACCESS_READ | ACCESS_WRITE);
+             // iceland NM-B7 (row 14): depth/stencil resolve targets are GPU writes too.
+             if let Some(res_tex) = ds.resolve_texture {
+@@ -1099,6 +1120,22 @@
+         Ok(pid)
+     }
+ 
++    /// Before a pass takes `texture`: remember it when nothing in the plan used it before and the pass clears it.
++    fn note_cleared_first(&mut self, texture: NmResourceToken, width: u32, height: u32, picture: bool, stencil: bool) {
++        let key = (texture.id, texture.generation);
++        if width != 0 && (picture || stencil) && self.explicit_leases.token(key).is_none() {
++            self.cleared_first.push(ClearedFirst { key, width, height, picture, stencil });
++        }
++    }
++
++    /// Whether the first use of a `width` x `height` texture in this plan is a pass that clears every pixel of it: its colors or
++    /// depth when it has some (`picture`), and its stencil when it has one. What the memory held before is never seen then.
++    pub fn first_use_clears(&self, key: (u64, u32), width: u32, height: u32, picture: bool, stencil: bool) -> bool {
++        self.cleared_first.iter().any(|c| {
++            c.key == key && c.width >= width && c.height >= height && (c.picture || !picture) && (c.stencil || !stencil)
++        })
++    }
++
+     /// `begin_render_pass_with_desc_array_len` from attachment parts: the descriptor's color
+     /// list reuses a vector kept by `reset_for_reuse`, so a pooled plan opens a pass without
+     /// allocating.
+@@ -1235,6 +1272,8 @@
+             visibility,
+         )?;
+         if let Some(st) = separate_stencil_attachment {
++            let (width, height) = if array_len <= 1 { (render_width, render_height) } else { (0, 0) };
++            self.note_cleared_first(st.texture, width, height, false, st.load_action == LoadAction::Clear);
+             self.explicit_leases.add(st.texture, ACCESS_READ | ACCESS_WRITE);
+             if let Some(res_tex) = st.resolve_texture {
+                 self.explicit_leases.add(res_tex, ACCESS_WRITE);
+diff --color -ru a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+--- a/rust/metal-plan/src/resource.rs	2026-12-30 13:58:50
++++ b/rust/metal-plan/src/resource.rs	2026-12-30 14:10:37
+@@ -456,6 +456,11 @@
+     pub fn is_empty(&self) -> bool {
+         self.leases.is_empty()
+     }
++
++    /// The token of `(id, generation)` when something in the plan uses it.
++    pub fn token(&self, key: (u64, u32)) -> Option<NmResourceToken> {
++        self.leases.get(&key).map(|&(token, _)| token)
++    }
+ }
+ 
+ /// Central resource lifecycle registry enforcing Rules 1, 2, 3, 4, 7, 8.
+diff --color -ru a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs	2026-12-30 13:58:50
++++ b/rust/native-metal-v2-ffi/src/lib.rs	2026-12-30 14:10:37
+@@ -1453,6 +1453,28 @@
+     }
+ }
+ 
++/// Memory of a used texture given to a new one: it still holds the old picture. Wiping it costs as much as taking new memory (a game's
++/// two pictures with four samples: 142 MB for every frame), and most of it for nothing, for the first thing done to such a texture is a
++/// pass that clears it. So it is wiped at the commit of the first job that uses it, unless that job begins by clearing all of it.
++struct OldPicture {
++    cpu_ptr: usize,
++    bytes: usize,
++    width: u32,
++    height: u32,
++    /// It has colors or depth, and a stencil.
++    picture: bool,
++    stencil: bool,
++}
++
++impl OldPicture {
++    fn wipe(&self) {
++        // The entry goes before the memory does (`forget_old_picture` in every destroy), under the same lock.
++        unsafe { core::ptr::write_bytes(self.cpu_ptr as *mut u8, 0, self.bytes) };
++        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        backend_xnu_adreno::arm64_clean_invalidate_dcache_range(self.cpu_ptr as *const u8, self.bytes);
++    }
++}
++
+ pub struct NmV2Device {
+     device_id: u64,
+     chip_id: u32,
+@@ -1477,6 +1499,11 @@
+     /// waiter after the first (a mid-command-buffer signal, then the completion of the same fence) that it failed.
+     lost_fences: Mutex<Vec<u64>>,
+     any_lost_fence: AtomicBool,
++    /// Leaf lock (only `pending_cpu_writes` is taken under it): `(token id, generation)` of textures with an old picture.
++    old_pictures: Mutex<std::collections::HashMap<(u64, u32), OldPicture>>,
++    any_old_picture: AtomicBool,
++    old_pictures_wiped: AtomicU64,
++    old_pictures_cleared: AtomicU64,
+     /// Shared leaf-locked batch pools (`plan_pool`, `wire_buf_pool`, `prepared_vecs_pool`,
+     /// `lease_set_pool`), decoupled from `inner`.
+     batch_pools: Arc<Mutex<BatchPools>>,
+@@ -1591,6 +1618,49 @@
+             let _ = resource_destroy_locked(g, tok, false, false);
+         }
+     }
++    /// The job `plan` is about to be submitted: wipe the old pictures it would see.
++    fn settle_old_pictures(&self, plan: &CommandPlan) {
++        if !self.any_old_picture.load(Ordering::Acquire) {
++            return;
++        }
++        let Ok(mut olds) = self.old_pictures.lock() else {
++            return;
++        };
++        olds.retain(|&key, old| {
++            let Some(tok) = plan.explicit_leases().token(key) else {
++                return true;
++            };
++            if plan.first_use_clears(key, old.width, old.height, old.picture, old.stencil) {
++                self.old_pictures_cleared.fetch_add(1, Ordering::Relaxed);
++            } else {
++                self.wipe_old_picture(tok, old);
++            }
++            false
++        });
++        self.any_old_picture.store(!olds.is_empty(), Ordering::Release);
++    }
++    fn wipe_old_picture(&self, tok: NmResourceToken, old: &OldPicture) {
++        old.wipe();
++        self.old_pictures_wiped.fetch_add(1, Ordering::Relaxed);
++        if let Ok(mut pw) = self.pending_cpu_writes.lock() {
++            pw.push((tok, None));
++        }
++    }
++    /// Take the entry of `tok` out: wiped when somebody is about to look at the memory another way, else its memory goes.
++    fn end_old_picture(&self, tok: NmResourceToken, wipe: bool) {
++        if !self.any_old_picture.load(Ordering::Acquire) {
++            return;
++        }
++        let Ok(mut olds) = self.old_pictures.lock() else {
++            return;
++        };
++        if let Some(old) = olds.remove(&(tok.id, tok.generation)) {
++            if wipe {
++                self.wipe_old_picture(tok, &old);
++            }
++        }
++        self.any_old_picture.store(!olds.is_empty(), Ordering::Release);
++    }
+     fn drain_pending_cpu_writes(&self, g: &mut DeviceInner) {
+         let toks = {
+             let Ok(mut pw) = self.pending_cpu_writes.lock() else {
+@@ -1724,6 +1794,10 @@
+         pending_cpu_writes: Mutex::new(Vec::with_capacity(64)),
+         pending_destroys: Mutex::new(Vec::with_capacity(64)),
+         pending_destroys_nonempty: AtomicBool::new(false),
++        old_pictures: Mutex::new(std::collections::HashMap::new()),
++        any_old_picture: AtomicBool::new(false),
++        old_pictures_wiped: AtomicU64::new(0),
++        old_pictures_cleared: AtomicU64::new(0),
+         lost_fences: Mutex::new(Vec::new()),
+         any_lost_fence: AtomicBool::new(false),
+         batch_pools: Arc::clone(&batch_pools),
+@@ -3105,11 +3179,13 @@
+         return NM_V2_ERR_INVALID_ARG;
+     }
+     let d = unsafe { &*dev };
++    let parent_tok = token_from_raw(parent_id, parent_gen, parent_kind, parent_flags);
++    // A view has a token of its own, which says nothing about the memory's old picture.
++    d.end_old_picture(parent_tok, true);
+     let Ok(mut g) = d.inner.lock() else {
+         return NM_V2_ERR_FAULT;
+     };
+     g.last_error.clear();
+-    let parent_tok = token_from_raw(parent_id, parent_gen, parent_kind, parent_flags);
+     let parent_desc = match g.registry.get_live(parent_tok) {
+         Ok(r) => r.descriptor,
+         Err(e) => {
+@@ -3893,12 +3969,13 @@
+         return (NM_V2_ERR_INVALID_ARG, NM_V2_DESTROY_FAILED);
+     }
+     let d = unsafe { &*dev };
++    let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
++    d.end_old_picture(tok, false);
+     let Ok(mut g) = d.inner.lock() else {
+         return (NM_V2_ERR_FAULT, NM_V2_DESTROY_FAILED);
+     };
+     d.drain_pending_destroys(&mut g);
+     d.drain_pending_cpu_writes(&mut g);
+-    let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+     resource_destroy_locked(&mut g, tok, track_ex_status, true)
+ }
+ 
+@@ -3927,6 +4004,7 @@
+         }
+         let d = unsafe { &*dev };
+         let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
++        d.end_old_picture(tok, false);
+         // Fast path: execute synchronously when `d.inner` is uncontended (preserving exact return
+         // codes for single-threaded callers & tests). When contended (e.g. completion/worker
+         // threads racing with submit Phase 1/3), enqueue into the leaf `pending_destroys` queue
+@@ -4430,7 +4508,85 @@
+     })
+ }
+ 
++/// The memory of `info` comes from a used texture and still holds its picture, see `OldPicture`. The caller gives it to a new texture of
++/// `width` x `height` that only the graphics chip reads and writes.
++///
+ /// # Safety
++/// `dev` must be a valid live `NmV2Device` pointer and `info` a live resource of it with `bytes` mapped at `cpu_ptr`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nm_v2_resource_holds_old_picture(
++    dev: *mut NmV2Device,
++    info: *const NmV2ResourceInfo,
++    bytes: u64,
++    width: u32,
++    height: u32,
++    picture: u32,
++    stencil: u32,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || info.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let info = unsafe { &*info };
++        if info.token_id == 0 || info.cpu_ptr.is_null() || bytes == 0 || width == 0 || height == 0 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let Ok(mut olds) = d.old_pictures.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        olds.insert(
++            (info.token_id, info.token_generation),
++            OldPicture {
++                cpu_ptr: info.cpu_ptr as usize,
++                bytes: bytes as usize,
++                width,
++                height,
++                picture: picture != 0,
++                stencil: stencil != 0,
++            },
++        );
++        d.any_old_picture.store(true, Ordering::Release);
++        NM_V2_OK
++    })
++}
++
++/// Somebody is about to use the memory outside a job (a copy by the processor): wipe its old picture now, if it has one.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_resource_settle_old_picture(
++    dev: *mut NmV2Device,
++    token_id: u64,
++    token_generation: u32,
++    token_kind: u16,
++    token_flags: u16,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || token_id == 0 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        d.end_old_picture(token_from_raw(token_id, token_generation, token_kind, token_flags), true);
++        NM_V2_OK
++    })
++}
++
++/// How many old pictures were wiped, and how many a pass cleared first.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_old_picture_counts(dev: *mut NmV2Device, out_wiped: *mut u64, out_cleared: *mut u64) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || out_wiped.is_null() || out_cleared.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        unsafe {
++            *out_wiped = d.old_pictures_wiped.load(Ordering::Relaxed);
++            *out_cleared = d.old_pictures_cleared.load(Ordering::Relaxed);
++        }
++        NM_V2_OK
++    })
++}
++
++/// # Safety
+ /// `dev` must be a valid live `NmV2Device` pointer and `infos` must be valid for `count` reads
+ /// when `count > 0`.
+ #[unsafe(no_mangle)]
+@@ -9794,6 +9950,7 @@
+             }
+             core::mem::replace(&mut *p, replacement)
+         };
++        d.settle_old_pictures(&taken_plan);
+ 
+         // STUT-N1 (log-only): plan-time class features for this submit's GPU-time
+         // bucket. Read-only scan of the taken plan, skipped entirely when the
+@@ -14431,6 +14588,140 @@
+                 NM_V2_OK
+             );
+         }
++        nm_v2_device_destroy(dev);
++    }
++
++    /// A used texture's memory given to a new one: wiped before a job sees the old picture, left alone when the job clears it first.
++    #[test]
++    fn an_old_picture_is_never_seen_and_wiped_only_when_needed() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let alloc = |format: PixelFormat, layout: ImageLayout, bytes: u64, pitch: u32| {
++            let mut t = NmV2ResourceInfo::default();
++            assert_eq!(
++                nm_v2_resource_alloc_with_layout(
++                    dev, ResourceKind::Texture2D as u16, bytes, 4096, format as u16, layout as u16, 256, 256, pitch, 0, &mut t,
++                ),
++                NM_V2_OK
++            );
++            assert!(!t.cpu_ptr.is_null());
++            t
++        };
++        let att = |t: &NmV2ResourceInfo, load: LoadAction| NmV2RenderAttachmentDesc {
++            token_id: t.token_id,
++            token_generation: t.token_generation,
++            token_kind: t.token_kind,
++            token_flags: t.token_flags,
++            load_action: load as u32,
++            store_action: StoreAction::Store as u32,
++            clear_value: [0; 4],
++        };
++        // The colors' and the depth's load action, the stencil's (None: the pass says nothing about it), the pass's size.
++        let run = |color: &NmV2ResourceInfo, ds: Option<&NmV2ResourceInfo>, load: LoadAction, stencil: Option<LoadAction>, size: u32| {
++            let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
++            assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
++            let mut rp = NmV2RenderPassDesc::default();
++            rp.render_width = size;
++            rp.render_height = size;
++            rp.color_count = 1;
++            rp.sample_count = 1;
++            rp.render_mode = RenderMode::Sysmem as u32;
++            rp.colors[0] = att(color, load);
++            if let Some(ds) = ds {
++                rp.has_depth_stencil = 1;
++                rp.depth_stencil = att(ds, load);
++                if let Some(s) = stencil {
++                    use native_metal_schema::attachment_flags as af;
++                    rp.stencil_flags = af::HAS_STENCIL_ACTIONS
++                        | ((s as u32) << af::STENCIL_LOAD_SHIFT)
++                        | ((StoreAction::Store as u32) << af::STENCIL_STORE_SHIFT);
++                }
++            }
++            assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(batch, &rp, core::ptr::null(), 0, 1), NM_V2_OK);
++            assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
++            let mut fence = 0u64;
++            assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
++            assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
++            nm_v2_batch_destroy(batch);
++        };
++        let old = |t: &NmV2ResourceInfo, stencil: bool| {
++            let bytes = t.size_bytes as usize;
++            unsafe { core::ptr::write_bytes(t.cpu_ptr.cast::<u8>(), 0xA5, bytes) };
++            assert_eq!(unsafe { nm_v2_resource_holds_old_picture(dev, t, bytes as u64, 256, 256, 1, u32::from(stencil)) }, NM_V2_OK);
++        };
++        let bytes_of = |t: &NmV2ResourceInfo| unsafe { core::slice::from_raw_parts(t.cpu_ptr.cast::<u8>(), t.size_bytes as usize) };
++        let wiped = |t: &NmV2ResourceInfo| bytes_of(t).iter().all(|&b| b == 0);
++        let untouched = |t: &NmV2ResourceInfo| bytes_of(t).iter().all(|&b| b == 0xA5);
++        let counts = || {
++            let (mut w, mut c) = (0u64, 0u64);
++            assert_eq!(nm_v2_device_old_picture_counts(dev, &mut w, &mut c), NM_V2_OK);
++            (w, c)
++        };
++
++        let color = alloc(PixelFormat::Bgra8Unorm, ImageLayout::Linear, 256 * 256 * 4, 1024);
++        let ds_layout =
++            metal_plan::layout::compute_tiled63_layout(256, 256, PixelFormat::Depth32FloatStencil8 as u16, 1, 1).unwrap();
++        let ds = alloc(PixelFormat::Depth32FloatStencil8, ImageLayout::Tiled6_3, ds_layout.total_bo_bytes, ds_layout.pixel_pitch);
++
++        // Cleared whole: nobody wipes, and it is settled: the next pass may load what this one drew.
++        old(&color, false);
++        old(&ds, true);
++        run(&color, Some(&ds), LoadAction::Clear, Some(LoadAction::Clear), 256);
++        assert!(untouched(&color) && untouched(&ds));
++        assert_eq!(counts(), (0, 2));
++        run(&color, Some(&ds), LoadAction::Load, Some(LoadAction::Load), 256);
++        assert!(untouched(&color) && untouched(&ds));
++        assert_eq!(counts(), (0, 2));
++
++        // Loaded, and "I don't care": a program that looks all the same finds nothing, as in new memory.
++        for load in [LoadAction::Load, LoadAction::DontCare] {
++            old(&color, false);
++            run(&color, None, load, None, 256);
++            assert!(wiped(&color));
++        }
++        // A smaller pass leaves the rest of the picture as it is.
++        old(&color, false);
++        run(&color, None, LoadAction::Clear, None, 128);
++        assert!(wiped(&color));
++        // The depth is cleared, the stencil is not, or nobody spoke of it.
++        for stencil in [Some(LoadAction::Load), None] {
++            old(&ds, true);
++            run(&color, Some(&ds), LoadAction::Clear, stencil, 256);
++            assert!(wiped(&ds));
++        }
++        // A job that does not use it leaves it alone, and the next one settles it.
++        old(&ds, true);
++        run(&color, None, LoadAction::Clear, None, 256);
++        assert!(untouched(&ds));
++        run(&color, Some(&ds), LoadAction::Load, Some(LoadAction::Load), 256);
++        assert!(wiped(&ds));
++
++        // A view has a token of its own; a copy by the processor has no job.
++        old(&color, false);
++        let mut view = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_create_view_with_layout(
++                dev, color.token_id, color.token_generation, color.token_kind, color.token_flags, ResourceKind::Texture2D as u16,
++                ImageLayout::Linear as u16, 0, color.size_bytes, PixelFormat::Bgra8Unorm as u16, 256, 256, 1024, &mut view,
++            ),
++            NM_V2_OK
++        );
++        assert!(wiped(&color));
++        assert_eq!(nm_v2_resource_destroy(dev, view.token_id, view.token_generation, view.token_kind, view.token_flags), NM_V2_OK);
++        old(&color, false);
++        assert_eq!(
++            nm_v2_resource_settle_old_picture(dev, color.token_id, color.token_generation, color.token_kind, color.token_flags),
++            NM_V2_OK
++        );
++        assert!(wiped(&color));
++
++        // Gone with its memory: nobody writes there afterwards.
++        old(&color, false);
++        assert!(unsafe { &*dev }.any_old_picture.load(Ordering::Acquire));
++        for t in [&color, &ds] {
++            assert_eq!(nm_v2_resource_destroy(dev, t.token_id, t.token_generation, t.token_kind, t.token_flags), NM_V2_OK);
++        }
++        assert!(!unsafe { &*dev }.any_old_picture.load(Ordering::Acquire));
+         nm_v2_device_destroy(dev);
+     }
+ 

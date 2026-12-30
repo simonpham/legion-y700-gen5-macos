@@ -147,8 +147,9 @@ Test 40 with level 2: the hang was noticed after 1.4 s and the GPU ran again 22 
 
 ### What counts as a hang
 
-`baldur-gpuhang-mode=2` on the boot line, or `sudo sysctl debug.baldur_gpu_hang_rule=2` in a running system (0 goes back; the default). Code:
-`package/adreno840/BaldurGpuHang.h`, taken over from the port author's 074ea44 (the idea is counhopig's). Not tried on this tablet yet.
+`baldur-gpuhang-mode=2` on the boot line, the everyday setting since 2026-12-30; `sysctl -w debug.baldur_gpu_hang_rule=0` goes back in a running system. Code:
+`package/adreno840/BaldurGpuHang.h`, taken over from the port author's 074ea44 (the idea is counhopig's). Tried with `tools/killtest` (in the notes): computations of 5 and
+9 s finish, which rule 0 threw away after 1.4 s; one of 14 s is stopped after 10,146 ms, and the desktop goes on.
 
 | Rule | A job is a hang when | After it |
 |---|---|---|
@@ -162,11 +163,37 @@ could not tell. The second address in that log, 0x0020108000000a06, was read fro
 
 `BALDUR GpuHang: fence N finished after more than N ms, ... the old rule would have restarted the GPU`.
 
-The price of rule 2: the desktop stands still for up to 10 s when a job really never ends.
+The price of rule 2: the desktop stands still for up to 10 s when a job really never ends. A drawing that hung the chip (patches/nm213/0071) showed the same status word as a
+long shader the whole time, so the word alone cannot tell them apart.
 
 At each hang the log now has the process, its queue and, for the first three of a start, the words of both command lists up to the place where the
 command processor stands. `python3 -I tools/read-gpu-hang.py logs/m3-logN/*/msgbuf.txt` shows them by name. Tests: `adreno840/gpu_hang_rule`,
 `gpu_hang_driver` (the patched driver on a model of the GPU), `gpu_recover`.
+
+## Whose job comes next
+
+The GPU has one line, first come, first served, and WindowServer stands in it like everybody else. `tools/ahead` (in the notes) hands in jobs of 4 ms and measures how
+long a small job of another program takes: 120 ms with 32 of them in front. The whole desktop then stutters, the pointer with it.
+
+`baldur-gpu-order=1`, the everyday setting since 2026-12-30 (`sysctl -w debug.baldur_gpu_order=0` in a running system: as before): a program's job goes into the line only when the GPU has less than 1 ms of work left. Until
+then it waits in the kernel, in the order it came, asleep on the driver's lock (`package/adreno840/BaldurJobOrder.inc`). WindowServer never waits there. How long a job
+will take is guessed from the program's last eight: the shortest decides when the GPU could run dry, the longest how much may stand in front of the desktop
+(`JobOrder.h`). Many small jobs are therefore in the line at once, of large ones the running one and at most one more.
+
+A game with one thread stands in that wait itself, and what it stands it cannot calculate: with five jobs a picture it came from 122.7 to 73.1 pictures a second
+(`tools/ahead/gameloop`, and `glloop` for OpenGL, whose flush always waits until the job is in the line). So a program whose job finds the line empty after it had to wait gets a
+longer lead: by the time the GPU stood still, at most by what its jobs had waited, 8 ms in all, and it loses 1 us of it each millisecond. Programs that keep the GPU busy never
+get one, so the desktop's wait behind them stays short.
+
+Measured on 2026-12-30: behind 32 jobs of 4 ms the desktop's job takes 6.5 ms instead of 131, 8.4 at most. Chrome scrolling next to such a program shows 142 pictures with 2 late,
+not 51 with 46 late. Next to jobs of 12 ms it is 53 with 46 late: nothing interrupts a job that runs. The game loops keep their pace (122.8 and 122.3, 124.6 and 124.6, 84.5 and
+83.3, 82.6 and 82.7 pictures a second, OpenGL the same), except one with jobs of 0.2 to 5 ms in turn: 122.8 and 115.1.
+
+Jobs that wait have no fence yet, so fences still end in the order they were given, and a picture still reaches WindowServer only once its job is in the line. The other way,
+a second line that the GPU changes to in the middle of a job, needs an order between programs that Metal does not tell, and a save area of 20 MB for each line.
+
+`sysctl -n debug.baldur_gpu_waits`: how long programs' jobs waited, and WindowServer's took from handing in to done, since `debug.baldur_gpu_order` was written last. Tests: `adreno840/job_order` (a
+GPU, games and a desktop on a clock), `adreno840/job_order_wait` (the waiting itself, with real threads).
 
 **Who uses the GPU.** `sysctl -n debug.baldur_gpu_programs` lists each program's GPU time since the start (`package/adreno840/GpuUse.h`), also of programs that
 write nothing in the log. `lab.sh` saves it with each round; `tools/gpu-programs.py EARLIER LATER` shows the shares between two of them. The times are the driver's

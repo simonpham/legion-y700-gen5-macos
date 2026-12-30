@@ -845,15 +845,14 @@ int baldur_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
 
   switch (h.type) {
   case cc("esup"): {
-    Plist *p = new Plist();
+    auto *p = new PlistMessage<2048>();
     if (!p) { sendStatus(*cb, h, kNoMemory); break; }
-    uint8_t b[2048];
     const int root = enc::supportedProperties(*p, s->settings.hevc);
-    Writer w(b, sizeof b);
+    Writer w(p->bytes, sizeof p->bytes);
     w.header(h.type, FlagReply, h.uuid, h.request);
     w.s32(cc(",err"), 0);
     w.plist(cc(",sup"), *p, root);
-    sendWriter(*cb, w, b);
+    sendWriter(*cb, w, p->bytes);
     delete p;
     break;
   }

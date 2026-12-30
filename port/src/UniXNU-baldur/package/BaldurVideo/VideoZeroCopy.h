@@ -93,10 +93,17 @@ struct Slots {
                  uint32_t size = vsmmu::kZeroCopyBytes)
   {
     if (activeCount() != 0) return false;
+    clear();
     window = deriveWindow(bufferBytes, base, size);
+    return window.count > 0;
+  }
+
+  // BALDUR: everything back to empty, in place. "slots = Slots{}" builds 3.6 KiB on the stack first, and a kernel stack has 16.
+  void clear()
+  {
+    window = Window{};
     clock = hits = misses = evictions = restored = leaked = tlbFailures = 0;
     for (auto &e : entries) e = Slot{};
-    return window.count > 0;
   }
 
   // Keyed strictly by retained IOMemoryDescriptor* (plus offset/bytes), never

@@ -910,7 +910,7 @@ int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::Inpu
   return rc;
 }
 void inventory(Client *c,const Header &h) {
-  Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[4096];int entries[sm8750video::caps::kCodecCount]={};
+  auto *p=new PlistMessage<4096>();if(!p){status(c,h,kNoMemory);return;}int entries[sm8750video::caps::kCodecCount]={};
   const bool ready=baldur_video_native_ready();
   unsigned n=0;
   if(h.type==cc("decs")&&ready){
@@ -920,7 +920,7 @@ void inventory(Client *c,const Header &h) {
     n=baldur_video_vtenc_inventory(p,entries,sizeof(entries)/sizeof(entries[0]));
   }
   const int list=p->array(entries,n);
-  Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.plist(h.type==cc("decs")?cc(",dec"):cc(",enc"),*p,list);w.u32(cc(",ver"),6);send(c,w,b);delete p;
+  Writer w(p->bytes,sizeof p->bytes);w.header(h.type,FlagReply,h.uuid,h.request);w.plist(h.type==cc("decs")?cc(",dec"):cc(",enc"),*p,list);w.u32(cc(",ver"),6);send(c,w,p->bytes);delete p;
   baldur_video_log("vt: inventory version6 avc1 hvc1 vp09 av01 ready %u count %u rating400 (pid %d)",unsigned(ready),n,c->pid);
 }
 void capabilities(Client *c,const Header &h,const uint8_t *m,uint32_t n){
@@ -928,9 +928,9 @@ void capabilities(Client *c,const Header &h,const uint8_t *m,uint32_t n){
   const sm8750video::caps::CodecCaps *ccaps = paramS32(m,n,cc(",cod"),codec) ? sm8750video::caps::findByFourcc(uint32_t(codec)) : nullptr;
   const bool supported=ccaps&&paramS32(m,n,cc(",ver"),version)&&version==6&&baldur_video_native_ready();
   if(!supported){status(c,h,kUnsupported);return;}
-  Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[2048];
-  const int root=contract::capabilities(*p,*ccaps);Writer w(b,sizeof b);
-  w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",dca"),*p,root);send(c,w,b);delete p;
+  auto *p=new PlistMessage<2048>();if(!p){status(c,h,kNoMemory);return;}
+  const int root=contract::capabilities(*p,*ccaps);Writer w(p->bytes,sizeof p->bytes);
+  w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",dca"),*p,root);send(c,w,p->bytes);delete p;
   baldur_video_log("vt: dcap codec %08x version6 maxLevel %u maxBits %u (pid %d)",
         uint32_t(codec),ccaps->maxLevel,ccaps->maxBitDepth,c->pid);
 }

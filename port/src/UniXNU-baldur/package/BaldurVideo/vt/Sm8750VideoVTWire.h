@@ -253,6 +253,12 @@ private:
     int fail() { failed = true; return -1; }
 };
 
+// A reply and the bytes it is written into, in one allocation: the larger ones do not belong on a kernel stack of 16 KiB.
+template <uint32_t N>
+struct PlistMessage : Plist {
+  uint8_t bytes[N];
+};
+
 // A message being written: the 'vtpv' header, then parameters. ok() is false once anything did not fit.
 class Writer {
 public:

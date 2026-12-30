@@ -894,7 +894,7 @@ class Bringup {
     }
     if (l.extSlots.window.count) {
       zcIova.give(l.extSlots.window.base, l.extSlots.window.size);
-      l.extSlots = zerocopy::Slots{};
+      l.extSlots.clear();
     }
     const int rc = unmapArena(l, dmaHeld);   // BALDUR: without the table there is nothing to synchronize
     (void)retune();

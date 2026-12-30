@@ -28,6 +28,7 @@ All paths in the tables start at `src/UniXNU-baldur/package/`, unless they begin
 - The arguments below are read from the kernel's boot arguments. `patches/xnu-12377/0112-baldur-more-boot-args.patch` adds a second line for them
   (`baldur-boot-args` in `board.toml`), because Apple's own is short.
 - C files need `-mkernel` on arm64e. Without it the first call from C++ panics; `tools/check-pac.py` finds such objects.
+- A kernel thread's stack has 16 KiB for the whole chain of calls. `tools/check-stack.py KERNEL` names every function of ours that takes more than 3000 bytes for itself.
 
 **Levels.** Almost every driver has one main argument: `0` or absent does nothing at all, `1` looks at the hardware and changes nothing or next to
 nothing, `2` works. Exceptions stand in the table. Start at 1.

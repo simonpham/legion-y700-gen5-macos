@@ -1,14 +1,16 @@
 # 🗺️ Roadmap
 
-What I'm working on, in order. What works today is in the [README](README.md#-what-works-what-doesnt).
+What I'm working on, in order. What works today is in the [README](README.md#-what-works-what-doesnt). Every piece has its own [issue](https://github.com/simonpham/legion-y700-gen5-macos/issues).
 
 ## Now
 
-- 😴 **Real sleep.** macOS itself goes to sleep, as on every Mac, for 15 minutes at a time. It still takes 0.6 W. Next: the Wi-Fi radio off meanwhile, then the chip's main supply.
-- 🔋 **Less power with the screen on.** Every wake-up of a core now has a name. The biggest ones go first.
+- 🎮 **Games.** Metal and OpenGL so complete that real games run, and keep their speed.
+- 📼 **Making videos.** The chip has an encoder. macOS still does that work on the processors.
 
 ## Next
 
+- 😴 **Real sleep.** macOS itself goes to sleep, as on every Mac, for 15 minutes at a time. It still takes 0.6 W. Next: the Wi-Fi radio off meanwhile, then the chip's main supply.
+- 🔋 **Less power with the screen on.** Every wake-up of a core now has a name. The biggest ones go first.
 - 🎬 Films at a lower graphics clock
 - 🖥️ The second monitor: no copy of each picture, 60 Hz and more, sound, smooth dragging
 - 🧲 A magnetic cover as a lid
@@ -18,8 +20,7 @@ What I'm working on, in order. What works today is in the [README](README.md#-wh
 
 ## Later, or with your help
 
-- 🧠 Mesh shaders and indirect command buffers in the Metal driver
-- 📼 The chip's video encoder
+- 🧠 Mesh shaders, tessellation and indirect command buffers in the Metal driver
 - 🖊️ Pen, light ring, NFC, microSD
 
 ## Not going to happen

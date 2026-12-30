@@ -64,7 +64,7 @@ Last update: 30 December 2026.
 | ✅ | Refresh rate | 60, 90, 120 and 165 Hz, all four used by hand |
 | ✅ | Metal on the Adreno 840 | Safari, Chrome, [Lumide](https://lumide.dev). WebGL: 96 of 96 drawing tests right |
 | ✅ | Recovery from a graphics hang | The desktop and all programs stay |
-| 🟡 | Special graphics programs | Mesh shaders and indirect command buffers are missing |
+| 🟡 | Special graphics programs | Mesh shaders, tessellation and indirect command buffers are missing |
 | 🟡 | HDR films | They play. Whether the colours are right is not judged yet |
 | 🟡 | Text recognition in photos | Works, on the processors |
 | ❌ | True Tone | |

@@ -1,0 +1,45 @@
+name: ✨ Idea
+description: Something the port should learn.
+title: "[FEAT] "
+labels: ["enhancement", "needs triage"]
+body:
+
+  - type: markdown
+    attributes:
+      value: |
+        Please [search the issues](https://github.com/simonpham/legion-y700-gen5-macos/issues?q=is%3Aissue) first, and give a 👍 to one that's already there: that's how I see what matters most.
+
+        Write in your own language if that's easier.
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: What the port should do, and what it would help you with.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: The part of the port it is about. (optional)
+      options:
+        - Install, backup and building the image
+        - Starting, restarting and crashes
+        - Graphics, games and OpenGL
+        - Films, video and cameras
+        - Screen and monitor
+        - Touch, pen, keyboard and buttons
+        - Speakers and microphones
+        - Wi-Fi, Bluetooth and AirDrop
+        - USB, storage and memory
+        - Battery, heat and sleep
+        - Documentation
+        - Something else
+
+  - type: textarea
+    id: elsewhere
+    attributes:
+      label: Seen elsewhere
+      description: Another port, driver or document that does it, with a link.

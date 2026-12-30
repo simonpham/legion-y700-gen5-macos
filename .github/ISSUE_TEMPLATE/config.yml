@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 📖 Getting started
+    url: https://github.com/simonpham/legion-y700-gen5-macos/blob/HEAD/docs/getting-started.md
+    about: What can go wrong, what you need, and the way to a first start.
+  - name: 🚦 What works, what doesn't
+    url: https://github.com/simonpham/legion-y700-gen5-macos#-what-works-what-doesnt
+    about: Known gaps are listed here, so you don't have to report them.

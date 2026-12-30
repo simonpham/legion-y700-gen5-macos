@@ -1,0 +1,83 @@
+name: 🐛 Bug report
+description: Something in the port doesn't work the way it should.
+title: "[BUG] "
+labels: ["bug", "needs triage"]
+body:
+
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this 🙏 Only **What happened** is required. Fill in the rest if you can, it helps.
+
+        Write in your own language if that's easier. I'll translate.
+
+        Please [search the issues](https://github.com/simonpham/legion-y700-gen5-macos/issues?q=is%3Aissue) first: someone may have hit it already.
+
+        ⚠️ **Remove private things from logs and pictures first:** the serial number, addresses, Wi-Fi and device names.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead. A sentence or two is fine.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: The part of the port it is about.
+      options:
+        - Install, backup and building the image
+        - Starting, restarting and crashes
+        - Graphics, games and OpenGL
+        - Films, video and cameras
+        - Screen and monitor
+        - Touch, pen, keyboard and buttons
+        - Speakers and microphones
+        - Wi-Fi, Bluetooth and AirDrop
+        - USB, storage and memory
+        - Battery, heat and sleep
+        - Documentation
+        - Something else
+
+  - type: dropdown
+    id: tablet
+    attributes:
+      label: Tablet
+      options:
+        - TB323FU, Chinese firmware
+        - TB323FU, converted to the global firmware
+        - Another tablet
+
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: The firmware, and the commit you built from.
+      placeholder: "18.0.12.187 · 9d552b2"
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps that shows it.
+      placeholder: |
+        1. Start macOS
+        2. Open …
+        3. See …
+
+  - type: checkboxes
+    id: regression
+    attributes:
+      label: Regression
+      options:
+        - label: It worked in an earlier build.
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: |
+        The kernel's log helps most: `bash port/tools/pull-log.sh 1` fetches it, `port/logs/m3-log1` has it as text. Pictures are welcome too.

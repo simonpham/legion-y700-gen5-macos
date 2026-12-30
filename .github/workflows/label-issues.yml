@@ -1,0 +1,84 @@
+# Labels an issue from its form: the area, another tablet, and whether it's a
+# regression. Runs when an issue is opened or edited. It only removes
+# area: …, other tablet and regression labels the form no longer asks for, so
+# labels set by hand stay. A closed issue loses the labels that say what it
+# waits for.
+name: Label issues
+
+on:
+  issues:
+    types: [opened, edited, closed]
+
+permissions:
+  issues: write
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const areas = {
+              'Install, backup and building the image': 'area: install',
+              'Starting, restarting and crashes': 'area: start',
+              'Graphics, games and OpenGL': 'area: graphics',
+              'Films, video and cameras': 'area: video',
+              'Screen and monitor': 'area: display',
+              'Touch, pen, keyboard and buttons': 'area: input',
+              'Speakers and microphones': 'area: sound',
+              'Wi-Fi, Bluetooth and AirDrop': 'area: wireless',
+              'USB, storage and memory': 'area: hardware',
+              'Battery, heat and sleep': 'area: power',
+              'Documentation': 'documentation',
+            };
+
+            const issue = context.payload.issue;
+            const body = issue.body || '';
+            const current = issue.labels.map((label) => label.name);
+            const target = { owner: context.repo.owner, repo: context.repo.repo, issue_number: issue.number };
+
+            const change = async (toAdd, toRemove) => {
+              if (toAdd.length > 0) {
+                await github.rest.issues.addLabels({ ...target, labels: toAdd });
+              }
+              for (const name of toRemove) {
+                await github.rest.issues.removeLabel({ ...target, name });
+              }
+              core.info(`Added: ${toAdd.join(', ') || 'none'}. Removed: ${toRemove.join(', ') || 'none'}.`);
+            };
+
+            if (context.payload.action === 'closed') {
+              const waiting = ['wip', 'needs triage', 'needs info', 'needs tablet'];
+              await change([], current.filter((name) => waiting.includes(name)));
+              return;
+            }
+
+            // A form's answer sits under its "### Label" heading.
+            const answer = (heading) => {
+              const match = body.match(
+                new RegExp(`###\\s*${heading}\\s*\\n+([\\s\\S]*?)(?=\\n###\\s|$)`),
+              );
+              return match ? match[1].trim() : '';
+            };
+
+            // An issue not from a form (no answers at all) is left alone.
+            if (!answer('Area') && !answer('Tablet')) {
+              core.info('No form answers found; leaving the labels as they are.');
+              return;
+            }
+
+            const wanted = new Set();
+            const area = areas[answer('Area')];
+            if (area) wanted.add(area);
+            if (answer('Tablet') === 'Another tablet') wanted.add('other tablet');
+            if (/- \[x\] It worked in an earlier build/i.test(answer('Regression'))) {
+              wanted.add('regression');
+            }
+
+            const managed = (name) =>
+              name.startsWith('area: ') || name === 'other tablet' || name === 'regression';
+            await change(
+              [...wanted].filter((name) => !current.includes(name)),
+              current.filter((name) => managed(name) && !wanted.has(name)),
+            );

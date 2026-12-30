@@ -262,7 +262,14 @@ answer still switches the chip off. The way is upstream's; `tests/enc_host.cpp` 
 and corrected that when a full-range picture came (`420f`, what cameras give). Whether this firmware takes a correction after the start is not known. Now it starts when the first
 picture is there, and with that picture's range. Programs that never ask to prepare always took this way. A film that changes its range in the middle still sends the correction.
 
-Open: nezha also sends limits for the quantiser; we do not. The 10-bit sizes have no second source.
+**Quantiser limits: only when a program asks for a quality.** Nezha always sends the widest range, 1 to 51, for low bit rates. Whether this firmware needs that shows the test
+at 1 Mbit/s below. The setting that nezha calls critical, rate control by time stamps switched off, we send as well.
+
+**The first run on the tablet** is one command, `tools/live/encoder.sh` (in the repository around this one): eleven cases from the software encoder to 4K, H.264 and HEVC, 8 and
+10 bit, limited and full range, 12 and 1 Mbit/s. It stops at the first one that goes wrong. `tools/live/encoder.sh mac` runs the same on a Mac: all eleven right with Apple's
+encoder, and a film with the wrong range is found.
+
+Open: the 10-bit sizes have no second source.
 
 Without this encoder macOS has only a very slow one for HEVC: `hevc.vcp` made 4 to 5 pictures a second at 1080p on this Mac.
 
@@ -270,7 +277,7 @@ Without this encoder macOS has only a very slow one for HEVC: `hevc.vcp` made 4 
 
 `baldur-video-test --sandbox` is the comparison above from inside a sandbox that forbids the driver. It enters the sandbox first: a program that has asked VideoToolbox once
 keeps the answer, and the result would mean nothing. `baldur-film-test` makes a long film from a short clip (`--long`), encodes with one kind of encoder and no other
-(`--encode`), reads two films back with the software decoder and compares every picture (`--compare`), measures watts while a command runs (`--meter`), and tests the HDR formats and
+(`--encode`, HEVC or H.264, limited or full range), reads two films back with the software decoder and compares every picture (`--compare`), measures watts while a command runs (`--meter`), and tests the HDR formats and
 a movie layer (`--layers`). **`avconvert` copies a film that already has the wanted codec and size**, so an HEVC source would pass without any encoder; the
 round therefore starts from H.264 and from 4K, and `--compare` calls a copied film a failure. On this Mac all of it passes with Apple's hardware.
 

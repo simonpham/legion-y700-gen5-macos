@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // What an export and a player need, for a test nobody watches (package/BaldurDesktop/lab.sh, baldur-lab-video=1). One line per result.
 //   --long OUT SECONDS CLIP                    the clip again and again until it is that long, without decoding or encoding anything
-//   --encode hardware|software SRC OUT [MBIT]  decodes SRC and encodes it as HEVC (10 bit stays 10 bit), with that kind of encoder and no other
+//   --encode hardware|software SRC OUT [MBIT] [h264] [full]
+//                                              decodes SRC and encodes it as HEVC (10 bit stays 10 bit) or H.264, with that kind of encoder and no other;
+//                                              full: the pictures use the whole range of values, as a camera's do, and the new film has to say so
 //   --compare SRC NEW [DB]                     reads both back with macOS's software decoder: codec, size, count and times of the pictures, and how far
 //                                              each picture is from its source (PSNR of the luma); right if none is below DB (default 30). With DB 0 the
 //                                              size may be another one, and only the pictures' count, times and that they can be decoded matter
@@ -104,15 +106,16 @@ static void encoded(void *context, void *frame, OSStatus status, VTEncodeInfoFla
     [queue.lock unlock];
 }
 
-static int encode(bool hardware, NSString *from, NSString *to, double megabits)
+static int encode(bool hardware, NSString *from, NSString *to, double megabits, bool h264, bool full)
 {
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:from] options:nil];
     AVAssetTrack *track = trackOf(asset);
     if (!track) return fail("the film has no picture track", nil, 0);
     CMFormatDescriptionRef about = (__bridge CMFormatDescriptionRef)track.formatDescriptions.firstObject;
-    const bool deep = isDeep(about);
+    const bool deep = isDeep(about) && !h264;
     const CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(about);
-    const uint32_t format = deep ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    const uint32_t format = deep ? (full ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+                                 : (full ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
     AVAssetReader *keep = nil;
     AVAssetReaderTrackOutput *pictures = readerOf(asset, track, @{(id)kCVPixelBufferPixelFormatTypeKey: @(format), (id)kCVPixelBufferIOSurfacePropertiesKey: @{}}, &keep);
     if (!pictures) return fail("reading the film", keep.error, 0);
@@ -121,12 +124,12 @@ static int encode(bool hardware, NSString *from, NSString *to, double megabits)
     NSDictionary *which = hardware ? @{(id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES}
                                    : @{(id)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @NO};
     VTCompressionSessionRef session = NULL;
-    OSStatus status = VTCompressionSessionCreate(NULL, size.width, size.height, kCMVideoCodecType_HEVC, (__bridge CFDictionaryRef)which,
+    OSStatus status = VTCompressionSessionCreate(NULL, size.width, size.height, h264 ? kCMVideoCodecType_H264 : kCMVideoCodecType_HEVC, (__bridge CFDictionaryRef)which,
         (__bridge CFDictionaryRef)@{(id)kCVPixelBufferPixelFormatTypeKey: @(format)}, NULL, encoded, (__bridge void *)queue, &session);
     if (status) return fail(hardware ? "macOS gives no hardware encoder" : "macOS gives no software encoder", nil, status);
     const float rate = track.nominalFrameRate > 0 ? track.nominalFrameRate : 30;
     const struct {CFStringRef key; CFTypeRef value;} settings[] = {
-        {kVTCompressionPropertyKey_ProfileLevel, deep ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel},
+        {kVTCompressionPropertyKey_ProfileLevel, h264 ? kVTProfileLevel_H264_High_AutoLevel : deep ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel},
         {kVTCompressionPropertyKey_AverageBitRate, (__bridge CFTypeRef)@(megabits * 1e6)}, {kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFTypeRef)@(rate)},
         {kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFTypeRef)@60}, {kVTCompressionPropertyKey_RealTime, kCFBooleanFalse},
         {kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse}};
@@ -142,6 +145,7 @@ static int encode(bool hardware, NSString *from, NSString *to, double megabits)
     AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:to] fileType:AVFileTypeQuickTimeMovie error:&error];
     AVAssetWriterInput *input = nil;
     const char *trouble = NULL;
+    bool saysFull = false;
     size_t in = 0, out = 0, bytes = 0;
     const double start = now();
     for (bool more = true, finished = false; !trouble && (more || !finished || queue.samples.count);) @autoreleasepool {
@@ -167,6 +171,7 @@ static int encode(bool hardware, NSString *from, NSString *to, double megabits)
         for (id one in ready) {
             CMSampleBufferRef sample = (__bridge CMSampleBufferRef)one;
             if (!input) {
+                saysFull = CMFormatDescriptionGetExtension(CMSampleBufferGetFormatDescription(sample), kCMFormatDescriptionExtension_FullRangeVideo) == kCFBooleanTrue;
                 input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:nil sourceFormatHint:CMSampleBufferGetFormatDescription(sample)];
                 if (!writer || ![writer canAddInput:input]) {trouble = "the pictures do not fit into a film"; break;}
                 [writer addInput:input];
@@ -188,12 +193,13 @@ static int encode(bool hardware, NSString *from, NSString *to, double megabits)
         dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 30 * (int64_t)NSEC_PER_SEC));
         if (writer.status != AVAssetWriterStatusCompleted) trouble = "finishing the film", error = writer.error;
     }
-    printf("encode %s: %s, hardware %d, %dx%d %d bit: %zu pictures in, %zu out, %zu dropped, %.2f s, %.0f pictures/s, %.1f Mbit/s of %.1f asked\n", hardware ? "hardware" : "software",
-           name ? [(__bridge id)name description].UTF8String : "no name", real == kCFBooleanTrue, size.width, size.height, deep ? 10 : 8, in, out, queue.dropped, took, (double)in / took,
+    printf("encode %s %s%s: %s, hardware %d, %dx%d %d bit: %zu pictures in, %zu out, %zu dropped, %.2f s, %.0f pictures/s, %.1f Mbit/s of %.1f asked\n", hardware ? "hardware" : "software",
+           h264 ? "H.264" : "HEVC", full ? " full range" : "", name ? [(__bridge id)name description].UTF8String : "no name", real == kCFBooleanTrue, size.width, size.height, deep ? 10 : 8, in, out, queue.dropped, took, (double)in / took,
            out ? (double)bytes * 8 / ((double)out / rate) / 1e6 : 0, megabits);
     if (name) CFRelease(name);
     if (real) CFRelease(real);
     if (trouble) return fail(trouble, error, status);
+    if (saysFull != full) return fail(full ? "the new film does not say that it uses the full range" : "the new film says full range", nil, 0);
     return in && in == out && !queue.dropped ? 0 : fail("pictures are missing", nil, 0);
 }
 
@@ -523,11 +529,14 @@ int main(int argc, char **argv)
         if ([what isEqual:@"--long"] && n == 4) return makeLong(words[1], words[2].doubleValue, words[3]);
         signal(SIGALRM, tooLong);
         if ([what isEqual:@"--encode"]) alarm(85);           // a call of the encoder that never returns must not outlive its test
-        if ([what isEqual:@"--encode"] && (n == 4 || n == 5)) return encode([words[1] isEqual:@"hardware"], words[2], words[3], n == 5 ? words[4].doubleValue : 12);
+        if ([what isEqual:@"--encode"] && n >= 4) {
+            const double asked = n > 4 ? words[4].doubleValue : 0;
+            return encode([words[1] isEqual:@"hardware"], words[2], words[3], asked > 0 ? asked : 12, [words containsObject:@"h264"], [words containsObject:@"full"]);
+        }
         if ([what isEqual:@"--compare"] && (n == 3 || n == 4)) return compare(words[1], words[2], n == 4 ? words[3].doubleValue : 30);
         if ([what isEqual:@"--meter"] && n >= 2) return meter(argv + 2);
         if ([what isEqual:@"--layers"]) return layers();
-        puts("usage: baldur-film-test --long OUT SECONDS CLIP | --encode hardware|software SRC OUT [MBIT] | --compare SRC NEW [DB] | --meter COMMAND ... | --layers");
+        puts("usage: baldur-film-test --long OUT SECONDS CLIP | --encode hardware|software SRC OUT [MBIT] [h264] [full] | --compare SRC NEW [DB] | --meter COMMAND ... | --layers");
         return 2;
     }
 }

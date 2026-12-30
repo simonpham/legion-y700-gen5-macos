@@ -61,7 +61,7 @@ Last update: 29 December 2026.
 |---|---|---|
 | ✅ | Display, brightness, automatic brightness | |
 | ✅ | Rotation | Turns over by itself. Upright too, if you allow it in Y700.app |
-| ✅ | Refresh rate | 120 Hz used by hand, 60, 90 and 165 Hz in tests |
+| ✅ | Refresh rate | 60, 90, 120 and 165 Hz, all four used by hand |
 | ✅ | Metal on the Adreno 840 | Safari, Chrome, WebGL: 96 of 96 drawing tests right |
 | ✅ | Recovery from a graphics hang | The desktop and all programs stay |
 | 🟡 | Special graphics programs | Mesh shaders and indirect command buffers are missing |

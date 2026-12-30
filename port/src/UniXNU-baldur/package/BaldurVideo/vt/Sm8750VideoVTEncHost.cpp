@@ -8,6 +8,7 @@
 #include <kern/clock.h>
 #include <string.h>
 #include "BaldurVideoLog.h"
+#include "BaldurVideoGpu.h"
 #include "Sm8750VideoVTEncHost.h"
 #include "Sm8750VideoVTEncoder.h"
 #include "Sm8750VideoVTCallerSurface.h"
@@ -71,6 +72,7 @@ struct FrameSlot {
   bool fullRange = false;
   uint32_t dynBitrate = 0;
   int32_t dynGop = -1;
+  baldurvideo::GpuPicture gpu;   // BALDUR: who may still draw it
 };
 
 struct EncHostSession {
@@ -114,6 +116,7 @@ struct EncHostSession {
   uint64_t nextSerial = 0;
   unsigned pendingCount = 0;
   unsigned framesIn = 0, framesOut = 0;
+  unsigned gpuLate = 0;          // BALDUR: pictures taken although the GPU was not done
   bool completeWanted = false;
   uint64_t completeRequest = 0;
 
@@ -162,6 +165,16 @@ void noteFailure(EncHostSession *s, uint32_t stage, int err)
 // -----------------------------------------------------------------------------
 // The client's input IOSurface, read inside IOSurface's read-only device lock.
 // -----------------------------------------------------------------------------
+bool fullRangeFormat(uint32_t format) { return format == cc("420f") || format == cc("xf20"); }
+
+bool fullRangeSurface(EncHostSession *s, uint32_t id)
+{
+  sm8750video::vtsurface::Caller c;
+  const bool full = sm8750video::vtsurface::resolve(s->cb.task, id, c) && fullRangeFormat(c.layout.format);
+  sm8750video::vtsurface::release(c);
+  return full;
+}
+
 bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_t rawCap, bool &surfFullRange)
 {
   surfFullRange = false;
@@ -224,7 +237,7 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
     ok = src && map->getLength() >= v.size && enc::copySurfaceToRaw(v, src, s->geom, rawDst, rawCap);
     OSSafeReleaseNULL(map);
 #endif
-    if (ok) surfFullRange = (v.format == cc("420f") || v.format == cc("xf20"));
+    if (ok) surfFullRange = fullRangeFormat(v.format);
     sm8750video::vtsurface::unlock(c);
     }
     c.memory->complete();
@@ -514,6 +527,12 @@ void encWorker(void *arg, wait_result_t)
     IOLockUnlock(s->lock);
     if (q) {
       if (!s->nativePrepared) {
+        // BALDUR: the firmware's only start, with the first picture in hand: its range belongs into the settings the firmware starts with. Upstream
+        // starts at "prepare to encode", before any picture, and corrects the range afterwards.
+        const bool full = fullRangeSurface(s, nextIn.surfaceId);
+        IOLockLock(s->lock);
+        s->settings.fullRange = s->hfiFullRange = full;
+        IOLockUnlock(s->lock);
         const int prepErr = ensureNativePrepared(s);
         if (prepErr) { noteFailure(s, 53, prepErr); break; }
       }
@@ -523,6 +542,9 @@ void encWorker(void *arg, wait_result_t)
       if (acq < 0) { noteFailure(s, 54, acq); break; }
       if (acq == 0) {
         bool surfFullRange = false;
+        if (!nextIn.gpu.finished(nowMs, [] { IOSleep(1); }) && !(s->gpuLate++ & 63u))
+          baldur_video_log("vt: the GPU was not done with a picture after %llu ms, pid %d (%u so far)",
+                (unsigned long long)baldurvideo::GpuPicture::kLongestMs, s->cb.pid, s->gpuLate);
         const bool copied = readSurfaceIntoRaw(s, nextIn.surfaceId, rawDst, rawCap, surfFullRange);
         if (!copied) {
           baldur_video_native_enc_abort_input(s->native, rawIdx);
@@ -876,7 +898,7 @@ int baldur_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       break;
     }
     IOLockLock(s->lock);
-    const bool profileLocked = s->nativePrepared;
+    const bool profileLocked = s->workerRunning;   // BALDUR: it starts the firmware
     const int rc = s->settings.applyProperty(key, pv, pv.topObject, profileLocked);
     if (!rc && s->nativePrepared) {
       if (!strcmp(key, "AverageBitRate") || !strcmp(key, "ConstantBitRate"))
@@ -898,7 +920,7 @@ int baldur_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     }
     int firstRc = 0;
     IOLockLock(s->lock);
-    const bool profileLocked = s->nativePrepared;
+    const bool profileLocked = s->workerRunning;   // BALDUR: it starts the firmware
     const bool walked = pv.forEachDict(pv.topObject, [&](const char *key, uint64_t valRef) {
       const int rc = s->settings.applyProperty(key, pv, valRef, profileLocked);
       // Ignore unsupported optional keys in bulk set unless a known key is malformed or locked.
@@ -992,8 +1014,6 @@ int baldur_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     const bool ready = s->startedSession && !s->stopping && !s->firstError;
     IOLockUnlock(s->lock);
     if (!ready) { sendStatus(*cb, h, kBadState); break; }
-    const int prepErr = ensureNativePrepared(s);
-    if (prepErr) { sendStatus(*cb, h, prepErr); break; }
     if (!startEncWorker(s)) { sendStatus(*cb, h, kNoMemory); break; }
     sendStatus(*cb, h, 0);
     break;
@@ -1040,6 +1060,7 @@ int baldur_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     slot->dur = dur;
     memcpy(slot->inputUuid, uuiParam.value, 16);
     slot->surfaceId = surfaces[0];
+    slot->gpu.note();
     slot->serial = ++s->nextSerial;
     slot->forceKeyFrame = forceKey;
     slot->dynBitrate = s->pendingDynBitrate;

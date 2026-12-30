@@ -217,6 +217,7 @@ struct MockOwner {
   uint32_t rx[hfi::kBufferWords] = {};
   uint32_t watchdogSeen = 0;
   int faultRc = 0;
+  struct { uint32_t fsr = 0; } rep;
   std::vector<RecordedPkt> seen;
 
   // Scripted firmware responses.
@@ -241,7 +242,7 @@ struct MockOwner {
     dma.arena = arenaBuf.data();
   }
 
-  int checkFault() const { return faultRc; }
+  int checkFault() const { return faultRc ? faultRc : rep.fsr ? kErrFault : 0; }
 
   void pushMsg(uint32_t sid, uint32_t type, uint32_t flags, uint32_t port,
                uint32_t payloadInfo, const uint32_t *words, unsigned nWords)
@@ -1144,6 +1145,474 @@ void testVpu4CommandList()
   std::printf("enc_host: the %zu commands of an SM8850 start match the Linux driver's list PASS\n", want.size());
 }
 
+template <class Owner>
+void testSessionErrorRecovery()
+{
+  // 1. Healthy core, mid-stream non-idle session error: STOP/CLOSE isolates only this session;
+  //    peer route remains registered and undisturbed, and STOP session-error-ack is tolerated.
+  {
+    Owner owner;
+    Layout layout;
+    struct Peer {
+      unsigned received = 0;
+      static int receive(void *self, const uint32_t *, uint32_t)
+      {
+        ++static_cast<Peer *>(self)->received;
+        return 0;
+      }
+    } peer;
+    assert(owner.router.add(0x5636ffffu, &peer, &Peer::receive));
+
+    EncSession<Owner> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(begin(enc, owner, layout, 0x56360020u, p) == 0);
+    // A benign system-level message (sid == 0, no error flag) must not spoof session ACKs.
+    owner.pushMsg(0, enc_hfi::kCmdClose, enc_hfi::kFwSuccess, enc_hfi::kPortNone, enc_hfi::kPayloadNone, nullptr, 0);
+    assert(enc.pump() == 0 && !enc.stats.closeAck);
+
+    owner.injectSessionError = true;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 1) == 0);
+    assert(enc.pump() == kErrHfi);
+    assert(enc.stats.rawQueued == 1);
+    assert(enc.sessionRecoverable() && !enc.coreFatal && !owner.router.fatal);
+    assert(peer.received == 0);
+
+    const size_t before = owner.seen.size();
+    owner.failStopOnce = true;
+    assert(enc.shutdown(true) == 0);
+    assert(enc.stats.stopRawAck && enc.stats.stopBsAck && enc.stats.closeAck && !enc.coreFatal);
+    assert(owner.seen.size() == before + 3);
+    assert(owner.seen[before + 0].type == enc_hfi::kCmdStop && owner.seen[before + 0].port == enc_hfi::kPortRaw);
+    assert(owner.seen[before + 1].type == enc_hfi::kCmdStop && owner.seen[before + 1].port == enc_hfi::kPortBitstream);
+    assert(owner.seen[before + 2].type == enc_hfi::kCmdClose && owner.seen[before + 2].port == enc_hfi::kPortNone);
+  }
+
+  // 2. Partial starts: testPartialStart(), testPartialStartSm8850().
+
+  // 3. System HFI error -> coreFatal, router.fatal set, non-recoverable.
+  {
+    Owner owner;
+    Layout layout;
+    EncSession<Owner> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(begin(enc, owner, layout, 0x56360022u, p) == 0);
+    owner.pushMsg(0, 0x05000001u, kHfiFwSystemError, enc_hfi::kPortNone, enc_hfi::kPayloadNone, nullptr, 0);
+    assert(enc.pump() == kErrSysError);
+    assert(enc.coreFatal && owner.router.fatal == kErrSysError && !enc.sessionRecoverable());
+    assert(enc.shutdown(true) != 0);
+  }
+
+  // 3b. A refused command without a session: no STOP/CLOSE for this one, and the router stays usable for the others.
+  {
+    Owner owner;
+    Layout layout;
+    EncSession<Owner> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(begin(enc, owner, layout, 0x56360031u, p) == 0);
+    owner.pushMsg(0, enc_hfi::kCmdOpen, enc_hfi::kFwError, enc_hfi::kPortNone, enc_hfi::kPayloadNone, nullptr, 0);
+    assert(enc.pump() == kErrHfi);
+    assert(!enc.sessionRecoverable() && !owner.router.fatal);
+  }
+
+  // 4. Watchdog interrupt -> coreFatal, non-recoverable.
+  {
+    Owner owner;
+    Layout layout;
+    EncSession<Owner> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(begin(enc, owner, layout, 0x56360023u, p) == 0);
+    owner.ops.intrStatus = 1u << 3;
+    assert(enc.pump() == kErrWatchdog);
+    assert(enc.coreFatal && !enc.sessionRecoverable() && enc.shutdown(true) != 0);
+  }
+
+  // 5. SMMU fault -> non-recoverable.
+  {
+    Owner owner;
+    Layout layout;
+    EncSession<Owner> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(begin(enc, owner, layout, 0x56360024u, p) == 0);
+    owner.rep.fsr = 1;
+    owner.faultRc = kErrFault;
+    assert(enc.pump() == kErrFault);
+    assert(!enc.sessionRecoverable() && enc.shutdown(true) != 0);
+  }
+
+  // 6. Progress timeout -> coreFatal, non-recoverable.
+  {
+    Owner owner;
+    Layout layout;
+    EncSession<Owner> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(begin(enc, owner, layout, 0x56360025u, p) == 0);
+    owner.autoRespondRaw = false;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 2) == 0);
+    owner.hw.now = enc.deadlineUs();
+    assert(enc.pump() == kErrHfiTimeout);
+    assert(enc.coreFatal && !enc.sessionRecoverable() && enc.shutdown(true) != 0);
+  }
+
+  // 7. Out-of-bounds FBD offset -> coreFatal, non-recoverable.
+  {
+    Owner owner;
+    Layout layout;
+    EncSession<Owner> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(begin(enc, owner, layout, 0x56360026u, p) == 0);
+    owner.injectBadBsOffset = true;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 3) == 0);
+    assert(enc.pump() == kErrHfi);
+    assert(enc.coreFatal && !enc.sessionRecoverable() && enc.shutdown(true) != 0);
+  }
+
+  // 8. Malformed HFI subpacket -> coreFatal, non-recoverable.
+  {
+    Owner owner;
+    Layout layout;
+    EncSession<Owner> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(begin(enc, owner, layout, 0x56360027u, p) == 0);
+    uint32_t msg[(kHfiHeaderBytes + kHfiPacketBytes) / 4] = {};
+    hfi::Ids ids;
+    hfi::begin(msg, enc.sessionId, ids);
+    hfi::add(msg, enc_hfi::kCmdStart, enc_hfi::kFwSuccess, enc_hfi::kPayloadNone, nullptr, 0, ids, enc_hfi::kPortRaw);
+    msg[kHfiHeaderBytes / 4] = UINT32_MAX - kHfiHeaderBytes + 1;
+    assert(hfi::write(owner.mem, hfi::kMsgq, msg, msg[0], [] {}) == 0);
+    assert(enc.pump() == kErrHfi);
+    assert(enc.coreFatal && !enc.sessionRecoverable() && enc.shutdown(true) != 0);
+  }
+
+  // 9. Recoverable session error escalates to coreFatal if CLOSE returns SESSION_ERROR.
+  {
+    Owner owner;
+    Layout layout;
+    EncSession<Owner> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(begin(enc, owner, layout, 0x56360028u, p) == 0);
+    owner.injectSessionError = true;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 4) == 0);
+    assert(enc.pump() == kErrHfi && enc.sessionRecoverable());
+    owner.autoRespondClose = false;
+    bool replied = false;
+    owner.hw.onSleep = [&](uint32_t) {
+      if (replied) return;
+      replied = true;
+      owner.pushMsg(enc.sessionId, enc_hfi::kCmdClose, enc_hfi::kFwError, enc_hfi::kPortNone,
+                    enc_hfi::kPayloadNone, nullptr, 0);
+    };
+    assert(enc.shutdown(true) != 0 && enc.coreFatal && !enc.stats.closeAck);
+  }
+
+  // 10. Recoverable session error escalates to coreFatal if CLOSE times out.
+  {
+    Owner owner;
+    Layout layout;
+    EncSession<Owner> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(begin(enc, owner, layout, 0x56360029u, p) == 0);
+    owner.injectSessionError = true;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 5) == 0);
+    assert(enc.pump() == kErrHfi && enc.sessionRecoverable());
+    owner.autoRespondClose = false;
+    assert(enc.shutdown(true) != 0 && enc.coreFatal && !enc.stats.closeAck);
+  }
+
+  // 11. Late session message queued immediately behind CLOSE ACK (beyond pump()'s 64-message batch)
+  //     is caught by shutdown()'s post-CLOSE pump() while the arena is still owned by the core.
+  {
+    Owner owner;
+    Layout layout;
+    struct Peer {
+      unsigned received = 0;
+      static int receive(void *self, const uint32_t *, uint32_t)
+      {
+        ++static_cast<Peer *>(self)->received;
+        return 0;
+      }
+    } peer;
+    assert(owner.router.add(0x5636fffeu, &peer, &Peer::receive));
+
+    EncSession<Owner> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(begin(enc, owner, layout, 0x5636002bu, p) == 0);
+    owner.injectSessionError = true;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 6) == 0);
+    assert(enc.pump() == kErrHfi && enc.sessionRecoverable());
+    owner.autoRespondClose = false;
+    bool replied = false;
+    owner.hw.onSleep = [&](uint32_t) {
+      if (replied) return;
+      replied = true;
+      for (unsigned i = 0; i < 63; ++i)
+        owner.pushMsg(0x5636fffeu, enc_hfi::kCmdStart, enc_hfi::kFwSuccess, enc_hfi::kPortRaw,
+                      enc_hfi::kPayloadNone, nullptr, 0);
+      owner.pushMsg(enc.sessionId, enc_hfi::kCmdClose, enc_hfi::kFwSuccess, enc_hfi::kPortNone,
+                    enc_hfi::kPayloadNone, nullptr, 0);
+      owner.pushMsg(enc.sessionId, 0x04000001u, enc_hfi::kFwError, enc_hfi::kPortRaw,
+                    enc_hfi::kPayloadNone, nullptr, 0);
+    };
+    assert(enc.shutdown(true) == kErrHfi && enc.coreFatal && enc.stats.closeAck);
+    assert(peer.received == 63);
+  }
+
+  // 12. Late SYS_ERROR queued immediately behind CLOSE ACK is caught by post-CLOSE pump() and sets router.fatal.
+  {
+    Owner owner;
+    Layout layout;
+    struct Peer {
+      unsigned received = 0;
+      static int receive(void *self, const uint32_t *, uint32_t)
+      {
+        ++static_cast<Peer *>(self)->received;
+        return 0;
+      }
+    } peer;
+    assert(owner.router.add(0x5636fffdu, &peer, &Peer::receive));
+
+    EncSession<Owner> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(begin(enc, owner, layout, 0x5636002cu, p) == 0);
+    owner.injectSessionError = true;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 7) == 0);
+    assert(enc.pump() == kErrHfi && enc.sessionRecoverable());
+    owner.autoRespondClose = false;
+    bool replied = false;
+    owner.hw.onSleep = [&](uint32_t) {
+      if (replied) return;
+      replied = true;
+      for (unsigned i = 0; i < 63; ++i)
+        owner.pushMsg(0x5636fffdu, enc_hfi::kCmdStart, enc_hfi::kFwSuccess, enc_hfi::kPortRaw,
+                      enc_hfi::kPayloadNone, nullptr, 0);
+      owner.pushMsg(enc.sessionId, enc_hfi::kCmdClose, enc_hfi::kFwSuccess, enc_hfi::kPortNone,
+                    enc_hfi::kPayloadNone, nullptr, 0);
+      owner.pushMsg(0, 0x05000001u, kHfiFwSystemError, enc_hfi::kPortNone,
+                    enc_hfi::kPayloadNone, nullptr, 0);
+    };
+    assert(enc.shutdown(true) == kErrSysError && enc.coreFatal && owner.router.fatal == kErrSysError && enc.stats.closeAck);
+    assert(peer.received == 63);
+  }
+
+  // 13. Unsolicited kCmdStop success (stopPending == 0) before shutdown() fails closed (coreFatal)
+  //     and never marks stopRawAck/stopBsAck.
+  {
+    Owner owner;
+    Layout layout;
+    EncSession<Owner> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(begin(enc, owner, layout, 0x5636002du, p) == 0);
+    owner.pushMsg(enc.sessionId, enc_hfi::kCmdStop, enc_hfi::kFwSuccess, enc_hfi::kPortRaw,
+                  enc_hfi::kPayloadNone, nullptr, 0);
+    assert(enc.pump() == kErrHfi);
+    assert(enc.coreFatal && !enc.stats.stopRawAck && !enc.stats.stopBsAck && !enc.sessionRecoverable());
+    assert(enc.shutdown(true) != 0);
+  }
+
+  // 14. Wrong-port and kPortNone kCmdStop replies during shutdown(true) fail closed (coreFatal).
+  for (uint32_t badPort : {enc_hfi::kPortBitstream, enc_hfi::kPortNone}) {
+    Owner owner;
+    Layout layout;
+    EncSession<Owner> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    assert(begin(enc, owner, layout, 0x5636002eu, p) == 0);
+    owner.injectSessionError = true;
+    uint32_t index = 0, capacity = 0;
+    uint8_t *cpu = nullptr;
+    assert(enc.acquireInput(index, cpu, capacity) == 0);
+    assert(enc.submitInput(index, 8) == 0);
+    assert(enc.pump() == kErrHfi && enc.sessionRecoverable());
+    owner.autoRespondStop = false;
+    bool replied = false;
+    owner.hw.onSleep = [&](uint32_t) {
+      if (replied) return;
+      replied = true;
+      owner.pushMsg(enc.sessionId, enc_hfi::kCmdStop, enc_hfi::kFwSuccess, badPort,
+                    enc_hfi::kPayloadNone, nullptr, 0);
+    };
+    assert(enc.shutdown(true) == kErrHfi && enc.coreFatal && !enc.stats.stopRawAck && !enc.stats.stopBsAck);
+  }
+
+  // 15. Unopened local-reject session (!stats.opened): shutdown(true) skips STOP/CLOSE cleanly on a
+  //     healthy core, yet still runs post-close pump() and catches a queued SYS_ERROR.
+  {
+    Owner owner;
+    Layout layout;
+    EncSession<Owner> enc(owner, layout);
+    EncParams bad;
+    bad.width = 0;
+    bad.height = 0;
+    assert(enc.start(0x5636002fu, bad) == kErrHfi);
+    assert(!enc.stats.opened && enc.sessionRecoverable() && owner.seen.empty());
+    assert(enc.shutdown(true) == 0 && owner.seen.empty() && !enc.coreFatal);
+  }
+  {
+    Owner owner;
+    Layout layout;
+    EncSession<Owner> enc(owner, layout);
+    EncParams bad;
+    bad.width = 0;
+    bad.height = 0;
+    assert(enc.start(0x56360030u, bad) == kErrHfi);
+    assert(!enc.stats.opened && enc.sessionRecoverable());
+    owner.pushMsg(0, 0x05000001u, kHfiFwSystemError, enc_hfi::kPortNone,
+                  enc_hfi::kPayloadNone, nullptr, 0);
+    assert(enc.shutdown(true) == kErrSysError && enc.coreFatal && owner.router.fatal == kErrSysError);
+    assert(owner.seen.empty());
+  }
+
+  std::printf("enc_host: session error recovery PASS\n");
+}
+
+void testPartialStart()
+{
+  // 2. Partial start: RAW accepted, BITSTREAM rejected with kFwError -> shutdown(true) stops both started/sent ports + closes session.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    constexpr uint32_t sid = 0x56360021u;
+    owner.autoRespondStart = false;
+    bool replied = false;
+    owner.hw.onSleep = [&](uint32_t ms) {
+      if (replied || ms != enc_hfi::kPollSleepMs) return;
+      replied = true;
+      owner.pushMsg(sid, enc_hfi::kCmdStart, enc_hfi::kFwSuccess, enc_hfi::kPortRaw, enc_hfi::kPayloadNone, nullptr, 0);
+      owner.pushMsg(sid, enc_hfi::kCmdStart, enc_hfi::kFwError, enc_hfi::kPortBitstream, enc_hfi::kPayloadNone, nullptr, 0);
+    };
+    assert(begin(enc, owner, layout, sid, p) == kErrHfi);
+    assert(enc.stats.startRawAck && !enc.stats.startBsAck && !enc.stats.started && enc.sessionRecoverable());
+    owner.hw.onSleep = nullptr;
+    assert(enc.shutdown(true) == 0);
+    assert(enc.stats.stopRawAck && enc.stats.stopBsAck && enc.stats.closeAck);
+  }
+
+  // 2b. Partial start with reversed reply order: BITSTREAM kFwError arrives BEFORE RAW kFwSuccess (still queued).
+  //     startRawAck/startBsAck are both false when start() fails, yet rawStartSent/bsStartSent ensure STOP fences both ports.
+  {
+    MockOwner<MockHw<false>> owner;
+    Layout layout;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    constexpr uint32_t sid = 0x5636002au;
+    owner.autoRespondStart = false;
+    bool replied = false;
+    owner.hw.onSleep = [&](uint32_t ms) {
+      if (replied || ms != enc_hfi::kPollSleepMs) return;
+      replied = true;
+      owner.pushMsg(sid, enc_hfi::kCmdStart, enc_hfi::kFwError, enc_hfi::kPortBitstream, enc_hfi::kPayloadNone, nullptr, 0);
+      owner.pushMsg(sid, enc_hfi::kCmdStart, enc_hfi::kFwSuccess, enc_hfi::kPortRaw, enc_hfi::kPayloadNone, nullptr, 0);
+    };
+    assert(begin(enc, owner, layout, sid, p) == kErrHfi);
+    assert(!enc.stats.startRawAck && !enc.stats.startBsAck && !enc.stats.started && enc.sessionRecoverable());
+    owner.hw.onSleep = nullptr;
+    const size_t before = owner.seen.size();
+    assert(enc.shutdown(true) == 0);
+    assert(enc.stats.startRawAck && enc.stats.stopRawAck && enc.stats.stopBsAck && enc.stats.closeAck && !enc.coreFatal);
+    assert(owner.seen.size() == before + 3);
+    assert(owner.seen[before + 0].type == enc_hfi::kCmdStop && owner.seen[before + 0].port == enc_hfi::kPortRaw);
+    assert(owner.seen[before + 1].type == enc_hfi::kCmdStop && owner.seen[before + 1].port == enc_hfi::kPortBitstream);
+    assert(owner.seen[before + 2].type == enc_hfi::kCmdClose && owner.seen[before + 2].port == enc_hfi::kPortNone);
+  }
+  std::printf("enc_host: a start refused halfway PASS\n");
+}
+
+// BALDUR: this chip starts RAW alone and waits for the answer. STOP goes only to the ports whose START was sent.
+void testPartialStartSm8850()
+{
+  for (const bool rawRefused : {true, false}) {
+    MockOwnerSm8850 owner;
+    Layout layout;
+    EncSession<MockOwnerSm8850> enc(owner, layout);
+    EncParams p;
+    p.width = 320;
+    p.height = 240;
+    constexpr uint32_t sid = 0x56360140u;
+    owner.autoRespondStart = false;
+    unsigned answered = 0;
+    owner.hw.onSleep = [&](uint32_t ms) {
+      if (ms != enc_hfi::kPollSleepMs || owner.seen.empty()) return;
+      const uint32_t port = owner.seen.back().port;
+      if (owner.seen.back().type != enc_hfi::kCmdStart || answered == port) return;
+      answered = port;
+      const bool refused = (port == enc_hfi::kPortRaw) == rawRefused;
+      owner.pushMsg(sid, enc_hfi::kCmdStart, refused ? enc_hfi::kFwError : enc_hfi::kFwSuccess, port, enc_hfi::kPayloadNone, nullptr, 0);
+    };
+    assert(begin(enc, owner, layout, sid, p) == kErrHfi && enc.sessionRecoverable());
+    owner.hw.onSleep = nullptr;
+    const size_t before = owner.seen.size();
+    assert(enc.shutdown(true) == 0 && enc.stats.closeAck && !enc.coreFatal);
+    assert(owner.seen.size() == before + (rawRefused ? 2 : 3));
+    assert(owner.seen[before].type == enc_hfi::kCmdStop && owner.seen[before].port == enc_hfi::kPortRaw);
+    assert(rawRefused || (owner.seen[before + 1].type == enc_hfi::kCmdStop && owner.seen[before + 1].port == enc_hfi::kPortBitstream));
+    assert(owner.seen.back().type == enc_hfi::kCmdClose);
+  }
+  // The debug settings refused: the session goes on.
+  MockOwnerSm8850 owner;
+  Layout layout;
+  EncSession<MockOwnerSm8850> enc(owner, layout);
+  EncParams p;
+  p.width = 320;
+  p.height = 240;
+  assert(begin(enc, owner, layout, 0x56360141u, p) == 0);
+  owner.pushMsg(0, enc_hfi::kPropDebugLogLevel, enc_hfi::kFwError, enc_hfi::kPortNone, enc_hfi::kPayloadNone, nullptr, 0);
+  assert(enc.pump() == 0 && enc.shutdown() == 0);
+  std::printf("enc_host: a start refused halfway on the SM8850 PASS\n");
+}
+
 } // namespace
 
 int main()
@@ -1162,6 +1631,10 @@ int main()
   testVpu4EncGeometryAndSession();
   testEncSizesAgainstLinux();
   testVpu4CommandList();
+  testSessionErrorRecovery<MockOwner<MockHw<false>>>();
+  testSessionErrorRecovery<MockOwnerSm8850>();
+  testPartialStart();
+  testPartialStartSm8850();
   std::printf("enc_host: ALL PASS\n");
   return 0;
 }

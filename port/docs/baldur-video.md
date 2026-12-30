@@ -249,8 +249,20 @@ No fault found in: the layout of the buffer message (16 words), the property num
 The host test `tests/enc_host.cpp` now holds the sizes against figures that do not come from this code (Linux's own helpers, and nezha's), checks that everything up to 4096 x 2160 in
 10 bit fits the 256 MiB of a session (it does, with nothing to spare), and compares all 38 commands of a start with a list written from Linux: number, port, type, value, order.
 
-Open: the first full-range picture sends new colour information after the start, which the firmware may refuse. Nezha also sends limits for the quantiser; we do not. The 10-bit
-sizes have no second source.
+**It waits for the picture (30 December).** A program sends a picture when its drawing is submitted, not when it is done. The encoder copied it at once, so an export that scales or
+colours its pictures on the GPU could get half of one. Now it keeps the number of the GPU's latest job when a picture arrives and copies only after that job, 250 ms at most
+(`support/BaldurVideoGpu.h`). `tests/vt_enc_host_session.cpp` has a GPU that is still drawing; without the wait it fails. A line `vt: the GPU was not done with a picture` in the
+log means the 250 ms were not enough.
+
+**A refusal ends one session, not the chip (30 December).** If the firmware refused an encoder session, the driver switched the whole video chip off, and every film on the screen
+stopped with it. Now it closes only that session, as the decoder already does: STOP for the ports that were started, then CLOSE. Only a system error, a watchdog, a memory fault or no
+answer still switches the chip off. The way is upstream's; `tests/enc_host.cpp` goes through 15 cases for both chips. In the log: `V11 native enc close session … result 0 error -19`.
+
+**The firmware starts with the first picture (30 December).** A program asks to "prepare" before it has a picture. The driver started the firmware then, told it "limited range",
+and corrected that when a full-range picture came (`420f`, what cameras give). Whether this firmware takes a correction after the start is not known. Now it starts when the first
+picture is there, and with that picture's range. Programs that never ask to prepare always took this way. A film that changes its range in the middle still sends the correction.
+
+Open: nezha also sends limits for the quantiser; we do not. The 10-bit sizes have no second source.
 
 Without this encoder macOS has only a very slow one for HEVC: `hevc.vcp` made 4 to 5 pictures a second at 1080p on this Mac.
 

@@ -5,6 +5,7 @@
 // (both single-chunk and >16 KiB fragmented), ecfr, einv, -enc, busy core (-12915),
 // and explicit rejection of multi-pass/tile messages (-12910).
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
@@ -19,6 +20,7 @@
 #include "vt/Sm8750VideoVTEncHost.h"
 #include "vt/Sm8750VideoVTEncoder.h"
 #include "vt/Sm8750VideoVTCallerSurface.h"
+#include "support/BaldurVideoGpu.h"
 #include "VideoFixture.h"
 #include "HEVCFixture.h"
 
@@ -61,6 +63,7 @@ static unsigned gAcquireBusyCalls = 0;
 static std::vector<std::pair<uint32_t, uint64_t>> gHeldRawQueue;
 static std::vector<uint64_t> gReadyTokens;
 static std::vector<uint32_t> gSubmittedColorInfos;
+static std::vector<uint32_t> gStartColorInfos;       // what each start of the firmware was told
 static std::vector<bool> gSubmittedKeyFrames;
 static IOReturn gNextLockResult = kIOReturnSuccess;
 static unsigned gSubmittedFrames = 0;
@@ -75,6 +78,21 @@ inline uint64_t hostNowUs()
   return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
     std::chrono::steady_clock::now().time_since_epoch()).count());
 }
+
+// The GPU: a program sends its picture when the drawing is submitted, not when it is done. Until the job has ended the pixels are 0x11.
+enum class Gpu { None, Draws, Hangs };
+static Gpu gGpu = Gpu::None;
+static std::atomic<uint32_t> gGpuJob{0xfffffffeu};   // the numbers run over within a test
+static std::atomic<uint64_t> gGpuEndUs{0};
+static std::atomic<unsigned> gGpuLocked{0};          // so many questions meet the driver's lock
+inline void gpuDraws()
+{
+  if (gGpu == Gpu::None) return;
+  ++gGpuJob;
+  gGpuEndUs = gGpu == Gpu::Hangs ? UINT64_MAX : hostNowUs() + 20000;
+  gGpuLocked = 3;
+}
+inline bool gpuDone() { return gGpu == Gpu::None || hostNowUs() >= gGpuEndUs; }
 
 void reset(bool forceBusy = false, bool largeBs = false, bool nativeErr = false, bool main10 = false)
 {
@@ -94,6 +112,7 @@ void reset(bool forceBusy = false, bool largeBs = false, bool nativeErr = false,
   for (int i = 0; i < 4; ++i) gRawBusy[i] = false;
   gReadyTokens.clear();
   gSubmittedColorInfos.clear();
+  gStartColorInfos.clear();
   gSubmittedKeyFrames.clear();
   gNextLockResult = kIOReturnSuccess;
   gSubmittedFrames = 0;
@@ -129,7 +148,8 @@ void checkSurfaceUse()
 {
   std::lock_guard<std::mutex> lk(gNativeMtx);
   assert(gLookups >= 1 && gRefusals == 0 && gLookupTask == kClientTask);
-  assert(gLocks == gLookups && gUnlocks == gLocks && gLockOptions == sm8750video::vtsurface::kLockReadOnly);
+  assert(gLookups - gLocks <= gStartColorInfos.size());   // the start of the firmware looks at the first picture without reading it
+  assert(gUnlocks == gLocks && gLockOptions == sm8750video::vtsurface::kLockReadOnly);
   assert(gForeignRaw == 0 && gHeld == 0);
 }
 
@@ -141,6 +161,7 @@ struct FakeSurfaceObject : OSObject {
   IOMemoryDescriptor memory;
   explicit FakeSurfaceObject(const FakeSurface &s) : surface(s)
   {
+    if (!gpuDone()) std::fill(surface.data.begin() + long(surface.allocOffset), surface.data.end(), uint8_t(0x11));
     memory.addr = surface.data.data();
     memory.len = surface.data.size();
     ++gHeld;
@@ -204,6 +225,17 @@ IOReturn deviceUnlockSurface(OSObject *, uint32_t options)
 } // namespace sm8750video
 
 extern "C" {
+// The graphics driver's answer: detail[2] is 0 without a GPU, 1 while its lock is taken, 2 with an answer.
+bool native_adreno_fences_detail(uint32_t *submitted, uint32_t *retired, uint32_t *detail)
+{
+  detail[0] = detail[1] = detail[2] = 0;
+  if (host_stub::gGpu == host_stub::Gpu::None) return false;
+  if (host_stub::gGpuLocked) { --host_stub::gGpuLocked; detail[2] = 1; return false; }
+  *submitted = host_stub::gGpuJob;
+  *retired = host_stub::gpuDone() ? *submitted : *submitted - 1;
+  detail[2] = 2;
+  return true;
+}
 bool baldur_video_native_ready(void) { return host_stub::gNativeReady; }
 bool baldur_video_encoder_wanted(void) { return true; }
 
@@ -266,6 +298,7 @@ int baldur_video_native_enc_prepare(uint32_t session, const sm8750video::session
   if (!host_stub::gGeom.configure(params->width, params->height, params->stage1,
                                   params->rateControl == 2 || params->rateControl == 3, params->hevc, params->bitDepth))
     return -22;
+  host_stub::gStartColorInfos.push_back(params->colorInfo);
   host_stub::gActiveHevc = params->hevc;
   host_stub::gActiveDepth = params->bitDepth;
   for (int i = 0; i < 4; ++i) {
@@ -700,6 +733,7 @@ void runFullSession(bool largeFragmented, bool hevc = false, bool main10 = false
     const int forceKey = options.string("EncoderForceKeyframe"), yes = options.boolean(true);
     if (f == 1) w.plist(cc(",fpr"), options, options.dict(&forceKey, &yes, 1));
     const uint32_t sid = host_stub::gFakeSurface.id;
+    host_stub::gpuDraws();
     assert(baldur_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), &sid, 1) == 0);
     if (f == 0 && !largeFragmented) {
       // Wait briefly until frame 0 has been submitted before mutating shared fake surface format.
@@ -800,6 +834,7 @@ void testForeignSurfaceRefused()
     const uint8_t inUuid[16] = {0xdd, 1};
     w.uuid(cc(",uui"), inUuid);
     const uint32_t sid = host_stub::gFakeSurface.id;
+    host_stub::gpuDraws();
     assert(baldur_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), &sid, 1) == 0);
   }
   {
@@ -863,6 +898,7 @@ void testSurfaceLockFailureRefused()
     const uint8_t inUuid[16] = {0xdd, 2};
     w.uuid(cc(",uui"), inUuid);
     const uint32_t sid = host_stub::gFakeSurface.id;
+    host_stub::gpuDraws();
     assert(baldur_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), &sid, 1) == 0);
   }
   {
@@ -884,7 +920,7 @@ void testSurfaceLockFailureRefused()
   assert(err == -12909);  // kBadData, the failed input read
   baldur_video_vtenc_destroy(&t.sessionSlot);
   std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
-  assert(host_stub::gLookups == 1 && host_stub::gRefusals == 0);
+  assert(host_stub::gLookups == 1 + host_stub::gStartColorInfos.size() && host_stub::gRefusals == 0);
   assert(host_stub::gLocks == 1 && host_stub::gUnlocks == 0);
   assert(host_stub::gSubmittedFrames == 0 && host_stub::gHeld == 0);
 }
@@ -922,9 +958,11 @@ void testHardwareBusyFallback()
 
 } // namespace
 
-void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
+// firstFull: the first picture has the full range of values too, not only the second.
+void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false, bool firstFull = false)
 {
   host_stub::reset(false, false, false, main10);
+  if (firstFull) host_stub::gFakeSurface.format = main10 ? cc("xf20") : cc("420f");
   {
     std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
     host_stub::gRawSlotLimit = 2;
@@ -976,6 +1014,7 @@ void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
     uint8_t inUuid[16] = {0xcc, uint8_t(f + 1)};
     w.uuid(cc(",uui"), inUuid);
     const uint32_t sid = host_stub::gFakeSurface.id;
+    host_stub::gpuDraws();
     assert(baldur_video_vtenc_message(&t.sessionSlot, &t.cb, buf, w.size(), &sid, 1) == 0);
   };
 
@@ -1064,8 +1103,10 @@ void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
   {
     std::lock_guard<std::mutex> lk(host_stub::gNativeMtx);
     assert(host_stub::gSubmittedColorInfos.size() == 3);
+    // The firmware starts once, with the first picture's range, although the program asked it to prepare before. Only a change is told later.
+    assert(host_stub::gStartColorInfos.size() == 1 && ((host_stub::gStartColorInfos[0] >> 25) & 1u) == unsigned(firstFull));
     assert(host_stub::gSubmittedColorInfos[0] == 0);
-    assert((host_stub::gSubmittedColorInfos[1] & (1u << 25)) != 0);
+    assert(firstFull ? host_stub::gSubmittedColorInfos[1] == 0 : (host_stub::gSubmittedColorInfos[1] & (1u << 25)) != 0);
     assert(host_stub::gSubmittedColorInfos[2] != 0 && (host_stub::gSubmittedColorInfos[2] & (1u << 25)) == 0);
   }
   baldur_video_vtenc_destroy(&t.sessionSlot);
@@ -1073,8 +1114,50 @@ void testPipelinedTwoSlotWaitAndMixedRange(bool main10 = false)
   host_stub::checkSurfaceUse();
 }
 
+// The wait itself, with a clock of its own.
+void testGpuPicture()
+{
+  using baldurvideo::GpuPicture;
+  host_stub::gGpu = host_stub::Gpu::Hangs;
+  uint64_t ms = 0;
+  unsigned naps = 0;
+  const auto now = [&] { return ms; };
+  const auto nap = [&] { ++ms; ++naps; };
+  // Later jobs don't count: the picture's own is done, the latest hangs.
+  host_stub::gGpuJob = 0xffffffffu;
+  host_stub::gGpuEndUs = 0;
+  host_stub::gGpuLocked = 0;
+  GpuPicture done;
+  done.note();
+  host_stub::gpuDraws();
+  host_stub::gGpuLocked = 0;
+  assert(done.known && done.finished(now, nap) && naps == 0);
+  // Its own job hangs: the wait ends.
+  GpuPicture hung;
+  hung.note();
+  assert(!hung.finished(now, nap) && ms == GpuPicture::kLongestMs);
+  // The lock was taken when it came: the latest job counts then.
+  host_stub::gGpuLocked = 1;
+  GpuPicture locked;
+  locked.note();
+  host_stub::gGpuEndUs = 0;
+  naps = 0;
+  assert(!locked.known && locked.finished(now, nap) && naps == 0);
+  // Locked for ever is no reason to wait for ever, and without a GPU there is nothing to wait for.
+  host_stub::gGpuLocked = 1u << 30;
+  ms = 0;
+  assert(!locked.finished(now, nap) && ms == GpuPicture::kLongestMs);
+  host_stub::gGpuLocked = 0;
+  host_stub::gGpu = host_stub::Gpu::None;
+  GpuPicture none;
+  none.note();
+  naps = 0;
+  assert(!none.known && none.finished(now, nap) && naps == 0);
+}
+
 int main()
 {
+  testGpuPicture();
   runFullSession(false, false);
   runFullSession(true, false);
   runFullSession(false, true, false);
@@ -1083,6 +1166,8 @@ int main()
   runFullSession(true, true, true);
   testPipelinedTwoSlotWaitAndMixedRange(false);
   testPipelinedTwoSlotWaitAndMixedRange(true);
+  testPipelinedTwoSlotWaitAndMixedRange(false, true);
+  testPipelinedTwoSlotWaitAndMixedRange(true, true);
   testHardwareBusyFallback();
   testForeignSurfaceRefused();
   baldurvideo::gFix = true;
@@ -1091,6 +1176,11 @@ int main()
   testPipelinedTwoSlotWaitAndMixedRange(true);
   testHardwareBusyFallback();
   testSurfaceLockFailureRefused();
+  host_stub::gGpu = host_stub::Gpu::Draws;
+  runFullSession(false, false);
+  runFullSession(false, true, true);
+  testPipelinedTwoSlotWaitAndMixedRange(true);
+  host_stub::gGpu = host_stub::Gpu::None;
   sm8750video::vtsurface::releaseSurfaceRoot();
   std::printf("vt_enc_host_session: ALL PASS (AVC+HEVC8+HEVC10 unfragmented + >16KiB fragmented + busy-fallback"
               " + foreign surface refused)\n");

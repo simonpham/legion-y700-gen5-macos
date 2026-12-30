@@ -26,6 +26,11 @@ Changed for this board and kernel (the frame around the hardware sequences; the 
   - the core sleeps with sessions open (1.5 s after the last picture) and wakes for the next one; a failure that ended with everything off may be
     tried again up to three times a boot; a core out of service answers "not available now", so VideoToolbox decodes in software
   - the encoders are there and not offered (baldur-video-enc=1); on VPU 4 rates go to the RAW port and both starts are waited for one by one
+  - the encoder waits until the GPU has drawn a picture before it copies it (support/BaldurVideoGpu.h). Upstream waits as well, for the picture's
+    last job at the moment of the copy; ours for the latest job at the moment the picture arrives
+  - a refused encoder session ends alone (STOP, CLOSE), taken from upstream's newer VideoEncSession.h. Ours: STOP only for the ports whose START
+    was sent in this chip's order, and a refused debug setting is no reason to give up
+  - the encoder's firmware starts with the first picture and its colour range, not at "prepare to encode" (vt/Sm8750VideoVTEncHost.cpp)
   - tests/enc_host.cpp: the encoder's sizes and commands against lists that do not come from this code
   - log lines "BALDUR Video:", held to 1100 lines and then one a second; each stage of the first bring-ups is written to flash before it starts
   - tests: this tablet's RSC, a busy and a silent slot, the four-stream SMMU routes, the owner's firmware file

@@ -2014,13 +2014,15 @@ extern "C" int baldur_video_native_enc_close(uint32_t sid)
       recovered = true;
       note("V11 enc cycle end reason resident-layout-rejected session %08x error %d close 0", sid, sessionRc);
     } else {
-      rc = coreRc ? coreRc : sessionRc;
-      if (!rc && owner->attempted) rc = owner->tx.shutdown();
+      rc = coreRc;
+      // A stream that the firmware refuses ends only its session: STOP and CLOSE end the chip's use of its memory. The other sessions go on.
+      if (!rc && owner->attempted && (!sessionRc || owner->tx.sessionRecoverable())) rc = owner->tx.shutdown(sessionRc != 0);
+      else if (!rc) rc = sessionRc;
       if (rc) coreFailed(rc);
     }
     held = core.dmaHeld;
-    note("V11 native enc close session %08x result %d raw %u/%u bs %u/%u stop %u/%u close %u teardown %d",
-         sid, rc, owner->tx.stats.rawQueued, owner->tx.stats.rawDone,
+    note("V11 native enc close session %08x result %d error %d raw %u/%u bs %u/%u stop %u/%u close %u teardown %d",
+         sid, rc, sessionRc, owner->tx.stats.rawQueued, owner->tx.stats.rawDone,
          owner->tx.stats.bsQueued, owner->tx.stats.bsDone,
          unsigned(owner->tx.stats.stopRawAck), unsigned(owner->tx.stats.stopBsAck),
          unsigned(owner->tx.stats.closeAck), core.teardownRc);
@@ -2033,7 +2035,7 @@ extern "C" int baldur_video_native_enc_close(uint32_t sid)
     }
     if (rc && !core.pst.on && !core.dmaHeld) (void)core.releaseResidentSession(owner->lease);
     if (!rc || (!core.pst.on && !core.dmaHeld)) { delete owner; gEncoders[index] = nullptr; }
-    ++(rc ? gVideoStats.encErr : gVideoStats.encOk);
+    ++(rc || sessionRc ? gVideoStats.encErr : gVideoStats.encOk);
     exportVideoStats();
     idleKick();
   }

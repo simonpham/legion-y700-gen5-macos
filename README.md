@@ -68,7 +68,7 @@ Last update: 30 December 2026.
 | ✅ | Refresh rate | 60, 90, 120 and 165 Hz, all four used by hand |
 | ✅ | Metal on the Adreno 840 | Safari, Chrome, [Lumide](https://lumide.dev). WebGL: 96 of 96 drawing tests right. Antialiasing works, 630 of 630 cases |
 | ✅ | OpenGL | The graphics chip draws it. All 18 drawing tests are right |
-| 🟡 | Games | A 3D game made with Flutter runs at 120 frames per second. Steam and the big engines are next |
+| 🟡 | Games | A 3D game made with Flutter runs at 74 frames per second in full quality. Steam and the big engines are next |
 | ✅ | Recovery from a graphics hang | The desktop and all programs stay |
 | 🟡 | Special graphics programs | Mesh shaders, tessellation and indirect command buffers are missing |
 | 🟡 | HDR films | They play. Whether the colours are right is not judged yet |

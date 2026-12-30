@@ -502,6 +502,54 @@ static void checkDepth(void) {
     say("3 sheets in order, depth %.3f and %.3f", depth[0], depth[1]);
 }
 
+// Where a depth lands: clears of the whole target, of a part of it and in the middle of a picture (the renderer draws those), and glDepthRange with other ends.
+static void expectDepth(const char *what, int x, int y, float want) {
+    float have = -1;
+    glReadPixels(x, y, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &have);
+    glOk(what);
+    if (fabsf(have - want) > 0.002f) WRONG("%s: depth %.4f, not %.4f", what, have, want);
+}
+static void checkRange(void) {
+    context(kCGLOGLPVersion_GL4_Core);
+    vertexArray();
+    target(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, true);
+    const GLuint p = program(kPlace410, kPaint410);
+    glUniform4f(glGetUniformLocation(p, "place"), 0, 0, 1, 1);
+    glUniform4f(glGetUniformLocation(p, "paint"), 1, 1, 1, 1);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    glClearDepth(0.75);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    expectDepth("clear to 0.75", 8, 8, 0.75f);
+    const struct { const char *what; float z, from, to, want; } sheets[] = {
+        {"middle", 0, 0, 1, 0.5f},          {"range 1/4 to 3/4, near end", -1, 0.25f, 0.75f, 0.25f}, {"range 1/4 to 3/4, middle", 0, 0.25f, 0.75f, 0.5f},
+        {"range turned round", -0.5f, 1, 0, 0.75f}, {"range 0 to 1 again", 0.5f, 0, 1, 0.75f},
+    };
+    for (size_t i = 0; i < sizeof sheets / sizeof *sheets; ++i) {
+        float square[18];
+        memcpy(square, kSquare, sizeof square);
+        for (int k = 0; k < 6; ++k) square[k * 3 + 2] = sheets[i].z;
+        corners(square, 6);
+        glDepthRange(sheets[i].from, sheets[i].to);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        expectDepth(sheets[i].what, 40, 20, sheets[i].want);
+    }
+    corners(kSquare, 6);
+    glDrawArrays(GL_TRIANGLES, 0, 6);       // 0.5 everywhere, then a clear of the left half and one of a corner without looking in between
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(0, 0, kSide / 2, kSide);
+    glClearDepth(0.125);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glScissor(kSide - 8, 0, 8, 8);
+    glClearDepth(1);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glDisable(GL_SCISSOR_TEST);
+    expectDepth("clear of the left half", 8, 40, 0.125f);
+    expectDepth("beside the cleared half", 40, 40, 0.5f);
+    expectDepth("clear of a corner", kSide - 4, 4, 1);
+    say("clears of the whole and of parts, glDepthRange with other ends");
+}
+
 // Textures over an IOSurface are how CAOpenGLLayer, video and browsers get a picture out of OpenGL.
 static void checkSurface(void) {
     CGLContextObj gl = context(kCGLOGLPVersion_GL4_Core);
@@ -584,6 +632,198 @@ static void checkDraws(void) {
     say("%d draws in %.2f ms (%.2f us each; handed over after %.2f ms; first frame %.1f ms)", kDraws, cost[2] * 1e3, cost[2] * 1e6 / kDraws, submit * 1e3, cost[0] * 1e3);
 }
 
+// ---- rules in which OpenGL is not Metal: which corner colours a flat triangle, how large a point is, which samples are written, which side is seen.
+
+static const char *kFlat410 = "#version 410 core\nin vec3 at; flat out int corner;\n"
+                              "void main() { corner = gl_VertexID; gl_Position = vec4(at, 1.0); }\n";
+static const char *kCorner410 = "#version 410 core\nflat in int corner; layout(location = 0) out vec4 color;\n"
+                                "void main() { color = vec4(float(corner * 40) / 255.0, 0.0, 1.0, 1.0); }\n";
+
+static void expectCorner(const char *what, int x, int y, int corner) {
+    static Pixel image[kSide * kSide];
+    readBack(image);
+    const Pixel have = image[y * kSide + x];
+    if (have.c[2] != 255) WRONG("%s: nothing was drawn at %d,%d", what, x, y);
+    else if (abs(have.c[0] - corner * 40) > 1) WRONG("%s: the colour is that of corner %d, not %d", what, (have.c[0] + 20) / 40, corner);
+}
+static void checkFlat(void) {
+    context(kCGLOGLPVersion_GL4_Core);
+    vertexArray();
+    target(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, false);
+    program(kFlat410, kCorner410);
+    corners(kSquare, 6);            // 0 below left, 1 below right, 2 above left; 3 above left, 4 below right, 5 above right
+    const unsigned short order[6] = {1, 2, 0, 4, 5, 3};
+    GLuint list = 0;
+    glGenBuffers(1, &list);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, list);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof order, order, GL_STATIC_DRAW);
+    glClearColor(0, 0, 0, 1);
+    for (int first = 0; first < 2; ++first) {       // OpenGL starts with the last corner; glProvokingVertex chooses
+        if (first) glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        expectCorner(first ? "triangle, first" : "triangle, last", 8, 8, first ? 0 : 2);
+        expectCorner(first ? "second triangle, first" : "second triangle, last", 56, 56, first ? 3 : 5);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, NULL);
+        expectCorner(first ? "by index, first" : "by index, last", 8, 8, first ? 1 : 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 3);
+        expectCorner(first ? "strip, first" : "strip, last", 8, 8, first ? 0 : 2);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_LINES, 1, 2);               // from below right to above left
+        expectCorner(first ? "line, first" : "line, last", 32, 31, first ? 1 : 2);
+    }
+    say("a flat triangle has the colour of its last corner, or of the first when asked");
+}
+
+static int painted(const Pixel *image, int *low, int *high) {     // how many pixels are not black, and the lowest and the highest row
+    int count = 0;
+    *low = kSide, *high = -1;
+    for (int y = 0; y < kSide; ++y)
+        for (int x = 0; x < kSide; ++x)
+            if (image[y * kSide + x].c[2] > 127) ++count, *low = y < *low ? y : *low, *high = y > *high ? y : *high;
+    return count;
+}
+static void checkPoints(void) {
+    context(kCGLOGLPVersion_GL4_Core);
+    vertexArray();
+    target(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, false);
+    static const char *plain = "#version 410 core\nin vec3 at; void main() { gl_Position = vec4(at, 1.0); }\n";
+    static const char *sized = "#version 410 core\nin vec3 at; void main() { gl_PointSize = 4.0; gl_Position = vec4(at, 1.0); }\n";
+    static const char *where = "#version 410 core\nlayout(location = 0) out vec4 color; void main() { color = vec4(gl_PointCoord, 1.0, 1.0); }\n";
+    const float middle[3] = {0, 0, 0};
+    static Pixel image[kSide * kSide];
+    int low, high;
+    glClearColor(0, 0, 0, 1);
+    const struct { const char *what, *vertex; float set; bool byProgram; int side; } cases[] = {
+        {"glPointSize 8", plain, 8, false, 8},
+        {"glPointSize 8 with a program that says 4", sized, 8, false, 8},
+        {"a program that says 4", sized, 8, true, 4},
+        {"glPointSize 1", plain, 1, false, 1},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        const GLuint p = program(cases[i].vertex, where);
+        corners(middle, 1);
+        glPointSize(cases[i].set);
+        (cases[i].byProgram ? glEnable : glDisable)(GL_PROGRAM_POINT_SIZE);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_POINTS, 0, 1);
+        readBack(image);
+        const int count = painted(image, &low, &high), want = cases[i].side * cases[i].side;
+        if (count != want) WRONG("%s: %d pixels, not %d", cases[i].what, count, want);
+        if (cases[i].side == 8 && high > low && image[low * kSide + kSide / 2].c[1] < image[high * kSide + kSide / 2].c[1])
+            WRONG("%s: gl_PointCoord counts from below", cases[i].what);
+        glDeleteProgram(p);
+    }
+    program(plain, where);
+    glDisable(GL_PROGRAM_POINT_SIZE);
+    glPointSize(8);
+    glPointParameteri(GL_POINT_SPRITE_COORD_ORIGIN, GL_LOWER_LEFT);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_POINTS, 0, 1);
+    readBack(image);
+    painted(image, &low, &high);
+    if (high > low && image[low * kSide + kSide / 2].c[1] > image[high * kSide + kSide / 2].c[1]) WRONG("gl_PointCoord from below: it counts from above");
+    say("points of 1, 4 and 8 pixels, from above and from below");
+}
+
+static void checkSamples(void) {
+    context(kCGLOGLPVersion_GL4_Core);
+    vertexArray();
+    const Target one = target(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, false);
+    GLuint many = 0, store = 0;
+    glGenFramebuffers(1, &many);
+    glBindFramebuffer(GL_FRAMEBUFFER, many);
+    glGenRenderbuffers(1, &store);
+    glBindRenderbuffer(GL_RENDERBUFFER, store);
+    glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_RGBA8, kSide, kSide);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, store);
+    GLint samples = 0;
+    glGetIntegerv(GL_SAMPLES, &samples);
+    if (samples != 4) fail("%d samples, not 4", samples);
+    const GLuint p = program(kVertex410, kPaint410);
+    corners(kSquare, 6);
+    glUniform4f(glGetUniformLocation(p, "paint"), 1, 1, 1, 1);
+    glClearColor(0, 0, 0, 0);
+    static Pixel image[kSide * kSide];
+    const struct { const char *what; GLenum how; unsigned mask; float part; bool invert; int want; } cases[] = {
+        {"every sample", 0, 0, 0, false, 255},
+        {"glSampleMaski 0011", GL_SAMPLE_MASK, 3, 0, false, 128},
+        {"glSampleMaski 0001", GL_SAMPLE_MASK, 1, 0, false, 64},
+        {"glSampleMaski 0", GL_SAMPLE_MASK, 0, 0, false, 0},
+        {"glSampleCoverage 1/2", GL_SAMPLE_COVERAGE, 0, 0.5f, false, 128},
+        {"glSampleCoverage 1/4 inverted", GL_SAMPLE_COVERAGE, 0, 0.25f, true, 191},
+        {"every sample again", 0, 0, 0, false, 255},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        glBindFramebuffer(GL_FRAMEBUFFER, many);
+        glDisable(GL_SAMPLE_MASK);
+        glDisable(GL_SAMPLE_COVERAGE);
+        glClear(GL_COLOR_BUFFER_BIT);
+        if (cases[i].how) glEnable(cases[i].how);
+        if (cases[i].how == GL_SAMPLE_MASK) glSampleMaski(0, cases[i].mask);
+        if (cases[i].how == GL_SAMPLE_COVERAGE) glSampleCoverage(cases[i].part, cases[i].invert);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, many);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, one.fbo);
+        glBlitFramebuffer(0, 0, kSide, kSide, 0, 0, kSide, kSide, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, one.fbo);
+        readBack(image);
+        const int have = image[20 * kSide + 40].c[0];
+        // Apple's own GPUs pass over "inverted" (64), so no program can count on either.
+        if (cases[i].invert && abs(have - 64) <= 2) continue;
+        if (abs(have - cases[i].want) > 2) WRONG("%s: %d of 255, not %d", cases[i].what, have, cases[i].want);
+    }
+    say("sample masks and coverage");
+}
+
+static void checkSides(void) {
+    context(0);
+    target(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, false);
+    const GLuint p = program("#version 120\nattribute vec3 at; void main() { gl_FrontColor = vec4(1, 0, 0, 1); gl_BackColor = vec4(0, 1, 0, 1); gl_Position = vec4(at, 1); }\n",
+                             "#version 120\nvoid main() { gl_FragColor = gl_Color; }\n");
+    (void)p;
+    corners(kSquare, 3);
+    static Pixel image[kSide * kSide];
+    const struct { const char *what; bool both; GLenum front; Pixel want; } cases[] = {
+        {"front, one side", false, GL_CCW, {{255, 0, 0, 255}}}, {"back, one side", false, GL_CW, {{255, 0, 0, 255}}},
+        {"front, two sides", true, GL_CCW, {{255, 0, 0, 255}}}, {"back, two sides", true, GL_CW, {{0, 255, 0, 255}}},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        (cases[i].both ? glEnable : glDisable)(GL_VERTEX_PROGRAM_TWO_SIDE);
+        glFrontFace(cases[i].front);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        readBack(image);
+        expectPixel(cases[i].what, image, 8, 8, cases[i].want, 1);
+    }
+    say("each side has its colour");
+}
+
+static void checkLines(void) {
+    context(0);
+    target(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, false);
+    program("#version 120\nattribute vec3 at; void main() { gl_Position = vec4(at, 1); }\n", "#version 120\nvoid main() { gl_FragColor = vec4(1); }\n");
+    const float line[6] = {-0.9f, 0.0156f, 0, 0.9f, 0.0156f, 0};     // through the middle of a row
+    corners(line, 2);
+    GLfloat range[2] = {0, 0};
+    glGetFloatv(GL_ALIASED_LINE_WIDTH_RANGE, range);
+    static Pixel image[kSide * kSide];
+    glClearColor(0, 0, 0, 1);
+    for (int width = 1; width <= 5; width += 4) {
+        if ((float)width > range[1]) break;
+        glLineWidth((float)width);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_LINES, 0, 2);
+        readBack(image);
+        int rows = 0;
+        for (int y = 0; y < kSide; ++y) rows += image[y * kSide + kSide / 2].c[2] > 127;
+        if (rows != width) WRONG("glLineWidth %d: %d rows", width, rows);
+    }
+    say("the renderer offers widths from %g to %g", (double)range[0], (double)range[1]);
+}
+
 // ---------------------------------------------------------------- the parent
 
 static const struct Check { const char *name; void (*run)(void); bool draws; } kChecks[] = {
@@ -593,7 +833,11 @@ static const struct Check { const char *name; void (*run)(void); bool draws; } k
     {"clear-4.1", checkClear41, true},      {"triangle-2.1", checkTriangle21, true},
     {"triangle-4.1", checkTriangle41, true}, {"fixed-2.1", checkFixed21, true},
     {"framebuffer", checkFbo, true},        {"depth", checkDepth, true},
+    {"range-4.1", checkRange, true},
     {"iosurface", checkSurface, true},      {"draws", checkDraws, true},
+    {"flat-4.1", checkFlat, true},          {"points-4.1", checkPoints, true},
+    {"samples-4.1", checkSamples, true},    {"sides-2.1", checkSides, true},
+    {"lines-2.1", checkLines, true},
 };
 enum { kCount = sizeof kChecks / sizeof kChecks[0] };
 

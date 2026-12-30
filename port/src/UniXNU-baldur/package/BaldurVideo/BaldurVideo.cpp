@@ -2205,7 +2205,7 @@ void driverThread(void *, wait_result_t)
 }
 }  // namespace
 
-// Encoding is upstream's and untested on this SoC: VideoToolbox is not told of it unless baldur-video-enc=1.
+// VideoToolbox is told of the encoders only with baldur-video-enc=1.
 extern "C" bool baldur_video_encoder_wanted(void) { return gArgs.enc != 0; }
 
 extern "C" void baldur_video_log(const char *format, ...)

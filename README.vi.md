@@ -68,14 +68,14 @@ Cập nhật: 30/12/2026.
 | ✅ | Hiển thị, độ sáng, độ sáng tự động | |
 | ✅ | Xoay màn hình | Lật ngược máy là tự xoay. Muốn xoay dọc thì bật trong Y700.app |
 | ✅ | Tần số quét | 60, 90, 120 và 165 Hz, mình đã dùng cả bốn mức |
-| ✅ | Metal trên Adreno 840 | Safari, Chrome, [Lumide](https://lumide.dev). WebGL: qua 96/96 bài test |
+| ✅ | Metal trên Adreno 840 | Safari, Chrome, [Lumide](https://lumide.dev). WebGL: qua 96/96 bài test. Khử răng cưa (MSAA) chạy đúng 630/630 trường hợp |
+| ✅ | OpenGL | Render bằng GPU, qua đủ 18 bài test. Tiếp theo là thử game thật |
 | ✅ | Tự phục hồi khi GPU bị treo | Desktop và app đang mở vẫn còn nguyên |
 | 🟡 | Tính năng đồ họa nâng cao | Chưa có mesh shader, tessellation và indirect command buffer |
 | 🟡 | Phim HDR | Xem được. Màu chuẩn chưa thì mình chưa đánh giá |
 | 🟡 | Nhận diện chữ trong ảnh | Chạy được, bằng CPU |
 | ❌ | True Tone | |
 | ❌ | Neural Engine | Máy không có Neural Engine cho macOS dùng |
-| 🟡 | OpenGL | Chạy được nhưng render bằng CPU nên chậm. Bản chạy bằng GPU đã xong, đang chờ test trên máy |
 
 ### Cảm ứng, bàn phím, nút bấm
 
@@ -99,7 +99,7 @@ Cập nhật: 30/12/2026.
 | 🟡 | Quay video bằng Photo Booth | Đã fix trong driver, mình chưa thử lại |
 | 🟡 | Giải mã phần cứng trong Firefox và app từ App Store | Test thì qua, cần thử với phim thật |
 | 🟡 | Micro | Thu âm được, chưa ai đánh giá chất lượng |
-| 🟡 | Xuất video (encode) | Đang chạy bằng CPU, phần encode của chip chưa bật |
+| ✅ | Xuất video (encode) | Encode phần cứng H.264 và HEVC: 1080p khoảng 190 fps, 4K từ 73 đến 83 fps. Mỗi khung hình tốn ít điện hơn CPU khoảng 13 lần |
 | ❌ | Phim có DRM (Apple TV và tương tự) | |
 | ⬜ | Đèn pin, vòng đèn LED | Đèn pin làm xong nhưng đang tắt, vòng LED thì chờ code của người khác |
 

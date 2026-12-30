@@ -393,6 +393,7 @@ static BOOL somethingPlays(void) {
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
+    (void)kernel_switch_set("baldur_return", 0);     // the desktop is there: no restart into Android (BaldurLab/ReturnTimer.h). Not there without its word
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     self.item.button.title = @"Y700";
     NSMenu *menu = [NSMenu new];

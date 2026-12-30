@@ -1,0 +1,459 @@
+The early depth table (LRZ) with several samples
+
+The chip looks up blocks in a coarse depth table before it runs a pixel program. The driver used that only in passes with one sample. Now also with two and
+four on the Adreno 840: the table is finer there (a block covers 192 x 64 pixels with two samples, 96 x 64 with four), laid out as Mesa's
+fdl6_lrz_layout_init<A8XX> does. A kept table remembers the number of samples and only serves a pass with as many.
+
+Off unless the boot line has nm-msaa-lrz=1, or for one program with NATIVE_METAL_MSAA_LRZ=1.
+
+- The memory for the four tables is 8 MiB instead of 4: the panel with 4 samples needs 1.5 MB a table. Shadow maps of 4096 x 4096 fit now, too.
+- A pass that averages its depth into another picture drops that picture's old table. It stayed valid, and a later pass could lose visible parts.
+- One function reads the boot words here (three copies did).
+
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp	2026-12-30 12:28:10
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp	2026-12-30 12:29:57
+@@ -720,6 +720,7 @@
+     bool keep_for_next_pass = false;
+ };
+ 
++bool boot_word(const char *word);
+ // Whether an LRZ image of `bytes` can serve this pass: what emit_sysmem_lrz_begin decides by, and the draws must not enable LRZ without it.
+ bool lrz_supported(const NmRenderPassBeginPayload &rp, uint32_t bytes, bool is_reuse);
+ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -41,7 +41,7 @@
+     uint8_t prev_dir;                  /* 0=UNKNOWN, 1=LESS, 2=GREATER */
+     uint8_t disable_write_for_rp;      /* 0 or 1 */
+     uint8_t color_written_with_z_test; /* 0 or 1 */
+-    uint32_t reserved;
++    uint32_t sample_count;             /* of the pass that filled it: the image of one sample is laid out differently */
+ } NmPm4LrzSlot;
+ 
+ typedef struct NmPm4LrzTracker {
+--- a/cpp/pm4-a740/src/emitter.cpp	2026-12-30 12:28:10
++++ b/cpp/pm4-a740/src/emitter.cpp	2026-12-30 12:29:57
+@@ -423,20 +423,7 @@
+ // itself) restores it byte for byte. A7XX never enters the branch (chip gate unchanged).
+ uint32_t a840_sysmem_first_mode() {
+     static const uint32_t mode = []() -> uint32_t {
+-#if defined(__APPLE__)
+-        char args[2048];
+-        size_t len = sizeof(args) - 1;
+-        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) == 0) {
+-            args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
+-            static const char kOffWord[] = "nm-sysmem-first=0";
+-            const size_t wordLen = sizeof(kOffWord) - 1;
+-            for (const char *w = std::strstr(args, kOffWord); w; w = std::strstr(w + 1, kOffWord)) {
+-                const bool startsWord = (w == args) || (w[-1] == ' ');
+-                const char after = w[wordLen];
+-                if (startsWord && (after == '\0' || after == ' ')) return 0u;
+-            }
+-        }
+-#endif
++        if (boot_word("nm-sysmem-first=0")) return 0u;
+         const char *e = std::getenv("NATIVE_METAL_A840_SYSMEM_FIRST");
+         if (e && e[0] == '0' && e[1] == '\0') return 0u;
+         if (e && e[0] == '2' && e[1] == '\0') return 2u;
+@@ -465,20 +452,7 @@
+ // as nm-bo-trim=0 / nm-pool-reinit=0) and wins over the environment. Any other value of the variable is 1.
+ uint32_t a840_fb_fetch_drain_mode() {
+     static const uint32_t mode = []() -> uint32_t {
+-#if defined(__APPLE__)
+-        char args[2048];
+-        size_t len = sizeof(args) - 1;
+-        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) == 0) {
+-            args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
+-            static const char kOffWord[] = "nm-fbfetch-drain=0";
+-            const size_t wordLen = sizeof(kOffWord) - 1;
+-            for (const char *w = std::strstr(args, kOffWord); w; w = std::strstr(w + 1, kOffWord)) {
+-                const bool startsWord = (w == args) || (w[-1] == ' ');
+-                const char after = w[wordLen];
+-                if (startsWord && (after == '\0' || after == ' ')) return 0u;
+-            }
+-        }
+-#endif
++        if (boot_word("nm-fbfetch-drain=0")) return 0u;
+         const char *e = std::getenv("NATIVE_METAL_FB_FETCH_DRAIN");
+         if (e && e[0] == '0' && e[1] == '\0') return 0u;
+         if (e && e[0] == '2' && e[1] == '\0') return 2u;
+@@ -2863,6 +2837,7 @@
+                         has_ds_resolve ? &ds_resolve : nullptr;
+                     const NmRenderPassAttachmentDesc *stencil_resolve_ptr =
+                         has_stencil_resolve ? &stencil_resolve : nullptr;
++                    if (has_ds_resolve) invalidate_lrz_va(ds_resolve.va);   // this pass gives the target new depths
+ 
+                     // Pre-scan active occlusion query offsets ONLY when visibilityResultBuffer is bound
+                     // (`oq_vis_va != 0`); passes without OQ skip this loop completely (zero overhead).
+@@ -3499,7 +3474,6 @@
+                         uint8_t gmem_lrz_init_prev_dir = 0u;
+                         if (nm::kPm4Gen8 && a840_gmem_lrz_enabled() &&
+                             !raster_order_feedback &&
+-                            (rp.sample_count <= 1u) &&
+                             (rp.reserved <= 1u) &&
+                             plan.total_tiles >= 2u &&
+                             !hw_vsc_disabled() &&
+@@ -3519,7 +3493,7 @@
+                                     const auto &s = limits.lrz_tracker->slots[si];
+                                     if (s.valid && s.depth_va == ds.va &&
+                                         s.width == rp.render_width && s.height == rp.render_height &&
+-                                        s.pixel_format == ds.pixel_format) {
++                                        s.sample_count == rp.sample_count && s.pixel_format == ds.pixel_format) {
+                                         gmem_lrz_eligible = true;
+                                         gmem_lrz_is_reuse = true;
+                                         gmem_lrz_reuse_slot = static_cast<int32_t>(si);
+@@ -5130,6 +5104,7 @@
+                                         slot.width = rp.render_width;
+                                         slot.height = rp.render_height;
+                                         slot.pixel_format = ds.pixel_format;
++                                        slot.sample_count = rp.sample_count;
+                                         slot.clear_depth_bits = ds.clear_value[0];
+                                         slot.valid = 1u;
+                                         slot.prev_dir = 0u;
+@@ -5752,6 +5727,7 @@
+                                     slot.width = rp.render_width;
+                                     slot.height = rp.render_height;
+                                     slot.pixel_format = ds.pixel_format;
++                                    slot.sample_count = rp.sample_count;
+                                     slot.clear_depth_bits = ds.clear_value[0];
+                                     slot.valid = 1u;
+                                     slot.prev_dir = 0u;
+@@ -5774,7 +5750,7 @@
+                                     const auto &s = limits.lrz_tracker->slots[si];
+                                     if (s.valid && s.depth_va == ds.va &&
+                                         s.width == rp.render_width && s.height == rp.render_height &&
+-                                        s.pixel_format == ds.pixel_format) {
++                                        s.sample_count == rp.sample_count && s.pixel_format == ds.pixel_format) {
+                                         found = static_cast<int32_t>(si);
+                                         break;
+                                     }
+--- a/cpp/pm4-a740/src/ib_writer.cpp	2026-12-30 12:28:10
++++ b/cpp/pm4-a740/src/ib_writer.cpp	2026-12-30 12:29:57
+@@ -73,6 +73,23 @@
+ // Barriers the Adreno 840 FastSync path emitted (nm_pm4_a8xx_get_a840_fast_sync_barriers).
+ std::atomic<uint64_t> g_pm4_a840_fast_sync_barriers{0};
+ 
++// Whether the boot line has `word`, whole. Read again at every call: keep the answer.
++bool boot_word(const char *word) {
++#if defined(__APPLE__)
++    char args[2048];
++    size_t len = sizeof(args) - 1;
++    if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return false;
++    args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
++    const size_t n = std::strlen(word);
++    for (const char *w = std::strstr(args, word); w; w = std::strstr(w + 1, word)) {
++        if ((w == args || w[-1] == ' ') && (w[n] == '\0' || w[n] == ' ')) return true;
++    }
++#else
++    (void)word;
++#endif
++    return false;
++}
++
+ // FastSync on the Adreno 840 is built in (iceland I76S, 0046), as upstream NativeMetal runs it by default since its
+ // pull request 69 was merged (47bc915, 7 Dec; ib_writer.cpp fast_sync = !fast_sync_disabled() for every chip it
+ // drives, the A740 and the A750). Upstream drives no gen8 chip; the gen8 method is Turnip's own: tu6_emit_flushes
+@@ -86,20 +103,7 @@
+ // userland cleans stay in both paths.
+ bool a840_fast_sync_enabled() {
+     static const bool enabled = []() {
+-#if defined(__APPLE__)
+-        char args[2048];
+-        size_t len = sizeof(args) - 1;
+-        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) == 0) {
+-            args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
+-            static const char kOffWord[] = "nm-fast-sync=0";
+-            const size_t wordLen = sizeof(kOffWord) - 1;
+-            for (const char *w = std::strstr(args, kOffWord); w; w = std::strstr(w + 1, kOffWord)) {
+-                const bool startsWord = (w == args) || (w[-1] == ' ');
+-                const char after = w[wordLen];
+-                if (startsWord && (after == '\0' || after == ' ')) return false;
+-            }
+-        }
+-#endif
++        if (boot_word("nm-fast-sync=0")) return false;
+         const char *off = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+         const bool refused = off && off[0] != '\0' && off[0] != '0';
+         return !refused;
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -4067,6 +4067,16 @@
+ 
+ // The LRZ image of a pass, if one of `bytes` can serve it. The one answer for the pass's setup and for its draws: a draw that tests without a setup
+ // tests against the image of an earlier pass, and visible blocks go missing.
++//
++// Several samples: the LRZ image is finer, a block covers fewer pixels (Mesa's lrz_block_sizes). Off unless asked for, with the boot word
++// nm-msaa-lrz=1 or for one program with NATIVE_METAL_MSAA_LRZ=1 (0: off, whatever the boot line says).
++static bool msaa_lrz_enabled() {
++    static const bool on = []() {
++        const char *e = getenv("NATIVE_METAL_MSAA_LRZ");
++        return e && e[0] != '\0' ? e[0] != '0' : boot_word("nm-msaa-lrz=1");
++    }();
++    return on;
++}
+ struct LrzLayout {
+     enum a6xx_depth_format format = DEPTH6_NONE;
+     uint32_t pitch = 0u, slice_pitch = 0u;
+@@ -4074,16 +4084,17 @@
+ };
+ static bool lrz_layout(const NmRenderPassBeginPayload &rp, uint32_t bytes, bool is_reuse, LrzLayout &out) {
+     const auto &ds = rp.depth_stencil;
+-    const uint32_t w = rp.render_width, h = rp.render_height;
+-    if (bytes < 0x2000u || !rp.has_depth_stencil || rp.sample_count > 1u || rp.reserved > 1u || ds.pixel_format == NM_FMT_STENCIL8) return false;
++    const uint32_t w = rp.render_width, h = rp.render_height, samples = std::max(rp.sample_count, 1u);
++    if (samples > 1u && (!nm::kPm4Gen8 || (samples != 2u && samples != 4u) || !msaa_lrz_enabled())) return false;
++    if (bytes < 0x2000u || !rp.has_depth_stencil || rp.reserved > 1u || ds.pixel_format == NM_FMT_STENCIL8) return false;
+     if (ds.load_action != (is_reuse ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR)) return false;
+     out.format = map_depth_format(ds.pixel_format);
+     if (out.format == DEPTH6_NONE || w == 0u || h == 0u) return false;
+ #if NM_PM4_GEN8
+     // Adreno 840, the only gen8 chip whose emit config carries LRZ (nm_pm4_a8xx emit entry). The values are
+-    // those of Mesa's fdl6_lrz_layout_init<A8XX> and fdl6_lrz_get_fc_size<A8XX> for this chip at 1x, one layer
++    // those of Mesa's fdl6_lrz_layout_init<A8XX> and fdl6_lrz_get_fc_size<A8XX> for this chip and one layer
+     // (src/freedreno/fdl/freedreno_lrz_layout.h, MIT; no text copied). Mesa's device table gives the A840 three
+-    // slices (freedreno_devices.py, num_slices = 3): one LRZ block then covers 192 x 128 pixels and holds
++    // slices (freedreno_devices.py, num_slices = 3): one LRZ block then covers 192 x 128 pixels at 1x and holds
+     // 8 x 16 LRZ tiles in each slice. The slices are stacked in the LRZ image and the hardware is told their
+     // pitch (GRAS_LRZ_BUFFER_SLICE_PITCH below). Fast clear keeps 2 bits per 256-byte LRZ block, each slice
+     // padded to 256 bits and the layer to 64 bytes, in a flag RAM of 2048 bytes. fd_lrzfc_layout<A8XX>
+@@ -4091,8 +4102,9 @@
+     constexpr uint32_t kLrzSlices = 3u;
+     constexpr uint32_t kLrzFcBytesMax = 2048u;
+     constexpr uint64_t kLrzFcLayoutBytes = 0x7F40ULL;
+-    const uint32_t blocks_w = (w + 191u) / 192u;
+-    const uint32_t blocks_h = (h + 127u) / 128u;
++    const uint32_t block_w = samples == 4u ? 96u : 192u, block_h = samples > 1u ? 64u : 128u;
++    const uint32_t blocks_w = (w + block_w - 1u) / block_w;
++    const uint32_t blocks_h = (h + block_h - 1u) / block_h;
+     const uint32_t lrz_pitch = (blocks_w * 8u + 31u) & ~31u;
+     const uint32_t lrz_height = kLrzSlices * blocks_h * 16u;
+     const uint32_t lrz_slice_pitch = blocks_h * 16u * lrz_pitch * 2u;
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp	2026-12-30 12:28:10
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp	2026-12-30 12:29:57
+@@ -1715,7 +1715,7 @@
+ 
+ void test_lrz(bool lrz_on) {
+     constexpr uint32_t kA840 = 0x44050a31u, kA830 = NM_ADRENO830_CHIP_ID, kA740 = 0x43050a01u;
+-    constexpr uint32_t kA840Scratch = 4u << 20, kUpstreamScratch = 2u << 20; // ffi lrz_scratch_bytes_for_chip
++    constexpr uint32_t kA840Scratch = 8u << 20, kUpstreamScratch = 2u << 20; // ffi lrz_scratch_bytes_for_chip
+     constexpr uint32_t kLrzOn = A8XX_GRAS_LRZ_CNTL_ENABLE | A8XX_GRAS_LRZ_CNTL_LRZ_WRITE;
+     struct {
+         const char *name;
+@@ -1883,8 +1883,9 @@
+          {G, 2048, 1536, 20, C, false, true, false, 0, 0, NM_FMT_DEPTH32_FLOAT, false, NM_STORE_ACTION_STORE, 0, true}, false},
+         {"A840 GMEM MSAA4x mt", kA840, true,
+          {G, 3392, 2400, 20, C, false, true, false, 0, 0, NM_FMT_DEPTH32_FLOAT, false, NM_STORE_ACTION_STORE, 0, false, 4}, false},
+-        // The LRZ image of a 4096 x 4096 shadow map does not fit a slot of 1 MiB: its draws must not test against another pass's image.
+-        {"A840 GMEM depth 4096x4096", kA840, true, {G, 4096, 4096, 20, C, false, true}, false},
++        // The LRZ image of 8192 x 4096 does not fit a slot of 2 MiB: its draws must not test against another pass's image.
++        {"A840 GMEM depth 8192x4096", kA840, true, {G, 8192, 4096, 20, C, false, true}, false},
++        {"A840 GMEM depth 4096x4096", kA840, true, {G, 4096, 4096, 20, C, false, true}, true},
+         {"A840 GMEM depth 4096x2048", kA840, true, {G, 4096, 2048, 20, C, false, true}, true},
+         {"A740 GMEM depth CLEAR mt", kA740, false, {G, 1024, 768, 20, C, false, true}, false},
+     };
+@@ -1897,7 +1898,7 @@
+         CHECK(plain.st == NM_EMIT_OK && !plain.ib1.empty(), "%s: plain emit rc=%d [%s]", k.name,
+               static_cast<int>(plain.st), k.gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
+         nm_pm4_a8xx_reset_pass_emit_stats();
+-        LrzScratch lrz(4u << 20);
++        LrzScratch lrz(8u << 20);
+         const GOut got = emit_g(k.chip, k.gen8, batch, &lrz, got_rd.empty() ? nullptr : got_rd.c_str());
+         CHECK(got.st == NM_EMIT_OK && !got.ib1.empty(), "%s: emit rc=%d [%s]", k.name, static_cast<int>(got.st),
+               k.gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
+@@ -1961,6 +1962,87 @@
+     }
+ }
+ 
++// Several samples: the table is finer (a block of 192 x 64 pixels with two samples, 96 x 64 with four). The image registers are what Mesa's
++// fdl6_lrz_layout_init<A8XX> gives. A pass in tiles fills the table; the next one, in tiles or in main memory, goes on with it if it has as many
++// samples. A pass that clears in main memory does so in a step of its own, without a table, and drops the kept one.
++void test_msaa_lrz() {
++    constexpr uint32_t kA840 = 0x44050a31u, C = NM_LOAD_ACTION_CLEAR;
++    auto emit_with = [&](const Pass &p, LrzScratch &lrz, std::vector<uint32_t> &draws) {
++        NmPm4EmitConfig cfg = live_cfg(kA840);
++        cfg.vsc_bo_va = 0x0000000126000000ULL;
++        cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
++        cfg.lrz_scratch_va = kLrzVa;
++        cfg.lrz_scratch_bytes = lrz.bytes;
++        cfg.lrz_tracker = &lrz.tracker;
++        const std::vector<uint8_t> batch = make_batch(p, true);
++        NmPm4SegmentedResult r{};
++        std::vector<uint32_t> words;
++        draws.clear();
++        const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r);
++        CHECK(st == NM_EMIT_OK && r.words, "several samples: emit rc=%d [%s]", static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
++        if (st == NM_EMIT_OK && r.words) {
++            words.assign(r.words, r.words + r.word_count);
++            if (r.ib2_words && r.ib2_word_count > 0u) draws.assign(r.ib2_words, r.ib2_words + r.ib2_word_count);
++            else draws = words;
++        }
++        nm_pm4_a8xx_result_free(&r);
++        return LrzStream(words);
++    };
++    auto enabled = [](const std::vector<uint32_t> &words) {
++        unsigned n = 0;
++        for (const auto &r : reg_writes(words)) n += r.first == kRegLrzCntl && (r.second & A8XX_GRAS_LRZ_CNTL_ENABLE) != 0u ? 1u : 0u;
++        return n;
++    };
++    struct {
++        uint32_t w, h, samples, pitch_reg, slice_pitch, layer_bytes;   // 0: no table
++    } const sizes[] = {
++        {3040, 1904, 4, 0x002d0008u, 245760u, 737280u}, {3040, 1904, 2, 0x00168004u, 122880u, 368640u},
++        {2048, 1536, 4, 0u, 0u, 0u},                    {3392, 2400, 4, 0u, 0u, 0u},   // the first is filled in below, the second does not fit a slot
++    };
++    for (const auto &z : sizes) {
++        uint32_t pitch_reg = z.pitch_reg, slice = z.slice_pitch, layer = z.layer_bytes;
++        if (z.w == 2048u) {   // 22 blocks across (pitch 192), 24 down
++            slice = 24u * 16u * 192u * 2u; layer = slice * 3u; pitch_reg = 192u * 2u / 64u | (layer / 256u) << 10;
++        }
++        Pass p{NM_RENDER_MODE_GMEM, z.w, z.h, 20, C, false, true};
++        p.samples = z.samples;
++        LrzScratch filled(8u << 20);
++        std::vector<uint32_t> draws;
++        const LrzStream s = emit_with(p, filled, draws);
++        const unsigned on = enabled(draws);
++        if (pitch_reg == 0u) {
++            CHECK(s.clears == 0u && on == 0u && filled.tracker.slots[0].valid == 0u, "%ux%u, %u samples: the table does not fit, yet clears=%u enabled=%u", z.w, z.h,
++                  z.samples, s.clears, on);
++            continue;
++        }
++        CHECK(s.clears == 1u && on > 0u && s.has_image(kLrzVa, pitch_reg, slice, layer),
++              "%ux%u, %u samples: clears=%u enabled=%u pitch=0x%08x (want 0x%08x) slice=%u (%u) cb=%u (%u)", z.w, z.h, z.samples, s.clears, on, s.last(kRegLrzPitch),
++              pitch_reg, s.last(kRegLrzSlicePitch), slice, s.last(kRegLrzCbCntl), layer);
++        CHECK(filled.tracker.slots[0].valid == 1u && filled.tracker.slots[0].sample_count == z.samples, "%ux%u: kept for %u samples, want %u", z.w, z.h,
++              filled.tracker.slots[0].sample_count, z.samples);
++        for (uint32_t mode : {uint32_t(NM_RENDER_MODE_GMEM), uint32_t(NM_RENDER_MODE_SYSMEM)}) {
++            const char *where = mode == NM_RENDER_MODE_GMEM ? "tiles" : "main memory";
++            Pass next = p;
++            next.mode = mode;
++            next.depth_load = true;
++            next.load = NM_LOAD_ACTION_LOAD;
++            LrzScratch lrz = filled;
++            const LrzStream same = emit_with(next, lrz, draws);
++            CHECK(same.clears == 0u && enabled(draws) > 0u && same.has_image(kLrzVa, pitch_reg, slice, layer), "%ux%u, %u samples, %s: the kept table is not used again",
++                  z.w, z.h, z.samples, where);
++            next.samples = 1u;
++            lrz = filled;
++            const LrzStream one = emit_with(next, lrz, draws);
++            CHECK(one.clears == 0u && enabled(draws) == 0u, "%ux%u, %s: one sample tests against the table of %u", z.w, z.h, where, z.samples);
++        }
++        p.mode = NM_RENDER_MODE_SYSMEM;
++        const LrzStream cleared = emit_with(p, filled, draws);
++        CHECK(cleared.clears == 0u && enabled(draws) == 0u && filled.tracker.slots[0].valid == 0u, "%ux%u, cleared in main memory: the old table is still valid (%u)", z.w, z.h,
++              filled.tracker.slots[0].valid);
++        std::printf("%ux%u, %u samples: pitch=0x%08x slice=%u layer=%u enabled=%u\n", z.w, z.h, z.samples, pitch_reg, slice, layer, on);
++    }
++}
++
+ // The early depth table in the tile path may never change a picture. The binning pass runs every draw's vertex work ahead
+ // of the tiles, so a draw that writes the table there also rejects fragments of draws BEFORE it. That is right only while
+ // the earlier draw is hidden by it. Example (LESS): a solid surface at 0.9, a see-through one at 0.5 that writes depth, a
+@@ -2202,7 +2284,7 @@
+     auto emit_draws = [&](const std::vector<TableDraw> &draws, float clear) {
+         Emitted e;
+         const std::vector<uint8_t> batch = make_table_batch(draws, clear);
+-        LrzScratch lrz(4u << 20);
++        LrzScratch lrz(8u << 20);
+         NmPm4EmitConfig cfg = live_cfg(kA840);
+         cfg.vsc_bo_va = 0x0000000126000000ULL;
+         cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
+@@ -2449,7 +2531,11 @@
+     for (uint32_t chip : {kA840, kA740}) {
+         const bool gen8 = chip == kA840;
+         std::vector<uint32_t> words;
+-        const NmEmitStatus st = emit(chip, gen8, batch, &words);
++        LrzScratch lrz(8u << 20);   // an earlier pass left a table for the target and one for another picture
++        lrz.tracker.slots[1].valid = lrz.tracker.slots[2].valid = 1u;
++        lrz.tracker.slots[1].depth_va = kDsDstVa;
++        lrz.tracker.slots[2].depth_va = 0x0000000117000000ULL;
++        const NmEmitStatus st = emit(chip, gen8, batch, &words, &lrz);
+         const bool want_ok = ds_on && gen8;
+         if (!want_ok) {
+             CHECK(st == NM_EMIT_ERR_UNSUPPORTED_FEATURE,
+@@ -2480,6 +2566,9 @@
+             if (op.opcode == CP_BLIT) ++blits;
+         }
+         CHECK(blits >= 1u, "dsres A840: no CP_BLIT in stream (blits=%u)", blits);
++        CHECK(lrz.tracker.slots[1].valid == 0u && lrz.tracker.slots[2].valid == 1u,
++              "dsres A840: the target's old LRZ table must go (valid=%u), another picture's stay (valid=%u)",
++              lrz.tracker.slots[1].valid, lrz.tracker.slots[2].valid);
+         std::printf("%-30s blits=%u src_ok=%d dst_ok=%d\n", "A840 DS resolve", blits, src_ok ? 1 : 0,
+                     dst_ok ? 1 : 0);
+     }
+@@ -2620,7 +2709,7 @@
+ 
+ void test_lrz_dir(bool dir_on) {
+     constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
+-    constexpr uint32_t kA840Scratch = 4u << 20, kUpstreamScratch = 2u << 20;
++    constexpr uint32_t kA840Scratch = 8u << 20, kUpstreamScratch = 2u << 20;
+     constexpr uint32_t kCntlEnable = A8XX_GRAS_LRZ_CNTL_ENABLE;
+     constexpr uint32_t kDirLE = A8XX_GRAS_LRZ_CNTL_DIR(LRZ_DIR_LE);
+     // Case 1: valid LRZ, depth discarded at store (slot not kept).
+@@ -5246,7 +5335,7 @@
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+                                          "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+                                          "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
+-                                         "gmemlrz-off", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "learn-on", "learn-off",
++                                         "gmemlrz-off", "msaalrz", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "learn-on", "learn-off",
+                                          "hazard-on", "hazard-off", "scoped-on", "scoped-off",
+                                          "cleanonly-on", "cleanonly-off", "fastsub-on", "fastsub-off",
+                                          "present-on", "present-off", "profext-on", "profext-off",
+@@ -5460,6 +5549,12 @@
+                                  "a picture (ten fixed passes, 20000 random ones)"
+                                : "NM_A840_GMEM_LRZ=0: every case keeps the no-tracker stream byte-identically");
+         return 0;
++    }
++    if (std::strcmp(argv[1], "msaalrz") == 0) {   // sets its own switch
++        setenv("NATIVE_METAL_MSAA_LRZ", "1", 1);
++        test_msaa_lrz();
++        if (!g_fail) std::printf("PASS: the early depth table with several samples\n");
++        return g_fail ? 1 : 0;
+     }
+     // FPSPROG-2: compvsc-on/compvsc-off run only the UBWC compositor VSC-exception cases (the caller
+     // sets NM_A840_COMPOSITOR_VSC=0 for compvsc-off; read once per process). Default on gen8.
+--- a/rust/native-metal-v2-ffi/src/lib.rs	2026-12-30 12:28:10
++++ b/rust/native-metal-v2-ffi/src/lib.rs	2026-12-30 12:29:57
+@@ -128,7 +128,7 @@
+     prev_dir: u8,
+     disable_write_for_rp: u8,
+     color_written_with_z_test: u8,
+-    reserved: u32,
++    sample_count: u32,
+ }
+ 
+ #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+@@ -329,13 +329,13 @@
+ }
+ 
+ /// Size of the LRZ scratch BO; a quarter of it is one tracker slot (the two LRZ images of one depth target and
+-/// their fast-clear block). 2 MiB upstream. The Adreno 840 gets 4 MiB: a depth target of 3392 x 2400 (the
+-/// OnePlus Pad 4 panel) needs 616 256 bytes in that chip's layout, more than a 512 KiB slot.
++/// their fast-clear block). 2 MiB upstream. The Adreno 840 gets 8 MiB: a shadow map of 4096 x 4096 needs 1 212 224 bytes
++/// in that chip's layout, the panel of 3040 x 1904 with 4 samples 1 507 136.
+ #[must_use]
+ #[cfg_attr(any(not(target_os = "macos"), feature = "host-mock"), allow(dead_code))]
+ fn lrz_scratch_bytes_for_chip(chip_id: u32) -> u64 {
+     if chip_id == native_metal_schema::ADRENO840_CHIP_ID {
+-        4 * 1024 * 1024
++        8 * 1024 * 1024
+     } else {
+         2 * 1024 * 1024
+     }
+@@ -10028,7 +10028,7 @@
+                     matches!(std::env::var("NATIVE_METAL_DISABLE_LRZ").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+                 });
+                 if !lrz_disabled {
+-                    // Only allocate the wired LRZ scratch BO (2 MiB; 4 MiB on the A840) when a batch actually
++                    // Only allocate the wired LRZ scratch BO (2 MiB; 8 MiB on the A840) when a batch actually
+                     // contains a depth pass (2D desktop/UI clients with color-only passes pay 0 bytes!).
+                     let has_depth_rp = prepared.telemetry.depth_pass_count > 0;
+                     let need_alloc = match g.lrz_scratch_bo {
+@@ -12225,7 +12225,7 @@
+             let slot_bytes = lrz_scratch_bytes_for_chip(chip) / 4; // four tracker slots
+             assert_eq!(
+                 slot_bytes,
+-                if chip == native_metal_schema::ADRENO840_CHIP_ID { 1024 * 1024 } else { 512 * 1024 },
++                if chip == native_metal_schema::ADRENO840_CHIP_ID { 2 * 1024 * 1024 } else { 512 * 1024 },
+                 "{mock:?}"
+             );
+             let ubwc = xnu_batch_flags_for_chip(chip) & native_metal_schema::batch_flags::ALLOW_UBWC;

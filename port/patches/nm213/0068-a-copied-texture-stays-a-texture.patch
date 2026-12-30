@@ -1,0 +1,126 @@
+Metal: a texture that a program copies stays that texture
+
+`texture2d<float> t = list[i]; if (x) t.sample(..)`, a loop around t.sample(), a texture handed to a function: Apple's compiler copies the struct around the texture
+as a number, `load i64` and later `inttoptr`. A texture argument has no number here, it is a place in a descriptor set. The load answered with 1 so that something was
+there, and the way back made an address of it: entry 1 of the table for argument buffers. Such a program read zeros, or whatever lay there, and a writing one wrote there.
+The reader now undoes the rewriting once: the load gets the pointer type that really lies at its address (the bitcode has typed pointers), a phi or select of such loads as
+well, and `inttoptr` becomes a bitcast. Numbers that are used as numbers stay numbers. Patch 0059 was about the element that such a load picks; without this one it helped
+only where the load kept its type.
+
+On the tablet 48 of 64 values of tools/arraytest were wrong with 0059. tools/shaderfarm/test.sh of the notes compiles the same shaders on the Mac: none may read that table.
+
+--- a/cpp/air-to-nir/src/bitcode_reader.cpp
++++ b/cpp/air-to-nir/src/bitcode_reader.cpp
+@@ -2115,8 +2115,104 @@
+         off = align_up(off, fa);
+     }
+     return off;
++}
++
++// The pointer type at the very start of TID (a struct's first field, an array's first element), UINT32_MAX if something else lies there.
++static uint32_t first_pointer_type(const AirModule &mod, uint32_t tid) {
++    for (uint32_t depth = 0; depth < 16u && tid < mod.types.size(); ++depth) {
++        const AirType &t = mod.types[tid];
++        if (t.kind == TypeKind::Pointer) return tid;
++        if (t.kind == TypeKind::Struct && !t.fields.empty()) tid = t.fields[0];
++        else if (t.kind == TypeKind::Array && t.count > 0) tid = t.elem_type;
++        else break;
++    }
++    return UINT32_MAX;
+ }
++
++// Apple's compiler copies a struct that holds one texture, sampler or buffer as a number: `load i64` from the bitcast address, later `inttoptr`. For a texture
++// argument there is no such number (it is a place in a descriptor set), so everything behind the load would have to guess which numbers are handles. The rewriting
++// is undone here, once: the load gets the pointer type that really lies at its address, a phi or select of such loads as well, and `inttoptr` becomes a bitcast.
++// Only where nothing else is done with the number; otherwise it stays one.
++static void restore_copied_handles(AirModule &mod, AirFunction &fn) {
++    auto inst_of = [&](uint32_t vid) -> AirInst * {
++        if (vid < fn.local_value_base || vid - fn.local_value_base >= fn.local_values.size()) return nullptr;
++        const AirValueRef &ref = fn.local_values[vid - fn.local_value_base];
++        if (ref.kind != ValueKind::Instruction || ref.index >= fn.inst_locs.size()) return nullptr;
++        const auto [bb, ii] = fn.inst_locs[ref.index];
++        return bb < fn.blocks.size() && ii < fn.blocks[bb].insts.size() ? &fn.blocks[bb].insts[ii] : nullptr;
++    };
++    auto is_i64 = [&](uint32_t tid) { return tid < mod.types.size() && mod.types[tid].kind == TypeKind::Integer && mod.types[tid].bit_width == 64u; };
++    auto handle_at = [&](uint32_t address) -> uint32_t {
++        const AirInst *cast = inst_of(address);
++        if (!cast || cast->kind != InstKind::Cast || cast->opcode != 11u || cast->operands.empty()) return UINT32_MAX;
++        const AirValueRef *from = mod.lookup_value(&fn, cast->operands[0]);
++        if (!from || from->type_id >= mod.types.size() || mod.types[from->type_id].kind != TypeKind::Pointer || mod.types[from->type_id].is_opaque_ptr) return UINT32_MAX;
++        return first_pointer_type(mod, mod.types[from->type_id].elem_type);
++    };
+ 
++    std::unordered_map<uint32_t, uint32_t> handles; // value -> its pointer type (UINT32_MAX: a phi or select whose type is still open)
++    bool any = false;
++    for (const auto &bb : fn.blocks) {
++        for (const auto &inst : bb.insts) {
++            if (inst.value_id == 0 || !is_i64(inst.type_id)) continue;
++            if (inst.kind == InstKind::Load && !inst.is_volatile && !inst.operands.empty()) {
++                const uint32_t tid = handle_at(inst.operands[0]);
++                if (tid != UINT32_MAX) { handles[inst.value_id] = tid; any = true; }
++            } else if (inst.kind == InstKind::Phi || inst.kind == InstKind::Select) {
++                handles[inst.value_id] = UINT32_MAX;
++            }
++        }
++    }
++    if (!any) return;
++
++    // Drop every value that is used as a number, or that is chosen from something which is no handle, until nothing changes.
++    for (bool changed = true; changed;) {
++        changed = false;
++        auto drop = [&](uint32_t vid) { if (handles.erase(vid)) changed = true; };
++        for (const auto &bb : fn.blocks) {
++            for (const auto &inst : bb.insts) {
++                const auto own = handles.find(inst.value_id);
++                const bool chooses = own != handles.end() && inst.kind != InstKind::Load;
++                bool whole = true;
++                uint32_t tid = UINT32_MAX;
++                auto chosen_from = [&](uint32_t vid) {
++                    const auto it = handles.find(vid);
++                    if (it == handles.end()) whole = false;
++                    else if (it->second != UINT32_MAX) tid = it->second;
++                };
++                if (inst.kind == InstKind::Phi) {
++                    for (const auto &inc : inst.phi) { if (chooses) chosen_from(inc.val_id); else drop(inc.val_id); }
++                } else {
++                    for (size_t i = 0; i < inst.operands.size(); ++i) {
++                        const uint32_t vid = inst.operands[i];
++                        if (inst.kind == InstKind::Select && chooses && i > 0) { chosen_from(vid); continue; }
++                        const bool turned_back = inst.kind == InstKind::Cast && inst.opcode == 10u;
++                        const bool copied = inst.kind == InstKind::Store && i == 1 && handles.count(vid) && handle_at(inst.operands[0]) != UINT32_MAX;
++                        if (!turned_back && !copied) drop(vid);
++                    }
++                }
++                if (inst.kind == InstKind::Br && inst.br_is_cond) drop(inst.br_cond_val);
++                if (!chooses) continue;
++                if (!whole) drop(inst.value_id);
++                else if (own->second == UINT32_MAX && tid != UINT32_MAX) { own->second = tid; changed = true; }
++            }
++        }
++    }
++
++    for (auto &bb : fn.blocks) {
++        for (auto &inst : bb.insts) {
++            if (inst.kind == InstKind::Cast && inst.opcode == 10u && !inst.operands.empty()) {
++                const auto it = handles.find(inst.operands[0]);
++                if (it != handles.end() && it->second != UINT32_MAX) inst.opcode = 11u;
++            }
++            const auto it = handles.find(inst.value_id);
++            if (inst.value_id == 0 || it == handles.end() || it->second == UINT32_MAX) continue;
++            inst.type_id = it->second;
++            fn.local_values[inst.value_id - fn.local_value_base].type_id = it->second;
++        }
++    }
++}
++
+ bool parse_air_bitcode(const uint8_t *data, size_t size, AirModule &out, std::string &err) {
+     out = AirModule{};
+     const uint8_t *bc_ptr = nullptr;
+@@ -2127,6 +2223,7 @@
+     BitcodeParser parser(bc_ptr, bc_size, out);
+     if (!parser.run(err)) return false;
+     out.precompute_type_layouts();
++    for (AirFunction &fn : out.functions) restore_copied_handles(out, fn);
+     return true;
+ }
+ 

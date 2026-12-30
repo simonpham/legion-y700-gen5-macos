@@ -1214,6 +1214,10 @@ struct AtomBuf {
   }
 };
 
+// BALDUR: kCMFormatDescriptionExtension_FullRangeVideo. VideoToolbox doesn't take the range from the stream's own parameter sets, so a film of
+// full-range pictures without this word plays with the wrong blacks and whites wherever a program goes by the description.
+inline constexpr const char *kFullRangeVideo = "FullRangeVideo";
+
 // Serialize a single encoded H.264/HEVC sample into macOS 27.3 paravirtualized sbuf wire bytes.
 // Indexed keys match macOS 27.3 VTParavirtualization: 0=NotSync, 4=DependsOnOthers,
 // 49=SampleDescriptionExtensionAtoms, 52=FormatName, 105=avcC, 112=hvcC.
@@ -1282,6 +1286,10 @@ inline uint32_t serializeSampleBuffer(const uint8_t *avcc, uint32_t avccLen,
       if (colorSettings->hasColorPrimaries) addStrProp("CVImageBufferColorPrimaries", colorSettings->colorPrimaries);
       if (colorSettings->hasTransfer) addStrProp("CVImageBufferTransferFunction", colorSettings->transferFunction);
       if (colorSettings->hasMatrix) addStrProp("CVImageBufferYCbCrMatrix", colorSettings->ycbcrMatrix);
+      const uint32_t kv = ab.beginAtom(vtwire::cc("keyv"));
+      ab.stringPlistAtom(vtwire::cc("strk"), kFullRangeVideo);
+      ab.boolPlistAtom(vtwire::cc("bulv"), colorSettings->fullRange);
+      ab.endAtom(kv);
     }
     ab.endAtom(dict);
     ab.endAtom(extn);
@@ -1327,7 +1335,7 @@ inline uint32_t buildEfdsMessage(vtwire::Plist &p,
   const int avcKey = p.string(hevc ? "hvcC" : "avcC"), avcVal = p.data(avcC, avcCLen);
   const int extAtoms = p.dict(&avcKey, &avcVal, 1);
 
-  int keys[5] = {}, vals[5] = {};
+  int keys[6] = {}, vals[6] = {};
   unsigned count = 0;
   keys[count] = p.string("FormatName");
   vals[count++] = p.string(hevc ? "HEVC" : "H.264");
@@ -1345,6 +1353,8 @@ inline uint32_t buildEfdsMessage(vtwire::Plist &p,
     keys[count] = p.string("CVImageBufferYCbCrMatrix");
     vals[count++] = p.string(settings.ycbcrMatrix);
   }
+  keys[count] = p.string(kFullRangeVideo);
+  vals[count++] = p.boolean(settings.fullRange);
   const int extDict = p.dict(keys, vals, count);
 
   vtwire::Writer w(out, outCap);

@@ -1,0 +1,764 @@
+OpenGL: the chip picks the corner that colours a flat triangle, and takes OpenGL's depth range and sample mask
+
+Apple's OpenGL renderer has a fixed table of what each maker's chips can do and goes by two names, the device's maker and its class. As "NVIDIA-compat" we got the table
+where the chip cannot choose the corner that gives a flat triangle its colour. OpenGL takes the last one, Metal the first: so every single draw, flat or not, started a
+compute job that wrote its corners in another order. An AMD card's table fits this chip. The jobs are gone, and a draw costs half the processor time (2.8 -> 1.4 us in the
+rig, 500 draws). That table asks for more, which the driver now does: setProvokingVertexMode:, triangles drawn as points, and the depth range in the form that table has
+(before: a second conversion, half the range lost). NM_V2_GL_TABLE=nvidia in a program's environment gives the old table.
+
+The sample mask and coverage of a pipeline's description were not read: glSampleMaski and glSampleCoverage did nothing. The width of lines (OpenGL's wide lines) neither.
+Test: a8xx_perf_rules_test raster.
+
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -526,6 +526,17 @@
+ #define NM_LINK_FLAG_FS_EMPTY            (1u << 11)
+ 
+ /* NmRenderPipelineExt2Payload.ext2_flags bits (VS/FS private scratch, clip/cull, VS driver params). */
++/* The rasterizer's settings that belong to the encoder, not to the pipeline, in one word (NmRenderPipelinePayload.fill_mode): how triangles are filled, which
++ * corner gives a flat primitive its values (Metal: the first; OpenGL: the last, unless it asks otherwise), and the width of lines in eighths of a pixel
++ * (0: one pixel). A word of 0 is Metal's default. */
++#define NM_RASTER_FILL_MASK          3u
++#define NM_RASTER_FILL_TRIANGLES     0u
++#define NM_RASTER_FILL_LINES         1u
++#define NM_RASTER_FILL_POINTS        2u
++#define NM_RASTER_PROVOKING_LAST     (1u << 2)
++#define NM_RASTER_LINE_WIDTH_SHIFT   8u
++#define NM_RASTER_LINE_WIDTH_MASK    (0xFFu << NM_RASTER_LINE_WIDTH_SHIFT)
++
+ #define NM_EXT2_FLAG_VS_PVT_PER_WAVE     (1u << 0)
+ #define NM_EXT2_FLAG_FS_PVT_PER_WAVE     (1u << 1)
+ #define NM_EXT2_FLAG_HAS_PSIZE           (1u << 2)
+@@ -591,7 +602,7 @@
+     uint32_t clip_dist_47_loc;
+     uint32_t ext2_flags;
+     uint32_t reserved0;
+-    uint32_t reserved1;
++    uint32_t reserved1;   /* the samples a pipeline does not write (OpenGL's sample mask and coverage), one bit each; 0: it writes all */
+ } NmRenderPipelineExt2Payload;
+ 
+ /* W12 G08 (UniXNU/NativeMetal PR #74, BSD-2-Clause-Patent): optional position-only VSC binning VS
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -674,7 +674,13 @@
+ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl);
+ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
+                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
+-                                   uint32_t fallback_cull_mode, bool fallback_front_cw);
++                                   uint32_t fallback_cull_mode, bool fallback_front_cw,
++                                   uint32_t raster = 0u);
++// Half the width of a line, from the encoder's word (NM_RASTER_*).
++inline float raster_line_half_width(uint32_t raster) {
++    const uint32_t eighths = (raster & NM_RASTER_LINE_WIDTH_MASK) >> NM_RASTER_LINE_WIDTH_SHIFT;
++    return eighths != 0u ? static_cast<float>(eighths) / 16.0f : 0.5f;
++}
+ NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a);
+ NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_w, uint32_t render_h,
+                                               uint32_t reset_mask = NM_DYN_RESET_ALL);
+@@ -764,7 +770,8 @@
+                                   uint32_t vertex_count, uint32_t instance_count,
+                                   uint32_t base_instance, uint32_t vs_dp_offset_vec4 = 0,
+                                   uint32_t vs_dp_dwords = 0,
+-                                  bool emit_prim_restart = true);
++                                  bool emit_prim_restart = true,
++                                  bool provoking_last = false);
+ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type, uint64_t idx_va,
+                                           uint32_t index_type, uint32_t index_count,
+                                           uint32_t instance_count, int32_t vertex_offset,
+@@ -774,12 +781,14 @@
+                                           bool prim_restart_enable = true,
+                                           bool has_custom_restart_index = false,
+                                           uint32_t custom_restart_index = 0,
+-                                          bool emit_prim_restart = true);
++                                          bool emit_prim_restart = true,
++                                          bool provoking_last = false);
+ NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+                                            uint64_t indirect_va, uint32_t draw_count,
+                                            uint32_t stride, uint32_t vs_dp_dst_off = 0,
+                                            bool emit_wfm = true,
+-                                           bool emit_prim_restart = true);
++                                           bool emit_prim_restart = true,
++                                           bool provoking_last = false);
+ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+                                                    uint64_t idx_va, uint32_t index_type,
+                                                    uint32_t max_indices, uint64_t indirect_va,
+@@ -789,7 +798,8 @@
+                                                    bool has_custom_restart_index = false,
+                                                    uint32_t custom_restart_index = 0,
+                                                    bool emit_wfm = true,
+-                                                   bool emit_prim_restart = true);
++                                                   bool emit_prim_restart = true,
++                                                   bool provoking_last = false);
+ 
+ // Serialize a SegmentedBatch to a standard Mesa .rd file (chip_id = 0x43050a01)
+ // so every unit test can cross-check emitted PM4 with cffdump.
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2875,7 +2875,9 @@
+         ? (((ext2->ext2_flags & NM_EXT2_FLAG_HAS_PSIZE) != 0u) || pl.psize_loc != 255u)
+         : (link_ext ? (pl.psize_loc != 255u) : (pl.psize_loc != 255u && pl.psize_loc != 0u));
+     const enum a6xx_polygon_mode poly_mode =
+-        (pl.fill_mode == 1u) ? POLYMODE6_LINES : POLYMODE6_TRIANGLES;
++        ((pl.fill_mode & NM_RASTER_FILL_MASK) == NM_RASTER_FILL_LINES)    ? POLYMODE6_LINES
++        : ((pl.fill_mode & NM_RASTER_FILL_MASK) == NM_RASTER_FILL_POINTS) ? POLYMODE6_POINTS
++                                                                          : POLYMODE6_TRIANGLES;
+     const bool rast_discard = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_RASTER_DISCARD) != 0u);
+     const auto vpc_clip = VPC_VS_CLIP_CULL_CNTL(
+         NM_PM4_CHIP, .clip_mask = clip_mask, .clip_dist_03_loc = clip0_loc, .clip_dist_47_loc = clip1_loc);
+@@ -2928,7 +2930,7 @@
+         .cull_front = (pl.cull_mode == NM_CULL_FRONT),
+         .cull_back = (pl.cull_mode == NM_CULL_BACK),
+         .front_cw = (pl.front_facing_cw != 0),
+-        .linehalfwidth = 0.5f,
++        .linehalfwidth = raster_line_half_width(pl.fill_mode),
+         .line_mode = RECTANGULAR,
+     );
+     const auto gras_pt_mm = GRAS_SU_POINT_MINMAX(NM_PM4_CHIP, .min = 0.0625f, .max = 4092.0f);
+@@ -2993,7 +2995,7 @@
+         .dual_color_in_enable = blend_uses_dual_src,
+         .alpha_to_coverage = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u),
+         .alpha_to_one = ext2 && ((ext2->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_ONE) != 0u),
+-        .sample_mask = 0xFFFFu,
++        .sample_mask = ext2 ? (~ext2->reserved1 & 0xFFFFu) : 0xFFFFu,
+     );
+ 
+     const auto hs_ccfg = SP_HS_CONST_CONFIG(NM_PM4_CHIP, .dword = 0u);
+@@ -3941,7 +3943,8 @@
+ // cross-checked against Mesa 85fda3b36405 tu_pipeline.cc:3127-3133, 3562-3571.
+ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
+                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
+-                                   uint32_t fallback_cull_mode, bool fallback_front_cw) {
++                                   uint32_t fallback_cull_mode, bool fallback_front_cw,
++                                   uint32_t raster) {
+     const bool poly_en = (flags & NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN) != 0u;
+     const bool has_cull = (flags & NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE) != 0u;
+     const uint32_t eff_cull = has_cull
+@@ -3959,7 +3962,7 @@
+         .cull_front = (eff_cull == NM_CULL_FRONT),
+         .cull_back = (eff_cull == NM_CULL_BACK),
+         .front_cw = eff_front_cw,
+-        .linehalfwidth = 0.5f,
++        .linehalfwidth = raster_line_half_width(raster),
+         .poly_offset = poly_en,
+         .line_mode = RECTANGULAR,
+     );
+@@ -4752,7 +4755,7 @@
+ NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t vertex_start,
+                                   uint32_t vertex_count, uint32_t instance_count,
+                                   uint32_t base_instance, uint32_t vs_dp_offset_vec4,
+-                                  uint32_t vs_dp_dwords, bool emit_prim_restart) {
++                                  uint32_t vs_dp_dwords, bool emit_prim_restart, bool provoking_last) {
+     if (vertex_count == 0 || instance_count == 0) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+@@ -4770,9 +4773,9 @@
+     // Non-indexed draws (DI_SRC_SEL_AUTO_INDEX): disable primitive restart so auto-index >= 65535
+     // never spuriously cuts primitives if a prior indexed draw left PC_CNTL.PRIMITIVE_RESTART = 1.
+     if (emit_prim_restart) {
+-        st = writer.emit_reg32(PC_CNTL(NM_PM4_CHIP, .primitive_restart = false));
++        st = writer.emit_reg32(PC_CNTL(NM_PM4_CHIP, .primitive_restart = false, .provoking_vtx_last = provoking_last));
+         if (st != NM_EMIT_OK) return st;
+-        st = writer.emit_reg32(VPC_PC_CNTL(NM_PM4_CHIP, .primitive_restart = false));
++        st = writer.emit_reg32(VPC_PC_CNTL(NM_PM4_CHIP, .primitive_restart = false, .provoking_vtx_last = provoking_last));
+         if (st != NM_EMIT_OK) return st;
+     }
+ 
+@@ -4797,7 +4800,7 @@
+                                           bool prim_restart_enable,
+                                           bool has_custom_restart_index,
+                                           uint32_t custom_restart_index,
+-                                          bool emit_prim_restart) {
++                                          bool emit_prim_restart, bool provoking_last) {
+     if (index_count == 0 || instance_count == 0 || idx_va == 0 || idx_bytes == 0 ||
+         idx_bytes > UINT32_MAX) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+@@ -4839,9 +4842,9 @@
+             st = writer.emit_reg32(PC_RESTART_INDEX(NM_PM4_CHIP, .pc_restart_index = restart_idx));
+             if (st != NM_EMIT_OK) return st;
+         }
+-        st = writer.emit_reg32(PC_CNTL(NM_PM4_CHIP, .primitive_restart = prim_restart_enable));
++        st = writer.emit_reg32(PC_CNTL(NM_PM4_CHIP, .primitive_restart = prim_restart_enable, .provoking_vtx_last = provoking_last));
+         if (st != NM_EMIT_OK) return st;
+-        st = writer.emit_reg32(VPC_PC_CNTL(NM_PM4_CHIP, .primitive_restart = prim_restart_enable));
++        st = writer.emit_reg32(VPC_PC_CNTL(NM_PM4_CHIP, .primitive_restart = prim_restart_enable, .provoking_vtx_last = provoking_last));
+         if (st != NM_EMIT_OK) return st;
+     }
+ 
+@@ -4870,7 +4873,7 @@
+ NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+                                            uint64_t indirect_va, uint32_t draw_count,
+                                            uint32_t stride, uint32_t vs_dp_dst_off,
+-                                           bool emit_wfm, bool emit_prim_restart) {
++                                           bool emit_wfm, bool emit_prim_restart, bool provoking_last) {
+     if (indirect_va == 0 || draw_count == 0 || stride < 16u || vs_dp_dst_off >= 512u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+@@ -4889,9 +4892,9 @@
+         if (st != NM_EMIT_OK) return st;
+     }
+     if (emit_prim_restart) {
+-        st = writer.emit_reg32(PC_CNTL(NM_PM4_CHIP, .primitive_restart = false));
++        st = writer.emit_reg32(PC_CNTL(NM_PM4_CHIP, .primitive_restart = false, .provoking_vtx_last = provoking_last));
+         if (st != NM_EMIT_OK) return st;
+-        st = writer.emit_reg32(VPC_PC_CNTL(NM_PM4_CHIP, .primitive_restart = false));
++        st = writer.emit_reg32(VPC_PC_CNTL(NM_PM4_CHIP, .primitive_restart = false, .provoking_vtx_last = provoking_last));
+         if (st != NM_EMIT_OK) return st;
+     }
+ 
+@@ -4925,7 +4928,7 @@
+                                                    bool prim_restart_enable,
+                                                    bool has_custom_restart_index,
+                                                    uint32_t custom_restart_index,
+-                                                   bool emit_wfm, bool emit_prim_restart) {
++                                                   bool emit_wfm, bool emit_prim_restart, bool provoking_last) {
+     if (idx_va == 0 || max_indices == 0 || indirect_va == 0 || draw_count == 0 || stride < 20u ||
+         vs_dp_dst_off >= 512u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+@@ -4956,9 +4959,9 @@
+             st = writer.emit_reg32(PC_RESTART_INDEX(NM_PM4_CHIP, .pc_restart_index = restart_idx));
+             if (st != NM_EMIT_OK) return st;
+         }
+-        st = writer.emit_reg32(PC_CNTL(NM_PM4_CHIP, .primitive_restart = prim_restart_enable));
++        st = writer.emit_reg32(PC_CNTL(NM_PM4_CHIP, .primitive_restart = prim_restart_enable, .provoking_vtx_last = provoking_last));
+         if (st != NM_EMIT_OK) return st;
+-        st = writer.emit_reg32(VPC_PC_CNTL(NM_PM4_CHIP, .primitive_restart = prim_restart_enable));
++        st = writer.emit_reg32(VPC_PC_CNTL(NM_PM4_CHIP, .primitive_restart = prim_restart_enable, .provoking_vtx_last = provoking_last));
+         if (st != NM_EMIT_OK) return st;
+     }
+ 
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1431,6 +1431,7 @@
+         uint64_t last_bl_va[8]{};
+         bool gfx_bindless_dirty = false;
+         bool last_pr_valid = false;
++        uint32_t raster = 0u;                 // the encoder's rasterizer settings of the last bind (NM_RASTER_*)
+         bool last_pr_en = false;
+         uint32_t last_pr_idx = 0u;
+         // Framebuffer-fetch SB6_FS_TEX placement. The SP_UPDATE_CNTL(.fs_state = 1) written by
+@@ -1960,6 +1961,9 @@
+                     pstate.ds_is_s8_only ||
+                     (link_ext_ptr && ((link_ext_ptr->flags & NM_LINK_FLAG_FORCE_LATE_Z) != 0u)) ||
+                     valid_r(pipe_d_reg) || valid_r(pipe_m_reg) || valid_r(pipe_s_reg);
++                // The corner that gives a flat primitive its values shares its register with the restart index, which the draws write.
++                if (((pstate.raster ^ rp_pl.fill_mode) & NM_RASTER_PROVOKING_LAST) != 0u) pstate.last_pr_valid = false;
++                pstate.raster = rp_pl.fill_mode;
+                 pstate.pipe_has_a2c_or_sample_shading = pipe_has_a2c_or_ss;
+                 pstate.pipe_base_late_z = pipe_base_lz;
+                 if (t_prof.armed && !pstate.binning_only) {
+@@ -2032,8 +2036,8 @@
+                         valid_r(pipe_m_reg);
+                     pstate.lrz.pipe_sample_shading =
+                         link_ext_ptr && ((link_ext_ptr->flags & NM_LINK_FLAG_SAMPLE_SHADING) != 0u);
+-                    pstate.lrz.pipe_alpha_to_coverage =
+-                        ext2_ptr && ((ext2_ptr->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u);
++                    pstate.lrz.pipe_alpha_to_coverage =     // or a sample mask: either way a pixel may be covered in part
++                        ext2_ptr && ((ext2_ptr->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u || ext2_ptr->reserved1 != 0u);
+                     pstate.lrz.has_depth_plane = pstate.has_depth_plane;
+                     pstate.lrz.ds_is_s8_only = pstate.ds_is_s8_only;
+                     pstate.lrz.last_z_mode_valid = true;
+@@ -2210,7 +2214,7 @@
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+                 rs = emit_depth_bias_state(dst_writer, bias, slope, clamp, clip_clamp, db_flags,
+-                                           pstate.cull_mode, pstate.front_cw);
++                                           pstate.cull_mode, pstate.front_cw, pstate.raster);
+                 if (rs == NM_EMIT_OK) {
+                     pstate.last_dbias_valid = true;
+                     pstate.last_dbias_a0 = c.inline_args[0];
+@@ -2471,7 +2475,8 @@
+                 pstate.last_pr_en = false;
+                 return profiled_draw(vcount, icount, false, [&]() {
+                     return emit_draw_primitives(dst_writer, prim_type, vstart, vcount, icount, binst,
+-                                                pstate.vs_dp_offset, pstate.vs_dp_dwords, emit_pr);
++                                                pstate.vs_dp_offset, pstate.vs_dp_dwords, emit_pr,
++                                                (pstate.raster & NM_RASTER_PROVOKING_LAST) != 0u);
+                 });
+             }
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES: {
+@@ -2534,7 +2539,8 @@
+                     return emit_draw_indexed_primitives(dst_writer, prim_type, idx_va, idx_type,
+                                                         icount, inst_cnt, voff, binst, idx_bytes,
+                                                         pstate.vs_dp_offset, pstate.vs_dp_dwords,
+-                                                        pr_enable, pr_has_custom, pr_custom_idx, emit_pr);
++                                                        pr_enable, pr_has_custom, pr_custom_idx, emit_pr,
++                                                (pstate.raster & NM_RASTER_PROVOKING_LAST) != 0u);
+                 });
+             }
+             case NM_CMD_DRAW_PRIMITIVES_INDIRECT: {
+@@ -2573,7 +2579,8 @@
+                 pstate.last_pr_valid = true;
+                 pstate.last_pr_en = false;
+                 return profiled_draw(0u, 0u, true, [&]() {
+-                    return emit_draw_primitives_indirect(dst_writer, prim_type, indirect_va, draw_count, stride, dst_off, need_wfm, emit_pr);
++                    return emit_draw_primitives_indirect(dst_writer, prim_type, indirect_va, draw_count, stride, dst_off, need_wfm, emit_pr,
++                                                (pstate.raster & NM_RASTER_PROVOKING_LAST) != 0u);
+                 });
+             }
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: {
+@@ -2637,7 +2644,8 @@
+                 return profiled_draw(0u, 0u, true, [&]() {
+                     return emit_draw_indexed_primitives_indirect(
+                         dst_writer, prim_type, idx_va, idx_type, max_indices, indirect_va, draw_count, stride, dst_off,
+-                        pr_enable, pr_has_custom, pr_custom_idx, need_wfm, emit_pr);
++                        pr_enable, pr_has_custom, pr_custom_idx, need_wfm, emit_pr,
++                                                (pstate.raster & NM_RASTER_PROVOKING_LAST) != 0u);
+                 });
+             }
+             case NM_CMD_WAIT_FENCE:
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -137,6 +137,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <string>
++#include <map>
+ #include <vector>
+ 
+ #include "native_metal/command_batch.h"
+@@ -582,6 +583,160 @@
+     cfg.chip_id = chip;
+     cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+     return cfg;
++}
++
++std::vector<std::pair<uint32_t, uint32_t>> reg_writes(const std::vector<uint32_t> &words);
++
++// The encoder's word for the rasterizer (NM_RASTER_*) and a pipeline's sample mask, draw by draw as the chip gets them: which corner colours a flat primitive shares
++// its register with the restart index, which only the draws write, and the width of lines shares one with the depth bias.
++void test_raster_word() {
++    struct Step {
++        uint32_t raster, left_out;   // of the pipeline bound before the draw
++        int kind;                    // 0 plain, 1 by index with restart, 2 by index without; 8 more: a depth bias is set after the bind
++        uint32_t cntl, fill, half_width, mask;
++    };
++    const Step steps[] = {
++        {0u, 0u, 0, 0u, POLYMODE6_TRIANGLES, 2u, 0xFFFFu},
++        {NM_RASTER_PROVOKING_LAST, 0u, 0, 2u, POLYMODE6_TRIANGLES, 2u, 0xFFFFu},
++        {NM_RASTER_PROVOKING_LAST, 0u, 1, 3u, POLYMODE6_TRIANGLES, 2u, 0xFFFFu},
++        {NM_RASTER_PROVOKING_LAST | NM_RASTER_FILL_POINTS, 0u, 2, 2u, POLYMODE6_POINTS, 2u, 0xFFFFu},
++        {NM_RASTER_FILL_LINES | (40u << NM_RASTER_LINE_WIDTH_SHIFT), 0u, 0, 0u, POLYMODE6_LINES, 10u, 0xFFFFu},     // lines five pixels wide
++        {NM_RASTER_FILL_LINES | (40u << NM_RASTER_LINE_WIDTH_SHIFT), 0u, 8, 0u, POLYMODE6_LINES, 10u, 0xFFFFu},     // and still so with a depth bias
++        {0u, 0xAu, 1, 1u, POLYMODE6_TRIANGLES, 2u, 0xFFF5u},
++        {0u, 0u, 0, 0u, POLYMODE6_TRIANGLES, 2u, 0xFFFFu},
++    };
++    constexpr uint32_t W = 512u, H = 512u;
++    constexpr uint64_t kIndexVa = 0x0000000132000000ULL;
++    std::vector<NmResourceDescriptor> ress = {
++        make_res(1, NM_RES_TEXTURE_2D, kColorVa, static_cast<uint64_t>(W) * 4u * H, NM_FMT_BGRA8_UNORM, W, H, W * 4u),
++        make_res(2, NM_RES_SHADER_BINARY, kVsVa, 4096),
++        make_res(3, NM_RES_SHADER_BINARY, kFsVa, 4096),
++        make_res(6, NM_RES_BUFFER, kIndexVa, 4096),
++    };
++    std::vector<uint8_t> payload;
++    auto push = [&](const void *v, size_t n) {
++        const uint32_t off = static_cast<uint32_t>(payload.size());
++        payload.resize(off + n);
++        std::memcpy(payload.data() + off, v, n);
++        return off;
++    };
++    NmRenderPassBeginPayload rp{};
++    rp.render_mode = NM_RENDER_MODE_SYSMEM;
++    rp.color_count = 1;
++    rp.sample_count = 1;
++    rp.render_width = W;
++    rp.render_height = H;
++    rp.colors[0].va = kColorVa;
++    rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
++    rp.colors[0].width = W;
++    rp.colors[0].height = H;
++    rp.colors[0].stride_bytes = W * 4u;
++    rp.colors[0].array_pitch_bytes = static_cast<uint64_t>(W) * 4u * H;
++    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
++    rp.colors[0].layout = NM_LAYOUT_LINEAR;
++    rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
++    rp.colors[0].store_action = NM_STORE_ACTION_STORE;
++    const uint32_t rp_off = push(&rp, sizeof(rp));
++    std::vector<NmCommandRecord> cmds;
++    std::vector<NmRelocEntry> rels;
++    auto command = [&](uint32_t opcode) -> NmCommandRecord & {
++        NmCommandRecord c{};
++        c.opcode = static_cast<uint16_t>(opcode);
++        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++        c.pass_id = 1;
++        cmds.push_back(c);
++        return cmds.back();
++    };
++    {
++        NmCommandRecord &c = command(NM_CMD_BEGIN_PASS);
++        c.resource_count = 1;
++        c.payload_offset = rp_off;
++        c.payload_bytes = sizeof(rp);
++        c.inline_args[0] = 1;
++        rels.push_back(NmRelocEntry{0u, 0u, 0, kColorVa, 4, 0});
++    }
++    for (const Step &k : steps) {
++        Pipe p = blend_pipe();
++        p.pl.fill_mode = k.raster;
++        p.ext2.reserved1 = k.left_out;
++        const uint32_t off = push(&p.pl, sizeof(p.pl));
++        push(&p.mrt, sizeof(p.mrt));
++        push(&p.link, sizeof(p.link));
++        push(&p.ext2, sizeof(p.ext2));
++        const uint32_t ci = static_cast<uint32_t>(cmds.size());
++        NmCommandRecord &b = command(NM_CMD_BIND_RENDER_PIPELINE);
++        b.resource_start = 1;
++        b.resource_count = 2;
++        b.payload_offset = off;
++        b.payload_bytes = static_cast<uint32_t>(payload.size()) - off;
++        rels.push_back(NmRelocEntry{ci, 1u, 0, kVsVa, 4, 0});
++        rels.push_back(NmRelocEntry{ci, 2u, 0, kFsVa, 4, 0});
++        if ((k.kind & 8) != 0) {
++            const float one = 1.0f;
++            uint32_t bits = 0u;
++            std::memcpy(&bits, &one, sizeof(bits));
++            NmCommandRecord &d = command(NM_CMD_SET_DEPTH_BIAS);
++            d.inline_args[0] = bits;
++            d.inline_args[2] = NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
++        }
++        const uint32_t di = static_cast<uint32_t>(cmds.size());
++        if ((k.kind & 7) == 0) {
++            NmCommandRecord &d = command(NM_CMD_DRAW_PRIMITIVES);
++            d.inline_args[0] = NM_PRIM_TRIANGLE_STRIP;
++            d.inline_args[1] = 4ULL << 32;
++            d.inline_args[2] = 1ULL;
++        } else {
++            const uint32_t words[2] = {1u, 0u};     // NM_PRIM_RESTART_FLAG_DISABLE
++            const uint32_t w_off = (k.kind & 7) == 2 ? push(words, sizeof(words)) : 0u;
++            NmCommandRecord &d = command(NM_CMD_DRAW_INDEXED_PRIMITIVES);
++            d.resource_start = 3;
++            d.resource_count = 1;
++            d.inline_args[0] = kIndexVa;
++            d.inline_args[1] = NM_PRIM_TRIANGLE_STRIP | (static_cast<uint64_t>(NM_INDEX_TYPE_UINT16) << 32);
++            d.inline_args[2] = 4ULL | (1ULL << 32);
++            d.inline_args[4] = 4096ULL;
++            if ((k.kind & 7) == 2) {
++                d.payload_offset = w_off;
++                d.payload_bytes = sizeof(words);
++            }
++            rels.push_back(NmRelocEntry{di, 3u, 0, kIndexVa, 4, 0});
++        }
++    }
++    {
++        NmCommandRecord &c = command(NM_CMD_END_PASS);
++        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++        c.inline_args[0] = 1;
++    }
++    const std::vector<uint8_t> batch = build_batch(cmds, ress, rels, payload);
++    const NmPm4EmitConfig cfg = live_cfg(0x44050a31u);
++    NmPm4SegmentedResult r{};
++    const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r);
++    CHECK(st == NM_EMIT_OK, "raster word: emit status %d", static_cast<int>(st));
++    if (st != NM_EMIT_OK) return;
++    // The commands up to each draw packet, one after the other.
++    std::map<uint32_t, uint32_t> now;
++    size_t seen = 0, from = 0;
++    const std::vector<uint32_t> words(r.words, r.words + r.word_count);
++    for (size_t i = 0; i < words.size();) {
++        const uint32_t w = words[i];
++        const uint32_t n = (w >> 28) == 7u ? (w & 0x7FFFu) : (w >> 28) == 4u ? (w & 0x7Fu) : 0u;
++        const uint32_t op = (w >> 28) == 7u ? ((w >> 16) & 0x7Fu) : 0u;
++        if (op == CP_DRAW_INDX_OFFSET) {
++            for (const auto &[reg, val] : reg_writes(std::vector<uint32_t>(words.begin() + from, words.begin() + i))) now[reg] = val;
++            from = i;
++            if (seen < std::size(steps)) {
++                const Step &k = steps[seen];
++                CHECK((now[0x9b01u] & 3u) == k.cntl && (now[0x930fu] & 3u) == k.cntl, "draw %zu: corner and restart 0x%x 0x%x, want 0x%x", seen, now[0x9b01u], now[0x930fu],
++                      k.cntl);
++                CHECK((now[0x930eu] & 3u) == k.fill, "draw %zu: fill mode %u, want %u", seen, now[0x930eu] & 3u, k.fill);
++                CHECK(((now[0x8209u] >> 3) & 0xFFu) == k.half_width, "draw %zu: half a line is %u quarters, want %u", seen, (now[0x8209u] >> 3) & 0xFFu, k.half_width);
++                CHECK((now[0x8865u] >> 16) == k.mask, "draw %zu: sample mask 0x%x, want 0x%x", seen, now[0x8865u] >> 16, k.mask);
++            }
++            ++seen;
++        }
++        i += 1u + n;
++    }
++    CHECK(seen == std::size(steps), "raster word: %zu draws, want %zu", seen, std::size(steps));
+ }
+ 
+ // The LRZ part of the live config, as native-metal-v2-ffi builds it: a scratch BO cut into four tracker slots.
+@@ -5097,7 +5252,7 @@
+                                          "present-on", "present-off", "profext-on", "profext-off",
+                                          "passdraws-on", "passdraws-off", "ccukeep-on", "ccukeep-off",
+                                          "ccuguard-on", "ccuguard-off", "genclear-on", "genclear-off",
+-                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips"};
++                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips", "raster"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+@@ -5161,6 +5316,15 @@
+         std::printf("PASS: layout: the cache layout is written when it changes, on BR, with the CCUs clean and idle\n");
+         return 0;
+     }
++    if (std::strcmp(argv[1], "raster") == 0) {
++        test_raster_word();
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: raster: corner, fill mode, line width and sample mask of every draw as its encoder and pipeline asked\n");
++        return 0;
++    }
+     if (std::strcmp(argv[1], "ds-clear") == 0) {
+         test_ds_clear_format();
+         if (g_fail) {
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -804,7 +804,7 @@
+     uint32_t clip_dist_47_loc;
+     uint32_t ext2_flags;
+     uint32_t reserved0;
+-    uint32_t reserved1;
++    uint32_t reserved1;   /* the samples that are not written */
+ } NmV2RenderPipelineExt2;
+ 
+ typedef struct NmV2VisibilityPassDesc {
+@@ -923,7 +923,7 @@
+ 
+ typedef struct NmV2DrawBundle {
+     uint32_t flags;
+-    uint32_t fill_mode;
++    uint32_t fill_mode;   /* the encoder's rasterizer settings, NM_RASTER_* of command_batch.h */
+     const NmV2RenderPipelineDesc *pipe_desc;
+     const NmV2RenderPipelineMrtExt *mrt_ext;
+     const NmV2RenderPipelineLinkageExt *linkage_ext;
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -13200,6 +13200,8 @@
+     uint32_t _cullMode;
+     uint32_t _frontFacingCw;
+     uint32_t _fillMode;
++    uint32_t _lineEighths;      // the width of lines in eighths of a pixel, 0: one pixel
++    BOOL _provokingLast;        // OpenGL: the last corner gives a flat primitive its values
+     uint8_t _stencilFrontRef;
+     uint8_t _stencilBackRef;
+     float _blendColor[4];
+@@ -28108,6 +28110,8 @@
+     // Pass D1/D2 P1: Metal default front-facing winding is MTLWindingClockwise (1), NOT CCW (0)!
+     enc->_frontFacingCw = 1u;
+     enc->_fillMode = 0u;
++    enc->_lineEighths = 0u;
++    enc->_provokingLast = NO;
+     enc->_stencilFrontRef = 0;
+     enc->_stencilBackRef = 0;
+     enc->_blendColor[0] = 0.0f;
+@@ -32147,7 +32151,16 @@
+     _cmdBuf->_hasGpuCommands = YES;
+ }
+ @end
++
++static BOOL nm_v2_gl_chip_corners(void);
+ 
++// What the chip's viewport gets for the depth range of a draw. With z from -1 to 1 (`gl`) our packets take the range's two ends and compute the middle and the half from
++// them. Apple's OpenGL renderer has done that already for a chip that takes OpenGL's range (nm_v2_gl_chip_corners): it hands over the middle and the far end, for Metal's
++// own near + z * (far - near), and its quads for clears a plain 0 and 1 with the depth itself as z. Both are the range from 2 * near - far to far.
++static inline float nm_v2_viewport_near(const MTLViewport &vp, BOOL gl) {
++    return (float)(gl && nm_v2_gl_chip_corners() ? 2.0 * vp.znear - vp.zfar : vp.znear);
++}
++
+ @implementation NMV2RenderCommandEncoder
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
+ - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+@@ -32173,24 +32186,34 @@
+ - (void)setDepthClipModeSPI:(NSUInteger)mode {
+     [self setDepthClipMode:(MTLDepthClipMode)mode];
+ }
++- (void)_rasterChanged {       // the rasterizer's settings travel with the pipeline
++    if (!_pipeline) return;
++    _pipelineStateDirty = YES;
++    // Re-emitting pipeline state resets VFD_CNTL_0 to {0, 0}; re-bind vertex attributes, as
++    // setRenderPipelineState: does.
++    if (_pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
++}
+ - (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode {
+     if (_ended) return;
+-    const uint32_t mapped = (fillMode == MTLTriangleFillModeLines) ? 1u : 0u;
+-    if (_fillMode != mapped) {
+-        _fillMode = mapped;
+-        if (_pipeline) {
+-            _pipelineStateDirty = YES;
+-            // Re-emitting pipeline state resets VFD_CNTL_0 to {0, 0}; re-bind vertex attributes, as
+-            // setRenderPipelineState: does.
+-            if (_pipeline->_vertexAttrCount > 0) _vertexBuffersDirty = YES;
+-        }
+-    }
++    // 2: points, which only Apple's OpenGL renderer asks for.
++    const uint32_t mapped = (fillMode == MTLTriangleFillModeLines) ? NM_RASTER_FILL_LINES
++                          : ((NSUInteger)fillMode == 2u)           ? NM_RASTER_FILL_POINTS
++                                                                   : NM_RASTER_FILL_TRIANGLES;
++    if (_fillMode == mapped) return;
++    _fillMode = mapped;
++    [self _rasterChanged];
+ }
+ - (void)setTriangleFrontFillMode:(MTLTriangleFillMode)frontFillMode backFillMode:(MTLTriangleFillMode)backFillMode {
+     (void)backFillMode;
+     [self setTriangleFillMode:frontFillMode];
+ }
+-- (void)setLineWidth:(float)width { (void)width; }
++- (void)setLineWidth:(float)width {
++    if (_ended) return;
++    const uint32_t eighths = width > 1.0f ? (uint32_t)lroundf(fminf(width, 31.875f) * 8.0f) : 0u;
++    if (_lineEighths == eighths) return;
++    _lineEighths = eighths;
++    [self _rasterChanged];
++}
+ - (void)setPointSize:(float)size { (void)size; }
+ - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
+     if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+@@ -32530,7 +32553,11 @@
+     _hasCustomPrimitiveRestartIndex = YES;
+     _primitiveRestartIndex = (uint32_t)index;
+ }
+-- (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
++- (void)setProvokingVertexMode:(NSUInteger)mode {      // 0: the first corner, otherwise the last
++    if (_ended || _provokingLast == (mode != 0u)) return;
++    _provokingLast = mode != 0u;
++    [self _rasterChanged];
++}
+ - (void)setViewportTransformEnabled:(BOOL)enabled {
+     if (_ended) return;
+     const BOOL val = enabled ? YES : NO;
+@@ -32653,7 +32680,7 @@
+         entries[i].origin_y = (float)vp.originY;
+         entries[i].width = (float)vp.width;
+         entries[i].height = (float)vp.height;
+-        entries[i].znear = (float)vp.znear;
++        entries[i].znear = nm_v2_viewport_near(vp, effectiveOpenGLMode);
+         entries[i].zfar = (float)vp.zfar;
+         uint64_t sx = (uint64_t)sc.x;
+         uint64_t sy = (uint64_t)sc.y;
+@@ -33259,7 +33286,7 @@
+         const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
+         const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
+         bnd.flags |= NM_V2_DRAW_BUNDLE_BIND_PIPELINE;
+-        bnd.fill_mode = _fillMode;
++        bnd.fill_mode = _fillMode | (_provokingLast ? NM_RASTER_PROVOKING_LAST : 0u) | (_lineEighths << NM_RASTER_LINE_WIDTH_SHIFT);
+         bnd.pipe_desc = &pipeDesc;
+         bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
+         bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
+@@ -33323,7 +33350,7 @@
+             vpEntries[i].origin_y = (float)vp.originY;
+             vpEntries[i].width = (float)vp.width;
+             vpEntries[i].height = (float)vp.height;
+-            vpEntries[i].znear = (float)vp.znear;
++            vpEntries[i].znear = nm_v2_viewport_near(vp, effectiveOpenGLMode);
+             vpEntries[i].zfar = (float)vp.zfar;
+             uint64_t sx = (uint64_t)sc.x;
+             uint64_t sy = (uint64_t)sc.y;
+@@ -34842,6 +34869,8 @@
+     _cullMode = NM_CULL_NONE;
+     _frontFacingCw = 1u;
+     _fillMode = 0u;
++    _lineEighths = 0u;
++    _provokingLast = NO;
+     _stencilFrontRef = 0;
+     _stencilBackRef = 0;
+     _depthBias = 0.0f;
+@@ -35124,7 +35153,9 @@
+ - (void)insertDebugSignpost:(NSString *)string { (void)string; }
+ - (void)pushDebugGroup:(NSString *)string { (void)string; }
+ - (void)popDebugGroup {}
+-- (void)setLineWidth:(float)width { (void)width; }
++- (void)setLineWidth:(float)width {
++    [self _push:^(NMV2RenderCommandEncoder *e) { [e setLineWidth:width]; }];
++}
+ - (void)setPointSize:(float)size { (void)size; }
+ - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
+     [self _push:^(NMV2RenderCommandEncoder *e) { [e setVisibilityResultMode:mode offset:offset]; }];
+@@ -35139,7 +35170,9 @@
+ - (void)addSplitHandler:(id)handler { (void)handler; }
+ - (void)setDepthCleared {}
+ - (void)setStencilCleared {}
+-- (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
++- (void)setProvokingVertexMode:(NSUInteger)mode {
++    [self _push:^(NMV2RenderCommandEncoder *e) { [e setProvokingVertexMode:mode]; }];
++}
+ - (void)setViewportTransformEnabled:(BOOL)enabled {
+     [self _push:^(NMV2RenderCommandEncoder *e) { [e setViewportTransformEnabled:enabled]; }];
+ }
+@@ -35778,6 +35811,33 @@
+     return ((BOOL (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel);
+ }
+ 
++// The samples of a pixel a pipeline does not write, one bit each. Metal has no word for it in public: Apple's OpenGL renderer hands on its sample mask and
++// coverage in the description. As Mesa turns a coverage into samples: the first ones, rounded down (inverted: the others). With the coverage switched off
++// it hands on 1.0, and "inverted" as the program left it: at 1.0 that says nothing.
++static uint32_t nm_v2_samples_left_out(MTLRenderPipelineDescriptor *d) {
++    const NSUInteger samples = d.rasterSampleCount;
++    static const SEL maskSel = sel_registerName("sampleMask"), covSel = sel_registerName("sampleCoverage"), invSel = sel_registerName("sampleCoverageInvert");
++    if (samples < 2u || ![d respondsToSelector:maskSel]) return 0u;
++    const uint32_t all = (1u << samples) - 1u;
++    uint32_t written = (uint32_t)((uint64_t (*)(id, SEL))objc_msgSend)(d, maskSel) & all;
++    if ([d respondsToSelector:covSel]) {
++        const float coverage = ((float (*)(id, SEL))objc_msgSend)(d, covSel);
++        const BOOL invert = coverage < 1.0f && [d respondsToSelector:invSel] && ((BOOL (*)(id, SEL))objc_msgSend)(d, invSel);
++        const uint32_t first = (1u << (uint32_t)(fminf(fmaxf(coverage, 0.0f), 1.0f) * (float)samples)) - 1u;
++        written &= invert ? ~first : first;
++    }
++    return all & ~written;
++}
++
++// Apple's OpenGL renderer asks nobody what a chip can do: it goes by the maker's name and the name of the device's class, and has one fixed table for each it knows.
++// The one that fits this chip is an AMD card's with this class: the chip itself decides which corner colours a flat triangle, draws triangles as points and takes OpenGL's
++// depth range. By the name alone we got NVIDIA's, where every single draw costs a compute job that turns its corners round. Nothing else in macOS 27 reads either name.
++// NM_V2_GL_TABLE=nvidia in a program's environment: the old answer, to compare.
++static BOOL nm_v2_gl_chip_corners(void) {
++    static const BOOL on = [] { const char *t = getenv("NM_V2_GL_TABLE"); return !(t && strcmp(t, "nvidia") == 0); }();
++    return on;
++}
++
+ @implementation NMV2DeviceMethods
+ 
+ - (BOOL)respondsToSelector:(SEL)selector {
+@@ -35864,7 +35924,8 @@
+     NMV2DeviceState *st = nm_v2_state(self);
+     return nm_v2_chip_identity(st ? st->_devInfo.chip_id : 0u).productName;
+ }
+-- (NSString *)vendorName { return @"Qualcomm (NVIDIA-compat)"; }
++- (NSString *)vendorName { return nm_v2_gl_chip_corners() ? @"Qualcomm (AMD-compat)" : @"Qualcomm (NVIDIA-compat)"; }
++- (NSString *)className { return nm_v2_gl_chip_corners() ? @"BronzeMtlDevice" : NSStringFromClass(object_getClass(self)); }
+ - (id)newGLDrawable {
+     return [[NMV2GLDrawable alloc] initWithDevice:self];
+ }
+@@ -41574,6 +41635,7 @@
+         }
+         CC_SHA256_Final(layoutHash, &ctx);
+     }
++    const uint32_t samplesLeftOut = nm_v2_samples_left_out(descriptor);
+     uint8_t specHash[32]{};
+     {
+         CC_SHA256_CTX ctx;
+@@ -41591,6 +41653,7 @@
+             vsFn->_vsDriverParamOffsetVec4, vsFn->_vsDriverParamDwords,
+         };
+         CC_SHA256_Update(&ctx, extraWords, sizeof(extraWords));
++        if (samplesLeftOut != 0u) CC_SHA256_Update(&ctx, &samplesLeftOut, (CC_LONG)sizeof(samplesLeftOut));   // only then: every other key stays
+         CC_SHA256_Update(&ctx, &mrtExt, sizeof(mrtExt));
+         // Stage B Run #9: include non-bytecode shader state (inline samplers, FS hardware prefetch,
+         // immediate constant pools, VPC linkage/sysvals, and binding reflection masks) so two PSOs
+@@ -41887,6 +41950,7 @@
+     if (descriptor.isAlphaToOneEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_ALPHA_TO_ONE;
+     if (!descriptor.isRasterizationEnabled) ext2.ext2_flags |= NM_V2_RP_EXT2_RASTER_DISCARD;
+     ext2.reserved0 = fsFn->_fsOutputConstMask;
++    ext2.reserved1 = samplesLeftOut;
+ 
+     // A-P0.2 / B2-P0.3: Ensure VS & FS device-level PVT_MEM scratch BOs when shaders spill.
+     NMV2TransientBO *vsPvtBO = nil;
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -5076,11 +5076,12 @@
+ 
+ static void test_r11_gl_drawable_vendor_and_spi_surface(id<MTLDevice> dev) {
+     @autoreleasepool {
+-        // 1. vendorName must include NVIDIA so AppleMetalOpenGLRenderer selects the safe 0x140 cap table
+-        // without hitting MTLReleaseAssertionFailure, while public name stays honest Qualcomm Adreno 740.
++        // 1. AppleMetalOpenGLRenderer picks a table of abilities by these two names, and stops at a device it does not know: "AMD" with this class is the table in which
++        // the chip itself picks the corner that colours a flat triangle and takes OpenGL's depth range. The public name stays honest: Qualcomm Adreno.
+         NSString *vendor = ((NSString *(*)(id, SEL))objc_msgSend)(dev, sel_registerName("vendorName"));
+         assert(vendor != nil && [vendor rangeOfString:@"Qualcomm"].location != NSNotFound);
+-        assert([vendor rangeOfString:@"NVIDIA"].location != NSNotFound);
++        assert([vendor rangeOfString:@"AMD"].location != NSNotFound && [vendor rangeOfString:@"NVIDIA"].location == NSNotFound);
++        assert([((NSString *(*)(id, SEL))objc_msgSend)(dev, sel_registerName("className")) isEqualToString:@"BronzeMtlDevice"]);
+         assert([dev.name rangeOfString:[NSString stringWithUTF8String:nmv2_expected_product_name()]].location != NSNotFound);
+         assert(![dev supportsFamily:MTLGPUFamilyApple5]);
+         assert(![dev supportsFamily:MTLGPUFamilyApple7]);

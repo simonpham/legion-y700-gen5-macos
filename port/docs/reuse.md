@@ -146,7 +146,7 @@ The last one must say `0 missing`.
 1. Level 1 alone, all newer drivers at 0. Read the log.
 2. Compare every number it prints with your device tree and with Android running.
 3. Level 2. Give the driver its place at the end of the start table, so that the log names it if it hangs.
-4. `baldur-lab=<seconds>` restarts into Android by itself, so a test needs nobody at the tablet: `tools/lab-run.sh`.
+4. `baldur-lab=<seconds>` restarts into Android by itself, so a test needs nobody at the tablet: `tools/lab-run.sh`. `baldur-return=<seconds>` does so only when the desktop did not come up, runs no tests, and `sysctl debug.baldur_return` sets it again before a risky one (0: off).
 
 Amplifiers, supply rails and camera supplies can be damaged by wrong values. Android's own live registers are the reference, not this table.
 

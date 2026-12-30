@@ -372,6 +372,20 @@ void testAnnexBAndAvccAndSbuf()
   assert(vtcontract::unique(sbufAtom.body, sbufAtom.size, cc("fdsc"), fdscAtom));
   // Sm8750VideoVTContract::sampleFormat validates mdia/codc/vdim/extn/dict/idxk(49)/idxk(105)/avcC!
   assert(vtcontract::sampleFormat(fdscAtom, decodedCfg));
+  // BALDUR: the description says whether the pictures use the full range (a film without the word is taken for limited range).
+  for (const bool full : {false, true}) {
+    settings.fullRange = full;
+    uint8_t again[4096];
+    const uint32_t n = serializeSampleBuffer(avcc, avccLen, avcC, avcCLen, 320, 240, pts, dur, true, true, &settings, again, sizeof again);
+    Atom whole, form, extn, words, said;
+    assert(vtcontract::unique(again, n, cc("sbuf"), whole) && vtcontract::unique(whole.body, whole.size, cc("fdsc"), form));
+    assert(vtcontract::sampleFormat(form, decodedCfg));
+    assert(vtcontract::unique(form.body, form.size, cc("extn"), extn) && vtcontract::unique(extn.body, extn.size, cc("dict"), words));
+    assert(vtcontract::dictionaryEntry(words.body, words.size, 0xffff, "FullRangeVideo", said) && said.type == cc("bulv"));
+    PlistView view;
+    bool range = !full;
+    assert(view.parse(said.body, said.size) && view.asBool(view.topObject, range) && range == full);
+  }
   // Verify sary -> aray -> dict -> idxk(4) DependsOnOthers = false.
   assert(vtcontract::unique(sbufAtom.body, sbufAtom.size, cc("sary"), saryAtom));
   assert(vtcontract::unique(saryAtom.body, saryAtom.size, cc("aray"), arayAtom));
@@ -709,6 +723,24 @@ void testEfdsAndEemtFragmentation()
     assert(param(msg, len, cc(",ext"), ext) && ext.type == cc("=pls"));
     PlistView pv;
     assert(pv.parse(ext.value, ext.size));
+
+    // BALDUR: all four colour words together, and the range either way.
+    st.hasTransfer = true; strcpy(st.transferFunction, "ITU_R_709_2");
+    st.hasMatrix = true; strcpy(st.ycbcrMatrix, "ITU_R_709_2");
+    for (const bool full : {false, true}) {
+      st.fullRange = full;
+      auto words = std::make_unique<Plist>();
+      const uint32_t n = buildEfdsMessage(*words, sessUuid, 202, 1920, 1080, dummyAvcC, sizeof dummyAvcC, st, msg, sizeof msg);
+      assert(n > HeaderBytes && vtcontract::message(msg, n) && param(msg, n, cc(",ext"), ext) && pv.parse(ext.value, ext.size));
+      unsigned entries = 0, said = 0;
+      bool range = !full;
+      assert(pv.forEachDict(pv.topObject, [&](const char *name, uint64_t value) {
+        ++entries;
+        if (!strcmp(name, "FullRangeVideo")) said += pv.asBool(value, range);
+        return true;
+      }));
+      assert(entries == 6 && said == 1 && range == full);
+    }
   }
 
   // 2. Large 500 KiB sbuf fragments cleanly into <= 16 KiB Eemt chunks and reassembles byte-for-byte!

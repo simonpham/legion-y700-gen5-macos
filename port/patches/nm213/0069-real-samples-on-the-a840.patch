@@ -1,0 +1,32 @@
+Real antialiasing on the Adreno 840 (switch nm-msaa=1)
+
+Every texture, pass and pipeline with 2 or 4 samples was kept with one on this chip, since the first days of its support: no smooth edges in games, sample masks
+and alpha to coverage without effect, a resolve that only copies. Other chips have had real samples since upstream's bd92010; the A840 was left out to change nothing.
+
+tools/msaatest on the tablet, 30 December: with one sample 378 of 462 cases wrong; with real samples 0 of 630, in tiles and in system memory, with a depth for
+every sample, memoryless targets, passes in two parts, copies and seven formats. baldur-gl-test: 18 of 18 with real samples, 17 without.
+
+For every program with the boot word nm-msaa=1; NATIVE_METAL_SINGLE_SAMPLE=0 or 1 decides for one process. The flag is part of the key of every kept shader,
+so the first start with the word compiles them again.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1430,10 +1430,16 @@
+ // run with single-sample lowering on since f884d7e, so on gen8 it stays on when the variable is not set;
+ // NATIVE_METAL_SINGLE_SAMPLE=0 turns it off there (real 2x/4x MSAA). Other chips keep upstream's opt-in.
+ // Read on every call, as upstream does (the runtime test changes it between parts).
++// Baldur (0069): with one sample there is no antialiasing at all: no smooth edges, no sample masks, a resolve that copies.
++// The A840 does it right (tools/msaatest: 0 of 630 wrong with real samples, 378 of 462 with one). For every program with
++// the boot word nm-msaa=1; the variable wins over the word.
++static bool nm_v2_boot_word_present(const char *word);   // defined with the NMX bridges below
+ static inline BOOL nm_v2_single_sample_enabled(uint32_t chip_id) {
+     const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
+-    if (env == nullptr || env[0] == '\0') return (nm_chip_is_gen8(chip_id) != 0) ? YES : NO;
+-    return (strcmp(env, "0") != 0) ? YES : NO;
++    if (env != nullptr && env[0] != '\0') return (strcmp(env, "0") != 0) ? YES : NO;
++    if (nm_chip_is_gen8(chip_id) == 0) return NO;
++    static const bool real = nm_v2_boot_word_present("nm-msaa=1");
++    return real ? NO : YES;
+ }
+ static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chip_id) {
+     const NSUInteger s = requested ? requested : 1;

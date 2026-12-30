@@ -6,8 +6,8 @@ this core with the same firmware file on the same tablet model (MiaM1ku, two pic
 says "debugging"). Package `package/BaldurVideo`, archive `libBaldurVideo.a`, build `scripts/build-baldur-video.py`. `baldur-video` is 0 unless a boot
 argument says otherwise.
 
-The code is for H.264, HEVC, VP9 and AV1, up to 16 sessions; what works is said above. Encoding is in the package and switched off; it was corrected on
-27 December and has never run ("Video for sandboxed programs and the encoder").
+The code is for H.264, HEVC, VP9 and AV1, up to 16 sessions; what works is said above. **Encoding works since 30 December** (`baldur-video-enc=1`, on): H.264
+and HEVC, HEVC also in 10 bit; about 190 to 230 pictures a second in 1080p, 73 to 83 in 4K ("Video for sandboxed programs and the encoder").
 
 ## Where it comes from, and the licence
 
@@ -25,7 +25,7 @@ BSD-2-Clause-Patent, the TrustZone client MIT, and **`VideoGeometry.h` is GPL-2.
 | `baldur-video-step=2..5` | with `=2`, once before that: 2 power on and off; 3 + firmware; 4 + handshake, SMMU, sleep and wake; 5 + one built-in H.264 picture checked by SHA-256. A failure is logged and VideoToolbox is not told |
 | `baldur-video-vt=0` | ready but not given to VideoToolbox; `sysctl kern.baldur_video_vt=1` does it later |
 | `baldur-video-idle-ms=1500` | sleep this long after the last picture |
-| `baldur-video-enc=1` | offers the encoders too (untested here) |
+| `baldur-video-enc=1` | offers the encoders too (in the everyday words since 30 December) |
 | `baldur-video-plugin=0` | leaves out the plug-in for programs in a sandbox (kernel 121; shown when absent, and in the everyday words since 29 December) |
 | `baldur-video-watch=1` | a thread held on core 5 looks on: when a core waits over 20 ms for a register, it leaves the state of the decoder's clocks, PLLs and power switches in the trail of the panic that follows. `debug.baldur_video_watch` |
 | `baldur-video-fix=1` | the corrections of 26 and 27 December from yzddmr6's tree (kernel 124, not run yet; absent: as before): last section |
@@ -201,8 +201,17 @@ full screen, sleep.
 294 pictures a second, as fast as without a sandbox (639, 987, 967, 279). Programs without a sandbox are as before, YouTube in Chrome started 3 of 3 times. Not tried: a real
 App Store program and Firefox.
 
-The encoder, status 2026-12-27: **built and tested on the Mac, never run on the tablet.** Item 6, steps b, c and d, of `plan-performance.md`. Kernel 121 and
-`images/baldur-m3-video121-lab.img`; what the round must show is in `performance.md`, "The video round".
+**The encoder works on the tablet since 30 December 2026.** `tools/live/encoder.sh` (in the repository around this one) runs eleven cases, every film is right:
+
+| | pictures a second | the whole tablet, on battery |
+|---|---|---|
+| H.264 1080p by the processors, for comparison | 65 | 10.0 W |
+| H.264 1080p | 194 | |
+| HEVC 1080p / 10 bit | 194 / 228 | 3.6 W |
+| H.264 4K / HEVC 4K | 76 / 83 | 3.9 W (HEVC) |
+
+At rest the tablet takes 1.6 W with the screen at its darkest. After 90 s of 4K HEVC the battery was still at 37.3 °C. The bit rate asked for is met within 3 %; at 1 Mbit/s it is
+1.2 to 1.4. The quality is the software encoder's (36.3 against 36.4 dB in the worst picture).
 
 ### Programs in a sandbox
 
@@ -262,10 +271,10 @@ answer still switches the chip off. The way is upstream's; `tests/enc_host.cpp` 
 and corrected that when a full-range picture came (`420f`, what cameras give). Whether this firmware takes a correction after the start is not known. Now it starts when the first
 picture is there, and with that picture's range. Programs that never ask to prepare always took this way. A film that changes its range in the middle still sends the correction.
 
-**Quantiser limits: only when a program asks for a quality.** Nezha always sends the widest range, 1 to 51, for low bit rates. Whether this firmware needs that shows the test
-at 1 Mbit/s below. The setting that nezha calls critical, rate control by time stamps switched off, we send as well.
+**Quantiser limits: only when a program asks for a quality.** Nezha always sends the widest range, 1 to 51, for low bit rates. At 1 Mbit/s this
+firmware makes good films without it. The setting that nezha calls critical, rate control by time stamps switched off, we send as well.
 
-**The first run on the tablet** is one command, `tools/live/encoder.sh` (in the repository around this one): eleven cases from the software encoder to 4K, H.264 and HEVC, 8 and
+**The test** is one command, `tools/live/encoder.sh` (in the repository around this one): eleven cases from the software encoder to 4K, H.264 and HEVC, 8 and
 10 bit, limited and full range, 12 and 1 Mbit/s. It stops at the first one that goes wrong. `tools/live/encoder.sh mac` runs the same on a Mac: all eleven right with Apple's
 encoder, and a film with the wrong range is found.
 

@@ -4,8 +4,7 @@ What I'm working on, in order. What works today is in the [README](README.md#-wh
 
 ## Now
 
-- 🎮 **Games.** Metal and OpenGL so complete that real games run, and keep their speed.
-- 📼 **Making videos.** The chip has an encoder. macOS still does that work on the processors.
+- 🎮 **Games.** Metal and OpenGL so complete that real games run, and keep their speed. OpenGL runs on the graphics chip now. Next: faster antialiasing, then real games.
 
 ## Next
 

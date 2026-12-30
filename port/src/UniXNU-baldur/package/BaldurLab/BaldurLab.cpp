@@ -3,6 +3,7 @@
 // below the log window; tools/pull-lab.sh reads it from Android), and a restart after a set time, which brings Android back.
 // Boot arguments: baldur-shots=<s>: seconds between pictures (0: none), baldur-shots-until=<s>: the last one then (0: no end). baldur-lab=<s>: restart macOS that long after its start (0: never).
 // baldur-lab-apps=0: do not open the test programs (someone is there to do it).
+// baldur-return=<s>: restart then unless the desktop came up, nothing else (ReturnTimer.h). debug.baldur_return: seconds left, 0 off; there with that word only.
 // /dev/baldurlab: the first read returns "mode <lab seconds>", every later one waits for the next collection ("collect <second>").
 // /dev/baldurlab.report: what is written between open and close is one report, its first line the name (package/BaldurDesktop/lab.sh).
 // debug.baldur_film: 1 records every picture macOS draws for the panel, small (a pixel of every 32nd in both directions), for about 50 s of movement;
@@ -23,6 +24,8 @@
 #include <sys/uio.h>
 #include "LogShelf.h"
 #include "ReportTimes.h"
+#include "ReturnTimer.h"
+#include "../BaldurPlatform/BaldurSwitch.h"
 
 extern "C" bool baldur_screen_lit(void) __attribute__((weak_import));    // package/BaldurPlatform
 
@@ -40,6 +43,7 @@ void native_ufs_pinned_text(char *text, size_t size) __attribute__((weak_import)
 const volatile void *baldur_scan_picture(void) __attribute__((weak_import));
 uint32_t baldur_panel_shown(void) __attribute__((weak_import));        // PanelHold.cpp
 void boot_log_flush_now(void) __attribute__((weak_import));
+void boot_reset_watchdog_stop(void) __attribute__((weak_import));      // BootReset.c: no more pings, the hypervisor resets the tablet
 bool baldur_dp_picture(const void **frame, uint32_t *width, uint32_t *height) __attribute__((weak_import));      // BaldurDp.cpp: a pretended monitor's
 void baldur_lab_film(const void *picture, uint64_t stride, uint32_t width, uint32_t height);                     // for PanelTurn.cpp
 int reboot_kernel(int howto, char *message);
@@ -223,6 +227,50 @@ void orderlyRestart(void *, wait_result_t)
     (void)thread_terminate(current_thread());
 }
 
+[[noreturn]] void restartNow()   // orderly; after a minute by force; and should the firmware's call not come back, the hypervisor's watchdog
+{
+    if (&boot_log_flush_now) boot_log_flush_now();
+    thread_t thread = nullptr;
+    if (kernel_thread_start(orderlyRestart, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    IOSleep(60000);
+    IOLog("BALDUR Lab: still here after 60 s, resetting\n");
+    if (&boot_log_flush_now) boot_log_flush_now();
+    IOSleep(500);
+    if (&boot_reset_watchdog_stop) boot_reset_watchdog_stop();
+    (void)PEHaltRestart(kPERestartCPU);
+    for (;;) IOSleep(1000);
+}
+
+ReturnTimer gReturn;
+struct sysctl_oid gReturnOid;
+
+void returnThread(void *, wait_result_t)
+{
+    while (!gReturn.over(seconds())) IOSleep(1000);
+    IOLog("BALDUR Return: the time is over and nobody called it off, restarting into Android\n");
+    restartNow();
+}
+
+int returnSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    uint32_t wanted = 0;
+    int changed = 0;
+    const int error = baldur_switch::number(oid, request, gReturn.left(seconds()), 0, ReturnTimer::kLongest, &wanted, &changed);
+    return error || !changed ? error : gReturn.set(seconds(), wanted) ? 0 : EINVAL;
+}
+
+void startReturn()
+{
+    uint32_t after = 0;
+    if (!PE_parse_boot_argn("baldur-return", &after, sizeof after) || !after) return;
+    (void)gReturn.set(seconds(), ReturnTimer::fromWord(after));
+    thread_t thread = nullptr;
+    if (kernel_thread_start(returnThread, nullptr, &thread) != KERN_SUCCESS) return;
+    thread_deallocate(thread);
+    baldur_switch::publish(gReturnOid, "baldur_return", returnSysctl, "seconds until the tablet restarts into Android, 0: it does not", baldur_switch::Who::Screen);
+    IOLog("BALDUR Return: into Android in %u s unless the desktop comes up\n", gReturn.left(seconds()));
+}
+
 void timeThread(void *, wait_result_t)
 {
     if (!gLab) {   // someone is at the tablet and will switch it off without warning: collect now and then
@@ -238,15 +286,7 @@ void timeThread(void *, wait_result_t)
     collect();
     while (seconds() < gLab) IOSleep(1000);
     IOLog("BALDUR Lab: %u seconds are over, restarting\n", gLab);
-    if (&boot_log_flush_now) boot_log_flush_now();
-    thread_t thread = nullptr;
-    if (kernel_thread_start(orderlyRestart, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
-    IOSleep(60000);
-    IOLog("BALDUR Lab: still here after 60 s, resetting\n");
-    if (&boot_log_flush_now) boot_log_flush_now();
-    IOSleep(500);
-    (void)PEHaltRestart(kPERestartCPU);
-    (void)thread_terminate(current_thread());
+    restartNow();
 }
 
 bool flushStage()   // gWriteLock
@@ -536,6 +576,7 @@ void baldur_lab_start(void)
     gHead->turn = 90;
     (void)PE_parse_boot_argn("baldur-rotate", &gHead->turn, sizeof gHead->turn);
     (void)PE_parse_boot_arg_str("build-tag", gHead->tag, sizeof gHead->tag);
+    startReturn();
     thread_t thread = nullptr;
     if (kernel_thread_start(startThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }

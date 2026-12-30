@@ -9,6 +9,8 @@ real; nothing is drawn, because there is no Adreno. That is enough to find missi
     bash experiments/opengl-rig/rig.sh run /private/tmp/baldur-gl-rig/gl-wide      # 41 features of OpenGL 2.1 to 4.1
     bash experiments/opengl-rig/rig.sh run /private/tmp/baldur-gl-rig/gl-window    # two windows for four seconds
     bash experiments/opengl-rig/rig.sh run /private/tmp/baldur-gl-rig/answers      # what Apple's renderer calls and our objects don't answer
+    bash experiments/opengl-rig/rig.sh run /private/tmp/baldur-gl-rig/gl-cost      # what a draw costs the processor
+    bash experiments/opengl-rig/rig.sh check                                       # what the chip is told for every draw: corners, masks, depth, widths
 
 A driver in another folder: `NM_WORK=work/nm213`, as for `tools/build-nm-bundle.sh`.
 
@@ -18,6 +20,8 @@ A driver in another folder: `NM_WORK=work/nm213`, as for `tools/build-nm-bundle.
 | `rig-window.cpp` | the kernel's part of a window: which surface belongs to which drawable |
 | `rig-only-mock-emits-packets.patch` | only for the rig: the mock transport stops before the packets |
 | `gl-wide.c` | the features, each in a process of its own |
+| `gl-cost.c` | 500 draws of one kind in a frame, the time per draw; `NM_V2_GL_TABLE=nvidia` before it gives the table of abilities we had until 30 December |
+| `draws.py` | the state in force at every draw of a packet stream, and the check that it is what OpenGL asked for |
 | `answers.m` | the renderer's methods, held against our objects and this Mac's own |
 | `hang.c`, `pm4look.py` | a program that hangs, for the rig itself; a look into the packet streams `RIG_RD=PATH` leaves behind |
 

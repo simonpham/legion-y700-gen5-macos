@@ -1,0 +1,210 @@
+A queue gives out no more command buffers than its maxCommandBufferCount (switch nm-queue-limit=1)
+
+Metal: "-commandBuffer blocks the calling thread until a command buffer is available". The driver kept the number (64, OpenGL's renderer asks for 32) and
+returned it, but nothing looked at it: a queue made for 8 gave out 200 while none of them could end. A program that never waits for a drawable (vertical sync off,
+offscreen work, a benchmark) was never slowed down; its work piled up in the one ring, in front of the desktop's, and its memory grew.
+
+Now a queue has as many places as its count. -commandBuffer takes one and waits up to that; the buffer gives it back after its completed handlers, measured to be
+the order of Apple's own driver, or when it goes without ever having got there. After 5 s without a free place one line says so in the log.
+
+Off without the boot word nm-queue-limit=1 (NM_V2_QUEUE_LIMIT=1 or 0 for one process). The driver's own tests run with it on.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12664,7 +12664,8 @@
+     uint32_t _pendingEventWaitSubmitCount;               // Ready + running CBs with _waitFlagAtCommit (protected by _queueCond)
+     uint32_t _openLockableWrites;                        // Committed, not retired CBs with _hasLockableWrite (protected by _queueCond)
+     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
+-    NSUInteger _maxCommandBufferCount;
++    NSUInteger _maxCommandBufferCount;                   // set with -_setMaxCommandBufferCount: only
++    dispatch_semaphore_t _places;                        // as many as that; nil without nm-queue-limit=1
+     NSUInteger _gpuPriority;
+     NSUInteger _bgPriority;
+     NMV2QueuePrioAgg::Request _prioReq;   // WB U7: what this queue has counted in gNMV2QueuePrioAgg
+@@ -12685,6 +12686,7 @@
+     NSMutableArray<NMV2ResidencySet *> *_residencySets;
+     NSMutableArray<NMV2TransientBO *> *_queueOqScratchIdle;
+ }
++- (void)_setMaxCommandBufferCount:(NSUInteger)count;
+ - (NMV2TransientBO *)_takeQueueOqScratchBo;
+ - (void)_returnQueueOqScratchBo:(NMV2TransientBO *)bo;
+ - (void)_purgeQueueOqScratchIdle;
+@@ -12930,6 +12932,8 @@
+     const void *_resolvedCallbackQueuePtr;
+     BOOL _submitDone;
+     std::atomic<bool> _submitDoneAtomic;
++    dispatch_semaphore_t _places;           // its queue's, when it holds one of them
++    std::atomic<bool> _holdsPlace;
+     uint32_t _waitCondWaiters;
+     // T1 R3a: encoders of this command buffer created and not yet ended (counts guarded by _waitCond; the atomic is the
+     // lock-free "none open" check of commit). Only counted while nm_v2_commit_wait_on().
+@@ -22610,12 +22614,28 @@
+ }
+ @end
+ 
++// A queue gives out no more command buffers than its maxCommandBufferCount: -commandBuffer waits until one has ended, as
++// on Apple's GPUs. This is what slows a program down that never waits for a drawable (vertical sync off, offscreen work).
++// Without it its work piles up in the one ring, in front of the desktop's. Off until it has run on the tablet: on with the
++// boot word nm-queue-limit=1, or NM_V2_QUEUE_LIMIT=1 for one process; NM_V2_QUEUE_LIMIT=0 wins over the word.
++static bool nm_v2_queue_limit_on(void) {
++    static const bool on = []() -> bool {
++        const char *e = getenv("NM_V2_QUEUE_LIMIT");
++        return e ? e[0] == '1' : nm_v2_boot_word_present("nm-queue-limit=1");
++    }();
++    return on;
++}
++
+ @implementation NMV2CommandQueue
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandQueue"; }
++- (void)_setMaxCommandBufferCount:(NSUInteger)count {   // before the first command buffer
++    _maxCommandBufferCount = count;
++    _places = nm_v2_queue_limit_on() ? dispatch_semaphore_create((intptr_t)count) : nil;
++}
+ - (instancetype)init {
+     self = [super init];
+     if (!self) return nil;
+-    _maxCommandBufferCount = 64;
++    [self _setMaxCommandBufferCount:64];
+     _gpuPriority = 2; // Normal (Ring 1); avoids 0 (High / Ring 0) when only bg priority is set
+     _bgPriority = 3;  // Low (Ring 1)
+     _executionEnabled = YES;
+@@ -22717,7 +22737,7 @@
+     });
+ }
+ - (id<MTLDevice>)device { return _device; }
+-- (NSUInteger)maxCommandBufferCount { return _maxCommandBufferCount ? _maxCommandBufferCount : 64; }
++- (NSUInteger)maxCommandBufferCount { return _maxCommandBufferCount; }
+ - (int)backgroundTrackingPID { return _backgroundTrackingPID; }
+ - (void)setBackgroundTrackingPID:(int)pid { _backgroundTrackingPID = pid; }
+ - (BOOL)isOpenGLQueue { return _isOpenGLQueue; }
+@@ -23246,7 +23266,15 @@
+         nm_v2_rt_sync::encodeSchedNoteCommandBuffer();
+     NMV2DeviceState *st = nm_v2_state(_device);
+     if (!st || !st->_dev) return nil;
++    if (_places && dispatch_semaphore_wait(_places, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
++        // Apple's waits for ever as well; the line says which program hangs here, should one of our buffers never end.
++        nm_v2_oslog_err("queue \"%s\": %lu command buffers have not ended for 5 s, the next one waits",
++                        _label ? _label.UTF8String : "", (unsigned long)_maxCommandBufferCount);
++        dispatch_semaphore_wait(_places, DISPATCH_TIME_FOREVER);
++    }
+     NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
++    cb->_places = _places;
++    cb->_holdsPlace.store(_places != nil, std::memory_order_relaxed);
+     cb->_device = _device;
+     cb->_deviceState = st;
+     cb->_backendBox = st->_backendBox;
+@@ -23881,8 +23909,12 @@
+     _submitDoneAtomic.store(true, std::memory_order_release);
+     if (_waitCondWaiters > 0u) [_waitCond broadcast];
+     [_waitCond unlock];
++}
++- (void)_givePlaceBack {   // once: after the completed handlers, as Apple's, or when a buffer goes that never got there
++    if (_holdsPlace.exchange(false, std::memory_order_acq_rel)) dispatch_semaphore_signal(_places);
+ }
+ - (void)_markCompletedHandlersDone {
++    [self _givePlaceBack];
+     [_waitCond lock];
+     _completionStatePublished = YES;
+     _completedHandlersDone = YES;
+@@ -28179,6 +28211,7 @@
+         nm_v2_batch_destroy(_batch);
+         _batch = nullptr;
+     }
++    [self _givePlaceBack];
+ }
+ @end
+ 
+@@ -38635,7 +38668,6 @@
+     // W4 G17 + nm-capskip: every WindowServer queue installs the begin / finish hook, whichever executors it has
+     // (NM_V2_REALTIME_EXECUTORS=0 included); the offload itself still needs an rt-submit executor.
+     nm_v2_ws_register_queue(q);
+-    q->_maxCommandBufferCount = 64;
+     if (st && st->_useRealtimeExecutors) {
+         q->_gpuPriority = 0; // WindowServer compositor stays on High (Ring 0)
+         q->_bgPriority = 0;
+@@ -38649,7 +38681,7 @@
+ 
+ - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCount {
+     NMV2CommandQueue *q = (NMV2CommandQueue *)[self newCommandQueue];
+-    if (q && maxCount > 0) q->_maxCommandBufferCount = maxCount;
++    if (q && maxCount > 0) [q _setMaxCommandBufferCount:maxCount];
+     return q;
+ }
+ 
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -741,6 +741,58 @@
+     if (ev.signaledValue != 7) fprintf(stderr, "failed CB left event at %llu\n", (unsigned long long)ev.signaledValue);
+     assert(ev.signaledValue == 7);
+     printf("PASS: failed command buffer still signals its events\n");
++}
++
++// How many command buffers `q` gives out in a row, up to `most`; the thread that asks for them stays behind if it waits.
++static int count_command_buffers(id<MTLCommandQueue> q, int most, double seconds, void (^each)(id<MTLCommandBuffer>)) {
++    std::atomic<int> *given = new std::atomic<int>(0);
++    dispatch_semaphore_t done = dispatch_semaphore_create(0);
++    [NSThread detachNewThreadWithBlock:^{
++        for (int i = 0; i < most; ++i) @autoreleasepool {
++            each([q commandBuffer]);
++            given->fetch_add(1);
++        }
++        dispatch_semaphore_signal(done);
++    }];
++    (void)dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * 1e9)));
++    return given->load();
++}
++
++// The whole test runs with NM_V2_QUEUE_LIMIT=1 (main), so every other test also shows that no place gets lost.
++static void test_queue_gives_out_no_more_than_its_count(id<MTLDevice> dev) {
++    id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:8];
++    id<MTLSharedEvent> ev = [dev newSharedEvent];
++    void (^waiting)(id<MTLCommandBuffer>) = ^(id<MTLCommandBuffer> cb) { [cb encodeWaitForEvent:ev value:1]; [cb commit]; };
++    assert(count_command_buffers(q, 40, 0.5, waiting) == 8);        // none of them can end
++    ev.signaledValue = 1;                                            // now all do, and the thread that waited gets its 40
++    usleep(300000);
++    void (^plain)(id<MTLCommandBuffer>) = ^(id<MTLCommandBuffer> cb) { [cb commit]; };
++    assert(count_command_buffers(q, 100, 5, plain) == 100);
++    // Every other way a buffer ends gives its place back too: thrown away, failed, with a handler, its queue gone first.
++    id<MTLCommandQueue> one = [dev newCommandQueueWithMaxCommandBufferCount:1];
++    assert(count_command_buffers(one, 100, 5, ^(id<MTLCommandBuffer>) {}) == 100);
++    id<MTLTexture> a = make_private_rgba8_64(dev), b = make_private_rgba8_64(dev);
++    assert(count_command_buffers(one, 3, 5, ^(id<MTLCommandBuffer> cb) {
++        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];     // past the source: fails at encode time (three: each takes some of the 96 log lines)
++        [bl copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(48, 48, 0) sourceSize:MTLSizeMake(32, 32, 1)
++                  toTexture:b destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++        [bl endEncoding];
++        [cb commit];
++    }) == 3);
++    std::atomic<int> *handled = new std::atomic<int>(0);
++    assert(count_command_buffers(one, 50, 5, ^(id<MTLCommandBuffer> cb) {
++        [cb addCompletedHandler:^(id<MTLCommandBuffer>) { handled->fetch_add(1); }];
++        [cb commit];
++    }) == 50);
++    [[one commandBuffer] commit];                                    // waits for the 50th, whose handler has run by then
++    assert(handled->load() == 50);
++    for (int i = 0; i < 20; ++i) @autoreleasepool {
++        id<MTLCommandQueue> gone = [dev newCommandQueueWithMaxCommandBufferCount:3];
++        id<MTLCommandBuffer> cb = [gone commandBuffer];
++        gone = nil;
++        if (i & 1) [cb commit];
++    }
++    printf("PASS: a queue gives out no more command buffers than its count, and every end gives a place back\n");
+ }
+ 
+ // Metal accepts a render pipeline with colour attachments and no fragment function (nothing is written to
+@@ -6858,6 +6910,7 @@
+     const bool asCompositor = argc > 1 && strcmp(argv[1], "--compositor") == 0;
+     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
+     setvbuf(stdout, nullptr, _IOLBF, 0);
++    setenv("NM_V2_QUEUE_LIMIT", "1", 0);
+     @autoreleasepool {
+         id<MTLDevice> dev = nm_v2_create_host_test_device();
+         assert(dev != nil);
+@@ -6873,6 +6926,7 @@
+         NMV2_RUN_TEST(test_bytes_no_copy_unaligned_and_odd_length, dev);
+         NMV2_RUN_TEST(test_tiled_subrect_texture_copy, dev);
+         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
++        NMV2_RUN_TEST(test_queue_gives_out_no_more_than_its_count, dev);
+         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
+         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
+         NMV2_RUN_TEST(test_protocol_selector_coverage, dev);

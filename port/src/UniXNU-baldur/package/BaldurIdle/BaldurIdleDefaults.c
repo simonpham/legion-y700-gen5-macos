@@ -18,7 +18,6 @@ __attribute__((weak, visibility("hidden"))) bool baldur_waiting_stack(struct thr
 __attribute__((weak, visibility("hidden"))) uint64_t baldur_idle_latency(void) { return 0; }                                          // 0141-baldur-idle-latency.patch
 __attribute__((weak, visibility("hidden"))) void baldur_set_idle_latency(uint64_t ticks) { (void)ticks; }
 
-__attribute__((weak, visibility("hidden"))) bool baldur_set_timer_func(void (*set)(uint32_t ticks)) { (void)set; return false; }      // 0143-baldur-timer-setter.patch
 
 struct baldur_sleep_board;                                                                             // 0130-baldur-s2idle.patch
 struct baldur_sleep_told;

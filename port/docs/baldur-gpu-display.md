@@ -47,6 +47,22 @@ ends. Three hangs of its own within a minute cost it its address space; it takes
 `BALDUR Turn: a compressed picture ..`, `BALDUR Dp: display: .. compressed ..`. Tests: `adreno840/packed_picture`, `gpu_turn_packets`, `gpu_turn_driver`,
 `BaldurGopDisplay/panel_turn_ways` (packed), `BaldurDp/copy`.
 
+## Which pictures are compressed, and which can be read in another format
+
+The Metal driver compresses the pictures programs draw into, whoever may look at them: private, shared and (since 30 December 2026, Metal patch 0078) managed ones. OpenGL makes
+every texture managed, so an OpenGL game wrote and read all of its pictures in full before: SuperTuxKart in 2560x1440 went from 58.5 to 87.5 frames a second at the same clock.
+
+The tiles depend on the format. A program may look at a picture through a view in another format of the same size, and got wrong pixels: 87 of 192 cases in
+`tools/storagetest` (in the notes), none on an M1 Pro. The Adreno can do it if everybody who writes or reads the picture says so (`MUTABLEEN`, with the format's own order of the
+colours). A texture made for such views is marked once in its record (`NM_VIS_ANY_FORMAT_VIEWS`), and drawing, loading and storing tiles, clearing, copying and sampling take it from
+there. Three things to know:
+
+- Several samples that end in a marked picture are averaged by the 2D engine. The fast way of the chip writes the colour of one sample there; measured, and in no document.
+- Two-byte colours (RG8) have tiles of another shape. They stay in plain rows if such views are wanted.
+- Surfaces shared with macOS are never marked, because the display and the video engine read them too. A view of a *compressed surface* in another format is still wrong.
+
+Off, to compare: `NATIVE_METAL_DISABLE_MANAGED_UBWC=1` (boot word `nm-managed-ubwc=0`) and `NATIVE_METAL_DISABLE_ANY_FORMAT_VIEWS=1`.
+
 ## GPU sleep
 
 `baldur-gpupower=1` only measures (`BALDUR GpuPower: <s>s busy=...% gaps=...`), 2 lets the GPU core lose its power between pictures while the panel is
@@ -175,7 +191,7 @@ command processor stands. `python3 -I tools/read-gpu-hang.py logs/m3-logN/*/msgb
 The GPU has one line, first come, first served, and WindowServer stands in it like everybody else. `tools/ahead` (in the notes) hands in jobs of 4 ms and measures how
 long a small job of another program takes: 120 ms with 32 of them in front. The whole desktop then stutters, the pointer with it.
 
-`baldur-gpu-order=1`, the everyday setting since 2026-12-30 (`sysctl -w debug.baldur_gpu_order=0` in a running system: as before): a program's job goes into the line only when the GPU has less than 1 ms of work left. Until
+`baldur-gpu-order=1` (`sysctl -w debug.baldur_gpu_order=0` in a running system: as before): a program's job goes into the line only when the GPU has less than 1 ms of work left. Until
 then it waits in the kernel, in the order it came, asleep on the driver's lock (`package/adreno840/BaldurJobOrder.inc`). WindowServer never waits there. How long a job
 will take is guessed from the program's last eight: the shortest decides when the GPU could run dry, the longest how much may stand in front of the desktop
 (`JobOrder.h`). Many small jobs are therefore in the line at once, of large ones the running one and at most one more.
@@ -188,6 +204,12 @@ get one, so the desktop's wait behind them stays short.
 Measured on 2026-12-30: behind 32 jobs of 4 ms the desktop's job takes 6.5 ms instead of 131, 8.4 at most. Chrome scrolling next to such a program shows 142 pictures with 2 late,
 not 51 with 46 late. Next to jobs of 12 ms it is 53 with 46 late: nothing interrupts a job that runs. The game loops keep their pace (122.8 and 122.3, 124.6 and 124.6, 84.5 and
 83.3, 82.6 and 82.7 pictures a second, OpenGL the same), except one with jobs of 0.2 to 5 ms in turn: 122.8 and 115.1.
+
+**Rule 2 (`baldur-gpu-order=2`, the everyday setting since 2026-12-30)** looks closer: how long a job will take is guessed from those of the program's jobs whose commands were as long, to an eighth, and
+only when there are none from the last eight of all. Flutter hands in a job of 11 ms and then small ones of 0.05 ms for every picture. Rule 1 takes each small one to
+be as long as the big one and holds it until the line is almost empty, up to 18 ms, with the program's thread in it. The desktop waits as long as with rule 1, behind
+jobs of 0.2, 4 and 12 ms. A real game (Flutter, 3D, 2736 x 1434, four samples) went from 73 to 92 pictures a second together with the lock below, on a tablet at full
+clock, and from 61 to 72 once the heat rule had taken it to 902 MHz. Each of the two alone brought nothing.
 
 Jobs that wait have no fence yet, so fences still end in the order they were given, and a picture still reaches WindowServer only once its job is in the line. The other way,
 a second line that the GPU changes to in the middle of a job, needs an order between programs that Metal does not tell, and a save area of 20 MB for each line.
@@ -209,6 +231,31 @@ ns. The driver works both out when somebody reads them (`GpuUse.cpp`; the calls 
 with several connections would be counted several times, so only its first one tells; and the framework skips every connection whose class does not descend from
 `IOGPUDeviceUserClient`, a class of Apple's IOGPUFamily, which is not on this kernel, so the driver brings it, empty. Checked with `tools/live/gpureport.sh` and
 `tools/gpuseen` in the notes' repository: the same numbers as our own meter.
+
+## Locking a picture the GPU still draws
+
+A program draws into an IOSurface, waits until its command buffer is *scheduled*, and locks the surface to read it. macOS promises that `IOSurfaceLock` waits for the
+GPU. Here nothing told the kernel that the GPU was still writing, so the Metal driver reported such a command buffer as scheduled only when it was finished
+(patch 0040), and with it every later one of its queue. Flutter waits until scheduled for each picture: its drawing thread stood still 17 to 26 ms at a time.
+
+`baldur-surface-lock=1` (the everyday setting since 2026-12-30, `debug.baldur_surface_lock`) lets the lock itself wait, the way Apple's own drivers do it. The Metal driver names the surfaces a job writes
+right after handing it in (call 64, `package/adreno840/BaldurSurfaceWrites.inc`), and the kernel makes a *device cache* the surface's current one. `IOSurface::lockSurface`
+then asks that cache to put its pixels back, which here means: wait for the job's fence (`SurfaceWrites.h`). Who doesn't lock doesn't wait. The display and the
+video encoder read surfaces without this lock and have waits of their own: the display for the picture it is about to show, the encoder for every job that was in the
+line when the picture came (`support/BaldurVideoGpu.h`).
+
+The other way round it is the same (Metal patch 0076): a program hands a job a picture in a surface and writes the next one into it. A lock for *writing* also waits for
+the jobs that only read the surface, a lock for reading doesn't, as with Apple's driver on an M1 Pro. Before, the job saw the new pixels, 10 times out of 10.
+
+If the kernel refuses a surface, the Metal driver waits for that job as before, so a picture is never half drawn. `sysctl -n debug.baldur_surface_locks` counts jobs, surfaces, refusals
+with the last reason, and how long locks waited. Tests: `adreno840/surface_writes`; on the tablet `tools/live/surfacelock.sh` in the notes, which also shows what an
+unfinished picture looks like.
+
+## The status page
+
+A shared page tells every program which jobs are finished, so that a look at a fence costs no call into the kernel. UniXNU's driver filled it only for boards with two
+rings; here it said "0 submitted, 0 retired" until patch `unixnu/0012`. Every look was a kernel call, and finished command memory waited for the next one.
+`gpu-status-page=0` switches the page off.
 
 ## Page tables
 

@@ -66,7 +66,6 @@
 #include "SleepDaily.h"
 #include "SleepLists.h"
 #include "BaldurDepth.h"
-#include "BaldurLater.h"
 #include "SleepRequests.h"
 #include "SleepWeight.h"
 #include "Sm8750MmVotes.h"
@@ -568,7 +567,6 @@ struct Firmware {
 // suspended, its own watchdog included. A precaution, not a finding: what stopped test 54 was a panic in the kernel's half, before any core stood still.
 void wait(int cpu)
 {
-    baldur_later::stand(unsigned(cpu));
     __asm__ volatile("dsb sy" ::: "memory");
     if (gDeep || (gRetain && cpu != gBoot)) {
         if (!(gDeep ? gDescent.go(uint32_t(cpu), gBoot, Firmware{}) : Firmware{}.suspend(baldur_idle::kSmallUs.power))) return;

@@ -9,6 +9,7 @@ static NSMutableString *sent;
 static bool secretNow, lockedNow, visible;
 static int failures;
 static NSRect screenAll;
+static CGEventFlags stays, held;    // macOS keeps the flags of the last event of a keyboard for the clicks that follow; what was pressed on its own
 
 static void record(CGEventRef e) {
     const CGEventType type = CGEventGetType(e);
@@ -22,7 +23,8 @@ static void record(CGEventRef e) {
     CGEventKeyboardGetUnicodeString(e, 20, &n, text);
     const int code = (int)CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode);
     @synchronized(sent) {
-        if (type == kCGEventFlagsChanged) [sent appendFormat:@"[%@]", mods];
+        stays = f & (kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand);
+        if (type == kCGEventFlagsChanged && stays != held) [sent appendFormat:@"[%@]", mods], held = stays;     // else a key took back what came with it
         if (type != kCGEventKeyDown) return;
         NSDictionary *named = @{@0x33: @"<del>", @0x24: @"<ret>", @0x35: @"<esc>", @0x30: @"<tab>", @0x7b: @"<left>", @0x7c: @"<right>", @0x7d: @"<down>", @0x7e: @"<up>", @0x31: @" "};
         NSString *name = named[@(code)];
@@ -95,6 +97,7 @@ static void expect(const char *what, NSString *text) {
     failures += !ok;
     printf("%s %-46s %s\n", ok ? "ok  " : "FAIL", what, got.UTF8String);
     if (!ok) printf("     expected %s\n", text.UTF8String);
+    if (stays != held) { ++failures; printf("FAIL %s: modifiers %llx stay down\n", what, (unsigned long long)(stays & ~held)); }
 }
 static void check(const char *what, bool ok) { failures += !ok; printf("%s %s\n", ok ? "ok  " : "FAIL", what); }
 static bool quiet(void) {       // nothing held, nothing on

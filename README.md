@@ -68,7 +68,7 @@ Last update: 30 December 2026.
 | ✅ | Refresh rate | 60, 90, 120 and 165 Hz, all four used by hand |
 | ✅ | Metal on the Adreno 840 | Safari, Chrome, [Lumide](https://lumide.dev). WebGL: 96 of 96 drawing tests right. Antialiasing works, 630 of 630 cases |
 | ✅ | OpenGL | The graphics chip draws it. All 18 drawing tests are right |
-| 🟡 | Games | A 3D game made with Flutter runs at 74 frames per second in full quality. Steam and the big engines are next |
+| 🟡 | Games | A 3D game made with Flutter runs at 90 to 95 frames per second in full quality, SuperTuxKart (OpenGL) at 87. Steam and the big engines are next |
 | ✅ | Recovery from a graphics hang | The desktop and all programs stay |
 | 🟡 | Special graphics programs | Mesh shaders, tessellation and indirect command buffers are missing |
 | 🟡 | HDR films | They play. Whether the colours are right is not judged yet |
@@ -98,7 +98,7 @@ Last update: 30 December 2026.
 | 🟡 | Recording a film in Photo Booth | Fixed in the driver, not checked by hand yet |
 | 🟡 | Firefox and App Store programs on the video chip | Works in tests, needs a real film |
 | 🟡 | Microphones | They record. Nobody has judged the sound yet |
-| ✅ | Making videos (encoding) | H.264 and HEVC on the video chip: about 190 pictures a second in 1080p, 73 to 83 in 4K. A picture takes about 13 times less energy than on the processors |
+| ✅ | Making videos (encoding) | H.264 and HEVC on the video chip: about 190 pictures a second in 1080p, 73 to 83 in 4K. A picture takes about 13 times less energy than on the processors. HandBrake finds it by itself |
 | ❌ | Protected films (Apple TV and the like) | |
 | ⬜ | Torch, light ring | The torch is built but off, the ring waits for other people's code |
 

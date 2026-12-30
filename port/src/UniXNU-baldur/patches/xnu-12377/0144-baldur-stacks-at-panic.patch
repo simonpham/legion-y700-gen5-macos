@@ -1,0 +1,41 @@
+Subject: [PATCH] baldur: where each core's stacks lie, for the log of a panic
+
+On 30 December 2026 a core waited 125 ms for the scheduler's lock and ended macOS. The panic named the core that held it; nothing said what that core
+was doing. package/BootLog.c copies the stacks and writes down each core's callers (package/BaldurQcom/Trail.h).
+
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -488,6 +488,33 @@
+ void (*baldur_cpu_idle_wait)(int cpu) = NULL;
+ 
+ /*
++ * baldur: where the stacks of a CPU lie, for the log of a panic: [0] the one for interrupts, [1] the kernel's of the thread it runs. The core goes on
++ * meanwhile and may change its thread: whoever reads them copies without faulting. 0 for what it has not. false: that core never started.
++ */
++bool baldur_core_stacks(unsigned int cpu, vm_offset_t low[2], vm_offset_t high[2]);
++bool
++baldur_core_stacks(unsigned int cpu, vm_offset_t low[2], vm_offset_t high[2])
++{
++	low[0] = high[0] = low[1] = high[1] = 0;
++	if (cpu > (unsigned int)ml_get_max_cpu_number()) {
++		return false;
++	}
++	const cpu_data_t *data = (const cpu_data_t *)CpuDataEntries[cpu].cpu_data_vaddr;
++	if (data == NULL || data->intstack_top == 0) {
++		return false;
++	}
++	high[0] = data->intstack_top;
++	low[0] = high[0] - INTSTACK_SIZE;
++	const thread_t thread = data->cpu_active_thread;
++	const vm_offset_t stack = thread != THREAD_NULL ? thread->kernel_stack : 0;
++	if (stack != 0) {
++		low[1] = stack;
++		high[1] = stack + kernel_stack_size;
++	}
++	return true;
++}
++
++/*
+  *	Routine:	cpu_idle
+  *	Function:
+  */

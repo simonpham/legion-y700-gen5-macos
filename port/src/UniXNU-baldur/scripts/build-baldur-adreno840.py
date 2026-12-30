@@ -18,6 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import baldur_adreno_submit  # noqa: E402
+from baldur_archive_util import surface_calls  # noqa: E402
 
 DEVICE_DEFAULT = Path(__file__).resolve().parents[1]
 
@@ -400,7 +401,11 @@ def main():
         require(publish.count(old) == 1, f'NativeAdrenoPublish.cpp changed: {old!r}')
         publish = publish.replace(old, new)
     # A program's job waits until the GPU has almost run out of work, so WindowServer's never stands behind many (JobOrder.h).
-    for old, new in (('static IOReturn dispatchWithScanoutWait(', '#include "BaldurJobOrder.inc"\nstatic IOReturn dispatchWithScanoutWait('),
+    for old, new in (('static IOReturn dispatchWithScanoutWait(', '#include "BaldurJobOrder.inc"\n#include "BaldurSurfaceWrites.inc"\nstatic IOReturn dispatchWithScanoutWait('),
+                     # The surfaces a job writes, so that IOSurfaceLock waits for it (SurfaceWrites.h).
+                     ('    if(method>=NativeAdrenoHandoffBase && method<=NativeAdrenoHandoffLast)\n',
+                      '    if(method==BaldurMethodSurfaceWrites)return surfacesWritten(input,input_size,output_size);\n'
+                      '    if(method>=NativeAdrenoHandoffBase && method<=NativeAdrenoHandoffLast)\n'),
                      ('        status=dispatchWithScanoutWait(connection->live_,connection->core_,method,',
                       '        if(is_submit)orderTakeTurn(connection->live_,proc_selfpid(),connection->kernel_ || isRenderServer(connection->name_,sizeof connection->name_),lockWait);\n'
                       '        status=dispatchWithScanoutWait(connection->live_,connection->core_,method,'),
@@ -425,6 +430,7 @@ def main():
         extra = ('-include', str(a840_dir / 'NativeAdrenoGpuContext.h')) if src.name == 'NativeAdrenoPublish.cpp' else ()
         compile_cpp(src, dst, extra)
         objects.append(dst)
+    objects += surface_calls(rec['arguments'], unixnu, objs_dir, [objs_dir / 'NativeAdrenoPublish.o'], '_baldur_gpu')
 
     # 4. Build staged AGXAccelerator against macOS 27.3 (26C5035r) IOGraphicsFamily IOAccelerator ABI
     plan_path = tree / 'scripts/data/ioaccelerator-base-abi-26C5035r.json'

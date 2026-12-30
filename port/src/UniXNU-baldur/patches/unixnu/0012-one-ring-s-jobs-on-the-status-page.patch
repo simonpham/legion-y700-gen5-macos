@@ -1,0 +1,102 @@
+Subject: [PATCH] Adreno740: with one ring the status page knows the jobs too
+
+fence_issued_ counts only with two rings. softwareFenceStatus() took it for the newest fence, so on a board with one ring the shared status page always said
+"0 submitted, 0 retired". The Metal driver then found no job finished there: each look at a fence was a call into the kernel, and its command memory waited
+for the next one. fenceProgress(), hasRetiringFenceAtOrBefore() and submit() worked the number out themselves, each in its own way; newestFence() does it now
+for all four.
+
+Test: tests/test_submit.cpp, the first block (one ring).
+---
+--- a/drivers/Adreno740/NativeAdrenoSubmit.cpp
++++ b/drivers/Adreno740/NativeAdrenoSubmit.cpp
+@@ -715,15 +715,21 @@
+     if(!completeSwitch())return false;
+     // Work arriving during the switch is reconsidered as soon as it completes.
+     driveSwitch(nullptr);return true;
++}
++/* The newest fence of all: fence_issued_ counts only with two rings, one ring keeps the number itself. */
++uint32_t NativeAdrenoSubmit::newestFence() const
++{
++    uint32_t newest=fence_issued_;
++    for(unsigned i=0;i<ring_count_;++i)
++        if(rings_[i] && (int32_t)(rings_[i]->lastSubmitted()-newest)>0)newest=rings_[i]->lastSubmitted();
++    return newest;
+ }
+ bool NativeAdrenoSubmit::fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings)
+ {
+     if(!attached_ || poisoned_ || !submitted || !retired)return false;
+-    uint32_t done[2]={},issued=fence_issued_;
+-    for(unsigned i=0;i<ring_count_;++i) {
+-        if(ring(i)->fenceValue(&done[i]))return false;
+-        if((int32_t)(ring(i)->lastSubmitted()-issued)>0)issued=ring(i)->lastSubmitted();
+-    }
++    uint32_t done[2]={};
++    for(unsigned i=0;i<ring_count_;++i)if(ring(i)->fenceValue(&done[i]))return false;
++    const uint32_t issued=newestFence();
+     uint32_t prefix=issued;
+     for(const auto &job:jobs_)if(job.active && (int32_t)(job.fence-done[job.ring])>0 &&
+         (int32_t)((job.fence-1)-prefix)<0)prefix=job.fence-1;
+@@ -733,7 +739,7 @@
+ bool NativeAdrenoSubmit::softwareFenceStatus(uint32_t *submitted,uint32_t *global_retired,uint32_t ring_retired[2]) const
+ {
+     if(!attached_ || !submitted || !global_retired || !ring_retired)return false;
+-    uint32_t issued=fence_issued_;
++    const uint32_t issued=newestFence();
+     uint32_t r_ret[2]={ring(0)->lastSubmitted(),0};
+     if(ring_count_>1) {
+         const uint32_t r1_last=ring(1)->lastSubmitted();
+@@ -804,9 +810,7 @@
+         }
+     }
+     if(target_ring<0) {
+-        uint32_t max_issued=fence_issued_;
+-        for(unsigned i=0;i<ring_count_;++i)
+-            if(rings_[i] && (int32_t)(rings_[i]->lastSubmitted()-max_issued)>0)max_issued=rings_[i]->lastSubmitted();
++        const uint32_t max_issued=newestFence();
+         if(!max_issued || (int32_t)(fence-max_issued)>0)return false;
+         if(NativeAdrenoRing *const r=ringOfFence(fence))
+             target_ring=(ring_count_>1 && r==rings_[1])?1:0;
+@@ -1187,8 +1191,7 @@
+     /* One numbering for both rings: a fence tells its own ring, and a switch's arrival retires the jobs queued behind it. */
+     /* The board's earlier submissions (the CP init and the probes) numbered themselves on the first ring: the next number is above
+      * every ring's newest, and above the last this object handed out. */
+-    uint32_t base=fence_issued_;
+-    for(unsigned i=0;i<ring_count_;++i)if((int32_t)(ring(i)->lastSubmitted()-base)>0)base=ring(i)->lastSubmitted();
++    const uint32_t base=newestFence();
+     const uint32_t number=(value=base)+1;
+     status=preemption()?target->submitFramed(words,word_count,number,&value):target->submitFramed(words,word_count,&value);
+     if(status) {
+--- a/drivers/Adreno740/NativeAdrenoSubmit.h
++++ b/drivers/Adreno740/NativeAdrenoSubmit.h
+@@ -167,7 +167,8 @@
+     enum : uint32_t {FenceMap=8192};
+     uint32_t *fence_tag_=nullptr;
+     uint8_t *fence_ring_=nullptr;
+-    uint32_t fence_issued_=0;
++    uint32_t fence_issued_=0;     /* with two rings; newestFence() is the number to use */
++    uint32_t newestFence() const;
+     PreemptSetup preempt_setup_{};
+     int32_t next_priority_=-1;    /* the Metal GPU priority of the next submission (-1: not given, the middle ring) */
+     int32_t next_role_=0;         /* the GPU role of the task submitting next (only logged) */
+--- a/drivers/Adreno740/tests/test_submit.cpp
++++ b/drivers/Adreno740/tests/test_submit.cpp
+@@ -149,6 +149,9 @@
+         mmio[(CB+0x618)/4]=0xffffffffu;
+         /* M4.8 R1-5b: default gpu-audit=0 skips coherence sampleWord() uncached mappings. */
+         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==1);
++        /* What the shared status page shows, with one ring: the job is out and not done, whatever the CP has written; done once it is retired. */
++        uint32_t newest=~0u,done=~0u,rings[2]={~0u,~0u};
++        CHECK(p.submit.softwareFenceStatus(&newest,&done,rings) && newest==1 && done==0 && rings[0]==0 && rings[1]==0);
+         CHECK(fixture.cache_calls==cache_calls+1 && mmio[(CB+0x618)/4]==0xffffffffu);
+         CHECK(native_adreno_coherence[0]==0);
+         CHECK(cp.writes.back()==0x0807 && cp.regs[0x0807]==11+4+31);
+@@ -161,7 +164,9 @@
+         CHECK(p.ring.wait(1,&ringclock,1000,&observed)==NativeAdrenoRingFenceTimeout);
+         CHECK(p.submit.wait(1,&ringclock,1000)==kIOReturnTimeout && p.submit.stats().timeouts==1);
+         fencemem[1]=1;
++        CHECK(p.submit.softwareFenceStatus(&newest,&done,rings) && newest==1 && done==0);
+         CHECK(p.submit.wait(1,&ringclock,1000)==kIOReturnSuccess);
++        CHECK(p.submit.softwareFenceStatus(&newest,&done,rings) && newest==1 && done==1 && rings[0]==1 && rings[1]==1);
+         CHECK(p.submit.outstanding()==0 && p.submit.stats().completed==1);
+         CHECK(p.object.deviceReferences()==1 && p.submit.stats().references_retired==1);
+         CHECK(p.submit.wait(1,&ringclock,1000)==kIOReturnSuccess); /* retired job: the ring says the CP passed it */

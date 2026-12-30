@@ -107,6 +107,54 @@ size_t baldur_trail_callers(uint64_t fp, int (*read)(uint64_t, uint64_t[2]), cha
     return used;
 }
 
+static uint64_t unsign(uint64_t address) { return address >> 55 & 1 ? address | 0xffffffc000000000ull : address; }
+static int kernels(uint64_t address) { return address >> 32 == 0xfffffff0u && !(address & 3); }     /* the image and nothing else: the heap starts higher */
+
+/* The frames from the one at ROOT down, as indices, the oldest first. */
+enum { FRAMES = 28 };
+static unsigned down(uint64_t low, const uint64_t *stack, size_t root, size_t *frames)
+{
+    unsigned n = 0;
+    size_t at = root;
+    for (size_t i = root; i >= 2 && n < FRAMES;) {
+        i -= 2;
+        if (stack[i] == low + 8 * at && kernels(unsign(stack[i + 1]))) frames[n++] = at = i;
+    }
+    return n;
+}
+
+size_t baldur_trail_stack(const char *who, uint64_t low, const uint64_t *stack, size_t count, char *out, size_t cap)
+{
+    size_t frames[FRAMES], best = 0, used = 0;
+    unsigned most = 0;
+    count &= ~(size_t)1;
+    for (size_t root = count; root >= 2;) {
+        root -= 2;
+        if (stack[root] - low < 8 * count) continue;                    /* names a frame of this stack: not the oldest */
+        const unsigned n = down(low, stack, root, frames);
+        if (n > most) most = n, best = root;
+    }
+    char one[8 + 48 + 1 + 1 + 16];                                      /* "[stack] ", who, ":", " " and an address */
+    size_t n = text(one, "[stack] ");
+    n += text(one + n, who);
+    one[n++] = ':';
+    if (cap) out[0] = 0;
+    if (!most || n + 2 > cap) return 0;
+    most = down(low, stack, best, frames);
+    for (unsigned i = most + 1; i-- && used + n + 2 <= cap;) {
+        for (size_t k = 0; k < n; ++k) out[used++] = one[k];
+        const uint64_t caller = unsign(stack[(i ? frames[i - 1] : best) + 1]);
+        n = 0;
+        if (!kernels(caller)) break;                                    /* only the oldest: it has no caller, or a program was interrupted */
+        n = text(one, " ");
+        n += hex(one + n, caller);
+    }
+    if (used + n + 2 <= cap) for (size_t k = 0; k < n; ++k) out[used++] = one[k];
+    out[used++] = '\n';
+    out[used] = 0;
+    return used;
+}
+
 size_t baldur_trail_cores(int (*taken)(unsigned, uint32_t *, uint64_t *, uint64_t *), unsigned cores, uint64_t now, uint64_t hz, char *out, size_t cap)
 {
     const uint64_t ms = hz / 1000 ? hz / 1000 : 1;

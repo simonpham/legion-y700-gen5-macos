@@ -30,7 +30,6 @@
 
 #include "BaldurIdle.h"
 #include "BaldurDepth.h"
-#include "BaldurLater.h"
 #include "BaldurWakeLine.h"
 #include "BaldurWakers.h"
 #include "IdlePolicy.h"
@@ -265,7 +264,6 @@ void tellOversleeps()
 
 void idleWait(int cpu)
 {
-    baldur_later::idle(unsigned(cpu));
     const uint32_t level = gLevel;
     if (unsigned(cpu) >= kCores || !level) {
         waitForInterrupt();
@@ -694,7 +692,6 @@ void baldur_idle_start(void)
                            baldur_switch::Who::Screen);
     baldur_switch::publishText(gWokeOid, "baldur_woke", wokeSysctl, "which interrupt lines ended the cores' waits, line:times; the first look starts the counting");
     baldur_wakers::publish();
-    baldur_later::publish();
     baldur_wake::publish();
     baldur_depth::start();
     baldur_sleep_start();

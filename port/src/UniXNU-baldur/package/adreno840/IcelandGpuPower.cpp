@@ -104,6 +104,7 @@ extern "C" void native_adreno_set_restart(NativeAdrenoRestart restart, void *coo
 // baldur: NativeAdrenoSubmit calls this before it writes a single word of the ring (the build script's patch).
 extern "C" {extern void (*native_adreno_board_wake)(void);}
 extern "C" void baldur_gpu_free_start(void);                  // GpuFree.cpp
+extern "C" void baldur_surface_lock_start(void);              // BaldurSurfaceWrites.inc
 extern "C" void baldur_gpu_calls_start(void);                 // GpuCalls.cpp
 extern "C" uint32_t baldur_llcc_gpu_slice(void);              // BaldurPower/BaldurLlcc.cpp: 0 unless baldur-llcc=3 switched it on
 extern "C" uint32_t native_adreno_publish_stats(uint32_t *closed);
@@ -2534,6 +2535,7 @@ void publishMetal() {
     unsigned openGL = 0;
     (void)PE_parse_boot_argn("baldur-gl", &openGL, sizeof openGL);
     baldur_gpu_free_start();
+    baldur_surface_lock_start();
     baldur_gpu_use_start();
     baldur_gpu_calls_start();
     if (openGL) accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");

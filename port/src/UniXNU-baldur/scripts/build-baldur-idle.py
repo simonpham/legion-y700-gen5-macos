@@ -30,7 +30,7 @@ def main() -> None:
     c_flags = ["-O2", "-Wno-sign-conversion"]
     cxx_flags = ["-O2", "-Dconstinit=", "-Wno-sign-conversion", "-Wno-shorten-64-to-32", "-Wno-missing-field-initializers"]
     objects = []
-    for name in ("BaldurIdle.cpp", "BaldurSleep.cpp", "BaldurWakeLine.cpp", "BaldurDepth.cpp", "BaldurWakers.cpp", "BaldurLater.cpp", "BaldurIdleDefaults.c"):
+    for name in ("BaldurIdle.cpp", "BaldurSleep.cpp", "BaldurWakeLine.cpp", "BaldurDepth.cpp", "BaldurWakers.cpp", "BaldurIdleDefaults.c"):
         path = source / name
         is_c = path.suffix == ".c"
         record = c if is_c else cxx

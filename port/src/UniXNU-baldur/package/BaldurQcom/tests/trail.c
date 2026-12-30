@@ -111,6 +111,40 @@ int main(void)
         n = baldur_trail_callers(0x1000, look, out, cap);
         CHECK(out[cap] == '#' && (!cap || n < cap));
     }
+    /* a stack: the interrupt's first frame at the top names one of the interrupted thread, the rest follow down to 0x1080 */
+    memset(stack, 0, sizeof stack);
+    record(0x1f0, 0xffffffe000400100, 0);
+    record(0x180, 0x11f0, 0xfffffff00a000004);
+    record(0x120, 0x1180, 0xc387b5b00bccc610);
+    record(0x80, 0x1120, 0xfffffff00a000008);
+    n = baldur_trail_stack("core 1", 0x1000, stack, 64, out, sizeof out);
+    CHECK(n == strlen(out) && !strcmp(out, "[stack] core 1: fffffff00a000008 fffffff00bccc610 fffffff00a000004\n"));
+    record(0x1f0, 0, 0xfffffff00a000010);                              /* a thread's: the oldest has a caller of its own */
+    baldur_trail_stack("core 1", 0x1000, stack, 64, out, sizeof out);
+    CHECK(!strcmp(out, "[stack] core 1: fffffff00a000008 fffffff00bccc610 fffffff00a000004 fffffff00a000010\n"));
+    record(0x40, 0x1120, 0xfffffff00a0000b8);                 /* left behind by a function that has returned: further down than the one that runs */
+    record(0x20, 0x1180, 0xfffffff00a0000bc);
+    record(0x60, 0x1090, 0xfffffff00a0000bc);                          /* a short chain of its own, of an earlier call */
+    record(0x90, 0xffffffe000400200, 0);
+    baldur_trail_stack("core 1", 0x1000, stack, 64, out, sizeof out);
+    CHECK(!strcmp(out, "[stack] core 1: fffffff00a000008 fffffff00bccc610 fffffff00a000004 fffffff00a000010\n"));
+    record(0x80, 0x1120, 0xfffffff431b859e0);                          /* on the heap: no code, so no frame; the next below counts */
+    record(0x40, 0x1120, 0xfffffff00a00000c);
+    baldur_trail_stack("core 1", 0x1000, stack, 64, out, sizeof out);
+    CHECK(!strcmp(out, "[stack] core 1: fffffff00a00000c fffffff00bccc610 fffffff00a000004 fffffff00a000010\n"));
+    for (size_t cap = 0; cap < 200; ++cap) {                            /* little room: whole addresses, the newest ones */
+        memset(out, '#', sizeof out);
+        n = baldur_trail_stack("core 1", 0x1000, stack, 64, out, cap);
+        CHECK(out[cap] == '#' && (!cap || (n < cap && !out[n])) && (!n || out[n - 1] == '\n'));
+        CHECK(cap < 40 || strstr(out, "[stack] core 1: fffffff00a00000c") == out);
+    }
+    memset(stack, 0, sizeof stack);
+    CHECK(baldur_trail_stack("core 1", 0x1000, stack, 64, out, sizeof out) == 0 && !out[0]);
+    CHECK(baldur_trail_stack("core 1", 0x1000, stack, 0, out, sizeof out) == 0 && !out[0]);
+    for (unsigned i = 0; i < 63; i += 2) stack[i] = 0x1000 + 8 * (i + 2), stack[i + 1] = 0xfffffff00a000000 + 4 * i;      /* deep: the 28 next to the oldest */
+    baldur_trail_stack("a name of more than forty-eight letters, which is cut", 0x1000, stack, 64, out, sizeof out);
+    CHECK(strstr(out, " fffffff00a0000f8\n") && strstr(out, "which i: fffffff00a000018 "));
+
     /* the cores */
     n = baldur_trail_cores(cores, 8, 1000000, 1000000, out, sizeof out);
     CHECK(n == strlen(out) && !strcmp(out, "[cores] 0 in ce for 112ms, 1 left 1b 3ms ago, 2 none yet, 4 in 2a for 0ms\n"));

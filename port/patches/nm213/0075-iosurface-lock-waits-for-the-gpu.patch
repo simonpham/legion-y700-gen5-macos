@@ -1,0 +1,536 @@
+IOSurfaceLock waits for the GPU, so a command buffer that writes a shared picture is scheduled at once
+
+A program draws into an IOSurface, waits until its command buffer is scheduled and locks the surface: on stock macOS that lock waits for the GPU. Ours could
+not, so 0040 reported such a command buffer scheduled only when the GPU had finished it, and every later one of its queue. Flutter waits until scheduled for
+every picture: its drawing thread stood still for 17 to 26 ms each time while the GPU worked, and the GPU then waited for the thread.
+
+Our kernel has the fence now (package/adreno840/SurfaceWrites.h). After a command buffer's commands went to the chip and before it reports scheduled, the
+driver names the surfaces it writes, with its job (call 64, nm_v2_surfaces_written). If the kernel cannot take one, the command buffer waits for its job
+itself. Whether the kernel does this at all is asked once; one that does not leaves everything as it was. So does a surface the driver draws through a copy
+of its own (a shadow): that gets its pixels only after the GPU has finished, and the lock would have nothing to wait for.
+
+nm-capsync=0 or NATIVE_METAL_DISABLE_CAPSYNC=1: no protection at all, as before. debug.baldur_surface_lock=0 in the kernel: the wait is in the driver.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3041,6 +3041,7 @@
+     uint8_t capKeepBits = 0;             // nm-capskip: why a capture write kept its wait (nm_ws_capture_keep_bit)
+     IOSurfaceRef useSurface = nullptr;   // nm-usecount: the IOSurface a WindowServer read of this texture holds in use
+     BOOL lockableWrite = NO;             // write to an IOSurface the CPU may lock next (nm_v2_is_lockable_iosurface_write)
++    IOSurfaceID guardedSurface = 0;      // such a write too, but IOSurfaceLock waits for it once the kernel is told
+ };
+ 
+ @interface NMV2ShadowSyncEntry : NSObject {
+@@ -3080,6 +3081,7 @@
+     // Runs the `_completionQueue` work instead when nm_v2_use_realtime_executors() (WindowServer).
+     std::shared_ptr<nm_v2_rt_sync::RealtimeExecutor> _rtCompletionExecutor;
+     BOOL _useRealtimeExecutors;
++    std::atomic<int8_t> _kernelGuardsSurfaces;  // nm_v2_kernel_guards_surfaces: 0 not asked yet, 1 yes, -1 no
+     dispatch_queue_t _presentQueue; // #510 F1: dedicated FIFO present queue decoupled from fence/lease retirement!
+     std::atomic<uint32_t> _pendingDeferredPresents; // v79: FIFO barrier between post-retire shadowed presents and scheduled-time direct presents
+     dispatch_queue_t _deferredReleaseQueue; // #510 P5-6: async drop queue for weak-loaded NMV2Buffer owners (never runs deallocator under locks/reservations!)
+@@ -13017,6 +13019,7 @@
+     std::vector<uint32_t> _scheduledPresentTokens;  // S18 F172: drawable token ids this CB registered as in flight (scheduled present)
+     BOOL _hasDirectCaptureWrite;                    // S18 F160: this CB writes a linear capture IOSurface (WindowServer / replayd)
+     BOOL _hasSkippedCaptureWrite;                   // nm-capskip: such a write inside a frame update, not waited for
++    std::vector<IOSurfaceID> _guardedSurfaces;      // IOSurfaces this CB writes for which IOSurfaceLock waits once the kernel is told
+     BOOL _hasLockableWrite;                         // this CB writes an IOSurface the CPU may lock next (not WindowServer / replayd)
+     BOOL _countedLockableWrite;                     // it is in the queue's _openLockableWrites (guarded by _queueCond)
+     BOOL _scheduledAtRetire;                        // it, or an earlier CB of its queue, has such a write: scheduled = GPU done
+@@ -13748,10 +13751,23 @@
+ // into a WebGL texture. A command buffer with such a write therefore reports scheduled when the GPU has finished it
+ // (_scheduledAtRetire). A CAMetalLayer drawable and a compressed surface are not read by the CPU and stay out.
+ // Off with nm-capsync, as above.
++// Our kernel has that fence since 2026-12-30 (nm_v2_kernel_guards_surfaces): it is told the surface before the command buffer reports scheduled, and
++// nothing is late. A program that waits until scheduled for every picture, as Flutter does, stood still for the whole of the GPU's work without it.
+ static inline BOOL nm_v2_is_lockable_iosurface_write(NMV2Texture *tex) {
+     if (nm_v2_is_window_server_proc() || nm_v2_is_replayd_proc() || !tex) return NO;
+     while (tex->_parentTexture) tex = tex->_parentTexture;
+     return tex->_iosurface && !tex->_iosurfaceMetalDrawable && tex->_layout != NM_LAYOUT_UBWC_4 && nm_v2_capsync_on();
++}
++// Does IOSurfaceLock wait for the jobs whose surfaces nm_v2_surfaces_written names? Asked once: a kernel that stops doing it says so to every job, which
++// then waits itself.
++static BOOL nm_v2_kernel_guards_surfaces(NMV2DeviceState *st) {
++    if (!st || !st->_dev) return NO;
++    int8_t known = st->_kernelGuardsSurfaces.load(std::memory_order_relaxed);
++    if (__builtin_expect(known == 0, 0)) {
++        known = nm_v2_surfaces_written(st->_dev, 0ULL, nullptr, 0u) == NM_V2_OK ? 1 : -1;
++        st->_kernelGuardsSurfaces.store(known, std::memory_order_relaxed);
++    }
++    return known > 0;
+ }
+ static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex, BOOL *outSkipped = nullptr,
+                                                       uint8_t *outKeepBits = nullptr) {
+@@ -13814,6 +13830,10 @@
+     return YES;
+ }
+ 
++static inline void nm_v2_add_surface(std::vector<IOSurfaceID> &surfaces, IOSurfaceID surface) {
++    if (std::find(surfaces.begin(), surfaces.end(), surface) == surfaces.end()) surfaces.push_back(surface);
++}
++
+ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> &out,
+                                                  NMV2Texture *tex,
+                                                  BOOL isWrite) {
+@@ -13824,7 +13844,15 @@
+     BOOL capSkipped = NO;
+     uint8_t capKeepBits = 0;
+     const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex, &capSkipped, &capKeepBits);
+-    const BOOL lockable = isWrite && nm_v2_is_lockable_iosurface_write(tex);
++    BOOL lockable = isWrite && nm_v2_is_lockable_iosurface_write(tex);
++    IOSurfaceID guarded = 0;
++    // What the GPU draws into a shadow gets into the surface only once it has finished: then the lock has nothing to wait for.
++    if (lockable && !tex->_iosurfaceShadowRoot && !tex->_plane1ShadowRoot && nm_v2_kernel_guards_surfaces(nm_v2_state(tex->_device))) {
++        NMV2Texture *base = tex;
++        while (base->_parentTexture) base = base->_parentTexture;
++        guarded = IOSurfaceGetID(base->_iosurface);
++        lockable = NO;
++    }
+     const size_t firstAccess = out.size();
+     // nm-usecount: a WindowServer read of an IOSurface-backed texture holds the surface in use (plane 0 carries it)
+     IOSurfaceRef useSurf = (!isWrite && __builtin_expect(nm_v2_usecount_on(), 0)) ? nm_v2_texture_use_surface(tex)
+@@ -13851,7 +13879,10 @@
+             out.push_back(NMV2CmdPhysAccess{nil, p1Pr, tex->_plane1Res, isWrite, syncDirect, capSkipped, capKeepBits});
+         }
+     }
+-    for (size_t i = firstAccess; i < out.size(); ++i) out[i].lockableWrite = lockable;
++    for (size_t i = firstAccess; i < out.size(); ++i) {
++        out[i].lockableWrite = lockable;
++        out[i].guardedSurface = guarded;
++    }
+ }
+ 
+ static inline void nm_v2_append_buffer_subrange_access(std::vector<NMV2CmdPhysAccess> &out,
+@@ -24352,6 +24383,7 @@
+     BOOL anyCapSkipped = NO;
+     BOOL anyUseSurface = NO;
+     BOOL anyLockable = NO;
++    BOOL anyGuarded = NO;
+     uint8_t capKeepBits = 0;
+     for (const NMV2CmdPhysAccess &a : accesses) {
+         if (a.shadowRoot != nil) anyShadow = YES;
+@@ -24359,6 +24391,7 @@
+         if (a.captureSkipped) anyCapSkipped = YES;
+         if (a.useSurface) anyUseSurface = YES;
+         if (a.lockableWrite) anyLockable = YES;
++        if (a.guardedSurface) anyGuarded = YES;
+         capKeepBits |= a.capKeepBits;
+     }
+     if (__builtin_expect(anyUseSurface, 0)) {
+@@ -24375,6 +24408,13 @@
+             }
+         }
+         nm_v2_uc_note_prohibited(prohibited);
++    }
++    if (__builtin_expect(anyGuarded, 0)) {
++        NMV2_LOCK(self) {
++            for (const NMV2CmdPhysAccess &a : accesses) {
++                if (a.guardedSurface) nm_v2_add_surface(_guardedSurfaces, a.guardedSurface);
++            }
++        }
+     }
+     if (__builtin_expect(anySyncDirect || anyCapSkipped || anyLockable, 0)) {
+         NMV2_LOCK(self) {
+@@ -25582,6 +25622,7 @@
+     std::vector<NmV2ResourceInfo> sharedArenaDirtyBos;
+     BOOL hasAnyPresent = NO;
+     BOOL hasShadowedPresent = NO;
++    std::vector<IOSurfaceID> guardedSurfaces;
+     BOOL hasDirectCaptureWrite = NO;   // S18 F160
+     BOOL hasSkippedCaptureWrite = NO;  // nm-capskip
+     uint8_t capKeepBits = 0;           // nm-capskip: reasons the capture writes kept their wait
+@@ -25606,6 +25647,7 @@
+         tailDeferredUboCopies = (_curBatchDeferredUboCopies.count > 0) ? [_curBatchDeferredUboCopies copy] : nil;
+         tailDirectAccesses = _curBatchDirectAccesses;
+         hasAnyPresent = (_presentedDrawables.count > 0);
++        guardedSurfaces.swap(_guardedSurfaces);
+         hasDirectCaptureWrite = _hasDirectCaptureWrite;
+         hasSkippedCaptureWrite = _hasSkippedCaptureWrite;
+         capKeepBits = _capKeepBits;
+@@ -26162,6 +26204,16 @@
+     } else if (__builtin_expect(hasSkippedCaptureWrite && !hasDirectCaptureWrite, 0)) {
+         gNmWsCapWaitsSkipped.fetch_add(1u, std::memory_order_relaxed);   // nm-capskip
+         if (nm_v2_is_window_server_proc()) nm_v2_wscap_log_maybe(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
++    }
++
++    // The kernel hears which surfaces this CB writes while they are being written; from then on IOSurfaceLock waits for it. If the kernel cannot for one of
++    // them, that wait is here.
++    if (!guardedSurfaces.empty() && commitRc == NM_V2_OK && st && st->_dev) {
++        const uint64_t lastFence = submittedFence ? submittedFence : lastAsyncSegFence;
++        if (lastFence != 0ULL &&
++            nm_v2_surfaces_written(st->_dev, lastFence, guardedSurfaces.data(), (uint32_t)guardedSurfaces.size()) != NM_V2_OK) {
++            (void)nm_v2_wait_fence(st->_dev, lastFence, nm_v2_fence_wait_timeout_ns());
++        }
+     }
+ 
+     // WB U8: the frame's last kernel submission is made; end the display-hold ticket (abandon it when the command buffer
+@@ -26943,6 +26995,7 @@
+     NMV2_LOCK(self) {
+         if (!_error) _error = refused;
+         _hasLockableWrite |= part->_hasLockableWrite;
++        for (const IOSurfaceID surface : part->_guardedSurfaces) nm_v2_add_surface(_guardedSurfaces, surface);
+         _hasDirectCaptureWrite |= part->_hasDirectCaptureWrite;
+         _hasSkippedCaptureWrite |= part->_hasSkippedCaptureWrite;
+         _capKeepBits |= part->_capKeepBits;
+@@ -43681,6 +43734,14 @@
+     [nm_v2_state(device) _dispatchCompletion:block];
+ }
+ 
++// Does the kernel make IOSurfaceLock wait (0 no, 1 yes, 2 yes, but it has no room)? What it was told last, how often, and how often somebody waited.
++extern "C" void nm_v2_host_test_surface_writes(id<MTLDevice> device, uint32_t offered, uint64_t *outFence, uint32_t *outSurface,
++                                               uint32_t *outTold, uint64_t *outWaits) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    (void)nm_v2_host_mock_surface_writes(st->_dev, offered, outFence, outSurface, outTold, outWaits);
++    st->_kernelGuardsSurfaces.store(0);
++}
++
+ // The next kernel submission is one a GPU recovery throws away.
+ extern "C" int32_t nm_v2_host_test_lose_next_submit(id<MTLDevice> device) {
+     NMV2DeviceState *st = nm_v2_state(device);
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -196,6 +196,10 @@
+ int32_t nm_v2_host_mock_set_status(NmV2Device *dev, uint64_t faults, uint64_t suspends);
+ /* Host-mock builds only: a GPU recovery throws the next kernel submission away (its wait answers NM_V2_ERR_HANG). */
+ int32_t nm_v2_host_mock_lose_next_submit(NmV2Device *dev);
++/* Host-mock builds only: does the kernel make IOSurfaceLock wait (0 no, 1 yes, 2 yes, but it has no room)? What it was told last, how often, and how often
++ * somebody waited for a job. */
++int32_t nm_v2_host_mock_surface_writes(NmV2Device *dev, uint32_t offered, uint64_t *out_fence, uint32_t *out_surface, uint32_t *out_told,
++                                       uint64_t *out_waits);
+ 
+ int32_t nm_v2_resource_alloc(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
+                              uint32_t align_bytes, uint16_t pixel_format, uint32_t width,
+@@ -1215,6 +1219,9 @@
+                                       uint32_t import_seed_count,
+                                       uint64_t *out_fence_value);
+ int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
++/* The submitted job of fence_value writes these IOSurfaces: once the kernel knows, IOSurfaceLock waits for it. count 0 asks whether this kernel does that
++ * at all. Anything but NM_V2_OK: nobody waits for one of them, so the caller has to. */
++int32_t nm_v2_surfaces_written(NmV2Device *dev, uint64_t fence_value, const uint32_t *surface_ids, uint32_t count);
+ 
+ uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t width);
+ uint32_t nm_v2_required_linear_bytes_per_row_msaa(uint16_t pixel_format, uint32_t width,
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -196,6 +196,8 @@
+ extern "C" void nm_v2_host_test_signal_fifo_stats(uint64_t *outRouted, uint64_t *outDirect, BOOL *outOn);
+ extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(uint32_t chip_id);
+ extern "C" void nm_v2_host_test_hold_retirement(id<MTLDevice> device, BOOL hold);
++extern "C" void nm_v2_host_test_surface_writes(id<MTLDevice> device, uint32_t offered, uint64_t *outFence, uint32_t *outSurface,
++                                               uint32_t *outTold, uint64_t *outWaits);
+ extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
+                                                                              uint32_t *outMissing,
+                                                                              uint64_t *outHashXor);
+@@ -4253,6 +4255,46 @@
+            own, next, drawableEarly, privEarly);
+     assert(drawableEarly && privEarly);
+     assert(own == off && next == off);
++    // A kernel whose IOSurfaceLock waits for the GPU hears of the surface, and nothing is late. One that has no room makes the command buffer wait for its
++    // job before it reports scheduled.
++    uint64_t fence = 0, waits = 0, fenceBefore = 0, waitsBefore = 0;
++    uint32_t surface = 0, told = 0, toldBefore = 0;
++    nm_v2_host_test_surface_writes(dev, 1, &fenceBefore, &surface, &toldBefore, &waitsBefore);
++    assert(toldBefore == 0);
++    const bool guarded = scheduledBeforeRetired(bitmap, false);
++    nm_v2_host_test_surface_writes(dev, 1, &fence, &surface, &told, &waits);
++    assert(guarded);
++    if (!off) assert(told == 1 && surface == IOSurfaceGetID(bitmap.iosurface) && fence != 0);
++    const bool guardedNext = scheduledBeforeRetired(bitmap, true);
++    nm_v2_host_test_surface_writes(dev, 1, &fenceBefore, &surface, &toldBefore, &waitsBefore);
++    assert(guardedNext && (off || (toldBefore == 2 && fenceBefore > fence)));
++    (void)scheduledBeforeRetired(drawable, false);
++    (void)scheduledBeforeRetired(priv, false);
++    nm_v2_host_test_surface_writes(dev, 2, &fence, &surface, &told, &waitsBefore);
++    assert(told == toldBefore);
++    // Counted while the GPU is still working: the completion waits for the job too, but later.
++    auto waitsOf = [&](id<MTLTexture> target) {
++        uint64_t before = 0, after = 0;
++        nm_v2_host_test_surface_writes(dev, 2, &fence, &surface, &told, &before);
++        nm_v2_host_test_hold_retirement(dev, YES);
++        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++        rp.colorAttachments[0].texture = target;
++        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
++        [cb commit];
++        [cb waitUntilScheduled];
++        nm_v2_host_test_surface_writes(dev, 2, &fence, &surface, &told, &after);
++        nm_v2_host_test_hold_retirement(dev, NO);
++        [cb waitUntilCompleted];
++        return after - before;
++    };
++    const uint64_t roomless = waitsOf(bitmap), untold = waitsOf(priv);
++    printf("iosurface write: the kernel guards it: own %d, later %d; without room: %llu waits, %llu for a private texture\n", guarded, guardedNext,
++           (unsigned long long)roomless, (unsigned long long)untold);
++    assert(roomless == (off ? 0u : 1u) && untold == 0);
++    nm_v2_host_test_surface_writes(dev, 0, &fence, &surface, &told, &waits);
+     printf("PASS: test_iosurface_write_scheduled_at_retirement (%s)\n", off ? "NATIVE_METAL_DISABLE_CAPSYNC=1" : "built-in");
+ }
+ 
+--- a/rust/backend-xnu-adreno/src/abi.rs
++++ b/rust/backend-xnu-adreno/src/abi.rs
+@@ -53,6 +53,9 @@
+     pub const SUBMIT_MANIFEST_FLEX: u32 = 21;
+     /// WB U8: the display hold (kernel boot word `iceagx_dhold=1`; Unsupported without it).
+     pub const DISPLAY_HOLD: u32 = 22;
++    /// baldur: which IOSurfaces a submitted job writes, so that IOSurfaceLock waits for it. The kernel calls a driver of its own for this
++    /// (package/adreno840/BaldurSurfaceWrites.inc); any other answers with an error.
++    pub const SURFACE_WRITES: u32 = 64;
+ }
+ 
+ /// WB U8: `method::DISPLAY_HOLD` operations (the kernel's contract, inbox/inst18wb/U8-SELECTOR.md).
+@@ -433,6 +436,28 @@
+     pub reserved: u32,
+ }
+ 
++/// The input of `method::SURFACE_WRITES`. `count` 0 only asks whether the kernel does it.
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct NativeAdrenoAbiSurfaceWrites {
++    pub fence: u64,
++    pub count: u32,
++    pub surface: [u32; SURFACE_WRITES_MOST],
++}
++pub const SURFACE_WRITES_MOST: usize = 13;
++
++impl NativeAdrenoAbiSurfaceWrites {
++    /// The calls that say it for all of them: at least one, the question.
++    pub fn calls(fence: u64, surfaces: &[u32]) -> impl Iterator<Item = Self> + '_ {
++        (0..surfaces.len().div_ceil(SURFACE_WRITES_MOST).max(1)).map(move |i| {
++            let some = &surfaces[i * SURFACE_WRITES_MOST..surfaces.len().min((i + 1) * SURFACE_WRITES_MOST)];
++            let mut req = Self { fence, count: some.len() as u32, ..Self::default() };
++            req.surface[..some.len()].copy_from_slice(some);
++            req
++        })
++    }
++}
++
+ /// WB U8: the output of `method::DISPLAY_HOLD` (8 bytes).
+ #[repr(C)]
+ #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+@@ -575,6 +600,7 @@
+     assert!(size_of::<NativeAdrenoAbiStatus>() == 16);
+     assert!(size_of::<NativeAdrenoAbiPriority>() == 8);
+     assert!(size_of::<NativeAdrenoAbiDisplayHold>() == 16);
++    assert!(size_of::<NativeAdrenoAbiSurfaceWrites>() == 64);
+     assert!(size_of::<NativeAdrenoAbiU64Reply>() == 8);
+     assert!(size_of::<NativeAdrenoAbiNote>() == 128);
+     assert!(size_of::<NgpWait>() == 8);
+@@ -623,6 +649,7 @@
+ unsafe impl AbiWirePod for NativeAdrenoAbiPriority {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiDisplayHold {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiU64Reply {}
++unsafe impl AbiWirePod for NativeAdrenoAbiSurfaceWrites {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiNote {}
+ unsafe impl AbiWirePod for NgpWait {}
+ unsafe impl AbiWirePod for NgpSwap {}
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -1810,6 +1810,14 @@
+         self.transport
+             .call_tunnel(method::DISPLAY_HOLD, as_bytes(&req), as_bytes_mut(&mut rep))?;
+         Ok(rep.value)
++    }
++
++    /// The job of `fence` writes these surfaces (`method::SURFACE_WRITES`): from now on IOSurfaceLock waits for it. None: only asks whether this kernel does it.
++    pub fn surfaces_written(&mut self, fence: u64, surfaces: &[u32]) -> Result<(), XnuAdrenoError> {
++        for req in abi::NativeAdrenoAbiSurfaceWrites::calls(fence, surfaces) {
++            self.transport.call_tunnel(method::SURFACE_WRITES, as_bytes(&req), &mut [])?;
++        }
++        Ok(())
+     }
+ 
+     pub fn query_gop_mode(&mut self) -> Result<NgpMode, XnuAdrenoError> {
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -254,15 +254,31 @@
+         fence_value: u64,
+         timeout_ns: u64,
+     ) -> Result<(), XnuAdrenoError> {
+-        let req = NativeAdrenoAbiWaitFence {
+-            fence: fence_value,
+-            timeout_ns,
+-        };
+-        let req_bytes = as_bytes(&req);
+-        let mut buf = [0u8; 8 + core::mem::size_of::<NativeAdrenoAbiWaitFence>()];
++        tell_tunnel_raw(
++            connect,
++            selector,
++            method::WAIT_FENCE,
++            &NativeAdrenoAbiWaitFence {
++                fence: fence_value,
++                timeout_ns,
++            },
++        )
++    }
++
++    /// One call without an answer, past the owning transport and its lock.
++    pub fn tell_tunnel_raw<T: crate::abi::AbiWirePod>(
++        connect: IoConnect,
++        selector: u32,
++        abi_method: u32,
++        req: &T,
++    ) -> Result<(), XnuAdrenoError> {
++        const { assert!(core::mem::size_of::<T>() <= 64) };
++        let req_bytes = as_bytes(req);
++        let mut whole = [0u8; 8 + 64];
++        let buf = &mut whole[..8 + req_bytes.len()];
+         buf[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+-        buf[4..8].copy_from_slice(&method::WAIT_FENCE.to_le_bytes());
+-        buf[8..8 + req_bytes.len()].copy_from_slice(req_bytes);
++        buf[4..8].copy_from_slice(&abi_method.to_le_bytes());
++        buf[8..].copy_from_slice(req_bytes);
+         let kr: IoReturn = unsafe {
+             IOConnectCallStructMethod(
+                 connect,
+@@ -275,7 +291,7 @@
+         };
+         if kr != KERN_SUCCESS {
+             return Err(XnuAdrenoError::IoKitError {
+-                method: method::WAIT_FENCE,
++                method: abi_method,
+                 status: kr,
+             });
+         }
+@@ -727,6 +743,11 @@
+     dh_sync: u64,
+     /// WB U8: tickets open now.
+     pub display_hold_open: usize,
++    /// Answer method 64 (IOSurfaceLock waits for the GPU) like our kernel; and like one that has no room for another surface.
++    pub surface_writes_offered: bool,
++    pub surface_writes_full: bool,
++    /// What it was told: the job, and a surface it writes.
++    pub surface_writes: Vec<(u64, u32)>,
+ }
+ 
+ impl Default for MockXnuTransport {
+@@ -789,6 +810,9 @@
+             dh_next: 1,
+             dh_sync: 0,
+             display_hold_open: 0,
++            surface_writes_offered: false,
++            surface_writes_full: false,
++            surface_writes: Vec::new(),
+         }
+     }
+ }
+@@ -1429,6 +1453,30 @@
+                     return Err(XnuAdrenoError::InvalidArgument("invalid GPU priority"));
+                 }
+                 self.last_priority = Some((fg, bg));
++                Ok(0)
++            }
++            method::SURFACE_WRITES => {
++                const BAD_ARGUMENT: i32 = 0xe000_02c2_u32 as i32;
++                const NO_RESOURCES: i32 = 0xe000_02bd_u32 as i32;
++                if !self.surface_writes_offered {
++                    return Err(XnuAdrenoError::UnsupportedMethod(abi_method));
++                }
++                let refuse = |status: i32| XnuAdrenoError::IoKitError { method: abi_method, status };
++                let mut req = crate::abi::NativeAdrenoAbiSurfaceWrites::default();
++                if input.len() != core::mem::size_of_val(&req) || !output.is_empty() {
++                    return Err(refuse(BAD_ARGUMENT));
++                }
++                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
++                if req.count == 0 {
++                    return Ok(0);
++                }
++                if req.count as usize > req.surface.len() || req.fence == 0 || req.fence >= self.next_fence {
++                    return Err(refuse(BAD_ARGUMENT));
++                }
++                if self.surface_writes_full {
++                    return Err(refuse(NO_RESOURCES));
++                }
++                self.surface_writes.extend(req.surface[..req.count as usize].iter().map(|id| (req.fence, *id)));
+                 Ok(0)
+             }
+             method::DISPLAY_HOLD => {
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -2357,7 +2357,41 @@
+     })
+ }
+ 
++/// Host mock only: does the kernel make IOSurfaceLock wait for the GPU (0 no, 1 yes, 2 yes, but it has no room)? Answers what it was told last, and how
++/// often somebody waited for a job.
++#[cfg(any(test, feature = "host-mock"))]
+ #[unsafe(no_mangle)]
++pub unsafe extern "C" fn nm_v2_host_mock_surface_writes(
++    dev: *mut NmV2Device,
++    offered: u32,
++    out_fence: *mut u64,
++    out_surface: *mut u32,
++    out_told: *mut u32,
++    out_waits: *mut u64,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(mut g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let t = g.backend.transport_mut();
++        t.surface_writes_offered = offered != 0;
++        t.surface_writes_full = offered == 2;
++        let (fence, surface) = t.surface_writes.last().copied().unwrap_or_default();
++        unsafe {
++            *out_fence = fence;
++            *out_surface = surface;
++            *out_told = t.surface_writes.len() as u32;
++            *out_waits = t.wait_fence_calls as u64;
++        }
++        NM_V2_OK
++    })
++}
++
++#[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64) -> i32 {
+     guard_ffi(|| {
+         if dev.is_null() {
+@@ -11590,6 +11624,43 @@
+     })
+ }
+ 
++/// The submitted job of `fence_value` writes these IOSurfaces: once the kernel knows, IOSurfaceLock waits for it, and the job may be called scheduled.
++/// `count` 0 asks whether this kernel does that at all. Anything but `NM_V2_OK`: nobody waits for one of them, so the caller has to.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nm_v2_surfaces_written(dev: *mut NmV2Device, fence_value: u64, surface_ids: *const u32, count: u32) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || (count != 0 && surface_ids.is_null()) {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let surfaces = if count == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(surface_ids, count as usize) } };
++        // Past the device's lock, like the wait: a submission of another thread may hold it for long.
++        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        {
++            use backend_xnu_adreno::{abi, transport::iokit};
++            let Some((connect, selector)) = d.wait_fence_handle else {
++                return NM_V2_ERR_UNSUPPORTED;
++            };
++            for req in abi::NativeAdrenoAbiSurfaceWrites::calls(fence_value, surfaces) {
++                if iokit::tell_tunnel_raw(connect, selector, abi::method::SURFACE_WRITES, &req).is_err() {
++                    return NM_V2_ERR_UNSUPPORTED;
++                }
++            }
++            NM_V2_OK
++        }
++        #[cfg(not(all(target_os = "macos", not(test), not(feature = "host-mock"))))]
++        {
++            let Ok(mut g) = d.inner.lock() else {
++                return NM_V2_ERR_FAULT;
++            };
++            match g.backend.surfaces_written(fence_value, surfaces) {
++                Ok(()) => NM_V2_OK,
++                Err(_) => NM_V2_ERR_UNSUPPORTED,
++            }
++        }
++    })
++}
++
+ fn wait_fence_retire(d: &NmV2Device, fence_value: u64, timeout_ns: u64) -> i32 {
+     guard_ffi(|| {
+         // On macOS Tunnel mode, avoid acquiring `d.inner.lock()` BEFORE kernel wait:

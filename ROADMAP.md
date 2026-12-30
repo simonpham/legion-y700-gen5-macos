@@ -4,7 +4,7 @@ What I'm working on, in order. What works today is in the [README](README.md#-wh
 
 ## Now
 
-- 🎮 **Games.** Metal and OpenGL so complete that real games run, and keep their speed. OpenGL runs on the graphics chip, antialiasing got up to 3 times faster, and the desktop stays smooth next to heavy programs. The first real game went from 20 to 74 frames per second in full quality. Next: Steam and the big engines.
+- 🎮 **Games.** Metal and OpenGL so complete that real games run, and keep their speed. OpenGL runs on the graphics chip, antialiasing got up to 3 times faster, and the desktop stays smooth next to heavy programs. The first real game went from 20 to more than 90 frames per second in full quality, SuperTuxKart from 58 to 87. Next: Steam and the big engines.
 
 ## Next
 

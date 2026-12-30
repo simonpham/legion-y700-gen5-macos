@@ -6,7 +6,6 @@ Needs libBaldurQcom.a (QcomMdt) at link time.
 The owner's firmware file (vpu40_2v.mbn, read from the tablet's /vendor/firmware) is put into the archive when it is in
 $BALDUR_VIDEO_FW_DIR, by default local/video-fw of the lab. Without it the driver looks in /Library/Firmware/BaldurVideo."""
 import hashlib
-import json
 import os
 import subprocess
 import sys
@@ -20,6 +19,7 @@ from baldur_archive_util import (  # noqa: E402
     load_helper,
     pack_archive_and_invalidate,
     resolve_context,
+    surface_calls,
 )
 
 CXX = ("BaldurVideo.cpp", "VideoSwitch.cpp", "VideoWatch.cpp", "vt/Sm8750VideoVTHost.cpp", "vt/Sm8750VideoVTParavirt.cpp", "vt/Sm8750VideoVTEncHost.cpp")
@@ -55,37 +55,6 @@ def firmware_source(device: Path, output: Path) -> Path:
     return text
 
 
-def surface_calls(record: dict, framework: Path, source: Path, output: Path, objects: list) -> list:
-    """The kernel link does not see Apple's IOSurface extension. Its functions stand at fixed places (the prelinked extensions keep theirs,
-    moved by one distance), so each gets a two-instruction jump here, as build-baldur-adreno840.py does for IOAccelerator."""
-    table = json.loads((source / "iosurface-26C5035r.json").read_text())
-    functions, slide = table["functions"], int(table["collection_slide"], 16)
-    cache = framework / "out/ipsw/26C5035r/kernelcache.decompressed"
-    if cache.is_file():
-        need(hashlib.sha256(cache.read_bytes()).hexdigest() == table["kernelcache_sha256"], "iosurface-26C5035r.json belongs to another kernelcache")
-    wanted = set()
-    for obj in objects:
-        lines = subprocess.run(["xcrun", "nm", "-u", "-j", str(obj)], check=True, capture_output=True, text=True).stdout.split()
-        wanted |= {name for name in lines if "IOSurface" in name}
-    need(wanted <= set(functions), f"no address for {sorted(wanted - set(functions))}")
-    text, places = ".text\n.p2align 2\n", ""
-    for name in sorted(wanted):
-        places += f".globl {name}.original\n.set {name}.original, {int(functions[name], 16) + slide:#x}\n"
-        text += f".globl {name}\n{name}:\n bti c\n b {name}.original\n"
-    words, assemble = record["arguments"], record["arguments"][:1]
-    for at, word in enumerate(words[:-1]):
-        if word in ("-target", "-isysroot", "-arch"):
-            assemble += [word, words[at + 1]]
-        elif word.startswith("--target=") or "version-min=" in word:
-            assemble.append(word)
-    made = []
-    for stem, body in (("surface-calls", text), ("surface-places", places)):
-        (output / f"{stem}.S").write_text(body)
-        made.append(output / f"{stem}.o")
-        subprocess.run(assemble + ["-c", str(output / f"{stem}.S"), "-o", str(made[-1])], check=True)
-    return made
-
-
 def main() -> None:
     device, tree, framework, _lock = resolve_context()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
@@ -110,7 +79,7 @@ def main() -> None:
         need(result.returncode == 0, f"{path.name} compile failed:\n{result.stdout[-8000:]}")
         target.check_object(obj.read_bytes(), path.name)
         objects.append(obj)
-    objects += surface_calls(c, framework, source, output, objects)
+    objects += surface_calls(c["arguments"], framework, output, objects)
     coalesce_weak_for_fixup_chains(tree, output, objects, "baldur-video")
     pack_archive_and_invalidate(tree, output / "libBaldurVideo.a", objects, "video")
 

@@ -22,6 +22,11 @@ size_t baldur_trail_text(uint64_t now, uint64_t ticks_a_second, char *out, size_
  * could. Ends at the first record that is not above the one before, further than 64 KiB away, not aligned or not readable. Returns the bytes written. */
 size_t baldur_trail_callers(uint64_t fp, int (*read)(uint64_t from, uint64_t to[2]), char *out, size_t cap);
 
+/* The callers of a core that did not fail, from a copy of its stack: nobody knows where its last frame is, but every chain ends at the top. So it is followed
+ * from there down: the caller's frame is known, the record that names it is the next. STACK has COUNT words and lay at LOW (16 bytes aligned). Newest first,
+ * "[stack] WHO: a b c". What a function that has returned left behind can stand in front: the first one or two may be old. Nothing found: nothing written. */
+size_t baldur_trail_stack(const char *who, uint64_t low, const uint64_t *stack, size_t count, char *out, size_t cap);
+
 /* What each core did with its last interrupt: "[cores] 0 in ce for 112ms, 1 left 1b 3ms ago, ...", the interrupts' numbers in hex. A core that is in one for
  * long hangs in its handler, whoever failed. TAKEN(core, number, when it came, when the core was done) says 0 for a core that never started. */
 size_t baldur_trail_cores(int (*taken)(unsigned core, uint32_t *number, uint64_t *entered, uint64_t *left), unsigned cores, uint64_t now, uint64_t ticks_a_second,

@@ -5,8 +5,10 @@
 // The jobs that wait do so in the kernel, in the order they came (BaldurJobOrder.inc). They have no fence yet, so fences still end in the order they
 // were given, and a picture is still handed to WindowServer only once its job is in the line.
 //
-// How long a job will take nobody can say. Its program's last eight say between what: the shortest of them decides when the GPU could run dry, the
+// How long a job will take nobody can say. Its program's last ones say between what: the shortest of them decides when the GPU could run dry, the
 // longest how long WindowServer might have to wait. A job that takes longer than all of them counts as nearly done: then one more goes in.
+// Which of the last ones: those whose commands were about as long. A picture is made of the same steps every time, one of 11 ms and a dozen of 0.05 ms in
+// a real game; with each of the small ones taken for a big one the game's thread stood here for 18 ms in every picture. Without any like it, all of them.
 //
 // A game with one thread stands here itself, and what it stands it cannot calculate: with a picture of five jobs it lost 40 % of its pictures, because
 // the GPU ran dry while it caught up (tools/ahead: gameloop, glloop). So a program whose job finds the line empty after it was held gets a longer lead,
@@ -27,11 +29,11 @@ struct Order {
     static constexpr uint32_t BackMs = 1;                    // a longer lead loses 1 us in so many ms
     static constexpr uint32_t LeastUs = 50, UnknownUs = 2000; // no job counts for less; a job of a program that is new here
     static constexpr uint32_t LookUs = 100000;               // a waiter looks again after this, whether somebody woke it or not
-    static constexpr unsigned Jobs = 128, Programs = 24, Times = 8;
+    static constexpr unsigned Jobs = 128, Programs = 24, Times = 48, Few = 8;    // of Times jobs only the last Few that are alike count
 
-    struct Job { uint32_t fence, low, high; uint64_t given; };
+    struct Job { uint32_t fence, low, high, bytes; uint64_t given; };
     struct Program {
-        int32_t pid; uint32_t times[Times]; unsigned count; uint64_t last;
+        int32_t pid; uint32_t times[Times], bytes[Times]; unsigned count; uint64_t last;       // how long its last jobs took, how long their commands were
         uint32_t more, held;       // us: its lead beyond LeadUs; how long its jobs were held since the line last ran dry
         uint64_t since;            // when more was last looked at
     };
@@ -40,21 +42,18 @@ struct Order {
     uint64_t free_us;              // when the last finished job ended
     Program programs[Programs];
 
-    // A job went into the line.
-    void given(uint32_t fence, int32_t pid, uint64_t now)
+    bool alike;                    // the rule about commands of the same length; without it all of a program's jobs are alike
+
+    // A job went into the line; its commands are so long.
+    void given(uint32_t fence, int32_t pid, uint32_t bytes, uint64_t now)
     {
         Program *const p = find(pid);
         if (p) lead(*p, now);
         if (count == Jobs) first = (first + 1) % Jobs, --count;
         Job &job = jobs[(first + count++) % Jobs];
-        job = Job{fence, UnknownUs, UnknownUs, now};
+        job = Job{fence, UnknownUs, UnknownUs, bytes, now};
         if (!p) return;
-        job.low = UINT32_MAX, job.high = 0;
-        const unsigned known = p->count < Times ? p->count : Times;
-        for (unsigned i = 0; i < known; ++i) {
-            if (p->times[i] < job.low) job.low = p->times[i];
-            if (p->times[i] > job.high) job.high = p->times[i];
-        }
+        if (!alike || !between(*p, true, job)) between(*p, false, job);
         if (job.low < LeastUs) job.low = LeastUs;
         if (job.high < LeastUs) job.high = LeastUs;
     }
@@ -67,8 +66,8 @@ struct Order {
         if (any) free_us = now;
     }
 
-    // A job of the program took so long.
-    void took(int32_t pid, uint64_t us, uint64_t now)
+    // A job of the program with commands so long took so long.
+    void took(int32_t pid, uint32_t bytes, uint64_t us, uint64_t now)
     {
         Program *p = find(pid);
         if (!p) {
@@ -77,6 +76,7 @@ struct Order {
             *p = Program{};
             p->pid = pid;
         }
+        p->bytes[p->count % Times] = bytes;
         p->times[p->count++ % Times] = us > UINT32_MAX ? UINT32_MAX : uint32_t(us);
         if (p->count == 2 * Times) p->count = Times;
         p->last = now ? now : 1;
@@ -110,6 +110,24 @@ struct Order {
     }
 
 private:
+    // The shortest and the longest of the program's last few jobs, or of those whose commands were as long, to an eighth. False: there are none.
+    static bool between(const Program &p, bool as_long, Job &job)
+    {
+        uint32_t low = UINT32_MAX, high = 0;
+        const unsigned known = p.count < Times ? p.count : Times;
+        unsigned found = 0;
+        for (unsigned back = 1; back <= known && found < Few; ++back) {
+            const unsigned i = (p.count - back) % Times;
+            const uint32_t more = p.bytes[i] > job.bytes ? p.bytes[i] - job.bytes : job.bytes - p.bytes[i];
+            if (as_long && more > job.bytes / 8) continue;
+            ++found;
+            if (p.times[i] < low) low = p.times[i];
+            if (p.times[i] > high) high = p.times[i];
+        }
+        if (!found) return false;
+        job.low = low, job.high = high;
+        return true;
+    }
     // Its next job goes in now: did the line run dry because its last ones were held?
     void lead(Program &p, uint64_t now) const
     {

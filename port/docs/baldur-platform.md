@@ -28,6 +28,9 @@ Extra: `baldur-poweroff-wait=<s>` (limit of the file system stage, default 120; 
   For steps that touch what others share, not for what happens more than a hundred times a second.
 - `[cores] 0 in ce for 112ms, 1 left 1b 3ms ago, …`: the last interrupt of each core, its number in hex (UniXNU patch 0007). "in" for long: that core hangs
   in the handler, whichever core failed. 1b timer, 0 another core, ce video decoder, a5 USB, 378 touch, 26b Bluetooth.
+- `[stack] core 1 in 0: …`: the callers on every core, whoever failed, newest first; "in 0" is the stack of an interrupt that has not ended, the line without
+  it the thread that core runs. The first one or two may be old. `python3 -I tools/crash-names.py LOG/msgbuf.txt logs/symbols/kernel-buildN` gives the names,
+  of the lock in a "Ticket spinlock" message as well (kernel patch 0144).
 - `[callers] fffffff0…`: the call chain of the code that failed. Kernel patch 0136 hands over its frame, and makes a bus error (external abort) print its
   registers as every other fault does. On 2026-12-28 the first film took the tablet down, and the log said only `esr 0x96001610`: a refused read by nobody
   in particular.

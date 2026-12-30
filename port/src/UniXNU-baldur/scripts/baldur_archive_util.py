@@ -153,6 +153,40 @@ def scan_external_strong_symbols(tree: Path, self_dir: Path) -> set[str]:
     return strong
 
 
+def surface_calls(arguments: list, framework: Path, output: Path, objects: list, prefix: str = "") -> list[Path]:
+    """The kernel link does not see Apple's IOSurface extension. Its functions stand at fixed places (the prelinked extensions keep theirs, moved by one
+    distance), so each one the objects call gets a two-instruction jump. Two archives cannot both define the same symbol: the second gives its calls a
+    prefix (GPU_SURFACE in BaldurSurfaceWrites.inc) and gets jumps under that name."""
+    table = json.loads((Path(__file__).parent / "iosurface-26C5035r.json").read_text())
+    functions, slide = table["functions"], int(table["collection_slide"], 16)
+    cache = framework / "out/ipsw/26C5035r/kernelcache.decompressed"
+    if cache.is_file() and sha256_file(cache) != table["kernelcache_sha256"]:
+        raise SystemExit("iosurface-26C5035r.json belongs to another kernelcache")
+    wanted = set()
+    for obj in objects:
+        lines = subprocess.run(["xcrun", "nm", "-u", "-j", str(obj)], check=True, capture_output=True, text=True).stdout.split()
+        wanted |= {name for name in lines if "IOSurface" in name and name.startswith(prefix)}
+    missing = sorted(name for name in wanted if name[len(prefix):] not in functions)
+    if missing:
+        raise SystemExit(f"no address for {missing}")
+    text, places = ".text\n.p2align 2\n", ""
+    for name in sorted(wanted):
+        places += f".globl {name}.original\n.set {name}.original, {int(functions[name[len(prefix):]], 16) + slide:#x}\n"
+        text += f".globl {name}\n{name}:\n bti c\n b {name}.original\n"
+    assemble = arguments[:1]
+    for at, word in enumerate(arguments[:-1]):
+        if word in ("-target", "-isysroot", "-arch"):
+            assemble += [word, arguments[at + 1]]
+        elif word.startswith("--target=") or "version-min=" in word:
+            assemble.append(word)
+    made = []
+    for stem, body in (("surface-calls", text), ("surface-places", places)):
+        (output / f"{stem}.S").write_text(body)
+        made.append(output / f"{stem}.o")
+        subprocess.run([*assemble, "-c", str(output / f"{stem}.S"), "-o", str(made[-1])], check=True)
+    return made
+
+
 def coalesce_weak_for_fixup_chains(
     tree: Path,
     self_dir: Path,

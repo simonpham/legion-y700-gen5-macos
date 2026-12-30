@@ -1,0 +1,1074 @@
+Compressed targets in Managed memory, and pictures that may be read in another format
+
+1. OpenGL makes every texture Managed, and only shared and private ones were compressed: every target of an OpenGL program was written and read in full.
+   Managed is shared here, one memory with one access through the driver. SuperTuxKart, 2560x1440: 58.5 -> 87.5 frames a second at the same clock.
+   Off: nm-managed-ubwc=0 or NATIVE_METAL_DISABLE_MANAGED_UBWC=1.
+
+2. A compressed picture depends on its format. Looked at in another format of the same size (newTextureViewWithPixelFormat) it had wrong pixels, both ways,
+   in shared and private textures, and in every one with BGRA order that is only tiled: 87 of 192 cases (tools/storagetest; Apple's M1 Pro: 0).
+   The A8XX can do it if everybody who writes or reads the picture says so: MUTABLEEN with the format's own order of the colours (Mesa
+   ubwc_all_formats_compatible, fdl_layout::is_mutable). A texture that is made for such views (MTLTextureUsagePixelFormatView, or no usage said) is now
+   marked once in its record (NM_VIS_ANY_FORMAT_VIEWS; metal_plan::any_format_views is the rule), and targets, tile loads and stores, clears, copies,
+   mipmaps and descriptors take it from there. RG8 has tiles of another shape and stays plain in that case.
+   Several samples that end in such a picture are averaged by the 2D engine: the fast resolve writes one sample's colour there (tools/msaatest).
+   Not for IOSurfaces: the display and the video engine read those too.
+   Off: NATIVE_METAL_DISABLE_ANY_FORMAT_VIEWS=1.
+
+Tests: a8xx_perf_rules_test views, pictures_for_views_in_other_formats, test_textures_for_views_in_other_formats.
+
+--- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+@@ -122,6 +122,7 @@
+     uint32_t tex_type;           /* NmA740TexType */
+     uint32_t chroma_midpoint_x;  /* 1 for YCbCr midpoint X */
+     uint32_t chroma_midpoint_y;  /* 1 for YCbCr midpoint Y */
++    uint32_t any_format_views;   /* 1: a tiled colour picture stored so that any format of its size can read it (NM_VIS_ANY_FORMAT_VIEWS) */
+ } NmA740TextureDescParams;
+ 
+ typedef struct NmA740SamplerDescParams {
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -1420,7 +1420,9 @@
+         (is_ubwc || is_tiled63) ? TILE6_3 : TILE6_LINEAR;
+     // Mesa fd6_format_table.c:392-397 (`fd6_pipe2swap`): CCU always uses WZYX when tiled,
+     // so TPL1 must also use WZYX on TILE6_3 / UBWC_4 surfaces so R<->B never swaps on silicon (#225.1).
+-    const enum a3xx_color_swap eff_swap = (tile != TILE6_LINEAR) ? WZYX : swap;
++    // A picture that may be read in any format keeps its format's own order (fd6_pipe2swap, is_mutable).
++    const bool any_views = params->any_format_views != 0u && tile != TILE6_LINEAR;
++    const enum a3xx_color_swap eff_swap = (tile != TILE6_LINEAR && !any_views) ? WZYX : swap;
+ 
+     // A6XX_TEX_MEMOBJ_3_ARRAY_PITCH is encoded in 4096-byte units (`!(val & 0xfff)`).
+     // Multi-layer / 3D / Cube textures strictly require 4096-byte aligned array_pitch_bytes;
+@@ -1483,7 +1485,8 @@
+     out_dwords[0] = w0;
+     out_dwords[1] =
+         A6XX_TEX_MEMOBJ_1_WIDTH(params->width) |
+-        A6XX_TEX_MEMOBJ_1_HEIGHT(params->height);
++        A6XX_TEX_MEMOBJ_1_HEIGHT(params->height) |
++        (any_views ? A6XX_TEX_MEMOBJ_1_MUTABLEEN : 0u);
+     out_dwords[2] =
+         A6XX_TEX_MEMOBJ_2_PITCHALIGN(pitchalign_rel) |
+         A6XX_TEX_MEMOBJ_2_PITCH(params->stride_bytes) |
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -671,6 +671,7 @@
+             tp.sample_count = samples;
+             tp.pixel_format = att.pixel_format;
+             tp.layout = att.layout;
++            tp.any_format_views = (att.flags & NM_ATT_FLAG_ANY_FORMAT_VIEWS) != 0u ? 1u : 0u;
+             tp.tex_type = (samples > 1u) ? NM_A740_TEX_2D_MS : NM_A740_TEX_2D;
+         }
+         uint32_t *dst = out_words.data() + i * NM_A740_BINDLESS_DESC_DWORDS;
+@@ -7114,7 +7115,8 @@
+                 const uint32_t height = static_cast<uint32_t>(cmd.inline_args[1] >> 32);
+                 const uint32_t stride = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
+                 const uint16_t fmt = static_cast<uint16_t>((cmd.inline_args[2] >> 32) & 0xFFFFu);
+-                const uint16_t layout = static_cast<uint16_t>((cmd.inline_args[2] >> 48) & 0xFFFFu);
++                const uint16_t layout_arg = static_cast<uint16_t>((cmd.inline_args[2] >> 48) & 0xFFFFu);
++                const uint16_t layout = static_cast<uint16_t>(layout_arg & ~NM_LAYOUT_ARG_ANY_FORMAT_VIEWS);
+                 const uint32_t clear_dw[4] = {
+                     static_cast<uint32_t>(cmd.inline_args[3] & 0xFFFFFFFFu),
+                     static_cast<uint32_t>(cmd.inline_args[3] >> 32),
+@@ -7210,7 +7212,8 @@
+                 if (st != NM_EMIT_OK) return st;
+ 
+                 // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree.
+-                const enum a3xx_color_swap eff_swap = (tile_mode != TILE6_LINEAR) ? WZYX : swap;
++                const bool any_views = tile_mode != TILE6_LINEAR && (layout_arg & NM_LAYOUT_ARG_ANY_FORMAT_VIEWS) != 0u;
++                const enum a3xx_color_swap eff_swap = (tile_mode != TILE6_LINEAR && !any_views) ? WZYX : swap;
+                 const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+                     .color_format = hw_fmt,
+                     .tile_mode = tile_mode,
+@@ -7218,6 +7221,7 @@
+                     .flags = ubwc_flags,
+                     .srgb = srgb,
+                     .samples = MSAA_ONE,
++                    .mutableen = any_views,
+                 );
+                 const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = stride);
+                 const uint32_t dst_regs[4] = {
+@@ -7541,7 +7545,8 @@
+                 // Bit-preserving raw transfer: never apply sRGB EOTF/OETF or SNORM 0x80->0x81 clamping (#240.4)!
+                 const enum adreno_2d_ifmt raw_ifmt = (fmt_ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : fmt_ifmt;
+                 const enum a6xx_format copy_hw_fmt = map_a2d_raw_copy_fmt(hw_fmt);
+-                const enum a3xx_color_swap tex_eff_swap = (tex_tile != TILE6_LINEAR) ? WZYX : fmt_swap;
++                const bool tex_any_views = tex_tile != TILE6_LINEAR && (cp.flags & NM_COPY_FLAG_ANY_FORMAT_VIEWS) != 0u;
++                const enum a3xx_color_swap tex_eff_swap = (tex_tile != TILE6_LINEAR && !tex_any_views) ? WZYX : fmt_swap;
+ 
+                 const bool src_ubwc = (!b2t) && tex_ubwc;
+                 const bool dst_ubwc = b2t && tex_ubwc;
+@@ -7605,6 +7610,7 @@
+                     .samples = MSAA_ONE,
+                     .unk20 = true,
+                     .unk22 = true,
++                    .mutableen = !b2t && tex_any_views,
+                 );
+                 const auto src_size = TPL1_A2D_SRC_TEXTURE_SIZE(NM_PM4_CHIP, .width = src_w, .height = src_h);
+                 const auto src_pitch_r = TPL1_A2D_SRC_TEXTURE_PITCH(NM_PM4_CHIP, .pitch = src_pitch);
+@@ -7634,6 +7640,7 @@
+                     .flags = dst_ubwc,
+                     .srgb = false,
+                     .samples = MSAA_ONE,
++                    .mutableen = b2t && tex_any_views,
+                 );
+                 const auto dst_pitch_r = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_pitch);
+                 const uint32_t dst_regs[4] = {
+@@ -7694,8 +7701,10 @@
+                 const uint32_t dst_stride = static_cast<uint32_t>(cmd.inline_args[3] >> 32);
+                 uint16_t src_fmt = static_cast<uint16_t>(cmd.inline_args[4] & 0xFFFFu);
+                 uint16_t dst_fmt = static_cast<uint16_t>((cmd.inline_args[4] >> 16) & 0xFFFFu);
+-                const uint16_t src_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 32) & 0xFFFFu);
+-                const uint16_t dst_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 48) & 0xFFFFu);
++                const uint16_t src_layout_arg = static_cast<uint16_t>((cmd.inline_args[4] >> 32) & 0xFFFFu);
++                const uint16_t dst_layout_arg = static_cast<uint16_t>((cmd.inline_args[4] >> 48) & 0xFFFFu);
++                const uint16_t src_layout = static_cast<uint16_t>(src_layout_arg & ~NM_LAYOUT_ARG_ANY_FORMAT_VIEWS);
++                const uint16_t dst_layout = static_cast<uint16_t>(dst_layout_arg & ~NM_LAYOUT_ARG_ANY_FORMAT_VIEWS);
+ 
+                 if ((src_layout != NM_LAYOUT_LINEAR && src_layout != NM_LAYOUT_TILED_6_3 &&
+                      src_layout != NM_LAYOUT_UBWC_4) ||
+@@ -7806,8 +7815,10 @@
+ 
+                 // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree
+                 // (e.g. BGRA8 UBWC_4 -> LINEAR decompress uses src=WZYX, dst=WXYZ).
+-                enum a3xx_color_swap eff_src_swap = (src_tile != TILE6_LINEAR) ? WZYX : src_swap;
+-                const enum a3xx_color_swap eff_dst_swap = (dst_tile != TILE6_LINEAR) ? WZYX : dst_swap;
++                const bool src_any_views = src_tile != TILE6_LINEAR && (src_layout_arg & NM_LAYOUT_ARG_ANY_FORMAT_VIEWS) != 0u;
++                const bool dst_any_views = dst_tile != TILE6_LINEAR && (dst_layout_arg & NM_LAYOUT_ARG_ANY_FORMAT_VIEWS) != 0u;
++                enum a3xx_color_swap eff_src_swap = (src_tile != TILE6_LINEAR && !src_any_views) ? WZYX : src_swap;
++                const enum a3xx_color_swap eff_dst_swap = (dst_tile != TILE6_LINEAR && !dst_any_views) ? WZYX : dst_swap;
+                 const enum a6xx_format tpl_src_fmt =
+                     map_a2d_src_fmt(src_fmt, src_tile, hw_src_fmt, eff_src_swap);
+ 
+@@ -7821,6 +7832,7 @@
+                     .samples = MSAA_ONE,
+                     .unk20 = true,
+                     .unk22 = true,
++                    .mutableen = src_any_views,
+                 );
+                 const auto src_size = TPL1_A2D_SRC_TEXTURE_SIZE(NM_PM4_CHIP, .width = width, .height = height);
+                 const auto src_pitch_r = TPL1_A2D_SRC_TEXTURE_PITCH(NM_PM4_CHIP, .pitch = src_stride);
+@@ -7852,6 +7864,7 @@
+                     .flags = dst_ubwc,
+                     .srgb = dst_srgb,
+                     .samples = MSAA_ONE,
++                    .mutableen = dst_any_views,
+                 );
+                 const auto dst_pitch_r = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_stride);
+                 const uint32_t dst_regs[4] = {
+@@ -8026,6 +8039,8 @@
+                         enum a6xx_tile_mode dst_tile = TILE6_LINEAR;
+                         bool src_ubwc = false;
+                         bool dst_ubwc = false;
++                        bool src_any_views = false;
++                        bool dst_any_views = false;
+                         uint32_t src_flag_words[3] = {0u, 0u, 0u};
+                         uint32_t dst_flag_words[3] = {0u, 0u, 0u};
+                         enum a3xx_color_swap lvl_src_sw = sw;
+@@ -8045,8 +8060,11 @@
+                             dst_va = pixel_base + ubwc_layout.level_pixel_offset[lvl + 1u];
+                             src_pitch = ubwc_layout.level_pitch[lvl];
+                             dst_pitch = ubwc_layout.level_pitch[lvl + 1u];
+-                            lvl_src_sw = src_linear ? sw : WZYX;
+-                            lvl_dst_sw = dst_linear ? sw : WZYX;
++                            const bool any_views = (mp.flags & NM_COPY_FLAG_ANY_FORMAT_VIEWS) != 0u;
++                            src_any_views = !src_linear && any_views;
++                            dst_any_views = !dst_linear && any_views;
++                            lvl_src_sw = (src_linear || src_any_views) ? sw : WZYX;
++                            lvl_dst_sw = (dst_linear || dst_any_views) ? sw : WZYX;
+                             if (src_ubwc) {
+                                 const uint64_t fva = flag_base + ubwc_layout.level_flag_offset[lvl];
+                                 src_flag_words[0] = static_cast<uint32_t>(fva & 0xFFFFFFFFu);
+@@ -8100,6 +8118,7 @@
+                             .filter = true,
+                             .unk20 = true,
+                             .unk22 = true,
++                            .mutableen = src_any_views,
+                         );
+                         const auto src_size = TPL1_A2D_SRC_TEXTURE_SIZE(NM_PM4_CHIP, .width = src_w, .height = src_h);
+                         const auto src_pitch_r = TPL1_A2D_SRC_TEXTURE_PITCH(NM_PM4_CHIP, .pitch = src_pitch);
+@@ -8123,6 +8142,7 @@
+                             .color_swap = lvl_dst_sw,
+                             .flags = dst_ubwc,
+                             .srgb = srgb,
++                            .mutableen = dst_any_views,
+                         );
+                         const auto dst_pitch_r = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_pitch);
+                         const uint32_t dst_regs[4] = {
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -590,12 +590,13 @@
+ }
+ 
+ // A 1x resolve target is written with Mesa's store_cp_blit (A2D CP_BLIT, exact render rectangle) instead of the fast
+-// BLIT_EVENT_STORE when BLIT_EVENT_STORE cannot average its format, or when it is a linear surface that is not padded
+-// to the 16x4 store grid (for example a 300x150 WebGL canvas IOSurface): BLIT_EVENT_STORE writes whole 16x4 blocks and
++// BLIT_EVENT_STORE when BLIT_EVENT_STORE cannot average its format, when the target may be looked at in any format
++// (measured on the A840: BLIT_EVENT_STORE writes one sample's colour there instead of the average, tools/msaatest), or
++// when it is a linear surface that is not padded to the 16x4 store grid (for example a 300x150 WebGL canvas IOSurface): BLIT_EVENT_STORE writes whole 16x4 blocks and
+ // would run past the end of such a surface.
+ static bool resolve_needs_cp_blit(const NmRenderPassAttachmentDesc &dst, uint32_t render_w, uint32_t render_h) {
+     if (!nm_a740_gmem_blit_can_resolve(dst.pixel_format)) return true;
+-    if (dst.layout != NM_LAYOUT_LINEAR) return false;
++    if (dst.layout != NM_LAYOUT_LINEAR) return (dst.flags & NM_ATT_FLAG_ANY_FORMAT_VIEWS) != 0u;
+     const uint64_t cpp = pixel_format_cpp(dst.pixel_format);
+     const uint64_t aligned_w = align_up_u32(render_w, NM_A740_GMEM_ALIGN_W);
+     const uint64_t aligned_h = align_up_u32(render_h, NM_A740_GMEM_ALIGN_H);
+@@ -1012,7 +1013,8 @@
+     }
+     const auto tile_mode = (is_ds || is_ubwc || att.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+     // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree.
+-    const enum a3xx_color_swap eff_sw = (tile_mode != TILE6_LINEAR) ? WZYX : sw;
++    const bool any_views = tile_mode != TILE6_LINEAR && !is_ds && (att.flags & NM_ATT_FLAG_ANY_FORMAT_VIEWS) != 0u;
++    const enum a3xx_color_swap eff_sw = (tile_mode != TILE6_LINEAR && !any_views) ? WZYX : sw;
+ 
+     // 1. 16x4-aligned resolve scissor, inclusive [x0, x2] x [y0, y2].
+     const auto rc1 = A6XX_RB_RESOLVE_CNTL_1(.x = scissor_x0, .y = scissor_y0);
+@@ -1044,6 +1046,7 @@
+         .samples = sys_hw_samples,
+         .color_swap = eff_sw,
+         .color_format = hw_fmt,
++        .mutableen = any_views,
+     );
+     const auto sys_base = pack_A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE({.qword = pixel_va});
+     const auto sys_pitch = A6XX_RB_RESOLVE_SYSTEM_BUFFER_PITCH(
+@@ -1201,7 +1204,8 @@
+ 
+     const auto dst_tile = (dst_ubwc || dst_1x.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+     // Mesa fd6_pipe2swap (#225.1): tiled/UBWC uses WZYX; linear preserves format swap.
+-    const enum a3xx_color_swap dst_eff_sw = (dst_tile != TILE6_LINEAR) ? WZYX : dst_sw;
++    const bool dst_any_views = dst_tile != TILE6_LINEAR && (dst_1x.flags & NM_ATT_FLAG_ANY_FORMAT_VIEWS) != 0u;
++    const enum a3xx_color_swap dst_eff_sw = (dst_tile != TILE6_LINEAR && !dst_any_views) ? WZYX : dst_sw;
+     const uint64_t dst_pixel_va = dst_ubwc ? (dst_1x.va + ubwc.pixel_offset) : dst_1x.va;
+ 
+     bool dummy_dis = false;
+@@ -1259,7 +1263,7 @@
+     // 3. 1x Sysmem destination (MSAA_ONE, never MSAA!).
+     const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+         .color_format = dst_hw_fmt, .tile_mode = dst_tile, .color_swap = dst_eff_sw,
+-        .flags = dst_ubwc, .srgb = dst_srgb);
++        .flags = dst_ubwc, .srgb = dst_srgb, .mutableen = dst_any_views);
+     const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_1x.stride_bytes);
+     const uint32_t dst_regs[4] = {
+         static_cast<uint32_t>(dst_info.value),
+@@ -1909,11 +1913,12 @@
+             }
+             const auto tile = (is_ubwc || att.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+             // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree.
+-            const enum a3xx_color_swap eff_sw = (tile != TILE6_LINEAR) ? WZYX : sw;
++            const bool any_views = tile != TILE6_LINEAR && (att.flags & NM_ATT_FLAG_ANY_FORMAT_VIEWS) != 0u;
++            const enum a3xx_color_swap eff_sw = (tile != TILE6_LINEAR && !any_views) ? WZYX : sw;
+             const uint64_t pixel_va = is_ubwc ? (att.va + ubwc.pixel_offset) : att.va;
+             const auto info = RB_MRT_BUF_INFO(
+                 NM_PM4_CHIP, i, .color_format = hw_fmt, .color_tile_mode = tile,
+-                .color_swap = eff_sw, .losslesscompen = is_ubwc);
++                .color_swap = eff_sw, .losslesscompen = is_ubwc, .mutableen = any_views);
+             const auto pitch = A6XX_RB_MRT_PITCH(i, .rb_mrt_pitch = att.stride_bytes);
+             const uint32_t arr_pitch = is_ubwc
+                 ? ubwc.pixel_layer_size
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1173,7 +1173,8 @@
+         const bool ubwc = color_is_ubwc[i];
+         const auto tile = (ubwc || att.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+         // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree.
+-        const enum a3xx_color_swap eff_sw = (tile != TILE6_LINEAR) ? WZYX : sw;
++        const bool any_views = tile != TILE6_LINEAR && (att.flags & NM_ATT_FLAG_ANY_FORMAT_VIEWS) != 0u;
++        const enum a3xx_color_swap eff_sw = (tile != TILE6_LINEAR && !any_views) ? WZYX : sw;
+         const uint64_t pixel_va = ubwc ? (att.va + color_ubwc[i].pixel_offset) : att.va;
+ 
+         const uint32_t m_blit = pack_marker(RM6_BLIT2DSCALE);
+@@ -1210,7 +1211,7 @@
+         // A2D clear is strictly 1x (samples > 1 rejected above per Mesa fd6_view.cc:560-566, #228.1).
+         const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+             .color_format = clear_hw_fmt, .tile_mode = tile, .color_swap = eff_sw,
+-            .flags = ubwc, .srgb = false);
++            .flags = ubwc, .srgb = false, .mutableen = any_views);
+         const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = att.stride_bytes);
+         const uint32_t dst_regs[4] = {
+             static_cast<uint32_t>(dst_info.value),
+@@ -1841,11 +1842,12 @@
+             const bool ubwc = color_is_ubwc[i];
+             const auto tile = (ubwc || att.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+             // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX so CCU & TPL1 agree.
+-            const enum a3xx_color_swap eff_sw = (tile != TILE6_LINEAR) ? WZYX : sw;
++            const bool any_views = tile != TILE6_LINEAR && (att.flags & NM_ATT_FLAG_ANY_FORMAT_VIEWS) != 0u;
++            const enum a3xx_color_swap eff_sw = (tile != TILE6_LINEAR && !any_views) ? WZYX : sw;
+             const uint64_t pixel_va = ubwc ? (att.va + color_ubwc[i].pixel_offset) : att.va;
+             const auto info = RB_MRT_BUF_INFO(
+                 NM_PM4_CHIP, i, .color_format = hw_fmt, .color_tile_mode = tile,
+-                .color_swap = eff_sw, .losslesscompen = ubwc);
++                .color_swap = eff_sw, .losslesscompen = ubwc, .mutableen = any_views);
+             const auto pitch = A6XX_RB_MRT_PITCH(i, .rb_mrt_pitch = att.stride_bytes);
+             const uint32_t arr_pitch = ubwc
+                 ? color_ubwc[i].pixel_layer_size
+@@ -2032,8 +2034,10 @@
+     const auto src_tile = (src_ubwc || src_msaa.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+     const auto dst_tile = (dst_ubwc || dst_1x.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
+     // Mesa fd6_pipe2swap (#225.1): tiled/UBWC always uses WZYX; linear preserves format swap.
+-    const enum a3xx_color_swap eff_src_sw = (src_tile != TILE6_LINEAR) ? WZYX : sw;
+-    const enum a3xx_color_swap eff_dst_sw = (dst_tile != TILE6_LINEAR) ? WZYX : sw;
++    const bool src_any_views = src_tile != TILE6_LINEAR && (src_msaa.flags & NM_ATT_FLAG_ANY_FORMAT_VIEWS) != 0u;
++    const bool dst_any_views = dst_tile != TILE6_LINEAR && (dst_1x.flags & NM_ATT_FLAG_ANY_FORMAT_VIEWS) != 0u;
++    const enum a3xx_color_swap eff_src_sw = (src_tile != TILE6_LINEAR && !src_any_views) ? WZYX : sw;
++    const enum a3xx_color_swap eff_dst_sw = (dst_tile != TILE6_LINEAR && !dst_any_views) ? WZYX : sw;
+     const uint64_t src_pixel_va = src_ubwc ? (src_msaa.va + src_ubwc_layout.pixel_offset) : src_msaa.va;
+     const uint64_t dst_pixel_va = dst_ubwc ? (dst_1x.va + dst_ubwc_layout.pixel_offset) : dst_1x.va;
+ 
+@@ -2075,6 +2079,7 @@
+         .samples_average = !is_pure_int,
+         .unk20 = true,
+         .unk22 = true,
++        .mutableen = src_any_views,
+     );
+     const auto src_size = TPL1_A2D_SRC_TEXTURE_SIZE(NM_PM4_CHIP, .width = src_msaa.width, .height = src_msaa.height);
+     const auto src_pitch = TPL1_A2D_SRC_TEXTURE_PITCH(NM_PM4_CHIP, .pitch = src_msaa.stride_bytes);
+@@ -2104,6 +2109,7 @@
+         .flags = dst_ubwc,
+         .srgb = srgb,
+         .samples = MSAA_ONE,
++        .mutableen = dst_any_views,
+     );
+     const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_1x.stride_bytes);
+     const uint32_t dst_regs[4] = {
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -341,7 +341,10 @@
+     bool fb_fetch = false;                    // pipeline reads colour attachment 0 (fs_flags mask bit 0; NM-P4 cases)
+     uint32_t samples = 1;                     // pass sample count (NM-P4 MSAA case)
+     bool stencil_clear_only = false;          // D24S8 with depth_load: the stencil in the same plane is cleared
++    bool any_views = false;                   // the colour target (and the resolve target) may be read in any format
++    bool resolve = false;                     // several samples that end in a UBWC target at kResolveVa
+ };
++constexpr uint64_t kResolveVa = 0x0000000116000000ULL;
+ 
+ // BEGIN_PASS, BIND_RENDER_PIPELINE, SET_VIEWPORT_SCISSOR (only with `scissor`: viewport w x h, scissor `sc` or, when
+ // `sc` is null, w x h at 0,0), with a depth target SET_DEPTH_STENCIL_STATE, `draws` x DRAW (triangle strip, 4
+@@ -426,6 +429,18 @@
+     rp.colors[0].load_action = k.load;
+     rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+     if (k.samples > 1u) rp.colors[0].sample_count = k.samples;
++    if (k.any_views) rp.colors[0].flags |= NM_ATT_FLAG_ANY_FORMAT_VIEWS;
++    NmRenderPassAttachmentDesc one = rp.colors[0];
++    if (k.resolve) {
++        NmA740Ubwc4Layout u{};
++        CHECK(nm_a740_compute_ubwc4_layout(tw, th, NM_FMT_BGRA8_UNORM, 1, 1, 1, &u) == NM_EMIT_OK, "resolve target's layout");
++        one.va = kResolveVa; one.size_bytes = u.total_bo_bytes; one.stride_bytes = u.pixel_pitch; one.array_pitch_bytes = u.pixel_layer_size;
++        one.layout = NM_LAYOUT_UBWC_4; one.sample_count = 1; one.load_action = NM_LOAD_ACTION_DONT_CARE;
++        ress.push_back(make_res(5, NM_RES_TEXTURE_2D, kResolveVa, u.total_bo_bytes, NM_FMT_BGRA8_UNORM, tw, th, u.pixel_pitch));
++        ress.back().layout = NM_LAYOUT_UBWC_4; ress.back().visibility.capability_flags |= NM_VIS_UBWC_APPROVED_BY_BACKEND;
++        rp.colors[0].store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
++        rp.colors[0].flags |= NM_ATT_FLAG_HAS_RESOLVE_TARGET;
++    }
+     if (k.depth) {
+         rp.has_depth_stencil = 1;
+         rp.depth_stencil.va = kDepthVa;
+@@ -451,6 +466,8 @@
+         }
+     }
+     const uint32_t rp_off = push(&rp, sizeof(rp));
++    if (k.resolve) push(&one, sizeof(one));
++    const uint32_t rp_bytes = static_cast<uint32_t>(payload.size()) - rp_off;
+     const uint32_t pipe_off = push(&p.pl, sizeof(p.pl));
+     push(&p.mrt, sizeof(p.mrt));
+     push(&p.link, sizeof(p.link));
+@@ -487,11 +504,12 @@
+         c.resource_start = 0;
+         c.resource_count = k.depth ? 2 : 1;
+         c.payload_offset = rp_off;
+-        c.payload_bytes = sizeof(rp);
++        c.payload_bytes = rp_bytes;
+         c.inline_args[0] = 1;
+         c.inline_args[1] = 1;
+         cmds.push_back(c);
+         rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
++        if (k.resolve) rels.push_back(NmRelocEntry{0, static_cast<uint32_t>(ress.size()) - 1u, 0, kResolveVa, 2, 0});
+         if (k.depth) rels.push_back(NmRelocEntry{0, 1, 0, kDepthVa, 2, 0});
+     }
+     {
+@@ -5369,6 +5387,98 @@
+     }
+ }
+ 
++// Every place that names a picture says whether it may be read in any format of its size (MUTABLEEN, with the format's own order of the colours), and says it only
++// for that picture.
++void test_any_format_views() {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    constexpr uint64_t kTex = 0x0000000110000000ULL, kTex2 = 0x0000000112000000ULL, kBuf = 0x0000000120000000ULL;
++    constexpr uint32_t W = 256, H = 128;
++    NmA740Ubwc4Layout u{};
++    CHECK(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 1, 1, 1, &u) == NM_EMIT_OK, "views: layout");
++    const auto tex = [&](uint64_t id, uint64_t va, uint16_t layout) {
++        NmResourceDescriptor d = make_res(id, NM_RES_TEXTURE_2D, va, layout == NM_LAYOUT_LINEAR ? W * 4ULL * H : u.total_bo_bytes, NM_FMT_BGRA8_UNORM, W, H,
++                                          layout == NM_LAYOUT_LINEAR ? W * 4u : u.pixel_pitch);
++        d.layout = layout;
++        if (layout == NM_LAYOUT_UBWC_4) d.visibility.capability_flags |= NM_VIS_UBWC_APPROVED_BY_BACKEND;
++        return d;
++    };
++    const std::vector<NmResourceDescriptor> ress = {tex(1, kTex, NM_LAYOUT_UBWC_4), tex(2, kTex2, NM_LAYOUT_UBWC_4), make_res(3, NM_RES_BUFFER, kBuf, W * 4ULL * H)};
++    const auto last = [](const std::vector<uint32_t> &words, uint32_t reg) {
++        uint32_t v = 0; bool seen = false;
++        for (const auto &r : reg_writes(words)) if (r.first == reg) { v = r.second; seen = true; }
++        CHECK(seen, "views: register 0x%x is not written", reg);
++        return v;
++    };
++    const uint32_t dst_reg = REG_A6XX_RB_A2D_DEST_BUFFER_INFO, src_reg = __TPL1_A2D_SRC_TEXTURE_INFO<A8XX>({}).reg;
++    const auto is = [&](const char *what, uint32_t v, uint32_t bit, uint32_t mask, uint32_t shift, bool any) {
++        CHECK(((v & bit) != 0u) == any, "views: %s: the bit is %s", what, any ? "missing" : "set");
++        CHECK(((v & mask) >> shift) == uint32_t(any ? WXYZ : WZYX), "views: %s: colours in order %u", what, (v & mask) >> shift);
++    };
++    const auto dst_is = [&](const char *what, const std::vector<uint32_t> &w, bool any) {
++        is(what, last(w, dst_reg), A6XX_RB_A2D_DEST_BUFFER_INFO_MUTABLEEN, A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP__MASK, A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP__SHIFT, any);
++    };
++    const auto src_is = [&](const char *what, const std::vector<uint32_t> &w, bool any) {
++        is(what, last(w, src_reg), A6XX_TPL1_A2D_SRC_TEXTURE_INFO_MUTABLEEN, A6XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_SWAP__MASK, A6XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_SWAP__SHIFT, any);
++    };
++    const auto run = [&](NmCommandRecord c, const std::vector<uint8_t> &payload) {
++        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT; c.payload_bytes = static_cast<uint32_t>(payload.size());
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(kA840, true, build_batch({c}, ress, {}, payload), &words);
++        CHECK(st == NM_EMIT_OK, "views: opcode %u: rc=%d [%s]", c.opcode, (int)st, nm_pm4_a8xx_last_error_detail());
++        return words;
++    };
++    const auto layout = [](bool any) { return uint64_t(NM_LAYOUT_UBWC_4) | (any ? NM_LAYOUT_ARG_ANY_FORMAT_VIEWS : 0u); };
++    for (const bool any : {false, true}) {
++        NmCommandRecord c{};
++        c.opcode = NM_CMD_BLIT_CLEAR_TEXTURE; c.resource_count = 1; c.inline_args[0] = kTex; c.inline_args[1] = W | uint64_t(H) << 32;
++        c.inline_args[2] = u.pixel_pitch | uint64_t(NM_FMT_BGRA8_UNORM) << 32 | layout(any) << 48;
++        dst_is("clear", run(c, {}), any);
++        for (const bool other : {false, true}) {
++            c = {}; c.opcode = NM_CMD_BLIT_COPY_TEXTURE; c.resource_count = 2; c.inline_args[0] = kTex; c.inline_args[1] = kTex2; c.inline_args[2] = W | uint64_t(H) << 32;
++            c.inline_args[3] = u.pixel_pitch | uint64_t(u.pixel_pitch) << 32;
++            c.inline_args[4] = NM_FMT_BGRA8_UNORM | uint64_t(NM_FMT_BGRA8_UNORM) << 16 | layout(any) << 32 | layout(other) << 48;
++            const std::vector<uint32_t> w = run(c, {});
++            src_is("copied from", w, any); dst_is("copied to", w, other);
++        }
++        for (const bool up : {false, true}) {
++            NmBufferTextureCopyPayload p{};
++            p.buf_va = kBuf; p.tex_va = kTex; p.tex_size_bytes = u.total_bo_bytes; p.buf_bytes_per_row = W * 4u; p.tex_bytes_per_row = u.pixel_pitch; p.tex_width = W; p.tex_height = H;
++            p.copy_width = W; p.copy_height = H; p.pixel_format = NM_FMT_BGRA8_UNORM; p.tex_layout = NM_LAYOUT_UBWC_4; p.flags = any ? NM_COPY_FLAG_ANY_FORMAT_VIEWS : 0u;
++            std::vector<uint8_t> payload(sizeof p); std::memcpy(payload.data(), &p, sizeof p);
++            c = {}; c.opcode = up ? NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE : NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER; c.resource_count = 3;
++            const std::vector<uint32_t> w = run(c, payload);
++            // The buffer has rows and never the bit.
++            if (up) { dst_is("upload", w, any); CHECK((last(w, src_reg) & A6XX_TPL1_A2D_SRC_TEXTURE_INFO_MUTABLEEN) == 0u, "views: the buffer has the bit"); }
++            else { src_is("download", w, any); CHECK((last(w, dst_reg) & A6XX_RB_A2D_DEST_BUFFER_INFO_MUTABLEEN) == 0u, "views: the buffer has the bit"); }
++        }
++        NmA740TextureDescParams tp{};
++        tp.gpu_va = kTex; tp.width = W; tp.height = H; tp.depth_or_layers = 1; tp.stride_bytes = u.pixel_pitch; tp.mip_levels = 1; tp.sample_count = 1;
++        tp.pixel_format = NM_FMT_BGRA8_UNORM; tp.layout = NM_LAYOUT_UBWC_4; tp.tex_type = NM_A740_TEX_2D; tp.any_format_views = any;
++        uint32_t d[16]{}, plain[16]{};
++        CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &tp, d) == NM_EMIT_OK, "views: descriptor");
++        tp.any_format_views = 0; CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &tp, plain) == NM_EMIT_OK, "views: descriptor");
++        CHECK(((d[5] & A8XX_TEX_MEMOBJ_5_MUTABLEEN) != 0u) == any && (plain[5] & A8XX_TEX_MEMOBJ_5_MUTABLEEN) == 0u, "views: the descriptor's bit");
++        CHECK((std::memcmp(d, plain, sizeof d) != 0) == any, "views: the descriptor");
++        // Passes: the target itself, loaded into tiles and stored again, or drawn to directly.
++        for (const uint32_t mode : {NM_RENDER_MODE_GMEM, NM_RENDER_MODE_SYSMEM}) {
++            Pass k{mode, 1024, 1024, 20, NM_LOAD_ACTION_LOAD, true}; k.any_views = any;
++            std::vector<uint32_t> w;
++            CHECK(emit(kA840, true, make_batch(k), &w) == NM_EMIT_OK, "views: pass in mode %u", mode);
++            is("target", last(w, __RB_MRT_BUF_INFO<A8XX>(0, {}).reg), A7XX_RB_MRT_BUF_INFO_MUTABLEEN, A7XX_RB_MRT_BUF_INFO_COLOR_SWAP__MASK, A7XX_RB_MRT_BUF_INFO_COLOR_SWAP__SHIFT, any);
++            if (mode == NM_RENDER_MODE_GMEM) is("tiles", last(w, REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO), A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_MUTABLEEN,
++                A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_SWAP__MASK, A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO_COLOR_SWAP__SHIFT, any);
++        }
++        // Four samples that end in such a picture: the fast resolve would write one sample's colour, so the 2D engine averages them.
++        Pass k{NM_RENDER_MODE_GMEM, 1024, 1024, 20, NM_LOAD_ACTION_CLEAR}; k.samples = 4; k.resolve = true; k.any_views = any;
++        std::vector<uint32_t> w;
++        const NmEmitStatus st = emit(kA840, true, make_batch(k), &w);
++        CHECK(st == NM_EMIT_OK, "views: pass with four samples: rc=%d [%s]", (int)st, nm_pm4_a8xx_last_error_detail());
++        unsigned copies = 0; for (const Op &o : decode_pkt7(w)) copies += o.opcode == CP_BLIT;
++        CHECK((copies != 0u) == any, "views: %u copies by the 2D engine at the end of a pass with four samples", copies);
++        if (any) dst_is("resolved", w, true);
++    }
++}
++
+ int main(int argc, char **argv) {
+     static const char *const kModes[] = {"layout", "ds-clear", "bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+@@ -5381,7 +5491,7 @@
+                                          "present-on", "present-off", "profext-on", "profext-off",
+                                          "passdraws-on", "passdraws-off", "ccukeep-on", "ccukeep-off",
+                                          "ccuguard-on", "ccuguard-off", "genclear-on", "genclear-off",
+-                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips", "raster", "copies"};
++                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips", "raster", "copies", "views"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+@@ -5452,6 +5562,15 @@
+             return 1;
+         }
+         std::printf("PASS: copies: what the command processor copies has left the caches before, and is forgotten by them after\n");
++        return 0;
++    }
++    if (std::strcmp(argv[1], "views") == 0) {
++        test_any_format_views();
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: views: a picture that may be read in any format is described so everywhere\n");
+         return 0;
+     }
+     if (std::strcmp(argv[1], "raster") == 0) {
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1251,6 +1251,20 @@
+ // the GPU blit for them. =0 restores the forced-linear creation gates and the CPU-path
+ // refusals. A7XX unchanged (gen8-only macro).
+ NM_V2_A840_FEATURE_ENV(shared_ubwc, "NM_A840_SHARED_UBWC")
++// May the program look at this texture in another format of the same size? Metal wants it said when the texture is made (sRGB and plain are one format here).
++static inline BOOL nm_v2_wants_format_views(MTLTextureDescriptor *desc) {
++    return desc.usage == MTLTextureUsageUnknown || (desc.usage & MTLTextureUsagePixelFormatView) != 0;
++}
++// The two-byte formats: RG8 has tiles of its own shape, which no other format can read. Such a texture stays plain (metal_plan::any_format_views covers the others).
++static inline BOOL nm_v2_two_byte_views(MTLTextureDescriptor *desc, uint16_t fmt) {
++    return nm_v2_block_size_bytes(fmt) == 2u && nm_v2_wants_format_views(desc) && !nm_v2_is_depth_stencil_format(fmt);
++}
++// Managed is the same here: one memory, and the CPU reaches such a texture through those two calls only. Apple's OpenGL makes every texture Managed, so
++// all of an OpenGL program's render targets were linear. Off: nm-managed-ubwc=0 or NATIVE_METAL_DISABLE_MANAGED_UBWC=1.
++static inline BOOL nm_v2_cpu_storage_may_ubwc(MTLStorageMode mode, uint32_t chip_id) {
++    static const bool sManaged = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_MANAGED_UBWC", "nm-managed-ubwc=0");
++    return (mode == MTLStorageModeShared || (mode == MTLStorageModeManaged && sManaged)) && nm_v2_a840_shared_ubwc_enabled(chip_id);
++}
+ // NM-P3 item 5a (PR #71 rank 8): the first draw of a pass needs no framebuffer-fetch drain
+ // (nothing in this pass has written the attachments yet); =0 restores the unconditional flag.
+ NM_V2_A840_FEATURE_ENV(fb_skip_first, "NM_A840_FB_SKIP_FIRST")
+@@ -15668,8 +15682,7 @@
+         if (_desc.storageMode == MTLStorageModePrivate) return MTLStorageModePrivate;
+         // NM-P3 item 3: a Shared texture keeps reporting Shared even in UBWC 4.0 (the CPU
+         // staging paths key on this); gen8 switch-gated, A7XX reporting unchanged.
+-        if (_desc.storageMode == MTLStorageModeShared &&
+-            nm_v2_a840_shared_ubwc_enabled(nm_v2_device_chip_id(_device))) {
++        if (nm_v2_cpu_storage_may_ubwc(_desc.storageMode, nm_v2_device_chip_id(_device))) {
+             return MTLStorageModeShared;
+         }
+     }
+@@ -15884,6 +15897,7 @@
+                     if (sampleCount > 1u) {
+                         nm_v2_resource_set_sample_count(dev, info.token_id, sampleCount);
+                     }
++                    nm_v2_resource_set_any_format_views(dev, nm_v2_wants_format_views(_desc), &info);
+                     if (_layout == NM_LAYOUT_UBWC_4) {
+                         // Preserve UBWC 4.0 0xFF flag-plane initialization (NEVER memset(0) over UBWC flags!).
+                         rc = nm_v2_resource_reset_ubwc_flags(dev, info.token_id, info.token_generation,
+@@ -17238,6 +17252,7 @@
+     p.sample_count = hwSamples;
+     p.pixel_format = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+     p.layout = _layout;
++    p.any_format_views = _res.any_format_views;
+     p.tex_type = nm_v2_map_tex_type(_desc.textureType);
+     if (hwSamples == 1u && p.tex_type == NM_A740_TEX_2D_MS) {
+         p.tex_type = NM_A740_TEX_2D;
+@@ -17701,15 +17716,14 @@
+     // no mip level for the emitter to address level 0 of a mipmapped UBWC image safely).
+     const BOOL mipUbwcOk = (mips == 1) ||
+         (nm_v2_a840_ubwc_mip_enabled(chip_id) && mips <= 15 && (desc.usage & MTLTextureUsageRenderTarget) == 0);
+-    if (sDisableHeapTiled || is3D || !mipUbwcOk || slices != 1 || sampleCount != 1) {
++    if (sDisableHeapTiled || nm_v2_two_byte_views(desc, fmt) || is3D || !mipUbwcOk || slices != 1 || sampleCount != 1) {
+         return NM_LAYOUT_LINEAR;
+     }
+     // NM-P3 item 3: Shared heap render targets take UBWC 4.0 on gen8 behind
+     // NM_A840_SHARED_UBWC (mirrors the device path above; wantUbwc below already
+     // requires isRt for the storage clause to fire).
+     const BOOL sharedRtAllowed =
+-        nm_v2_a840_shared_ubwc_enabled(chip_id) &&
+-        desc.storageMode == MTLStorageModeShared &&
++        nm_v2_cpu_storage_may_ubwc(desc.storageMode, chip_id) &&
+         (desc.usage & MTLTextureUsageRenderTarget) != 0;
+     if ((desc.textureType != MTLTextureType2D &&
+          desc.textureType != MTLTextureType2DMultisample &&
+@@ -17916,6 +17930,7 @@
+     if (isDepthStencil && sampleCount > 1) {
+         nm_v2_resource_set_sample_count(dev, info.token_id, (uint32_t)sampleCount);
+     }
++    nm_v2_resource_set_any_format_views(dev, nm_v2_wants_format_views(desc), &info);
+ 
+     NMV2Texture *tex = [[NMV2Texture alloc] init];
+     tex->_device = _device;
+@@ -37367,11 +37382,10 @@
+     // The gen8 mipmapped-UBWC exclusion above still applies (ubwcMipEligible requires
+     // Private/Memoryless), so a Shared mipmapped RT stays linear.
+     const BOOL isSharedRtUbwc =
+-        nm_v2_a840_shared_ubwc_enabled(st->_devInfo.chip_id) &&
+-        desc.storageMode == MTLStorageModeShared &&
++        nm_v2_cpu_storage_may_ubwc(desc.storageMode, st->_devInfo.chip_id) &&
+         (((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) || isDepthStencil);
+     const BOOL ubwcEligible =
+-        !sDisableUbwc &&
++        !sDisableUbwc && !nm_v2_two_byte_views(desc, fmt) &&
+         nm_v2_chip_uses_ubwc4(st->_devInfo.chip_id) &&
+         is2dOrMsaa &&
+         (mips == 1 || ubwcMipEligible) && layers == 1 &&
+@@ -37480,6 +37494,7 @@
+             }
+         }
+         if (gotBo) {
++            nm_v2_resource_set_any_format_views(st->_dev, nm_v2_wants_format_views(desc), &info);
+             if (sampleCount > 1) {
+                 const int32_t scRc = nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
+                 if (scRc != NM_V2_OK) {
+@@ -37616,6 +37631,7 @@
+             }
+             if (!gaveOld) [st _notePoolTextureReuseBytes:zeroBytes ubwc:NO reinitialised:!skipPoolZero];
+         }
++        nm_v2_resource_set_any_format_views(st->_dev, nm_v2_wants_format_views(desc), &info);
+         if (sampleCount > 1) {
+             const int32_t scRc = nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
+             if (scRc != NM_V2_OK) {
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -54,6 +54,8 @@
+     void *cpu_ptr;
+     uint32_t coherency_mode;
+     uint32_t stride_bytes;
++    uint32_t any_format_views; /* 1: goes into every descriptor of this picture (NmA740TextureDescParams) */
++    uint32_t reserved;
+ } NmV2ResourceInfo;
+ 
+ typedef struct NmV2MemoryStats {
+@@ -218,6 +220,8 @@
+                                 uint32_t *out_gpu_access_mask,
+                                 NmV2ResourceInfo *out_res);
+ int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint32_t sample_count);
++/* on: the program may look at this texture in another format of the same size. Before its first use; fills in info->any_format_views. */
++int32_t nm_v2_resource_set_any_format_views(NmV2Device *dev, uint32_t on, NmV2ResourceInfo *info);
+ int32_t nm_v2_resource_create_view(NmV2Device *dev,
+                                    uint64_t parent_id, uint32_t parent_gen,
+                                    uint16_t parent_kind, uint16_t parent_flags,
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -4962,6 +4962,63 @@
+     [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGR10_XR];
+     assert(layer->_format == (NSUInteger)MTLPixelFormatRGBA16Float && layer->_space == &gTestProgramSpace && layer->_ownSpace);
+     printf("PASS: test_xr10_apps\n");
++}
++
++// A texture made for views in other formats (MTLTextureUsagePixelFormatView, or no usage said) is described to the A840 so that every format of its size can read it,
++// from the texture to the commands that copy it; one that is not has nothing of it, also when both come from the pool. RG8 cannot do it and stays plain. Managed
++// textures, which is what OpenGL's all are, are compressed like shared ones.
++static void test_textures_for_views_in_other_formats(id<MTLDevice> dev) {
++    const bool gen8 = nmv2_mock_is_a840();
++    const auto infoOf = [](id<MTLTexture> x) {
++        NmV2ResourceInfo r{};
++        memcpy(&r, (const uint8_t *)(__bridge const void *)x + ivar_getOffset(class_getInstanceVariable(object_getClass((id)x), "_res")), sizeof(r));
++        return r;
++    };
++    const auto make = [&](MTLPixelFormat f, MTLStorageMode mode, bool views, NSUInteger w, NSUInteger h) {
++        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:w height:h mipmapped:NO];
++        d.storageMode = mode;
++        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | (views ? MTLTextureUsagePixelFormatView : 0);
++        id<MTLTexture> t = [dev newTextureWithDescriptor:d];
++        assert(t != nil);
++        return t;
++    };
++    for (const MTLStorageMode mode : {MTLStorageModePrivate, MTLStorageModeShared, MTLStorageModeManaged}) for (const bool views : {false, true}) {
++        const bool compressed = mode == MTLStorageModePrivate || gen8;
++        id<MTLTexture> t = make(MTLPixelFormatBGRA8Unorm, mode, views, 64u, 32u), two = make(MTLPixelFormatRG8Unorm, mode, views, 64u, 32u);
++        assert((nm_v2_host_test_texture_layout(t) == NM_LAYOUT_UBWC_4) == compressed && infoOf(t).any_format_views == (gen8 && views ? 1u : 0u));
++        assert((nm_v2_host_test_texture_layout(two) == NM_LAYOUT_UBWC_4) == (compressed && !views) && infoOf(two).any_format_views == 0u);
++        id<MTLTexture> v = views ? [t newTextureViewWithPixelFormat:MTLPixelFormatR32Uint] : t;
++        assert(v != nil && infoOf(v).any_format_views == infoOf(t).any_format_views);
++        if (mode == MTLStorageModePrivate || !compressed) continue;
++        std::vector<uint8_t> px(64u * 32u * 4u, 0x33);
++        for (id<MTLTexture> x : {t, v}) for (const bool up : {true, false}) {
++            const MTLRegion all = MTLRegionMake2D(0, 0, 64u, 32u);
++            if (up) [x replaceRegion:all mipmapLevel:0 withBytes:px.data() bytesPerRow:256u];
++            else [x getBytes:px.data() bytesPerRow:256u fromRegion:all mipmapLevel:0];
++            NmBufferTextureCopyPayload cp{};
++            assert(nmv2_last_buffer_texture_copy(x, &cp) == (up ? NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE : NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER));
++            assert(cp.tex_layout == NM_LAYOUT_UBWC_4 && cp.flags == (views ? NM_COPY_FLAG_ANY_FORMAT_VIEWS : 0u));
++        }
++    }
++    // The same picture again from the pool, for the other use each time.
++    for (const bool views : {true, false, true}) @autoreleasepool {
++        id<MTLTexture> t = make(MTLPixelFormatBGRA8Unorm, MTLStorageModePrivate, views, 320u, 192u);
++        assert(infoOf(t).any_format_views == (gen8 && views ? 1u : 0u));
++    }
++    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
++    hd.storageMode = MTLStorageModePrivate;
++    hd.size = 4u * 1024u * 1024u;
++    id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
++    for (const bool views : {true, false}) for (const MTLPixelFormat f : {MTLPixelFormatBGRA8Unorm, MTLPixelFormatRG8Unorm}) {
++        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:256u height:128u mipmapped:NO];
++        d.storageMode = MTLStorageModePrivate;
++        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | (views ? MTLTextureUsagePixelFormatView : 0);
++        id<MTLTexture> t = [heap newTextureWithDescriptor:d];
++        const bool two = f == MTLPixelFormatRG8Unorm;
++        assert(t != nil && infoOf(t).any_format_views == (gen8 && views && !two ? 1u : 0u));
++        assert((nm_v2_host_test_texture_layout(t) == NM_LAYOUT_LINEAR) == (views && two));
++    }
++    printf("PASS: test_textures_for_views_in_other_formats\n");
+ }
+ 
+ // Depth/stencil textures with mip levels (nm-depth-mips, gen8): the texture Weather asks for, its views, a pass and copies
+@@ -7252,6 +7309,7 @@
+         NMV2_RUN_TEST(test_stencil_only_pass_on_packed_texture, dev);
+         NMV2_RUN_TEST(test_lowered_multisample_resolves_into_a_slice, dev);
+         NMV2_RUN_TEST(test_depth_stencil_array_copies_every_slice, dev);
++        NMV2_RUN_TEST(test_textures_for_views_in_other_formats, dev);
+         NMV2_RUN_TEST(test_linear_level_copies_stay_on_the_gpu, dev);
+     NMV2_RUN_TEST(test_mipmaps_of_a_view_land_in_its_texture, dev);
+         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
+--- a/rust/harness-host/src/smoke_frame2.rs
++++ b/rust/harness-host/src/smoke_frame2.rs
+@@ -221,6 +221,7 @@
+     tex_type: u32,
+     chroma_midpoint_x: u32,
+     chroma_midpoint_y: u32,
++    any_format_views: u32,
+ }
+ 
+ #[repr(C)]
+@@ -561,6 +562,7 @@
+         tex_type: 1, // NM_A740_TEX_2D
+         chroma_midpoint_x: 0,
+         chroma_midpoint_y: 0,
++        any_format_views: 0,
+     };
+     let mut tex_dw = [0u32; 16];
+     let rc = unsafe { nm_a740_pack_texture_descriptor(&tex_params, tex_dw.as_mut_ptr()) };
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -156,6 +156,17 @@
+     validate_fence_dependency, CacheAction, CacheOwnershipTracker, HazardTracker, ACCESS_EXEC,
+     ACCESS_READ, ACCESS_WRITE,
+ };
++
++/// `any_format_views` as an attachment, a copy payload and an inline layout carry it.
++fn any_views_att_flag(desc: &NmResourceDescriptor) -> u32 {
++    if crate::layout::any_format_views(desc) { native_metal_schema::attachment_flags::ANY_FORMAT_VIEWS } else { 0 }
++}
++fn any_views_copy_flag(desc: &NmResourceDescriptor) -> u32 {
++    if crate::layout::any_format_views(desc) { native_metal_schema::COPY_FLAG_ANY_FORMAT_VIEWS } else { 0 }
++}
++fn layout_arg(desc: &NmResourceDescriptor) -> u16 {
++    desc.layout | if crate::layout::any_format_views(desc) { native_metal_schema::LAYOUT_ARG_ANY_FORMAT_VIEWS } else { 0 }
++}
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum PlanError {
+@@ -4269,7 +4280,7 @@
+                                     | StoreAction::StoreAndMultisampleResolve
+                             );
+                             gmem_checks.push(PassGmemAttachment::color(&rdesc, &att_eff));
+-                            let mut att_flags = 0u32;
++                            let mut att_flags = any_views_att_flag(&rdesc);
+                             if wants_resolve {
+                                 if samples <= 1 {
+                                     return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+@@ -4317,6 +4328,7 @@
+                                 };
+                                 resolve_descs.push(res_desc);
+                                 resolve_atts.push(NmRenderPassAttachmentDesc {
++                                    flags: any_views_att_flag(&res_desc),
+                                     va: res_desc.gpu_addr.va,
+                                     size_bytes: res_desc.gpu_addr.size_bytes,
+                                     width: res_desc.width,
+@@ -4329,7 +4341,6 @@
+                                     store_action: StoreAction::Store as u16,
+                                     clear_value: [0; 4],
+                                     sample_count: 1,
+-                                    flags: 0,
+                                 });
+                                 att_relocs.push((res_idx, res_desc.gpu_addr.va));
+                             }
+@@ -6851,7 +6862,7 @@
+                             u64::from(desc.width) | (u64::from(desc.height) << 32),
+                             u64::from(desc.stride_bytes)
+                                 | (u64::from(desc.pixel_format) << 32)
+-                                | (u64::from(desc.layout) << 48),
++                                | (u64::from(layout_arg(&desc)) << 48),
+                             u64::from(clear_rgba_u32[0]) | (u64::from(clear_rgba_u32[1]) << 32),
+                             u64::from(clear_rgba_u32[2]) | (u64::from(clear_rgba_u32[3]) << 32),
+                         ],
+@@ -6921,8 +6932,8 @@
+                                 | (u64::from(dst_desc.stride_bytes) << 32),
+                             u64::from(src_desc.pixel_format)
+                                 | (u64::from(dst_desc.pixel_format) << 16)
+-                                | (u64::from(src_desc.layout) << 32)
+-                                | (u64::from(dst_desc.layout) << 48),
++                                | (u64::from(layout_arg(&src_desc)) << 32)
++                                | (u64::from(layout_arg(&dst_desc)) << 48),
+                         ],
+                     });
+                     relocs.push(NmRelocEntry {
+@@ -7074,7 +7085,7 @@
+                         copy_height,
+                         pixel_format: dst_desc.pixel_format,
+                         tex_layout: dst_desc.layout,
+-                        flags: 0,
++                        flags: any_views_copy_flag(&dst_desc),
+                     };
+                     while payload.len() % 8 != 0 {
+                         payload.push(0);
+@@ -7243,7 +7254,7 @@
+                         copy_height,
+                         pixel_format: src_desc.pixel_format,
+                         tex_layout: src_desc.layout,
+-                        flags: 0,
++                        flags: any_views_copy_flag(&src_desc),
+                     };
+                     while payload.len() % 8 != 0 {
+                         payload.push(0);
+@@ -7360,7 +7371,7 @@
+                         mip_levels: mip_levels as u16,
+                         array_layers: array_layers as u16,
+                         pitchalign_shift,
+-                        flags: 0,
++                        flags: any_views_copy_flag(&desc),
+                         linear: chain,
+                     };
+                     while payload.len() % 8 != 0 {
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -128,6 +128,25 @@
+         || pixel_format == PixelFormat::Rg8Sint as u16
+ }
+ 
++/// Is this picture stored so that the chip can read it in another format of the same size? Then every command and every
++/// descriptor that names it has to say so (MUTABLEEN, with the format's own order of the colours; Mesa fdl_layout::is_mutable).
++/// A tiled colour picture whose texture was made for such views (`ResourceRegistry::set_any_format_views`); not depth, not
++/// block-compressed, and not RG8, whose tiles have a shape of their own.
++pub fn any_format_views(desc: &NmResourceDescriptor) -> bool {
++    let f = desc.pixel_format;
++    (desc.visibility.capability_flags & native_metal_schema::visibility_flags::ANY_FORMAT_VIEWS) != 0
++        && (desc.layout == ImageLayout::Ubwc4 as u16 || desc.layout == ImageLayout::Tiled6_3 as u16)
++        && !is_r8g8_2comp_format(f)
++        && !is_compressed_format(f)
++        && f != PixelFormat::None as u16
++        && f != PixelFormat::Depth16Unorm as u16
++        && f != PixelFormat::Depth32Float as u16
++        && f != PixelFormat::Stencil8 as u16
++        && f != PixelFormat::Depth24Stencil8 as u16
++        && f != PixelFormat::X24S8Uint as u16
++        && f != PixelFormat::Depth32FloatStencil8 as u16
++}
++
+ const fn base_cpp_ubwc(pixel_format: u16) -> u32 {
+     // Match Mesa 85fda3b36405 tu_image.cc:341-357, fd6_resource.cc:80-113, and freedreno_devices.py:
+     // Adreno 740/750 have `has_8bpp_ubwc = false` (8bpp R8*/A8Unorm must NOT use UBWC), and
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -537,6 +537,49 @@
+     }
+ 
+     #[test]
++    fn pictures_for_views_in_other_formats() {
++        use native_metal_schema::visibility_flags as vf;
++        let caps = vf::UBWC_APPROVED_BY_BACKEND;
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let mut id = 0u64;
++        let mut stored = |fmt: PixelFormat, layout: ImageLayout, caps: u32, on: bool| {
++            id += 1;
++            let token = NmResourceToken { id, generation: 1, kind: ResourceKind::Texture2D as u16, flags: 0 };
++            reg.register_resource(
++                NmResourceDescriptor {
++                    token,
++                    gpu_addr: NmGpuAddress { va: id << 24, address_space_generation: 1, size_bytes: 1 << 20, align_bytes: 4096, flags: 0 },
++                    visibility: NmVisibilityContract { coherency_mode: 1, cpu_access_mask: 3, gpu_access_mask: 3, capability_flags: caps },
++                    layout: layout as u16,
++                    pixel_format: fmt as u16,
++                    width: 64,
++                    height: 64,
++                    stride_bytes: 256,
++                },
++                None,
++                None,
++            )
++            .unwrap();
++            assert!(!any_format_views(&reg.get_live(token).unwrap().descriptor), "nobody asked yet");
++            let answer = reg.set_any_format_views(token, on).unwrap();
++            assert_eq!(answer, any_format_views(&reg.get_live(token).unwrap().descriptor));
++            assert!(!reg.set_any_format_views(token, false).unwrap(), "taken from the pool for another use");
++            answer
++        };
++        for layout in [ImageLayout::Ubwc4, ImageLayout::Tiled6_3] {
++            for fmt in [PixelFormat::Rgba8Unorm, PixelFormat::Bgra8UnormSrgb, PixelFormat::Rgb10A2Unorm, PixelFormat::Rgba16Float, PixelFormat::R32Float, PixelFormat::R16Uint] {
++                assert!(stored(fmt, layout, caps, true), "{fmt:?} {layout:?}");
++                assert!(!stored(fmt, layout, caps, false), "{fmt:?} {layout:?}: nobody asked");
++                assert!(!stored(fmt, layout, caps | vf::EXTERNAL_SHARED, true), "{fmt:?} {layout:?}: a surface");
++            }
++            for fmt in [PixelFormat::Rg8Unorm, PixelFormat::Depth32Float, PixelFormat::Depth16Unorm, PixelFormat::Stencil8, PixelFormat::Depth32FloatStencil8, PixelFormat::Bc1Rgba] {
++                assert!(!stored(fmt, layout, caps, true), "{fmt:?} {layout:?}");
++            }
++        }
++        assert!(!stored(PixelFormat::Rgba8Unorm, ImageLayout::Linear, caps, true), "rows are read in any format anyway");
++    }
++
++    #[test]
+     fn a740_has_no_8bpp_single_plane_ubwc() {
+         // Mesa 85fda3b: the A740 (a7xx_base + a7xx_gen2) leaves has_8bpp_ubwc = false, so Turnip and
+         // freedreno never UBWC-compress 8-bpp single-plane formats on it. On hardware, UBWC
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -836,6 +836,20 @@
+             size: size_bytes,
+         };
+         self.register_resource(desc, Some(heap_token), Some(range))
++    }
++
++    /// The texture is made for views in other formats (MTLTextureUsagePixelFormatView). Said once, before its first use, for a
++    /// new picture as for one from a pool. Not for memory that came from elsewhere (surfaces): the display and the video engine
++    /// read that too and know nothing of it. Returns whether the picture is now stored that way (`any_format_views`).
++    pub fn set_any_format_views(&mut self, token: NmResourceToken, on: bool) -> Result<bool, ResourceError> {
++        self.get_live(token)?;
++        let Some(res) = self.resources.get_mut(&token.id) else { return Err(ResourceError::InvalidToken) };
++        let flags = &mut res.descriptor.visibility.capability_flags;
++        *flags &= !visibility_flags::ANY_FORMAT_VIEWS;
++        if on && *flags & visibility_flags::EXTERNAL_SHARED == 0 {
++            *flags |= visibility_flags::ANY_FORMAT_VIEWS;
++        }
++        Ok(crate::layout::any_format_views(&res.descriptor))
+     }
+ 
+     #[inline]
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -453,6 +453,7 @@
+                 cpu_ptr,
+                 coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                 stride_bytes: sz,
++                ..NmV2ResourceInfo::default()
+             };
+         }
+         NM_V2_OK
+@@ -530,6 +531,9 @@
+     pub cpu_ptr: *mut c_void,
+     pub coherency_mode: u32,
+     pub stride_bytes: u32,
++    /// 1: a descriptor of this picture has to say that it may be read in any format (`metal_plan::any_format_views`).
++    pub any_format_views: u32,
++    pub reserved: u32,
+ }
+ 
+ #[repr(C)]
+@@ -2985,6 +2989,7 @@
+                     cpu_ptr: core::ptr::null_mut(),
+                     coherency_mode: desc.visibility.coherency_mode,
+                     stride_bytes: desc.stride_bytes,
++                    ..NmV2ResourceInfo::default()
+                 };
+             }
+         }
+@@ -3030,6 +3035,7 @@
+             cpu_ptr,
+             coherency_mode: desc.visibility.coherency_mode,
+             stride_bytes: desc.stride_bytes,
++            ..NmV2ResourceInfo::default()
+         };
+     }
+     NM_V2_OK
+@@ -3480,6 +3486,8 @@
+             cpu_ptr: root_cpu_ptr,
+             coherency_mode: view_desc.visibility.coherency_mode,
+             stride_bytes: view_desc.stride_bytes,
++            any_format_views: u32::from(metal_plan::any_format_views(&view_desc)),
++            reserved: 0,
+         };
+     }
+     NM_V2_OK
+@@ -3758,6 +3766,7 @@
+                 cpu_ptr: sub_cpu_ptr,
+                 coherency_mode: heap_desc.visibility.coherency_mode,
+                 stride_bytes,
++                ..NmV2ResourceInfo::default()
+             };
+         }
+         NM_V2_OK
+@@ -3838,6 +3847,43 @@
+             g.tiled_sample_counts.remove(&token_id);
+         }
+         NM_V2_OK
++    })
++}
++
++/// The texture is made for views in other formats of the same size (MTLTextureUsagePixelFormatView): before its first use, for
++/// a new one as for one from the pool or a heap. Fills in `info.any_format_views`. Chips before A8XX have no such pictures.
++/// Off: NATIVE_METAL_DISABLE_ANY_FORMAT_VIEWS=1.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_resource_set_any_format_views(dev: *mut NmV2Device, on: u32, info: *mut NmV2ResourceInfo) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || info.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let off = *OFF.get_or_init(|| {
++            std::env::var("NATIVE_METAL_DISABLE_ANY_FORMAT_VIEWS").is_ok_and(|v| !v.is_empty() && v != "0")
++        });
++        let (d, info) = unsafe { (&*dev, &mut *info) };
++        let Ok(mut g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let on = on != 0 && !off && native_metal_schema::is_gen8_adreno_chip(g.backend.device_info().chip_id);
++        let token = NmResourceToken {
++            id: info.token_id,
++            generation: info.token_generation,
++            kind: info.token_kind,
++            flags: info.token_flags,
++        };
++        match g.registry.set_any_format_views(token, on) {
++            Ok(stored) => {
++                info.any_format_views = u32::from(stored);
++                NM_V2_OK
++            }
++            Err(e) => {
++                g.last_error = format!("set_any_format_views: {e:?}");
++                NM_V2_ERR_PLAN
++            }
++        }
+     })
+ }
+ 
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -251,6 +251,11 @@
+  * desc in the BEGIN_PASS payload (and a stencil-resolve desc follows it when the separate
+  * stencil desc also carries this flag). */
+ #define NM_ATT_FLAG_HAS_DS_RESOLVE_TARGET (1u << 7)
++/* The picture is described to the chip as "mutable" (metal_plan::any_format_views): in an attachment's flags, in the flags of a
++ * copy or mipmap payload, and beside the layout where a command carries that in its inline arguments. */
++#define NM_ATT_FLAG_ANY_FORMAT_VIEWS     (1u << 8)
++#define NM_COPY_FLAG_ANY_FORMAT_VIEWS    (1u << 0)
++#define NM_LAYOUT_ARG_ANY_FORMAT_VIEWS   0x8000u
+ 
+ /* Inline flag bits for NM_CMD_SET_DEPTH_BIAS (inline_args[2]). */
+ #define NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN  (1u << 0)
+--- a/schema/include/native_metal/resource_contract.h
++++ b/schema/include/native_metal/resource_contract.h
+@@ -118,6 +118,10 @@
+     NM_VIS_SCANOUT_COMPATIBLE                 = 1u << 4,
+     NM_VIS_EXTERNAL_SHARED                    = 1u << 5,
+     NM_VIS_ALIASED_IN_HEAP                    = 1u << 6,
++    /* The program may look at this picture in another format of the same size (MTLTextureUsagePixelFormatView). A8XX can do
++     * that with a tiled or compressed picture if everybody who writes or reads it says so ("mutable"; Mesa
++     * ubwc_all_formats_compatible): metal_plan::any_format_views. */
++    NM_VIS_ANY_FORMAT_VIEWS                   = 1u << 7,
+ };
+ 
+ enum NmPixelFormat {
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -250,7 +250,13 @@
+     pub const HAS_SEPARATE_STENCIL: u32 = 1 << 6;
+     /// iceland NM-B7 (row 14): trailing depth-resolve target desc (then stencil-resolve).
+     pub const HAS_DS_RESOLVE_TARGET: u32 = 1 << 7;
++    /// NM_ATT_FLAG_ANY_FORMAT_VIEWS (`metal_plan::any_format_views`).
++    pub const ANY_FORMAT_VIEWS: u32 = 1 << 8;
+ }
++/// `NmBufferTextureCopyPayload.flags`, `NmMipmapGenPayload.flags`: NM_COPY_FLAG_ANY_FORMAT_VIEWS.
++pub const COPY_FLAG_ANY_FORMAT_VIEWS: u32 = 1 << 0;
++/// Beside a layout in inline arguments: NM_LAYOUT_ARG_ANY_FORMAT_VIEWS.
++pub const LAYOUT_ARG_ANY_FORMAT_VIEWS: u16 = 0x8000;
+ 
+ /// Inline flag bits for `CommandOpcode::SetDepthBias` (`inline_args[2]`).
+ pub mod depth_bias_flags {
+--- a/schema/rust/src/resource.rs
++++ b/schema/rust/src/resource.rs
+@@ -145,6 +145,8 @@
+     pub const SCANOUT_COMPATIBLE: u32 = 1 << 4;
+     pub const EXTERNAL_SHARED: u32 = 1 << 5;
+     pub const ALIASED_IN_HEAP: u32 = 1 << 6;
++    /// NM_VIS_ANY_FORMAT_VIEWS: the program may look at this picture in another format of the same size.
++    pub const ANY_FORMAT_VIEWS: u32 = 1 << 7;
+ }
+ 
+ #[repr(u16)]

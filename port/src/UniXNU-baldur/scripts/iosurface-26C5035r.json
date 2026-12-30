@@ -1,11 +1,14 @@
 {
-  "comment": "IOSurface's exported functions in Apple's kernelcache of macOS 27.3 (26C5035r); the kernel link does not see other extensions, so build-baldur-video.py binds these",
+  "comment": "IOSurface's exported functions in Apple's kernelcache of macOS 27.3 (26C5035r); the kernel link does not see other extensions, so baldur_archive_util.py's surface_calls binds these",
   "kernelcache_sha256": "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9",
   "collection_slide": "0x1f000000000",
   "functions": {
     "__ZN13IOSurfaceRoot13lookupSurfaceEjP4task": "0xfffffe000aef3e80",
+    "__ZN20IOSurfaceDeviceCache10setCurrentEv": "0xfffffe000aeee298",
+    "__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE": "0xfffffe000aeee280",
     "__ZN9IOSurface17deviceLockSurfaceEj": "0xfffffe000aee5b9c",
     "__ZN9IOSurface19deviceUnlockSurfaceEj": "0xfffffe000aee5bfc",
+    "__ZN9IOSurface25deviceCacheForAcceleratorEPvjj": "0xfffffe000aedff28",
     "__ZNK9IOSurface12getAllocSizeEv": "0xfffffe000aedf3d8",
     "__ZNK9IOSurface13getPlaneCountEv": "0xfffffe000aee27b0",
     "__ZNK9IOSurface13getPlaneWidthEj": "0xfffffe000aee2a74",

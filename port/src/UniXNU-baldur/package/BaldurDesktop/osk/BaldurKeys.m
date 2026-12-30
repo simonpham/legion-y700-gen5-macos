@@ -113,8 +113,19 @@ static CGEventFlags flags(unsigned mods) {
     for (int m = 0; m < OskMods; ++m) all |= mods & 1u << m ? flag[m] : 0;
     return all;
 }
+static const uint16_t kModifier[OskMods] = {0x38, 0x3b, 0x3a, 0x37};
+static _Atomic unsigned gStanding;      // the modifiers macOS saw go down on their own (modifierChanged) and not up yet
+static void modifierEvent(OskMod m, bool on, unsigned mods) {
+    CGEventRef event = CGEventCreateKeyboardEvent(eventSource(), kModifier[m], on);
+    if (!event) return;
+    CGEventSetType(event, kCGEventFlagsChanged);
+    CGEventSetFlags(event, flags(mods));
+    gSystem.post(event);
+    CFRelease(event);
+}
 static void stroke(uint16_t code, unsigned mods, const unichar *text, NSUInteger length) {      // any thread
     if (gSystem.locked() && gSystem.key(code, mods)) return;
+    const unsigned pressed = gStanding;
     for (int down = 1; down >= 0; --down) {
         CGEventRef event = CGEventCreateKeyboardEvent(eventSource(), code, down);
         if (!event) return;
@@ -124,6 +135,8 @@ static void stroke(uint16_t code, unsigned mods, const unichar *text, NSUInteger
         gSystem.post(event);
         CFRelease(event);
     }
+    // macOS keeps the flags of the last event for the clicks that follow: what came with this key alone goes up behind it.
+    for (int m = 0; m < OskMods; ++m) if (mods & ~pressed & 1u << m) modifierEvent(m, false, pressed | (mods & ~pressed & ~((2u << m) - 1)));
 }
 static void sendText(NSString *text) {      // any thread
     for (NSUInteger at = 0; at < text.length;) {
@@ -153,22 +166,14 @@ static void emit(dispatch_block_t send) {
 static void show(int key);
 static void modifierChanged(void *context, OskMod m, bool on) {
     (void)context;
-    static const uint16_t code[OskMods] = {0x38, 0x3b, 0x3a, 0x37};
     if (m == OskShift) {                // changes the labels; other programs see it with the character
         gView.needsDisplay = YES;
         return;
     }
     for (int i = gBoard.keys; i < gBoard.count; ++i) if (gBoard.key[i].kind == OskModifier) show(i);
     if (gSystem.locked()) return;       // it goes in with the key
-    const CGEventFlags now = flags(osk_mods(gMods) & ~(1u << OskShift));
-    emit(^{
-        CGEventRef event = CGEventCreateKeyboardEvent(eventSource(), code[m], on);
-        if (!event) return;
-        CGEventSetType(event, kCGEventFlagsChanged);
-        CGEventSetFlags(event, now);
-        gSystem.post(event);
-        CFRelease(event);
-    });
+    const unsigned now = osk_mods(gMods) & ~(1u << OskShift);
+    emit(^{ gStanding = now; modifierEvent(m, on, now); });
 }
 
 // ---------------------------------------------------------------- macOS's own input sources

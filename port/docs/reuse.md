@@ -160,7 +160,7 @@ itself off:
 | `scripts/legacy-display-26C5035r.json` | the display class our display replaces; also used by `BaldurDp` |
 | `scripts/net-ether-26C5035r.json` | the Ethernet class for `en0` and `awdl0` |
 | `scripts/baldur_hid_abi.py`, `scripts/baldur_event_abi.py` | read the HID classes out of the kernel file at build time |
-| `BaldurVideo/iosurface-26C5035r.json` | IOSurface |
+| `scripts/iosurface-26C5035r.json` | IOSurface, for the video and the graphics driver |
 | `BaldurDp/BaldurDpDisplay.cpp` | the place of one display function |
 | `src/UniXNU-baldur/board.toml`, `text_fixups` | two places in WindowServer's libraries |
 

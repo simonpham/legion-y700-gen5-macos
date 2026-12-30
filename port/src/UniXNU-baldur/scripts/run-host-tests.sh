@@ -62,7 +62,6 @@ one BaldurIdle/sleep_lists "$cpp -Ipackage/BaldurIdle -Ipackage/BaldurQcom packa
 one BaldurIdle/sleep_daily "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/sleep_daily.cpp"
 one BaldurIdle/sleep_weight "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/sleep_weight.cpp"
 one BaldurIdle/wakers "$cpp -pthread -Ipackage/BaldurIdle package/BaldurIdle/tests/wakers.cpp"
-one BaldurIdle/call_later "$cpp -pthread -Ipackage/BaldurIdle package/BaldurIdle/tests/call_later.cpp"
 one BaldurIdle/overslept "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/overslept.cpp"
 one BaldurIdle/woke "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/woke.cpp"
 one BaldurIdle/chip_depth "$cpp -Ipackage/BaldurIdle -Ipackage/BaldurQcom package/BaldurIdle/tests/chip_depth.cpp -x c++ -Wno-missing-field-initializers package/BaldurQcom/QcomSmem.c"
@@ -123,6 +122,7 @@ if wanted adreno840/gpu_programs; then
     from=$SECONDS; python3 -I package/adreno840/tests/gpu_programs.py >"$out/log" 2>&1; result adreno840/gpu_programs $? $((SECONDS - from))
 fi
 one adreno840/gpu_hang_rule "$cpp package/adreno840/tests/gpu_hang_rule.cpp"
+one adreno840/surface_writes "$cpp package/adreno840/tests/surface_writes.cpp"
 one adreno840/job_order "$cpp package/adreno840/tests/job_order.cpp"
 one adreno840/job_order_wait "$cpp package/adreno840/tests/job_order_wait.cpp"
 for t in gpu_turn_driver gpu_hang_driver; do

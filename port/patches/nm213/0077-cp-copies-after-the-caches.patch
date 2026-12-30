@@ -1,0 +1,243 @@
+What the command processor copies has to leave the caches first
+
+A copy between a buffer and a plain texture whose rows are no multiple of 64 bytes (257 pixels wide, say) is done by the command processor itself. It reads
+memory past the caches. The copy of a buffer cleaned them before; this one did not, so right after a clear it read what was there before the clear
+(tools/storagetest, "clear:copy"). The same for the smallest buffer copies, which also left the cache with what it knew of the memory they wrote.
+
+One start and one end for all such copies now. Test: a8xx_perf_rules_test copies.
+
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1135,6 +1135,27 @@
+     }
+ }
+ 
++// The command processor copies memory by itself (CP_MEMCPY, CP_MEM_TO_MEM) and reads past UCHE and CCU. Every such copy starts and ends here.
++// Before: clean UCHE and CCU, even where metal-plan saw no hazard (Turnip: SYSMEM_READ needs a cache clean and a WFI; coalesced to nothing right
++// after a barrier), then wait until the CP itself has drained what was queued (CP_WAIT_FOR_ME, no read-ahead of the source).
++// Needs 30 dwords.
++NmEmitStatus before_cp_copies(IbWriter &writer) {
++    NmEmitStatus st = writer.emit_a740_barrier(true, false, true);
++    for (const auto op : {CP_WAIT_FOR_IDLE, CP_WAIT_FOR_ME, CP_WAIT_MEM_WRITES}) {
++        if (st == NM_EMIT_OK) st = writer.emit_pkt7(op, nullptr, 0);
++    }
++    return st;
++}
++
++// After: the CP's writes have landed, and UCHE forgets what it knew of that memory. Needs 10 dwords.
++NmEmitStatus after_cp_copies(IbWriter &writer) {
++    NmEmitStatus st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++    const auto inv = CP_EVENT_WRITE7_0(.event = CACHE_INVALIDATE7, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
++    const uint32_t word = static_cast<uint32_t>(inv.value);
++    if (st == NM_EMIT_OK) st = writer.emit_pkt7(CP_EVENT_WRITE7, &word, 1);
++    return st == NM_EMIT_OK ? writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0) : st;
++}
++
+ } // namespace
+ 
+ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t batch_len,
+@@ -6427,18 +6448,8 @@
+                             st = writer.emit_pkt7(CP_MEM_TO_MEM, m2m, 5);
+                             if (st != NM_EMIT_OK) return st;
+                         }
+-                        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+-                        if (st != NM_EMIT_OK) return st;
+-                        const auto ev_inv = CP_EVENT_WRITE7_0(
+-                            .event = CACHE_INVALIDATE7,
+-                            .write_src = EV_WRITE_USER_32B,
+-                            .write_dst = EV_DST_RAM,
+-                        );
+-                        const uint32_t inv_w0 = static_cast<uint32_t>(ev_inv.value);
+-                        st = writer.emit_pkt7(CP_EVENT_WRITE7, &inv_w0, 1);
++                        st = after_cp_copies(writer);
+                         if (st != NM_EMIT_OK) return st;
+-                        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+-                        if (st != NM_EMIT_OK) return st;
+                         wg_src_va = scratch_va;
+                     }
+                     const auto ls_wg = CP_LOAD_STATE6_0(
+@@ -7046,18 +7057,7 @@
+                         if (st != NM_EMIT_OK) return st;
+                         st = attach_cmd_refs();
+                         if (st != NM_EMIT_OK) return st;
+-                        // M5 (0012): the CP reads memory past UCHE/CCU (Turnip: SYSMEM_READ needs a cache
+-                        // clean + WFI), so clean UCHE/CCU here even when metal-plan saw no hazard (untracked
+-                        // resources, a read-only reflection). Coalesced to nothing right after a barrier.
+-                        st = writer.emit_a740_barrier(true, false, true);
+-                        if (st != NM_EMIT_OK) return st;
+-                        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+-                        if (st != NM_EMIT_OK) return st;
+-                        // M5 (0013): CP_WAIT_FOR_ME after the WFI, so the CP has drained everything queued before it
+-                        // (no read-ahead of the copy source) before CP_MEMCPY starts; iceland m4kit3b v2 on the A840.
+-                        st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
+-                        if (st != NM_EMIT_OK) return st;
+-                        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++                        st = before_cp_copies(writer);
+                         if (st != NM_EMIT_OK) return st;
+                     }
+                     // Adreno 7xx CP_MEMCPY (0x75): bulk hardware DMA copy in 6 dwords per up-to-256KiB chunk
+@@ -7088,24 +7088,22 @@
+                     }
+                     // Wait for CP writes to land and invalidate UCHE once at the end of a CP_MEMCPY run.
+                     if (!next_is_cp_copy) {
+-                        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++                        st = after_cp_copies(writer);
+                         if (st != NM_EMIT_OK) return st;
+-                        const auto ev_inv = CP_EVENT_WRITE7_0(
+-                            .event = CACHE_INVALIDATE7,
+-                            .write_src = EV_WRITE_USER_32B,
+-                            .write_dst = EV_DST_RAM,
+-                        );
+-                        const uint32_t inv_w0 = static_cast<uint32_t>(ev_inv.value);
+-                        st = writer.emit_pkt7(CP_EVENT_WRITE7, &inv_w0, 1);
+-                        if (st != NM_EMIT_OK) return st;
+-                        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+-                        if (st != NM_EMIT_OK) return st;
+                     }
+                     break;
+                 }
+                 // Emit CP_MEM_TO_MEM (64-bit when 8-byte aligned, 32-bit otherwise) per dword/qword.
++                st = writer.ensure_budget(40, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
++                if (st != NM_EMIT_OK) return st;
++                st = before_cp_copies(writer);
++                if (st != NM_EMIT_OK) return st;
+                 st = emit_m2m_span(src_va, dst_va, size_bytes);
+                 if (st != NM_EMIT_OK) return st;
++                st = writer.ensure_budget(10, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
++                if (st != NM_EMIT_OK) return st;
++                st = after_cp_copies(writer);
++                if (st != NM_EMIT_OK) return st;
+                 break;
+             }
+ 
+@@ -7412,15 +7410,13 @@
+                         // Adreno 7xx CP_MEMCPY (0x75): 4B-aligned bulk DMA copy (6 dwords per up-to-256KiB chunk)
+                         // instead of emitting tens/hundreds of thousands of 8B CP_MEM_TO_MEM packets!
+                         bool attached_once = false;
+-                        st = writer.ensure_budget(4, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
++                        st = writer.ensure_budget(40, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
+                         if (st != NM_EMIT_OK) return st;
+                         st = attach_cmd_refs();
+                         if (st != NM_EMIT_OK) return st;
+                         attached_once = true;
+-                        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++                        st = before_cp_copies(writer);
+                         if (st != NM_EMIT_OK) return st;
+-                        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+-                        if (st != NM_EMIT_OK) return st;
+ 
+                         auto emit_cp_memcpy_span = [&](uint64_t s_va, uint64_t d_va, uint64_t total_dw) -> NmEmitStatus {
+                             uint64_t copied_dw = 0ULL;
+@@ -7469,22 +7465,16 @@
+ 
+                         st = writer.ensure_budget(10, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
+                         if (st != NM_EMIT_OK) return st;
+-                        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+-                        if (st != NM_EMIT_OK) return st;
+-                        const auto ev_inv = CP_EVENT_WRITE7_0(
+-                            .event = CACHE_INVALIDATE7,
+-                            .write_src = EV_WRITE_USER_32B,
+-                            .write_dst = EV_DST_RAM,
+-                        );
+-                        const uint32_t inv_w0 = static_cast<uint32_t>(ev_inv.value);
+-                        st = writer.emit_pkt7(CP_EVENT_WRITE7, &inv_w0, 1);
++                        st = after_cp_copies(writer);
+                         if (st != NM_EMIT_OK) return st;
+-                        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+-                        if (st != NM_EMIT_OK) return st;
+                         break;
+                     }
+ 
+                     bool attached_once = false;
++                    st = writer.ensure_budget(40, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
++                    if (st != NM_EMIT_OK) return st;
++                    st = before_cp_copies(writer);
++                    if (st != NM_EMIT_OK) return st;
+                     for (uint32_t y = 0; y < cp.copy_height; ++y) {
+                         const uint64_t row_buf = cp.buf_va + static_cast<uint64_t>(y) * cp.buf_bytes_per_row;
+                         const uint64_t row_tex = cp.tex_va +
+@@ -7522,6 +7512,10 @@
+                             off += step;
+                         }
+                     }
++                    st = writer.ensure_budget(10, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
++                    if (st != NM_EMIT_OK) return st;
++                    st = after_cp_copies(writer);
++                    if (st != NM_EMIT_OK) return st;
+                     break;
+                 }
+ 
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -5329,6 +5329,46 @@
+     }
+ }
+ 
++// Copies by the command processor (rows that are no multiple of 64 bytes, small buffers) start with clean caches and end with an empty UCHE: here right after a clear.
++void test_cp_copies() {
++    constexpr uint32_t kA840 = 0x44050a31u, W = 256, H = 128;
++    constexpr uint64_t kTex = 0x0000000110000000ULL, kBuf = 0x0000000120000000ULL;
++    // Rows of 28 bytes, of 260 bytes, and a buffer copy of 32 bytes: all by the command processor.
++    for (const uint32_t bytes : {28u, 260u, 0u}) for (const bool up : {false, true}) {
++        NmCommandRecord c{}; std::vector<uint8_t> payload; std::vector<NmResourceDescriptor> r = {make_res(1, NM_RES_TEXTURE_2D, kTex, W * 4ULL * H, NM_FMT_BGRA8_UNORM, W, H, W * 4u), make_res(3, NM_RES_BUFFER, kBuf, 65536)};
++        if (bytes) {
++            NmBufferTextureCopyPayload p{};
++            p.buf_va = kBuf; p.tex_va = kTex; p.tex_size_bytes = r[0].gpu_addr.size_bytes; p.buf_bytes_per_row = bytes; p.tex_bytes_per_row = W * 4u; p.tex_width = W; p.tex_height = H;
++            p.copy_width = bytes / 4u; p.copy_height = 5; p.pixel_format = NM_FMT_BGRA8_UNORM; p.tex_layout = NM_LAYOUT_LINEAR;
++            payload.resize(sizeof p); std::memcpy(payload.data(), &p, sizeof p);
++            c.opcode = up ? NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE : NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER;
++        } else { c.opcode = NM_CMD_BLIT_COPY_BUFFER; c.inline_args[0] = up ? kBuf : kTex; c.inline_args[1] = up ? kTex : kBuf; c.inline_args[2] = 32; }
++        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT; c.resource_count = 2; c.payload_bytes = static_cast<uint32_t>(payload.size());
++        // After a clear in the same batch: its pixels are still in the caches.
++        NmCommandRecord clear{}; clear.opcode = NM_CMD_BLIT_CLEAR_TEXTURE; clear.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT; clear.resource_count = 1; clear.inline_args[0] = kTex;
++        clear.inline_args[1] = W | uint64_t(H) << 32; clear.inline_args[2] = W * 4ULL | uint64_t(NM_FMT_BGRA8_UNORM) << 32 | uint64_t(NM_LAYOUT_LINEAR) << 48;
++        std::vector<uint32_t> w;
++        CHECK(emit(kA840, true, build_batch({clear, c}, r, {}, payload), &w) == NM_EMIT_OK, "row copy of %u bytes", bytes);
++        const std::vector<Op> ops = decode_pkt7(w);
++        size_t blit = 0, first = 0, end = 0;
++        for (size_t i = 0; i < ops.size(); ++i) {
++            if (ops[i].opcode == CP_BLIT) blit = i;
++            if (ops[i].opcode == CP_MEMCPY || ops[i].opcode == CP_MEM_TO_MEM) { if (!first) first = i; end = i; }
++        }
++        CHECK(first > blit && end >= first, "row copy of %u bytes: no copy by the command processor", bytes);
++        bool colour = false, clean = false, idle = false, drained = false, empty = false;
++        for (size_t i = blit; i < first; ++i) {
++            const bool event = ops[i].opcode == CP_EVENT_WRITE7;
++            colour |= event && ops[i].event == CCU_CLEAN_COLOR; clean |= event && (ops[i].event == CACHE_CLEAN || ops[i].event == CACHE_FLUSH7);
++            idle |= clean && ops[i].opcode == CP_WAIT_FOR_IDLE; drained |= idle && ops[i].opcode == CP_WAIT_FOR_ME;
++        }
++        for (size_t i = end; i < ops.size(); ++i) empty |= ops[i].opcode == CP_EVENT_WRITE7 && ops[i].event == CACHE_INVALIDATE7;
++        CHECK(colour && clean && idle && drained, "copy of %u bytes a row (%s): starts before the caches are clean (colour %d, cache %d, idle %d, drained %d)", bytes,
++              up ? "up" : "down", colour, clean, idle, drained);
++        CHECK(empty, "copy of %u bytes a row (%s): the cache keeps what it knew", bytes, up ? "up" : "down");
++    }
++}
++
+ int main(int argc, char **argv) {
+     static const char *const kModes[] = {"layout", "ds-clear", "bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+@@ -5341,7 +5381,7 @@
+                                          "present-on", "present-off", "profext-on", "profext-off",
+                                          "passdraws-on", "passdraws-off", "ccukeep-on", "ccukeep-off",
+                                          "ccuguard-on", "ccuguard-off", "genclear-on", "genclear-off",
+-                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips", "raster"};
++                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips", "raster", "copies"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+@@ -5403,6 +5443,15 @@
+             return 1;
+         }
+         std::printf("PASS: layout: the cache layout is written when it changes, on BR, with the CCUs clean and idle\n");
++        return 0;
++    }
++    if (std::strcmp(argv[1], "copies") == 0) {
++        test_cp_copies();
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: copies: what the command processor copies has left the caches before, and is forgotten by them after\n");
+         return 0;
+     }
+     if (std::strcmp(argv[1], "raster") == 0) {

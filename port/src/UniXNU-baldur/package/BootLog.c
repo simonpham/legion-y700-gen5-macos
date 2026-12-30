@@ -148,6 +148,8 @@ extern size_t baldur_trail_registers(uint64_t now, uint64_t ticks_a_second, char
 extern size_t baldur_trail_firmware(uint64_t now, uint64_t ticks_a_second, char *out, size_t cap) __attribute__((weak_import));
 extern size_t baldur_trail_callers(uint64_t fp, int (*read)(uint64_t from, uint64_t to[2]), char *out, size_t cap) __attribute__((weak_import));
 extern size_t baldur_trail_cores(int (*taken)(unsigned, uint32_t *, uint64_t *, uint64_t *), unsigned cores, uint64_t now, uint64_t ticks_a_second, char *out, size_t cap) __attribute__((weak_import));
+extern size_t baldur_trail_stack(const char *who, uint64_t low, const uint64_t *stack, size_t count, char *out, size_t cap) __attribute__((weak_import));
+extern _Bool baldur_core_stacks(unsigned cpu, vm_offset_t low[2], vm_offset_t high[2]) __attribute__((weak_import));   // osfmk/arm64/cpu.c, patches/xnu-12377/0144
 extern int armcpu_core_taken(unsigned core, uint32_t *intid, uint64_t *entered, uint64_t *left) __attribute__((weak_import));   // drivers/ArmCpu, patches/unixnu/0007
 
 #if defined(NATIVE_BOOT_PROCESS_CAPTURE) && NATIVE_BOOT_PROCESS_CAPTURE
@@ -3393,6 +3395,30 @@ static int boot_log_read_frame(uint64_t from, uint64_t to[2]) {
   return from >> 47 == 0x1ffff && ml_nofault_copy((vm_offset_t)from, (vm_offset_t)to, 16) == 16;
 }
 
+// baldur: who called what on every core, whoever failed: the one that is in an interrupt, and the thread it runs. tools/crash-names.py gives the addresses
+// their names; the kernel's parts lie elsewhere in the running system than in its symbol file, so one address of the code and one of the data go with them.
+static uint32_t boot_log_stacks(char *out, uint32_t cap) {
+  static uint64_t stack[32768 / sizeof(uint64_t)];
+  uint32_t n = (uint32_t)snprintf(out, cap, "[names] boot_log_failed %llx boot_log_failed_at %llx\n",
+                                  (unsigned long long)((uintptr_t)&boot_log_failed | 0xffffffc000000000ull), (unsigned long long)(uintptr_t)&boot_log_failed_at);
+  for (unsigned core = 0; core < 8; ++core) {
+    vm_offset_t low[2], high[2];
+    if (!baldur_core_stacks(core, low, high)) continue;
+    uint32_t intid = 0;
+    uint64_t entered = 0, left = 0;
+    const int taken = &armcpu_core_taken && armcpu_core_taken(core, &intid, &entered, &left) && entered > left;
+    for (unsigned which = taken ? 0 : 1; which < 2; ++which) {
+      const vm_size_t whole = high[which] - low[which], size = whole < sizeof stack ? whole : sizeof stack;
+      const vm_offset_t from = high[which] - size;          // the oldest callers are at the top, and the reader starts there
+      if (!size || n + 700 > cap || ml_nofault_copy(from, (vm_offset_t)stack, size) != size) continue;
+      char who[32];
+      snprintf(who, sizeof who, which ? "core %u" : "core %u in %x", core, intid);
+      n += (uint32_t)baldur_trail_stack(who, from, stack, size / sizeof stack[0], out + n, 700);
+    }
+  }
+  return n;
+}
+
 // Called by the panic screen (scripts/xnu-panic-screen.c) once the message is in boot_progress_panic_text, with interrupts masked and the
 // other CPUs still running: the message buffer with the panic text appended, then a header (state 5) that makes it visible, written
 // through NativeUfs's panic path. Only the first call writes; a panic before the writer opened its window writes nothing.
@@ -3443,7 +3469,8 @@ void boot_log_panic_flush(void) {
   }
   // baldur: what the drivers did last and who called the code that failed. Behind the message, so that neither can cost it.
   if (&baldur_trail_text) {
-    const uint32_t reserve = 40960;
+    enum {StacksRoom = 12288};                              // every core twice, 28 addresses each
+    const uint32_t reserve = 40960 + StacksRoom;
     if (n > cap - reserve) {
       const uint32_t drop = n - (cap - reserve);
       memmove(boot_log_panic_buffer, boot_log_panic_buffer + drop, n - drop);
@@ -3451,11 +3478,12 @@ void boot_log_panic_flush(void) {
     }
     uint64_t hz = 0;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
-    n += (uint32_t)baldur_trail_text(boot_log_failed_at ? boot_log_failed_at : log_ticks(), hz ? hz : 19200000, (char *)boot_log_panic_buffer + n, reserve - 1600);
+    n += (uint32_t)baldur_trail_text(boot_log_failed_at ? boot_log_failed_at : log_ticks(), hz ? hz : 19200000, (char *)boot_log_panic_buffer + n, reserve - StacksRoom - 2000);
     if (&armcpu_core_taken) n += (uint32_t)baldur_trail_cores(armcpu_core_taken, 8, boot_log_failed_at ? boot_log_failed_at : log_ticks(), hz ? hz : 19200000, (char *)boot_log_panic_buffer + n, 480);
     if (&baldur_trail_registers) n += (uint32_t)baldur_trail_registers(boot_log_failed_at ? boot_log_failed_at : log_ticks(), hz ? hz : 19200000, (char *)boot_log_panic_buffer + n, 520);
     if (&baldur_trail_firmware) n += (uint32_t)baldur_trail_firmware(boot_log_failed_at ? boot_log_failed_at : log_ticks(), hz ? hz : 19200000, (char *)boot_log_panic_buffer + n, 400);
     if (boot_log_failed_frame) n += (uint32_t)baldur_trail_callers(boot_log_failed_frame, boot_log_read_frame, (char *)boot_log_panic_buffer + n, 500);
+    if (&baldur_trail_stack && &baldur_core_stacks) n += boot_log_stacks((char *)boot_log_panic_buffer + n, StacksRoom);
   }
   struct boot_log_header h = *live;
   if (boot_log_hci_on && &sheng_bluetooth_hci_dump) {

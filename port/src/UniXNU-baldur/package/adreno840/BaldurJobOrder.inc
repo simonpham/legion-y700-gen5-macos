@@ -10,7 +10,7 @@ volatile uint32_t baldur_gpu_order=0;
 
 namespace {
 struct OrderWaiter {OrderWaiter *next;};
-constinit baldur_job_order::Order gOrder{};
+constinit baldur_job_order::Order gOrder{};     /* its rule about jobs that are alike: baldur_gpu_order 2 */
 constinit baldur_job_order::Tally gOrderTally{};
 OrderWaiter *gOrderFirst=nullptr;            /* those who wait, in the order they came: only the first one looks at the GPU */
 
@@ -50,10 +50,10 @@ void orderTakeTurn(const bool &live,int32_t pid,bool desktop,uint64_t *lockWait)
 }
 }
 /* From NativeAdrenoSubmit (scripts/baldur_adreno_submit.py): a job went into the line; a job is retired, after us on the GPU and all_us since it was given. */
-extern "C" void baldur_job_given(uint32_t fence,int32_t pid,uint64_t now) {gOrder.given(fence,pid,now);}
-extern "C" void baldur_job_took(uint32_t fence,int32_t pid,uint64_t us,uint64_t all_us,uint64_t now,bool desktop)
+extern "C" void baldur_job_given(uint32_t fence,int32_t pid,uint32_t bytes,uint64_t now) {gOrder.given(fence,pid,bytes,now);}
+extern "C" void baldur_job_took(uint32_t fence,int32_t pid,uint32_t bytes,uint64_t us,uint64_t all_us,uint64_t now,bool desktop)
 {
-    gOrder.took(pid,us,now);gOrder.finished(fence,now);
+    gOrder.took(pid,bytes,us,now);gOrder.finished(fence,now);
     if(desktop)gOrderTally.done(all_us);
 }
 /* The switch; writing it begins a new count of what came of it. */
@@ -61,6 +61,7 @@ extern "C" void baldur_gpu_order_set(uint32_t on)
 {
     if(g.lock)IOLockLock(g.lock);
     __atomic_store_n(&baldur_gpu_order,on,__ATOMIC_RELAXED);
+    gOrder.alike=on>=2;
     gOrderTally=baldur_job_order::Tally{};
     orderWakeFirst();
     if(g.lock)IOLockUnlock(g.lock);
@@ -72,5 +73,5 @@ extern "C" int baldur_gpu_order_text(char *out,uint32_t bytes)
     IOLockLock(g.lock);
     const baldur_job_order::Tally tally=gOrderTally;
     IOLockUnlock(g.lock);
-    return tally.text(out,bytes,orderOn(),snprintf);
+    return tally.text(out,bytes,baldur_gpu_order,snprintf);
 }

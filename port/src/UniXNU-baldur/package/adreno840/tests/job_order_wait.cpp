@@ -50,7 +50,7 @@ static std::vector<double> gDesk;
 static uint32_t put(int pid, uint32_t us)                    // under the lock
 {
     const uint64_t now = g.clock.now_us(nullptr);
-    gLine.push_back({++gFence, pid, us, now}); gTook.push_back(pid); baldur_job_given(gFence, pid, now);
+    gLine.push_back({++gFence, pid, us, now}); gTook.push_back(pid); baldur_job_given(gFence, pid, us, now);
     return gFence;
 }
 static void chip()
@@ -64,7 +64,7 @@ static void chip()
         IOLockLock(g.lock);
         const uint64_t now = g.clock.now_us(nullptr);
         gLine.pop_front();
-        baldur_job_took(job.fence, job.pid, job.us, now - job.given, now, job.pid == 1);
+        baldur_job_took(job.fence, job.pid, job.us, job.us, now - job.given, now, job.pid == 1);
         if (job.pid == 1) gDesk.push_back((now - job.given) / 1e3);
         orderWakeFirst();
         IOLockUnlock(g.lock);
@@ -95,7 +95,8 @@ int main()
         while (true) { IOLockLock(g.lock); const bool empty = gLine.empty(); IOLockUnlock(g.lock); if (empty) break; std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
         (void)baldur_gpu_order_text(text, sizeof text); CHECK(!strncmp(text, "order 0: 0 jobs", 15));
     }
-    baldur_gpu_order_set(1); gDesk.clear(); gTook.clear(); gJobs[2] = 0;
+    for (const unsigned rule : {1u, 2u}) {
+    baldur_gpu_order_set(rule); gLive[4] = true; for (auto &n : gJobs) n = 0; gStop = false; gDesk.clear(); gTook.clear();
     std::vector<std::thread> all; all.emplace_back(desktop);
     for (int pid = 2; pid < 6; ++pid) all.emplace_back(program, pid, pid == 5 ? 300 : 3000, 100000);
     std::this_thread::sleep_for(std::chrono::milliseconds(1500));
@@ -110,10 +111,13 @@ int main()
     CHECK(gJobs[3] * 10 > gJobs[2] * 9 && gJobs[2] * 10 > gJobs[3] * 9 && gJobs[2] > 100);          // by turns
     unsigned run = 0, longest = 0; int last = 0; for (int pid : took) if (pid != 1) { run = pid == last ? run + 1 : 1; last = pid; longest = std::max(longest, run); }
     CHECK(longest <= 3);                                     // nobody goes twice while another one waits (a program may be on its way back from its last job)
-    (void)baldur_gpu_order_text(text, sizeof text); CHECK(strncmp(text, "order 1: 0 jobs", 15)); (void)baldur_gpu_order_text(text, sizeof text); CHECK(strncmp(text, "order 1: 0 jobs", 15)); puts(text);      // sysctl asks twice
+    (void)baldur_gpu_order_text(text, sizeof text); CHECK(strncmp(text, rule == 1 ? "order 1: 0 jobs" : "order 2: 0 jobs", 15)); (void)baldur_gpu_order_text(text, sizeof text); CHECK(strncmp(text, rule == 1 ? "order 1: 0 jobs" : "order 2: 0 jobs", 15)); puts(text);      // sysctl asks twice
     baldur_gpu_order_set(0);                                    // turned off: whoever waits goes on
     const unsigned now = gJobs[2]; std::this_thread::sleep_for(std::chrono::milliseconds(300)); CHECK(gJobs[2] > now + 100);
     gStop = true; for (auto &t : all) t.join(); gpu.join();
     CHECK(!gOrderFirst);
+    gLine.clear(); gOrder = baldur_job_order::Order{}; gSubmit.written = gFence;
+    if (rule == 1) gStop = false, gpu = std::thread(chip);
+    }
     printf("job_order_wait: all right\n");
 }

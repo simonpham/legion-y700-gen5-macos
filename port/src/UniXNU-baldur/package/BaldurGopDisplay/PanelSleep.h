@@ -53,19 +53,12 @@ public:
     {
         if (depth || !wanted) return depth;
         if (!known && !recognize()) return fail("not as expected");
-        if (!send(kDisplayOff, true)) return back("display off", false);
+        if (!send(kDisplayOff, true)) return back("display off", false) && (deeper(wanted), true);
         io.ms(50);
-        if (!send(kSleepIn, true)) return back("sleep in", true);
+        if (!send(kSleepIn, true)) return back("sleep in", true) && (deeper(wanted), true);
         io.ms(kSettle);
-        for (const uint32_t at : kEngines) io.mdp(at, 0);
-        if (!settled(false)) {
-            for (const uint32_t at : kEngines) io.mdp(at, 1);
-            return back("engines still run", true);
-        }
-        for (uint32_t side = 0; side < 2; ++side) io.dsi(side, kControl, found[side].control & ~kEnginesOn);
-        reset();
-        depth = kGlass;
-        ++sleeps;
+        if (!enginesOff()) return back("engines still run", true) && (deeper(wanted), true);
+        quiet();
         return deeper(wanted), true;
     }
 
@@ -234,13 +227,32 @@ private:
         for (uint32_t side = 0; side < 2; ++side) io.dsi(side, kFetch, found[side].fetch), io.dsi(side, kControl, found[side].control);
     }
 
-    // Going down did not work out: the glass is told to wake up in case it heard anything, and video goes on.
+    bool enginesOff()                                               // false: they still run, and shall
+    {
+        for (const uint32_t at : kEngines) io.mdp(at, 0);
+        if (settled(false)) return true;
+        for (const uint32_t at : kEngines) io.mdp(at, 1);
+        return false;
+    }
+    void quiet()                                                    // the engines stand: the links do as well, and forget what was stuck in them
+    {
+        for (uint32_t side = 0; side < 2; ++side) io.dsi(side, kControl, found[side].control & ~kEnginesOn);
+        reset();
+        depth = kGlass;
+        ++sleeps;
+    }
+
+    // Going down did not work out: the glass is told to wake up in case it heard anything, and video goes on: false. A glass that does not say that it heard THAT
+    // would stay dark under running pictures while everybody takes it for awake. Then it sleeps, as was asked, and the way up starts it from the beginning: true.
     bool back(const char *what, bool asleep)
     {
-        if (asleep) (void)send(kSleepOut, true), io.ms(kSettle);
-        (void)send(kDisplayOn, true);
+        (void)fail(what);
+        bool heard = true;
+        if (asleep) heard = send(kSleepOut, true), io.ms(kSettle);
+        heard = heard && send(kDisplayOn, true);
+        if (!heard && enginesOff()) return quiet(), true;
         restore();
-        return fail(what);
+        return false;
     }
 
     bool clock(uint32_t i, bool on)

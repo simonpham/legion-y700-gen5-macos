@@ -40,12 +40,13 @@ constexpr uint32_t kStages = kLast;
 struct Found {uint32_t address, left;};                                 // for each of kMayGo: where it is, and what the boot program asked for, 0 if nothing
 
 // What has to be true before the last stage: nullptr, or why it is stage 3 instead.
-struct Ready {bool storage, radio, cache, graphics, serial;};
+struct Ready {bool storage, radio, cache, graphics, serial, charger, votes;};
 constexpr const char *last(const Ready &r)
 {
-    return !r.storage ? "the storage works on" : !r.radio ? "the radio has its way to the memory" :
+    return !r.storage ? "the storage does not rest with its domains" : !r.radio ? "the radio has its way to the memory" :
            !r.cache ? "the sound processor's part of the system cache is not reserved" :
-           !r.graphics ? "the graphics block does not rest" : !r.serial ? "Bluetooth's serial line does not rest" : nullptr;
+           !r.graphics ? "the graphics block does not rest" : !r.serial ? "Bluetooth's serial line does not rest" :
+           !r.charger ? "the charger's processor is awake" : !r.votes ? "the clock votes cannot be read" : nullptr;
 }
 
 struct Request { uint32_t address, value; };

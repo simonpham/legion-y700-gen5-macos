@@ -95,8 +95,8 @@ static unsigned going(const char *name)
 // Everything goes that may, and comes back as it stood: our memory's words, the boot program's, and the crystal, which nobody may have asked for.
 static void theLastStage()
 {
-    CHECK(!last({true, true, true, true, true}));
-    for (unsigned n = 0; n < 5; ++n) CHECK(last({n != 0, n != 1, n != 2, n != 3, n != 4}));      // one that does not rest is enough
+    CHECK(!last({true, true, true, true, true, true, true}));
+    for (unsigned n = 0; n < 7; ++n) CHECK(last({n != 0, n != 1, n != 2, n != 3, n != 4, n != 5, n != 6}));      // one that does not rest is enough
     Found found[kGoing] = {};
     for (unsigned g = 0; g < kGoing; ++g) found[g].address = (kMayGo[g].awake ? 0x30000 : 0x50000) + 4 * g;
     const unsigned mc0 = going("MC0"), sh0 = going("SH0"), sn0 = going("SN0"), xo = going("xo.lvl");

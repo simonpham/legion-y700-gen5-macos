@@ -70,6 +70,7 @@ constexpr uint32_t kMsiInterrupt = 32 + 141;                                    
 Region gVotes, gGcc, gTcsr, gPins[3], gParf, gPhy, gDbi, gAtu, gConfig, gBar;
 Endpoint gEndpoint;
 uint32_t gRootPcie, gEndpointPcie, gEndpointBarFlags, gRootCommand;
+bool gChipKept;                                                 // through a sleep, for a test: only its link is reset then
 bool gChipOn, gClocksOn, gPerstUsed, gPhyOn, gTraining, gWindows, gMaster, gStopped, gLost;
 volatile bool gAsleep;                                          // for a sleep of the tablet: not one of the link's registers may be read
 bool there() { return !gStopped && !gLost && !gAsleep; }
@@ -295,9 +296,12 @@ bool pciePowerUp()
     pinWrite(Perst, false);                                     // the endpoint stays in reset until its link is trained
     pinSet(Perst, 0, PullDown, 2, true);
     gPerstUsed = true;
-    pinWrite(WlanEnable, false);
-    pinSet(WlanEnable, 0, PullUp, 16, true);
-    IOSleep(10);
+    if (!gChipKept) {
+        pinWrite(WlanEnable, false);
+        pinSet(WlanEnable, 0, PullUp, 16, true);
+        IOSleep(10);
+    }
+    gChipKept = false;
     pinWrite(WlanEnable, true);
     gChipOn = true;
     IOSleep(50);
@@ -541,6 +545,7 @@ bool pcieRestoreAfterReset()
     const uint32_t bar = rd32(gConfig.va, 0x10), command = rd32(gConfig.va, 4);
     if ((bar & ~0xfu) == kBarBase && (command & 6u) == 6u) return true;
     writeBar();
+    if (ConfigSpace space; gEndpointState.known() && !gEndpointState.restore(space)) WLOG("the endpoint does not take the address of its messages back");
     wr32(gConfig.va, 4, (command & 0xffffu) | 6u | 1u << 10);
     if (++gRestored <= 4 || !(gRestored & 63)) WLOG("the endpoint had lost BAR 0 (%08x) or its command (%04x): restored (%u)", bar, command & 0xffffu, gRestored);
     return true;
@@ -761,11 +766,13 @@ bool pcieSleep(uint32_t keep)
     if (up && rd32(gConfig.va, 0) == kPeach) {
         wr32(gConfig.va, 4, rd32(gConfig.va, 4) & 0xfffbu);
         IOSleep(5);                                             // requests on their way
+        clearBits(gParf, kParfPmCtrl, 1u << 5);                 // the port agrees to L1, where a function in D3hot takes the link, as in Linux: from there it goes to L2
         if (const uint32_t power = findCapability(gConfig.va, 0x01)) setBits(gConfig, power + 4, 3u);       // D3hot, as Linux before the link goes
     }
     wr32(gDbi.va, 4, rd32(gDbi.va, 4) & 0xfffbu);
     IOSleep(10);                                                // PCI PM: so long nothing may be asked of a function that changed to D3hot
     gAsleep = true;
+    gChipKept = keep & KeepChip;
     __asm__ volatile("dsb sy" ::: "memory");
     Board board;
     LinkOff<Board> down(board);
@@ -780,22 +787,33 @@ bool pcieSleep(uint32_t keep)
 bool pcieWake()
 {
     if (!gAsleep) return there();
-    (void)iceland_pcie0_memory_path(true);
     gMaster = gTraining = gWindows = gPhyOn = gChipOn = false;
+    const int way = iceland_pcie0_memory_path(true);
+    if (way) WLOG("the way from PCIe 0 to the memory is not there (%d): the radio stays off", way);
     Endpoint endpoint;
-    if (!pciePowerUp() || !pcieLinkUp(endpoint)) {
+    if (way || !pciePowerUp() || !pcieLinkUp(endpoint)) {
         gAsleep = false;
         gLost = true;
         return false;
     }
     gAsleep = false;
-    if (ConfigSpace space; !gEndpointState.restore(space)) {
+    ConfigSpace space;
+    const uint32_t messages = endpoint.msiCapability ? space.read(endpoint.msiCapability + 4) : ~0u;
+    WLOG("the chip's messages go to %08x, and to %08x from now on", messages, gEndpointState.target());
+    if (!gEndpointState.restore(space)) {
         WLOG("the endpoint does not take its settings back (%s): it may not write to the memory", gEndpointState.known() ? "refused" : "none known");
+        gLost = true;
+        return false;
+    }
+    if (!smmuMap()) {                                           // it finds its entries as they were, or makes them again
+        WLOG("the radio's streams have no way through the SMMU: it may not write to the memory");
         gLost = true;
         return false;
     }
     pcieBusMaster();
     __atomic_store_n(&gPending, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gByInterrupt, 0u, __ATOMIC_RELEASE);      // as at the start: looked for until the first one comes by itself
+    gLatched = false;
     msiReceiver();
     wr32(gDbi.va, kMsiEnable, 0xffffffffu);
     if (!gMsiMasked) (void)armcpu_spi_mask(kMsiInterrupt, false);

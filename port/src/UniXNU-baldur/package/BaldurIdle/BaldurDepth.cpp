@@ -139,6 +139,14 @@ Look look()
     return l;
 }
 
+bool chargerSleeps()
+{
+    const QcomSmem smem = {gSmem.va, uint32_t(kSmemBytes)};
+    Rest rest;
+    bool now = false;
+    return smem.base && counted(smem, kOthers[kCharger].host, kOthers[kCharger].item, __builtin_arm_rsr64("cntvct_el0"), rest, &now) && now;
+}
+
 void tell(const Look &a, const Look &b)
 {
     if (b.block) LOG("the whole block really slept %u times, %llu ms", b.slept.times - (a.block ? a.slept.times : 0), b.slept.ms - (a.block ? a.slept.ms : 0));

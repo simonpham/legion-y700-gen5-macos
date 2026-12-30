@@ -418,6 +418,23 @@ out:
     ig_rd(io, r, IG_WIN_GPUCC, IG_CC_HUB_AON_CLK, &o->hub_aon);
 }
 
+/* The block's supply was gone and is back: its clock controller, its domain and its clocks as at the start, and nothing else of it is looked at. 1: all of them run. */
+static inline int ig_back_on(const struct ig_io *io, struct ig_result *r, struct ig_gmu_clocks *clocks) {
+    __builtin_memset(r, 0, sizeof *r);
+    __builtin_memset(clocks, 0, sizeof *clocks);
+    if (ig_set_enable(io, r, IG_WIN_GCC_GPU, IG_GCC_GPU_CFG_AHB)) return 0;
+    ig_delay(io, 10);
+    ig_read_gpucc(io, r);
+    if (r->io_error) return 0;
+    r->gcc = r->cc = IG_DONE;                                   // what ig_gmu_clocks_on asks for
+    if (!ig_gdsc_on(r->cx_hwctrl)) ig_power_cx(io, r);
+    if (!ig_gdsc_on(r->cx_hwctrl)) return 0;
+    ig_cx_clocks(io, r);
+    if (!r->clocks_on) return 0;
+    ig_gmu_clocks_on(io, r, clocks);
+    return clocks->step == 7 && !r->io_error;
+}
+
 static inline const char *ig_state_text(enum ig_state s) {
     return s == IG_DONE ? "ok" : s == IG_SKIPPED_PREREQ ? "skip" : s == IG_SKIPPED_MODE ? "off" : s == IG_NOMAP ? "nomap" : "-";
 }

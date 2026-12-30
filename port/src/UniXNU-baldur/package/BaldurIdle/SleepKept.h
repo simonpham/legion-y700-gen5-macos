@@ -11,7 +11,7 @@ namespace baldur_kept {
 // The clock controller at 0x100000 (Linux gcc-kaanapali.c): a branch runs while bit 31 is clear. The graphics block's own at 0x3d90000 (IcelandGpuBoard.h).
 constexpr uint64_t kGcc = 0x100000, kGpuCc = 0x3d90000;
 constexpr uint32_t kGccBytes = 0xa9000 + 0x1000, kGpuCcBytes = 0x9800, kStands = 1u << 31, kDomainOn = 1u << 31;
-constexpr uint32_t kGpuAhb = 0x71004, kGpuDomain = 0x9080, kGpuSmmuClock = 0x90d4;      // the way to the block's registers, its CX domain, the GMU's clock
+constexpr uint32_t kGpuAhb = 0x71004, kGpuDomain = 0x9080, kGpuSmmuClocks[] = {0x7000, 0x90d4};      // the way to the block's registers, its CX domain; the address unit's clock and the GMU's
 
 // GeniSerial.h's names: what a driver sets once. Not the FIFOs (reading one takes a byte away) and not the states.
 constexpr uint16_t kEngine[] = {0x24, 0x28, 0x48, 0x4c, 0x64, 0x68, 0x7c, 0x22c, 0x254, 0x258, 0x25c, 0x260, 0x264, 0x268, 0x26c, 0x270, 0x280, 0x284, 0x288, 0x28c,
@@ -63,7 +63,10 @@ template <typename Chip> bool answers(const Chip &chip, const Place &p)
         return true;
     }
     if (chip.gcc(kGpuAhb) & kStands) return false;
-    return p.needs == Needs::Graphics || ((chip.gpuCc(kGpuDomain) & kDomainOn) && !(chip.gpuCc(kGpuSmmuClock) & kStands));
+    if (p.needs == Needs::Graphics) return true;
+    if (!(chip.gpuCc(kGpuDomain) & kDomainOn)) return false;
+    for (const uint32_t clock : kGpuSmmuClocks) if (chip.gpuCc(clock) & kStands) return false;
+    return true;
 }
 // Bit 31 of a branch, and of a domain, is its state, not a setting: a clock that stands or runs in between is no loss.
 constexpr uint32_t setting(const Place &p, uint32_t value) { return p.needs == Needs::Nothing || p.needs == Needs::Graphics ? value & ~kStands : value; }
@@ -90,6 +93,28 @@ template <typename Chip> Found compare(const Chip &chip, const Seen (&seen)[kCou
         if (!found.lost++) found.first = p.list[i], found.before = seen[n].value[i], found.after = now;
     }
     return found;
+}
+
+// The processors' own clock votes (ClockVotes.h), in every sleep in which the main supply may go. No driver gives them again when it goes on: it would read a
+// register whose clock stands, and that is the end of the machine. They should stay, Linux saves none of them either; so this is a look, and a way back if not.
+constexpr uint32_t kVotes[] = {0x52000, 0x52008, 0x52010, 0x52018, 0x52020, 0x5214c};
+constexpr unsigned kVoteCount = sizeof kVotes / sizeof kVotes[0];
+struct Votes { bool known; uint32_t value[kVoteCount]; };
+template <typename Chip> void noteVotes(const Chip &chip, Votes &votes)
+{
+    for (unsigned n = 0; n < kVoteCount; ++n) votes.value[n] = chip.gcc(kVotes[n]);
+    votes.known = true;
+}
+// By the last core while the others stand. One bit for each word that was not what it had been: it is again.
+template <typename Chip> uint32_t giveVotes(const Chip &chip, const Votes &votes)
+{
+    uint32_t gone = 0;
+    for (unsigned n = 0; votes.known && n < kVoteCount; ++n) {
+        if (chip.gcc(kVotes[n]) == votes.value[n]) continue;
+        chip.gcc(kVotes[n], votes.value[n]);
+        gone |= 1u << n;
+    }
+    return gone;
 }
 
 }  // namespace baldur_kept

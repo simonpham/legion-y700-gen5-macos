@@ -10,6 +10,7 @@
 #include "BaldurWifiInternal.h"
 #include "AwdlTrace.h"
 #include "BaldurWcnPower.h"
+#include "../BaldurPlatform/Away.h"
 #include "../BaldurPlatform/BaldurSwitch.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -125,6 +126,7 @@ uint32_t gTraceOn;
 
 // BaldurSleep.cpp: a record that outlives a restart. The radio's way back from a sleep has stopped the whole machine more than once, and then no log is left.
 extern "C" void baldur_sleep_words(const char *text) __attribute__((weak_import));
+extern "C" void baldur_sleep_words_end(void) __attribute__((weak_import));
 bool gOnRecord;                                                 // worker thread: it is on that way
 void onRecord(const char *text)
 {
@@ -627,7 +629,8 @@ int linkRestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *reque
 // their clocks go (LinkOff.h). Back, the firmware is loaded anew and macOS joins by itself. debug.baldur_wifi_keep, with baldur-sleep-lab: what stays then.
 uint32_t gSleepMode, gSleepKeep;
 struct sysctl_oid gSleepModeOid, gSleepKeepOid;
-volatile bool gRestWanted, gRestAnswered, gRests;
+volatile bool gRestWanted, gRests;
+baldur_away::Turn gRestTurn;
 bool gRadioOff;                                                 // worker thread: at rest by losing its power
 int sleepModeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
 {
@@ -699,6 +702,7 @@ bool atRest()
 {
     const bool wanted = __atomic_load_n(&gRestWanted, __ATOMIC_ACQUIRE);
     if (wanted == gRests) {
+        (void)gRestTurn.finish();                               // asked for what is already so
         if (gRests) waitFor(1000);
         return gRests;
     }
@@ -714,7 +718,7 @@ bool atRest()
     if (wanted && !gRests) __atomic_store_n(&gRestWanted, false, __ATOMIC_RELEASE);             // not again and again
     static unsigned told;
     if (state < 0 || told++ < 12) WLOG("%s for a sleep: %d after %llu ms", wanted ? "at rest" : "back", state, nowMs() - from);
-    __atomic_store_n(&gRestAnswered, true, __ATOMIC_RELEASE);
+    if (!gRestTurn.finish() && &baldur_sleep_words_end) baldur_sleep_words_end();                // too late for the one that asked: the record ends here
     return gRests;
 }
 
@@ -896,14 +900,16 @@ extern "C" void baldur_wifi_logf(int level, const char *format, ...)
 
 extern "C" bool baldur_wifi_dead(void) { return dead(); }
 
-// For BaldurSleep.cpp, on a thread that may wait: just before all cores stop, and when they run again. True: the radio rests.
-extern "C" bool baldur_wifi_rest(bool rest)
+// For BaldurSleep.cpp, on a thread that may wait: just before all cores stop, and when they run again. 1: the radio rests; 0: it works, or there is none; -1: it is
+// still on its way, and baldur_sleep_words_end will tell when it is there.
+extern "C" int baldur_wifi_rest(bool rest)
 {
-    if (dead() || gLevel != Full || !gReadyAt || (rest ? !__atomic_load_n(&gSleepMode, __ATOMIC_ACQUIRE) : !gRests && !gRestWanted)) return false;
-    __atomic_store_n(&gRestAnswered, false, __ATOMIC_RELEASE);
+    if (dead() || gLevel != Full || !gReadyAt || (rest ? !__atomic_load_n(&gSleepMode, __ATOMIC_ACQUIRE) : !gRests && !gRestWanted)) return 0;
     __atomic_store_n(&gRestWanted, rest, __ATOMIC_RELEASE);
+    gRestTurn.begin();
     baldur_wifi_wake();
-    for (unsigned ms = 0; ms < 8000 && !__atomic_load_n(&gRestAnswered, __ATOMIC_ACQUIRE) && !dead(); ms += 5) IOSleep(5);
+    for (unsigned ms = 0; ms < 8000 && gRestTurn.waiting() && !dead(); ms += 5) IOSleep(5);
+    if (gRestTurn.giveUp() && !dead()) return -1;
     return __atomic_load_n(&gRests, __ATOMIC_ACQUIRE);
 }
 

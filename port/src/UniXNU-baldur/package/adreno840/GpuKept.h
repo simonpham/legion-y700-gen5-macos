@@ -18,7 +18,8 @@ constexpr uint32_t kSctlr = 0x0, kStreams = 32, kBanks = 2;     // the core's ba
 // ACTLR, TCR2, TTBR0, TTBR1, TCR, CONTEXTIDR, MAIR0, MAIR1. SCTLR comes last on the way back and is not in the list.
 constexpr uint32_t kBank[] = {0x04, 0x10, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c};
 constexpr uint32_t kBankCount = sizeof kBank / sizeof kBank[0];
-constexpr uint32_t kDomainState = 0x9094, kIsOn = 1u << 31, kUnitClock = 0x7000, kStands = 1u << 31;
+constexpr uint32_t kDomainState = 0x9094, kIsOn = 1u << 31, kStands = 1u << 31;
+constexpr uint32_t kClocks[] = {0x7000, 0x90bc, 0x90d4};         // the address unit's, the way to the controller's registers, and the controller's own
 
 struct Kept {
     bool known;
@@ -29,12 +30,17 @@ struct Kept {
 
 // Port: cc(offset) reads the block's clock controller; rd(offset), wr(offset, value) its address unit; us(n) waits; wake() switches the domain and the clocks on
 // as at the start, true: they run. now() and time() are the processors' counter and the block's, both 19.2 MHz; time(value) sets the latter.
-template <class P> bool answers(P &p) { return (p.cc(kDomainState) & kIsOn) && !(p.cc(kUnitClock) & kStands); }
+template <class P> bool answers(P &p)
+{
+    if (!(p.cc(kDomainState) & kIsOn)) return false;
+    for (const uint32_t clock : kClocks) if (p.cc(clock) & kStands) return false;
+    return true;
+}
 
 template <class P> const char *keep(P &p, Kept &k)
 {
     k = {};
-    if (!answers(p)) return "its address unit does not answer";
+    if (!answers(p)) return "its domain or one of its clocks is off";
     k.streams = p.rd(kId0) & 0xff;
     if (k.streams > kStreams) k.streams = kStreams;
     const uint32_t id1 = p.rd(kId1);

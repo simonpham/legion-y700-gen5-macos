@@ -16,13 +16,17 @@ same() { a=$(sum "$1"); b=$(sum "$2"); [ ${#a} = 64 ] && [ "$a" = "$b" ]; }
 
 check() {
   [ "$(id -u)" = 0 ] || stop "no root"
+  # A restart in the middle of Android's start looks to Android like broken storage: on 30 December 2026 its init was preparing /data/per_boot, failed,
+  # and asked for recovery ("set_policy_failed").
+  [ "$(getprop sys.boot_completed)" = 1 ] || stop "Android has not finished starting. Wait a minute and try again"
   [ "$(getprop ro.boot.slot_suffix)" = _b ] || stop "Android does not run from slot b"
   [ "$(call 7 i32 1)" = "00000000 00000001" ] || stop "slot b is not marked good, there would be no way back. Android marks it at its next start: restart Android once and try again"
   [ "$(call 4)" = "00000000 00000000" ] || stop "an Android update is not finished"
   # A request for recovery that nobody has answered yet (the first 32 bytes of misc). The boot loader does not use up the one try as long as it stands: every
   # restart goes to macOS and none to Android (30 December 2026), and slot b would start recovery, which may offer to erase everything.
   [ -r "$BLK/misc" ] || stop "misc cannot be read"
-  asked=$(head -c 32 "$BLK/misc" | tr -d '\000'); [ -z "$asked" ] || stop "Android has asked for \"$asked\" at its next start. With that there would be no way back from macOS. Restart Android first"
+  # Only the first word counts. 0000000 is what the boot loader itself leaves when it has done with a word (abl: "erase ffbm mode string").
+  asked=$(head -c 32 "$BLK/misc" | tr '\000' '\n' | sed -n 1p); [ -z "$asked" ] || [ "$asked" = 0000000 ] || stop "Android has asked for \"$asked\" at its next start. With that there would be no way back from macOS. Restart Android first"
   LUN=$(disk boot_a); [ -n "$LUN" ] && [ "$LUN" = "$(disk boot_b)" ] || stop "the two slots are not on one disk"
   same $BLK/vbmeta_system_a $BLK/vbmeta_system_b && same $BLK/pvmfw_a $BLK/pvmfw_b || stop "slot a does not fit slot b any more (was Android updated?)"
   want=$(cut -c1-64 "$REC/boot_a.sha256" 2>/dev/null); [ ${#want} = 64 ] || stop "no macOS image was installed"

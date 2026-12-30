@@ -17,7 +17,7 @@ r() { printf 'Result: Parcel(\t00000000 %08x   ........)\n' "$1"; }
 case $a in "1 "*) r "$(cat $s/active)";; "4 "*) r "$(cat $s/merge)";; "7 i32 1") r "$(cat $s/good)";;
 "9 i32 0") grep -q set-a $s/refuse || echo 0 > $s/active; echo "Result: Parcel(00000000)";; "9 i32 1") grep -q set-b $s/refuse || { echo 1 > $s/active; echo no > $s/once; }; echo "Result: Parcel(00000000)";; *) echo "UNEXPECTED $a"; echo "$a" >> $s/unexpected;; esac
 S
-  printf '#!/bin/bash\ncat $T/s/slot\n' > "$W/t/bin/getprop"; printf '#!/bin/bash\ncat $T/s/uid\n' > "$W/t/bin/id"; printf '#!/bin/bash\nshasum -a 256 "$@"\n' > "$W/t/bin/sha256sum"
+  printf '#!/bin/bash\ncase $1 in sys.boot_completed) cat $T/s/started;; *) cat $T/s/slot;; esac\n' > "$W/t/bin/getprop"; echo 1 > "$W/t/s/started"; printf '#!/bin/bash\ncat $T/s/uid\n' > "$W/t/bin/id"; printf '#!/bin/bash\nshasum -a 256 "$@"\n' > "$W/t/bin/sha256sum"
   echo "/dev/block/dm-65 /data f2fs rw,lazytime 0 0" > "$W/t/s/mounts"; echo "tmpfs /data_mirror tmpfs rw,nosuid 0 0" >> "$W/t/s/mounts"; : > "$W/t/s/sysrq"
   printf '#!/bin/bash\necho sync >> $T/s/sysrq\n' > "$W/t/bin/sync"
   cat > "$W/t/bin/sleep" <<'S'
@@ -58,6 +58,10 @@ new; s slot _a; try "Android on slot a" stop
 new; s good 0; try "slot b not good" stop
 new; s merge 2; try "update being merged" stop
 new; { printf boot-recovery; head -c 51 /dev/zero; printf 'recovery\n--prompt_and_wipe_data\n'; } > "$W/t/blk/misc"; try "recovery asked for" stop
+new; { printf boot-recovery; head -c 19 /dev/zero; } > "$W/t/blk/misc"; try "recovery asked for, no reason given" stop
+new; { printf '0000000\0overy'; head -c 51 /dev/zero; printf 'recovery\n--prompt_and_wipe_data\n'; } > "$W/t/blk/misc"; try "a request the boot loader has wiped" clean
+new; { printf 'ffbm-00\0'; head -c 24 /dev/zero; } > "$W/t/blk/misc"; try "factory test asked for" stop
+new; s started ""; try "Android still starting" stop
 new; { head -c 64 /dev/zero; echo old; } > "$W/t/blk/misc"; try "a request already answered" clean
 new; rm "$W/t/blk/misc"; try "misc not readable" stop
 new; echo x > "$W/t/blk/vbmeta_system_a"; try "other vbmeta_system" stop

@@ -110,3 +110,13 @@ until /bin/launchctl print "gui/$uid" >/dev/null 2>&1; do
 done
 /bin/launchctl disable "gui/$uid/com.apple.DiagnosticsReporter"
 /bin/launchctl "$restorer" "gui/$uid/org.unixnu.session-restorer"
+# baldur-sample=1, for a measurement: what WindowServer does while nothing on the screen changes, twice, 5 s each. Only root may look into it. The files
+# hold names of functions and nothing of the owner's; they lie where the owner can read them, the last start's are replaced.
+case $words in
+    *baldur-sample=1*)
+        for n in 1 2; do
+            /bin/sleep 100
+            /usr/bin/sample WindowServer 5 -mayDie -file "/Users/Shared/baldur-windowserver-$n.txt" >/dev/null 2>&1
+            /bin/chmod 644 "/Users/Shared/baldur-windowserver-$n.txt"
+        done ;;
+esac

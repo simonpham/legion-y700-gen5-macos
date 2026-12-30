@@ -77,6 +77,8 @@ struct Model {
     bool shows[2] = {true, true}, sleeps[2] = {false, false};
     int errors = 0, restarts = 0, commands = 0;
     int deafFrom = 0, deafTo = 0;                       // commands with these numbers are never sent
+    int muteFrom = 0, muteTo = 0;                       // these are heard, and nobody says so
+    bool jams = false, jammed[2] = {false, false}, jamsOne = false;     // a link that did not send one sends none until its reset; only the second of them
     bool stuckOn = false, stuckOff = false;             // engines
     uint32_t stuckClock = 0;
     bool fromReset = false, lineIs = true, touch[2] = {true, true}, blank[2] = {false, false};      // blank: was reset and has not been set up
@@ -197,11 +199,17 @@ struct Model {
         auto &l = link[side];
         if (at == 0x110) {l[at] = (value & 0x02220202) | (l[at] & ~value & ~0x02220202u); return;}
         if (at == 0x118 && value && engine[side]) wrong("reset under a running engine");
+        if (at == 0x118 && value) jammed[side] = false;
         l[at] = value;
         if (at != 0x90 || !value) return;
         if (!side) ++commands;
         const int number = commands + (side ? 1 : 0);
-        if (number >= deafFrom && number < deafTo) return;
+        if (jammed[side]) return;
+        if (number >= deafFrom && number < deafTo && (side || !jamsOne)) {
+            jammed[side] = jams;
+            return;
+        }
+        const uint32_t told = number >= muteFrom && number < muteTo ? 0 : 1;
         if (!sends(side)) return wrong("a command without clocks");
         if ((l[0x04] & 5) != 5 || (l[0x3c] >> 26 & 5) != 5 || l[0x3c] >> 31 || l[0x4c] != memory.size() || memory.size() % 4 || l[0x48] != 0xba900000) return wrong("a command in the wrong way");
         if (!lineIs || now - roseAt < 5) return wrong("a command to a glass in its reset");
@@ -211,7 +219,7 @@ struct Model {
             for (size_t i = 4 + count; i < memory.size(); ++i) if (memory[i] != 0xff) wrong("a long command is not filled up");
             if (!sleeps[side]) wrong("setup of a glass that is awake");
             setup[side].emplace_back(memory.begin() + 4, memory.begin() + 4 + count);
-            l[0x110] |= 1;
+            l[0x110] |= told;
             return;
         }
         if (memory.size() != 4 || memory[1] || memory[2] != 0x05 || memory[3] != 0x80) return wrong("a command in the wrong format");
@@ -222,7 +230,7 @@ struct Model {
         case 0x11: if (now - sleptAt < 120) wrong("sleep out too early"); if (sleeps[side]) wokeAt = now; sleeps[side] = false; touch[side] = blank[side] && isSetUp(side); break;
         default: wrong("an unknown command");
         }
-        l[0x110] |= 1;
+        l[0x110] |= told;
     }
     bool supplied() { return origin.own; }
     bool wide = true;
@@ -471,6 +479,26 @@ int main()
         PanelSleep<Model> p(m);
         CHECK(!p.down(kController) && !p.depth && p.failures == 1 && m.awake() && !m.errors);
         CHECK(p.down(kController) && m.asleep() && p.up() && m.awake() && !m.errors);
+    }
+    for (int from = 1; from <= 2; ++from) for (const bool one : {false, true}) for (const bool anew : {false, true}) {
+        Model m;                                                                // the same, and the link sends nothing more: it cannot be woken, so it sleeps
+        m.jams = true, m.jamsOne = one, m.fromReset = anew, m.deafFrom = from, m.deafTo = from + 1;
+        PanelSleep<Model> p(m);
+        CHECK(p.down(kController) && p.depth == kController && p.sleeps == 1 && p.failures == 1 && !m.engine[0] && !m.engine[1] && !m.on(0x8010) && !m.errors);
+        CHECK(p.up() && !p.depth && m.awake() && !m.errors);
+        CHECK(p.down(kController) && m.asleep() && p.up() && m.awake() && !m.errors);
+    }
+    for (int from = 1; from <= 2; ++from) {                                     // heard, but nobody says so: awake as before
+        Model m;
+        m.muteFrom = from, m.muteTo = from + 1;
+        PanelSleep<Model> p(m);
+        CHECK(!p.down(kController) && !p.depth && p.failures == 1 && m.awake() && !m.errors);
+    }
+    {                                                                           // it cannot be woken and its pictures do not stop either: nothing is reset under them
+        Model m;
+        m.jams = m.stuckOn = true, m.deafFrom = 2, m.deafTo = 3;
+        PanelSleep<Model> p(m);
+        CHECK(!p.down(kController) && !p.depth && !m.errors);
     }
     {                                                                           // the engines do not stop: awake as before
         Model m;

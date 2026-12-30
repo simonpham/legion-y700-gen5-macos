@@ -62,6 +62,7 @@ one BaldurIdle/sleep_lists "$cpp -Ipackage/BaldurIdle -Ipackage/BaldurQcom packa
 one BaldurIdle/sleep_daily "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/sleep_daily.cpp"
 one BaldurIdle/sleep_weight "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/sleep_weight.cpp"
 one BaldurIdle/wakers "$cpp -pthread -Ipackage/BaldurIdle package/BaldurIdle/tests/wakers.cpp"
+one BaldurIdle/call_later "$cpp -pthread -Ipackage/BaldurIdle package/BaldurIdle/tests/call_later.cpp"
 one BaldurIdle/overslept "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/overslept.cpp"
 one BaldurIdle/woke "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/woke.cpp"
 one BaldurIdle/chip_depth "$cpp -Ipackage/BaldurIdle -Ipackage/BaldurQcom package/BaldurIdle/tests/chip_depth.cpp -x c++ -Wno-missing-field-initializers package/BaldurQcom/QcomSmem.c"
@@ -72,6 +73,7 @@ if wanted BaldurIdle/sleep_wait; then
 fi
 one BaldurPlatform/bells "$cpp package/BaldurPlatform/tests/bells.cpp"
 one BaldurPlatform/last_words "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/last_words.cpp"
+one BaldurPlatform/away "$cpp package/BaldurPlatform/tests/away.cpp"
 one BaldurPlatform/power_key "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/power_key.cpp"
 one BaldurPlatform/hang_restart "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/hang_restart.cpp"
 one BaldurPlatform/patience "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/patience.cpp"
@@ -139,7 +141,7 @@ one BaldurDesktop/try_switches "$c -I$desk/menu $desk/tests/try_switches.c"
 one BaldurDesktop/lid_rest "$c -I$desk/menu $desk/tests/lid_rest.c"
 one BaldurDesktop/idle_rest "$c -I$desk/menu $desk/tests/idle_rest.c"
 one BaldurMacos27Services/key_store_record "$cpp -Ipackage/BaldurMacos27Services/tests/stub package/BaldurMacos27Services/tests/key_store_record.cpp package/BaldurMacos27Services/AppleKeyStoreHooks.cpp"
-for t in tune_airdrop tune_jobs tune_spotlight; do
+for t in tune_airdrop tune_jobs tune_sample tune_spotlight; do
     wanted BaldurDesktop/$t || continue
     from=$SECONDS; bash $desk/tests/$t.sh >"$out/log" 2>&1; result BaldurDesktop/$t $? $((SECONDS - from))
 done

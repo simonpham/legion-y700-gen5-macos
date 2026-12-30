@@ -14,7 +14,7 @@ static const char *running = "";
 struct Model {
     // What goes wrong, if anything.
     uint32_t stuckDoorbell = 0;             // reads until it clears; ~0: never
-    bool enterFails = false, exitFails = false, linkDead = false, forgets = false, smmuForgets = false, domainBusy = false;
+    bool enterFails = false, exitFails = false, linkDead = false, asleepDeaf = false, deadAfterEnter = false, timerStuck = false, forgets = false, smmuForgets = false, domainBusy = false;
     uint32_t deadClock = 0;
     // State.
     std::map<uint32_t, uint32_t> hc, cc, mmu;
@@ -50,15 +50,16 @@ struct Model {
         check(clocked(0x77018) && clocked(0x77028) && clocked(0x770f0) && domains());
         check(at != 0x58 && at != 0x78);    // it never rings
         if (at == 0x20) { hc[at] &= ~value; return; }
+        if (at == 0x18 && value && timerStuck) return;
         hc[at] = value;
         if (at == 0x18 && value) idleSince = now;
         if (at != 0x90) return;
         ++linkCommands;
         check(clocked(0x7706c) && clocked(0x7702c) && clocked(0x77030) && !(cc[0x9e000] & 1));
-        if (linkDead) return;
+        if (linkDead || (asleepDeaf && lane == 1)) return;
         hc[0x20] |= 1u << 10, hc[0x98] = 0;
         if (value == 0x01) { check(hc[0x94] == 0x410000); hc[0x9c] = lane; }
-        if (value == 0x17) { ++enters; if (enterFails) hc[0x98] = 3; else check(lane != 1), lane = 1, hc[0x20] |= 1u << 6; }
+        if (value == 0x17) { ++enters; if (enterFails) hc[0x98] = 3; else check(lane != 1), lane = 1, hc[0x20] |= 1u << 6; linkDead = linkDead || deadAfterEnter; }
         if (value == 0x18) { ++exits; if (exitFails) hc[0x98] = 9; else check(lane == 1), lane = 2, hc[0x20] |= 1u << 5; }
     }
     uint32_t clock(uint32_t at) { return cc[at]; }
@@ -164,10 +165,19 @@ int main()
     refuses("an error stands", [](Model &m) { m.hc[0x20] = 1u << 16; }, "error");
     refuses("the controller is off", [](Model &m) { m.hc[0x34] = 0; }, "does not run");
     refuses("Hibern8 refused", [](Model &m) { m.enterFails = true; }, "does not go");
-    running = "a dead link is not put to rest, and nobody is told that it works";
+    refuses("a link that sleeps by its timer answers nobody", [](Model &m) { m.asleepDeaf = true, m.lane = 1; }, "does not answer");
+    refuses("a link that does not answer at all", [](Model &m) { m.linkDead = true; }, "does not answer");
+    running = "a link that we sent to sleep and that is silent then: nobody is told that it works";
     {
         Model m;
-        m.linkDead = true;
+        m.deadAfterEnter = true;
+        ufs_rest::Kept k;
+        check(ufs_rest::down(m, k, true) && k.resting && m.allOn());
+    }
+    running = "its timer does not come back: the same";
+    {
+        Model m;
+        m.linkDead = m.timerStuck = true;
         ufs_rest::Kept k;
         check(ufs_rest::down(m, k, true) && k.resting && m.allOn());
     }

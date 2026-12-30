@@ -26,3 +26,4 @@
 0025-ath12k-sender-of-later-subframes.patch
 0026-ath12k-numbers-from-the-firmware.patch
 0027-ath12k-strength-of-the-packet-itself.patch
+0028-ath12k-reason-of-a-refused-rest.patch

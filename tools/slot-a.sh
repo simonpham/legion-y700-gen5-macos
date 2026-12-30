@@ -20,14 +20,19 @@ hash_mac() { shasum -a 256 "$1" | cut -c1-64; }
 hash_part() { root "sha256sum /dev/block/by-name/$1" | cut -c1-64; }
 call() { root "service call $BC $*" | grep -oE '[0-9a-f]{8} [0-9a-f]{8}' | head -1; }
 
+ready() {  # adb answers long before Android has started, and a restart in between makes it ask for recovery (as in start-macos/module/start.sh)
+  local t
+  for t in $(seq 75); do [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && return 0; sleep 2; done
+  die "Android has not finished starting after 150 s"
+}
 check() {
   (cd images && shasum -a 256 -c --quiet SHA256SUMS) || die "a file in images/ is damaged"
   [ "$(root 'getprop ro.boot.slot_suffix')" = _b ] || die "Android does not run from slot b"
   [ "$(root 'id -u')" = 0 ] || die "no root"
   [ "$(call 7 i32 1)" = "00000000 00000001" ] || die "slot b is not marked successful: no way back"
   [ "$(call 4)" = "00000000 00000000" ] || die "an Android update is being merged"
-  local asked; asked=$(root "head -c 32 /dev/block/by-name/misc | tr -d '\\000' | head -c 32; echo .")      # as in start-macos/module/start.sh
-  [ "$asked" = . ] || die "Android has asked for \"${asked%.}\" at its next start (misc): from macOS there would be no way back. Restart Android first"
+  local asked; asked=$(root "head -c 32 /dev/block/by-name/misc; echo ." | tr '\000' '\n' | sed -n 1p)      # as in start-macos/module/start.sh
+  [ -z "$asked" ] || [ "$asked" = 0000000 ] || die "Android has asked for \"$asked\" at its next start (misc): from macOS there would be no way back. Restart Android first"
   [ "$(hash_part vbmeta_system_b)" = "$(hash_mac images/slot-b-vbmeta_system.img)" ] || die "vbmeta_system_b changed since the backup"
   [ "$(hash_part pvmfw_b)" = "$(hash_mac images/slot-b-pvmfw.img)" ] || die "pvmfw_b changed since the backup"
   root "$T/pinfile extents $T/macos-root.img" 2>/dev/null | grep -v total | cmp -s - <(grep -v total $PORT/hwinfo/extents.txt) || die "macos-root.img has moved: do not start macOS"
@@ -62,6 +67,7 @@ record() {  # IMAGE: what the module compares boot_a and the macOS file with
   grep -v total $PORT/hwinfo/extents.txt | root "cat > $REC/extents.txt"
   [ "$(root "cat $REC/boot_a.sha256")" = "$(hash_mac "$1")" ] || die "the module's record could not be written"
 }
+case ${1:-} in check|install|module|start|undo) ready ;; esac
 case ${1:-} in
   check) check ;;
   install)

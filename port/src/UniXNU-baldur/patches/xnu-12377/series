@@ -77,3 +77,5 @@
 0141-baldur-idle-latency.patch
 # Programs: a signal while the shared cache is paged in is no error of the page.
 0142-shared-cache-interrupted-peek.patch
+# Calls between cores: the driver that lets them wait shares the cores' timer with the kernel.
+0143-baldur-timer-setter.patch

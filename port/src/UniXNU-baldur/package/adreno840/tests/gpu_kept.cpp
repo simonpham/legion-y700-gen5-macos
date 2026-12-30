@@ -2,19 +2,70 @@
 // GpuKept.h against a model of the graphics block's address unit: nothing is read while its domain or its clock is off, what was lost comes back in an order
 // in which no stream ever reaches an open bank with foreign tables, and what cannot come back is said.
 #include "../GpuKept.h"
+#include "../IcelandGpuBoard.h"
 #include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <vector>
 using namespace baldur_gpu_kept;
+volatile uint32_t baldur_clock_votes_busy = 0;
 #define CHECK(x) do { if (!(x)) { std::printf("line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 
 struct Chip {
     std::map<uint32_t, uint32_t> r;
-    bool domain = true, clock = true, wakes = true, deaf = false, stuck = false;
+    bool wakes = true, deaf = false, stuck = false, locks = true;
     unsigned writes = 0, woken = 0, waited = 0;
+    // The clock controller: what it holds, by window. IcelandGpuBoard.h's own steps work on it, as on the tablet.
+    std::map<uint32_t, uint32_t> clocks, gcc = {{IG_GCC_GPU_CFG_AHB, IG_CBCR_ENABLE}};
+    uint32_t votes = 0;
+    bool domain() const { return clocks.at(IG_CC_CX_GDS_HW_CTRL) >> 31; }
+    void runs()
+    {
+        clocks = {{IG_CC_CX_GDSCR, 0}, {IG_CC_CX_GDS_HW_CTRL, IG_GDSC_PWR_ON}, {IG_CC_PLL0 + IG_PLL_OPMODE, IG_PLL_RUN}, {IG_CC_PLL0 + IG_PLL_MODE, IG_PLL_OUTCTRL | IG_PLL_LOCK_DET}};
+        for (const uint32_t at : kBranches) clocks[at] = IG_CBCR_ENABLE;
+        votes = IG_GPLL0_VOTES;
+    }
+    void off()                                                      // the supply went: nothing here is as it was
+    {
+        clocks = {{IG_CC_CX_GDSCR, IG_GDSC_SW_COLLAPSE}, {IG_CC_CX_GDS_HW_CTRL, 0}, {IG_CC_GMU_RCGR, IG_RCG_ROOT_OFF}, {IG_CC_HUB_RCGR, IG_RCG_ROOT_OFF}};
+        for (const uint32_t at : kBranches) clocks[at] = IG_CBCR_CLK_OFF;
+        gcc[IG_GCC_GPU_CFG_AHB] = IG_CBCR_CLK_OFF, votes = 0;
+    }
+    static constexpr uint32_t kBranches[] = {IG_CC_SMMU_VOTE_CLK, IG_CC_AHB_CLK, IG_CC_CX_GMU_CLK, IG_CC_CXO_CLK, IG_CC_HUB_CX_INT_CLK, IG_CC_HUB_AON_CLK,
+                                             IG_CC_RSCC_XO_AON_CLK, IG_CC_CXO_AON_CLK, IG_CC_RSCC_HUB_AON_CLK};
+    void ccWrite(uint32_t at, uint32_t value)
+    {
+        if (at == IG_CC_CX_GDSCR) { clocks[at] = value; if (!(value & IG_GDSC_SW_COLLAPSE) && wakes) clocks[IG_CC_CX_GDS_HW_CTRL] = IG_GDSC_PWR_ON; return; }
+        CHECK(domain());                                            // no clock of the block runs without its domain
+        if (at == IG_CC_GMU_RCGR || at == IG_CC_HUB_RCGR) value = (value & ~(IG_RCG_UPDATE | IG_RCG_ROOT_OFF)) | (value & IG_RCG_ROOT_EN ? 0 : IG_RCG_ROOT_OFF);
+        for (const uint32_t branch : kBranches) if (at == branch) {
+            const bool pll = at == IG_CC_CX_GMU_CLK || at == IG_CC_HUB_CX_INT_CLK || at == IG_CC_HUB_AON_CLK;     // these hang on the block's own PLL
+            const bool runs = value & IG_CBCR_ENABLE && (!pll || (clocks[IG_CC_PLL0 + IG_PLL_MODE] & IG_PLL_OUTCTRL && (votes & IG_GPLL0_VOTES) == IG_GPLL0_VOTES));
+            value = (value & ~IG_CBCR_CLK_OFF) | (runs ? 0 : IG_CBCR_CLK_OFF);
+        }
+        clocks[at] = value;
+        if (at == IG_CC_PLL0 + IG_PLL_OPMODE && value & IG_PLL_RUN && locks) clocks[IG_CC_PLL0 + IG_PLL_MODE] |= IG_PLL_LOCK_DET;
+    }
+    static int read(void *cookie, unsigned window, uint32_t at, uint32_t *out)
+    {
+        Chip &c = *static_cast<Chip *>(cookie);
+        CHECK(window == IG_WIN_GCC_GPU || window == IG_WIN_GCC_VOTE || window == IG_WIN_GPUCC);
+        if (window == IG_WIN_GPUCC) CHECK(!(c.gcc[IG_GCC_GPU_CFG_AHB] & IG_CBCR_CLK_OFF));     // a bus error, were it the tablet
+        *out = window == IG_WIN_GCC_VOTE ? c.votes : window == IG_WIN_GCC_GPU ? c.gcc[at] : c.clocks[at];
+        return 0;
+    }
+    static int write(void *cookie, unsigned window, uint32_t at, uint32_t value)
+    {
+        Chip &c = *static_cast<Chip *>(cookie);
+        if (window == IG_WIN_GPUCC) {
+            CHECK(!(c.gcc[IG_GCC_GPU_CFG_AHB] & IG_CBCR_CLK_OFF));
+            c.ccWrite(at, value);
+        } else if (window == IG_WIN_GCC_VOTE) c.votes = value;
+        else c.gcc[at] = value & IG_CBCR_ENABLE ? value & ~IG_CBCR_CLK_OFF : value | IG_CBCR_CLK_OFF;
+        return 0;
+    }
     static constexpr uint32_t kPage = 0x1000, kFirst = 0x10000;     // ID1: 4 KiB pages, 2^(3+1) of them before the banks
-    Chip() { reset(); }
+    Chip() { reset(), runs(); }
     void reset()                                                    // as after the supply came back
     {
         r.clear();
@@ -34,8 +85,8 @@ struct Chip {
             r[kFirst + b * kPage + kSctlr] = 0x1467;
         }
     }
-    void there() const { if (!domain || !clock) std::printf("a read without power\n"), std::exit(1); }
-    uint32_t cc(uint32_t at) const { return at == kDomainState ? domain ? kIsOn : 0 : at == kUnitClock ? clock ? 1 : kStands : 0; }
+    void there(uint32_t clock = IG_CC_SMMU_VOTE_CLK) const { if (!domain() || clocks.at(clock) >> 31) std::printf("a read without power\n"), std::exit(1); }
+    uint32_t cc(uint32_t at) const { return gcc.at(IG_GCC_GPU_CFG_AHB) >> 31 ? at == kDomainState ? 0 : kStands : clocks.at(at); }
     uint32_t rd(uint32_t at) { there(); if (at == kTlbStatus) return stuck; return r.count(at) ? r[at] : 0; }
     void wr(uint32_t at, uint32_t value)
     {
@@ -52,10 +103,17 @@ struct Chip {
     }
     uint64_t counter = 5000000, own = 123;                          // the block's clock runs on its own
     uint64_t now() { counter += 3, own += 3; return counter; }
-    uint64_t time() { there(); counter += 3, own += 3; return own; }
-    void time(uint64_t value) { there(), own = value; }
+    uint64_t time() { there(IG_CC_AHB_CLK), there(IG_CC_CX_GMU_CLK); counter += 3, own += 3; return own; }
+    void time(uint64_t value) { there(IG_CC_AHB_CLK), there(IG_CC_CX_GMU_CLK), own = value; }
     void us(unsigned) { ++waited; }
-    bool wake() { ++woken; if (wakes) domain = clock = true; return wakes; }
+    bool wake()
+    {
+        const ig_io io = {this, read, write, nullptr};
+        ig_result r;
+        ig_gmu_clocks steps;
+        ++woken;
+        return ig_back_on(&io, &r, &steps);
+    }
     bool emptied = false;
 };
 
@@ -74,7 +132,7 @@ int main()
     CHECK(!b.wrong && b.lost > 30 && !b.domain && !c.woken);
     for (const auto &[at, value] : before) CHECK(c.r[at] == value);
     // The domain went as well.
-    c.reset(), c.domain = c.clock = false, c.emptied = false, c.counter += 19200000, c.own = 0, b = back(c, k);     // a second later, and its clock began anew
+    c.reset(), c.off(), c.emptied = false, c.counter += 19200000, c.own = 0, b = back(c, k);     // a second later, and its clock began anew
     CHECK(!b.wrong && b.domain && b.lost && c.woken == 1 && b.clock);
     CHECK(c.own - (c.counter + k.ahead) + 100 < 200);
     for (const auto &[at, value] : before) CHECK(c.r[at] == value);
@@ -84,9 +142,19 @@ int main()
     // What cannot come back is said.
     c.reset(), c.deaf = true, b = back(c, k); CHECK(b.wrong && !(c.r[Chip::kFirst] & 1)); c.deaf = false;
     c.reset(), c.stuck = true, b = back(c, k); CHECK(b.wrong && c.waited == 1000); c.stuck = false;
-    c.reset(), c.domain = false, c.wakes = false, b = back(c, k); CHECK(b.wrong && b.domain); c.wakes = true;
+    c.reset(), c.off(), c.wakes = false, b = back(c, k); CHECK(b.wrong && b.domain); c.wakes = true;
+    c.reset(), c.off(), c.locks = false, b = back(c, k); CHECK(b.wrong && b.domain); c.locks = true;     // its PLL does not run
+    // One of its clocks stands, the domain is on: it is switched on again before anything behind it is read.
+    for (const uint32_t clock : {0x7000u, 0x90bcu, 0x90d4u}) {
+        c.reset(), c.runs(), c.clocks[clock] = kStands, c.emptied = false, b = back(c, k);
+        CHECK(!b.wrong && b.domain && !(c.clocks[clock] & kStands));
+        c.clocks[clock] = kStands;
+        Kept none;
+        CHECK(keep(c, none) && !none.known);
+    }
+    c.off();
     CHECK(keep(c, k) && !k.known && back(c, k).wrong);          // off: not read at all, and nothing to bring back
-    c.domain = true, c.reset();
+    c.runs(), c.reset();
     CHECK(keep(c, k) && !k.known);                                  // on, but nobody has opened the core's bank
     std::printf("the graphics block's address unit: good\n");
 }

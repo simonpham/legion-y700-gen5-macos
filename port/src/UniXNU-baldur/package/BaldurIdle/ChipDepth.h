@@ -22,6 +22,7 @@ constexpr uint64_t kTicksPerMs = 19200;
 struct Other { const char *name; uint16_t item, host; };
 constexpr Other kOthers[] = {{"sound", 606, 2}, {"its island", 613, 2}, {"charger", 607, 19}, {"compute", 607, 5}, {"graphics", 609, 0}, {"display", 610, 0}};
 constexpr unsigned kOtherCount = sizeof kOthers / sizeof *kOthers;
+constexpr unsigned kCharger = 2;                                                  // of kOthers
 struct Sleep { Rest rest; bool known, now; };                                   // now: it sleeps at this moment, and that is counted up to NOW
 
 // A count of the shared memory. False: the firmware keeps no such item (yet). As in Linux's qcom_smem_get, a host with a part of its own has it only there.

@@ -1,0 +1,32 @@
+<!doctype html><meta charset="utf-8"><title>bursts</title>
+<!-- A drawing that costs the graphics chip a chosen time per picture, in bursts of a second with rests between them: does the clock come up in time? #ms: how many
+     rounds of its loop take one millisecond at full clock. #A,B,C: these numbers of rounds, one after the other; the title says how many pictures came late, and of
+     those how many in the first tenth of a second. No network. -->
+<style>html,body{margin:0;background:#223;overflow:hidden}canvas{width:100vw;height:100vh;display:block}</style><canvas id="c" width="1600" height="1000"></canvas>
+<script>
+const g = c.getContext('webgl', { antialias: false, alpha: false, depth: false, preserveDrawingBuffer: false });
+const shader = (kind, text) => { const s = g.createShader(kind); g.shaderSource(s, text); g.compileShader(s); return s; };
+const p = g.createProgram(); g.attachShader(p, shader(g.VERTEX_SHADER, 'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}'));
+g.attachShader(p, shader(g.FRAGMENT_SHADER, `precision highp float;uniform float n,t;void main(){vec2 q=gl_FragCoord.xy/900.;float v=0.;
+  for(int i=0;i<4000;++i){if(float(i)>=n)break;q=vec2(sin(q.y*1.7+t),cos(q.x*1.3-t));v+=q.x*q.y;}gl_FragColor=vec4(.5+.5*sin(v),.5+.5*q.x,.5+.5*q.y,1.);}`));
+g.linkProgram(p); g.useProgram(p); g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer()); g.bufferData(g.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), g.STATIC_DRAW);
+g.enableVertexAttribArray(0); g.vertexAttribPointer(0, 2, g.FLOAT, false, 0, 0); const un = g.getUniformLocation(p, 'n'), ut = g.getUniformLocation(p, 't');
+const draw = (n, t) => { g.uniform1f(un, n); g.uniform1f(ut, t); g.drawArrays(g.TRIANGLES, 0, 3); }, one = new Uint8Array(4);
+const wait = ms => new Promise(r => setTimeout(r, ms)), frame = () => new Promise(requestAnimationFrame);
+(async () => {
+  await wait(2500);
+  if (location.hash === '#ms') {
+    const time = n => { const from = performance.now(); for (let i = 0; i < 60; ++i) { draw(n, i / 60); g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, one); } return (performance.now() - from) / 60; };
+    time(200); time(200); const a = time(100), b = time(500); document.title = `every: ${(400 / (b - a)).toFixed(0)} rounds a ms (${a.toFixed(2)} and ${b.toFixed(2)} ms)`; return;
+  }
+  const loads = location.hash.slice(1).split(',').map(Number), told = loads.map(n => ({ n, pictures: 0, late: 0, first: 0, worst: 0 }));
+  let gaps = [], t = await frame(); for (let i = 0; i < 90; ++i) { const n = await frame(); gaps.push(n - t); t = n; }
+  const usual = gaps.sort((a, b) => a - b)[45];
+  for (let burst = 0; ; ++burst) {
+    const w = told[burst % loads.length]; t = await frame(); const from = t; let late = 0;
+    while (t - from < 1000) { draw(w.n, t / 1000); const n = await frame(), gap = n - t; ++w.pictures; if (gap > usual * 1.5) { ++w.late; w.first += t - from < 100; } w.worst = Math.max(w.worst, gap); t = n; }
+    document.title = `every ${usual.toFixed(1)} ms; ` + told.map(w => `${w.n}: ${w.pictures} pictures, ${w.late} late (${w.first} at the start), longest gap ${w.worst.toFixed(0)} ms`).join('; ');
+    await wait(900);
+  }
+})();
+</script>

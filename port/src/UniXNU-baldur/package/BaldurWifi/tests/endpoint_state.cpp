@@ -11,11 +11,12 @@ constexpr uint32_t kPcie = 0x70, kMsi = 0x50, kTarget = 0xb0000000u;
 struct Chip {
     std::map<uint32_t, uint32_t> words;
     bool there = true, deaf = false;
+    uint32_t deafAt = 0;                                            // only this word
     uint32_t capability;
     explicit Chip(bool wide = true) : capability(wide ? 0x018a7005u : 0x000a7005u) { reset(); }
     void reset() { words = {{kMsi, capability}, {kPcie + 0x08, 0x00102810u}, {kPcie + 0x28, 0}}; }
     uint32_t read(uint32_t at) { return there ? words[at] : ~0u; }
-    void write(uint32_t at, uint32_t value) { if (there && !deaf) words[at] = at == kPcie + 0x08 ? (words[at] & 0xffff0000u & ~value) | (value & 0xffff) : value; }
+    void write(uint32_t at, uint32_t value) { if (there && !deaf && at != deafAt) words[at] = at == kPcie + 0x08 ? (words[at] & 0xffff0000u & ~value) | (value & 0xffff) : value; }
     // The radio core: pci_alloc_irq_vectors, once; ath12k_pci_msi_config, with every start of the firmware.
     void probe()
     {
@@ -67,6 +68,15 @@ int main()
         chip.reset();
         chip.deaf = true;
         CHECK(!state.restore(chip));
+        chip.deaf = false;
+        for (uint32_t at = kMsi + 4; at <= kMsi + (wide ? 12u : 8u); at += 4) {         // one word of them is not taken, and it matters
+            chip.reset();
+            chip.words[at] = 0x77;
+            chip.deafAt = at;
+            CHECK(!state.restore(chip));
+            chip.deafAt = 0;
+            CHECK(state.restore(chip));
+        }
     }
     printf("endpoint state: %u checks, %u bad\n", checks, bad);
     return bad != 0;

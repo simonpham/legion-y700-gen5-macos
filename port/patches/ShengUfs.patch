@@ -1988,10 +1988,10 @@ index 0000000..7d15aee
 +}
 diff --git a/RootRest.h b/RootRest.h
 new file mode 100644
-index 0000000..9b99391
+index 0000000..0b6a360
 --- /dev/null
 +++ b/RootRest.h
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,199 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// The storage while every core stands still, for macOS's sleep (BaldurIdle/BaldurSleep.cpp). The last core calls this with interrupts masked and all others
 +// stopped: no command can come in, so the queue needs no gate, and nothing here may lock, sleep or ask the kernel's clock.
@@ -2121,18 +2121,21 @@ index 0000000..9b99391
 +  return nullptr;
 +}
 +
-+// The link out of Hibern8 and the timer as it was.
++// The link's own timer as it was.
++template <class P> const char *timerBack (P &p, Kept &k)
++{
++  if (!k.timer) return nullptr;
++  p.wr (kStatus, 0x60);
++  p.wr (kIdle, k.timer);
++  return p.rd (kIdle) == k.timer ? nullptr : "the link's timer does not take its value";
++}
++// The link out of Hibern8, and then its timer.
 +template <class P> const char *wakeLink (P &p, Kept &k)
 +{
 +  uint32_t state = 0;
 +  if (!lane (p, k, &state)) return "the link does not answer";
 +  if (state == kHibern8 && !link (p, k, kExit, 0, nullptr)) return "the link does not leave Hibern8";
-+  if (k.timer) {
-+    p.wr (kStatus, 0x60);
-+    p.wr (kIdle, k.timer);
-+    if (p.rd (kIdle) != k.timer) return "the link's timer does not take its value";
-+  }
-+  return nullptr;
++  return timerBack (p, k);
 +}
 +
 +// nullptr: at rest. Else why not, and then everything is as before, unless k.resting: then it could not even be put back.
@@ -2153,7 +2156,8 @@ index 0000000..9b99391
 +  }
 +  if (why) {
 +    const uint32_t code = k.code;
-+    k.resting = wakeLink (p, k) != nullptr;
++    // Nobody has moved the link yet, it only did not answer: with its timer back it is what it was, and the next transfer wakes it as always.
++    k.resting = (k.told ? wakeLink (p, k) : timerBack (p, k)) != nullptr;
 +    k.code = code;
 +    return why;
 +  }

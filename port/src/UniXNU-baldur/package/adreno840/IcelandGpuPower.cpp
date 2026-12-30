@@ -1202,7 +1202,7 @@ static uint32_t gDcvsLevel, gDcvsChanges;
 static volatile uint32_t gGpuLiveBwLvl = 0;             // the memory the GMU was last asked for (ihf_bw_kbps)
 static const uint16_t kIfpcPairRegs[] = {
     0x440, 0x5ec, 0xae02, 0xae03, 0xae05, 0xae08, 0xae09, 0xae0a, 0xae0b, 0xae0f, 0x500, 0x58f,
-    0xae6c, 0xae73, 0xae74, 0xae76, 0xae12, 0xae13, 0x8b6
+    0xae6c, 0xae73, 0xae74, 0xae76, 0xae12, 0xae13, 0x8b6, A840_RBBM_PERFCTR_CNTL     // the last one was missing: the counters stood still after the first rest
 };
 static const uint16_t kPwrPairRegs[] = {
     0xae6b, 0xae6d, 0xe01, 0xe10, 0xe12, 0xf01, 0xf02, 0xe04, 0xf08, 0xf09, 0xf0a, 0xf0b,
@@ -2748,7 +2748,7 @@ struct KeptPort {
     uint32_t cc(uint32_t at) {
         uint32_t way = 0, v = 0;
         if (::rd(nullptr, IG_WIN_GCC_GPU, IG_GCC_GPU_CFG_AHB, &way) || (way & IG_CBCR_CLK_OFF) || ::rd(nullptr, IG_WIN_GPUCC, at, &v))
-            return at == baldur_gpu_kept::kUnitClock ? baldur_gpu_kept::kStands : 0;
+            return at == baldur_gpu_kept::kDomainState ? 0 : baldur_gpu_kept::kStands;
         return v;
     }
     uint32_t rd(uint32_t at) { return *reinterpret_cast<volatile uint32_t *>(gSmmu.va + at); }
@@ -2776,16 +2776,7 @@ struct KeptPort {
         const ig_io io = {nullptr, ::rd, ::wr, delayUs};
         static ig_result r;
         static ig_gmu_clocks clocks;
-        r = {};
-        if (ig_set_enable(&io, &r, IG_WIN_GCC_GPU, IG_GCC_GPU_CFG_AHB)) return false;
-        IODelay(10);
-        ig_read_gpucc(&io, &r);
-        if (!ig_gdsc_on(r.cx_hwctrl)) ig_power_cx(&io, &r);
-        if (!ig_gdsc_on(r.cx_hwctrl)) return false;
-        ig_cx_clocks(&io, &r);
-        if (!r.clocks_on) return false;
-        ig_gmu_clocks_on(&io, &r, &clocks);
-        return clocks.step == 7 && !r.io_error;
+        return ig_back_on(&io, &r, &clocks) != 0;
     }
 };
 static baldur_gpu_kept::Kept gKept;

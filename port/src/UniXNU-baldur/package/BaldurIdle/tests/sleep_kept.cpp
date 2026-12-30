@@ -13,6 +13,8 @@ struct Chip {
     mutable std::map<uint64_t, uint32_t> r;
     uint32_t at(uint64_t where) const { if (!r.count(where)) r[where] = uint32_t(where * 2654435761u) & ~kStands; return r[where]; }
     uint32_t gcc(uint32_t offset) const { CHECK(offset < kGccBytes); return at(kGcc + offset); }
+    mutable unsigned written = 0;
+    void gcc(uint32_t offset, uint32_t value) const { CHECK(offset < kGccBytes); ++written, r[kGcc + offset] = value; }
     uint32_t gpuCc(uint32_t offset) const { CHECK(!(gcc(kGpuAhb) & kStands)); return at(kGpuCc + offset); }
     uint32_t rd(unsigned n, uint32_t offset) const
     {
@@ -24,7 +26,7 @@ struct Chip {
             for (const uint32_t clock : p.clocks) CHECK(!(gcc(clock) & kStands));
         }
         if (p.needs == Needs::Graphics) return gpuCc(offset);
-        if (p.needs == Needs::GraphicsDomain) CHECK((gpuCc(kGpuDomain) & kDomainOn) && !(gpuCc(kGpuSmmuClock) & kStands));
+        if (p.needs == Needs::GraphicsDomain) CHECK((gpuCc(kGpuDomain) & kDomainOn) && !(gpuCc(0x7000) & kStands) && !(gpuCc(0x90d4) & kStands));
         return at(p.at + offset);
     }
 };
@@ -66,12 +68,23 @@ int main()
     chip.r[kGpuCc + kGpuDomain] &= ~kDomainOn;
     CHECK(!compare(chip, seen, unit).compared);
     CHECK(!compare(chip, seen, byName("the graphics block's clocks")).lost);
-    // Its domain is on but the clock that carries the reads stands.
+    // Its domain is on but one of the clocks that carry the reads stands.
     chip.r[kGpuCc + kGpuDomain] |= kDomainOn;
-    chip.r[kGpuCc + kGpuSmmuClock] |= kStands;
-    CHECK(!compare(chip, seen, unit).compared);
+    for (const uint32_t clock : {0x7000u, 0x90d4u}) {
+        chip.r[kGpuCc + clock] |= kStands;
+        CHECK(!compare(chip, seen, unit).compared);
+        chip.r[kGpuCc + clock] &= ~kStands;
+        CHECK(compare(chip, seen, unit).compared);
+    }
     // Not even the way to its registers.
     chip.r[kGcc + kGpuAhb] |= kStands;
     CHECK(!compare(chip, seen, byName("the graphics block's clocks")).compared && !compare(chip, seen, unit).compared);
+    // The clock votes: untouched if they stayed, given again and named if not, and never made up.
+    Votes votes = {};
+    CHECK(!giveVotes(chip, votes) && !chip.written);
+    chip.r[kGcc + 0x52000] = 0x00e9b17f, chip.r[kGcc + 0x5214c] = 0, noteVotes(chip, votes);
+    CHECK(!giveVotes(chip, votes) && !chip.written);
+    chip.r[kGcc + 0x52000] = 0, chip.r[kGcc + 0x5214c] = 5;
+    CHECK(giveVotes(chip, votes) == 0x21 && chip.written == 2 && chip.gcc(0x52000) == 0x00e9b17f && !chip.gcc(0x5214c));
     std::printf("what the chip still knows: good\n");
 }

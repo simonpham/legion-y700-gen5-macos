@@ -13,6 +13,7 @@ struct Look {
 
 void start();                               // once, by baldur_idle_start: opens the sources on a thread of its own, publishes debug.baldur_depth
 Look look();                                // from any thread, not from an interrupt
+bool chargerSleeps();                       // now. Reads only, so the last core may ask too; false as well if the firmware counts nothing
 void tell(const Look &before, const Look &after);   // to the log: what came in between
 
 }  // namespace baldur_depth

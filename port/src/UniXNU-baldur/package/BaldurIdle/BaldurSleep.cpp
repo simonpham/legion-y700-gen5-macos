@@ -56,6 +56,7 @@
 #include "BaldurPlatform.h"
 #include "BaldurSwitch.h"
 #include "IdlePolicy.h"
+#include "Away.h"
 #include "LastWords.h"
 #include "SleepKept.h"
 #include "PmicBus.h"
@@ -65,6 +66,7 @@
 #include "SleepDaily.h"
 #include "SleepLists.h"
 #include "BaldurDepth.h"
+#include "BaldurLater.h"
 #include "SleepRequests.h"
 #include "SleepWeight.h"
 #include "Sm8750MmVotes.h"
@@ -104,7 +106,7 @@ _Bool baldur_sensors_rest(_Bool rest, uint32_t ms) __attribute__((weak_import));
 _Bool baldur_sensors_dead(void) __attribute__((weak_import));
 _Bool baldur_memory_rest(_Bool rest, uint32_t *address, uint32_t *word) __attribute__((weak_import));       // package/BaldurPower
 uint32_t baldur_memory_mhz(void) __attribute__((weak_import));
-_Bool baldur_wifi_rest(_Bool rest) __attribute__((weak_import));                                            // package/BaldurWifi: false, it is not told
+int baldur_wifi_rest(_Bool rest) __attribute__((weak_import));                              // package/BaldurWifi: 1 rests, 0 works, -1 still on its way
 void baldur_power_lab_sleep(_Bool over) __attribute__((weak_import));                       // package/BaldurPlatform: only with baldur-powerlab
 _Bool native_ufs_rest_open(void) __attribute__((weak_import));                              // ShengUfs, the storage: a thread, once
 const char *native_ufs_rest(_Bool domains, uint32_t *code) __attribute__((weak_import));    // the last core
@@ -238,6 +240,26 @@ void words(const char *text)                            // any core that is alon
 {
     if (gWordsWindow.va) gWords.say(text);
 }
+baldur_away::Away gAway;                                // not back yet; the last one ends the record
+bool gRadioLate;
+void wordsBegin()                                       // a thread
+{
+    gWords.begin();
+    gAway.begin();
+    if (gRadioLate) gAway.another();                    // from before
+}
+void wordsEnd()
+{
+    if (gAway.back() && gWordsWindow.va) gWords.forget();
+}
+// Tells the radio, a thread. True: it rests.
+bool radio(bool rest)
+{
+    const int now = &baldur_wifi_rest ? baldur_wifi_rest(rest) : 0;
+    gRadioLate = now < 0;
+    if (gRadioLate) LOG("the radio is still on its way %s after 8 s", rest ? "to its rest" : "back");
+    return now > 0;
+}
 void openWords()                                        // a thread, once
 {
     if (!gWordsWindow.open(baldur_words::kPlace, baldur_words::kBytes)) return;
@@ -268,6 +290,7 @@ struct KeptChip {
     }
     static bool inside(unsigned n) { return baldur_kept::kPlaces[n].needs == baldur_kept::Needs::Nothing || baldur_kept::kPlaces[n].needs == baldur_kept::Needs::Graphics; }
     uint32_t gcc(uint32_t offset) const { return gccWindow.rd(offset); }
+    void gcc(uint32_t offset, uint32_t value) const { gccWindow.wr(offset, value); }
     uint32_t gpuCc(uint32_t offset) const { return gpuCcWindow.rd(offset); }
     uint32_t rd(unsigned n, uint32_t offset) const
     {
@@ -280,6 +303,9 @@ KeptChip gKeptChip;
 baldur_kept::Seen gKeptSeen[baldur_kept::kCount];
 baldur_kept::Found gKeptFound[baldur_kept::kCount];
 bool gKeeps;                                            // this sleep is compared
+baldur_kept::Votes gVotes;
+uint32_t gVotesGone;
+bool gVotesAsked;
 void keptBefore() { baldur_kept::note(gKeptChip, gKeptSeen); }
 void keptAfter()                                        // on record at once: what is lost may stop the machine as soon as its driver runs again
 {
@@ -359,7 +385,10 @@ uint32_t stageNow(const QcomRpmhAsked *asked, unsigned count)
     if (wanted < baldur_lists::kLast) return wanted;
     bool way = !gRadioWay;                              // unknown: then it may stand
     for (unsigned i = 0; i < count; ++i) way = way || (asked[i].address == gRadioWay && (!asked[i].acknowledged || asked[i].value & baldur_lists::kTraffic));
-    gHeldBack = baldur_lists::last({gStore.rests, !way, &baldur_llcc_island && baldur_llcc_island(), gGraphics.rests, gSerial.rests});
+    // The charger's processor asks for its own way to the memory only when it wakes up from a sleep of its own. It does that every few seconds for some 20 ms.
+    bool charger = baldur_depth::chargerSleeps();
+    for (unsigned n = 0; !charger && n < 1000; ++n) IODelay(100), charger = baldur_depth::chargerSleeps();
+    gHeldBack = baldur_lists::last({gStore.rests && gStore.level > 1, !way, &baldur_llcc_island && baldur_llcc_island(), gGraphics.rests, gSerial.rests, charger, gVotes.known});
     return gHeldBack ? baldur_lists::kLast - 1 : wanted;
 }
 
@@ -464,18 +493,23 @@ void before()               // a thread; the last chance to say something
     if (gLists && !gSent.rsc.va) openLists();
     gTries.count = gTried = 0;
     if (gLists && gLab && gListsProven) openTries();
-    if (&baldur_wifi_rest) (void)baldur_wifi_rest(true);
+    (void)radio(true);
+    if (gRadioLate) gDeep = false, LOG("not that deep this time: nobody knows how much of the radio's link is still on");
     gStore = {};
     gStore.level = __atomic_load_n(&gStoreWanted, __ATOMIC_ACQUIRE);
     if (gStore.level && !(&native_ufs_rest_open && native_ufs_rest_open())) gStore.level = 0, LOG("the storage cannot rest: its driver does not know how, or its registers cannot be reached");
     if (gWordsWindow.va) {
         char text[160];
-        gWords.begin();
+        wordsBegin();
         (void)snprintf(text, sizeof text, "a sleep in %s, storage %u, lists %u%s; the cores stop", gDeep ? "the deepest state" : gRetain ? "retention" : "WFI",
                        gStore.level, gLists ? gListsWanted : 0, gListsProven ? " (proven)" : "");
         words(text);
     }
-    gKeeps = gLab && gDeep && gKeptChip.open();
+    const bool readable = gDeep && gLists && gKeptChip.open();
+    gKeeps = gLab && readable;
+    gVotes = {};
+    gVotesGone = 0;
+    gVotesAsked = readable;
     gGraphics = {};
     const bool all = gDeep && gLists && gListsProven && gListsWanted >= baldur_lists::kLast;       // then the main supply may go
     gGraphics.asked = all && &iceland_gpu_rest && &iceland_gpu_keep && &iceland_gpu_back;
@@ -532,6 +566,7 @@ struct Firmware {
 // suspended, its own watchdog included. A precaution, not a finding: what stopped test 54 was a panic in the kernel's half, before any core stood still.
 void wait(int cpu)
 {
+    baldur_later::stand(unsigned(cpu));
     __asm__ volatile("dsb sy" ::: "memory");
     if (gDeep || (gRetain && cpu != gBoot)) {
         if (!(gDeep ? gDescent.go(uint32_t(cpu), gBoot, Firmware{}) : Firmware{}.suspend(baldur_idle::kSmallUs.power))) return;
@@ -594,6 +629,7 @@ int look(bool first, uint32_t *wait)
         words("alone");
         if (gKeeps) keptBefore();
         if (gStore.level) storeIn(), words(gStore.rests ? "the storage rests" : gStore.wrong);
+        if (gVotesAsked) baldur_kept::noteVotes(gKeptChip, gVotes);
         if (gLists) graphicsIn(), listsIn(), words(gSent.wrong ? gSent.wrong : gHeldBack ? gHeldBack : "the lists are in");
     } else {
         if (++gLooks <= 3) words("a look");             // the first alarm, or the hypervisor's time, has woken the core
@@ -623,6 +659,8 @@ void awake(int)
         Firmware{}.pause();
     }
     if (gLists) listsOut();
+    gVotesGone = baldur_kept::giveVotes(gKeptChip, gVotes);     // before anybody uses a clock again
+    if (gVotesGone) words("clock votes were gone, given again");
     storeOut();
     if (gKeeps) keptAfter();                             // before anything is brought back: what the supply took away
     graphicsOut();
@@ -671,6 +709,7 @@ int report()
     else if (gLists)
         LOG("the controller's lists: %u requests in each, %u of them taken away asleep; sleeping: sent %#x, answered %#x; waking: sent %#x, answered %#x%s", gSent.count,
             gSent.taken, gSent.issued[0], gSent.completed[0], gSent.issued[1], gSent.completed[1], gSent.stayed ? "; NOT emptied again" : "");
+    if (gVotesGone) LOG("after the sleep clock votes were GONE and given again: words %#x", gVotesGone);
     if (gLists && gHeldBack) LOG("the lists: stage %u at most this time, %s", baldur_lists::kLast - 1, gHeldBack);
     if (gStore.rests && (!gQuietly || gStore.downUs + gStore.upUs > 20000))
         LOG("the storage rested: its link %s, %u of its power domains gone; down in %u us, up in %u us", gStore.code & 1 ? "had gone to sleep by itself" : "sent to sleep",
@@ -708,10 +747,11 @@ void rested()
     const char *why = nullptr;
     if (gSerial.asked && !baldur_bluetooth_rest(false, &why)) LOG("Bluetooth's serial line: %s", why);
     words("Bluetooth's line is back, the radio is next");
-    if (&baldur_wifi_rest) (void)baldur_wifi_rest(false);
-    words("the radio is back, the sensors are next");
+    (void)radio(false);
+    if (gRadioLate) gAway.another();
+    words(gRadioLate ? "the radio is still on its way, the sensors are next" : "the radio is back, the sensors are next");
     if (&baldur_sensors_rest) (void)baldur_sensors_rest(false, 0);
-    if (gWordsWindow.va) gWords.forget();               // everybody is back
+    wordsEnd();
     if (gDeadBefore || !&baldur_sensors_dead || !baldur_sensors_dead()) return;
     ++gKilled;
     LOG("the audio DSP has CRASHED in this sleep (%s before it)", gQuiet ? "quiet" : "not quiet");
@@ -1037,9 +1077,10 @@ int radioSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
     int changed;
     const int error = baldur_switch::number(oid, request, rests, 0, 1, &wanted, &changed);
     if (error || !changed || !&baldur_wifi_rest) return error;
-    if (gWordsWindow.va) gWords.begin(), words(wanted ? "the lab: the radio goes to rest" : "the lab: the radio comes back");
-    rests = baldur_wifi_rest(wanted);
-    if (gWordsWindow.va) gWords.forget();
+    if (gWordsWindow.va) wordsBegin(), words(wanted ? "the lab: the radio goes to rest" : "the lab: the radio comes back");
+    rests = radio(wanted);
+    if (gRadioLate) gAway.another();
+    wordsEnd();
     return 0;
 }
 int levelSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
@@ -1085,6 +1126,7 @@ void sleepThread(void *, wait_result_t)
 
 // For a driver on its way back from a rest: its next step, on record before it is made. Shown only if the machine stops there.
 extern "C" void baldur_sleep_words(const char *text) { words(text); }
+extern "C" void baldur_sleep_words_end(void) { wordsEnd(); }                        // the radio, later than the sleep waited for it
 
 // For BaldurBattery.cpp: the same list outside a sleep. Reads only.
 extern "C" void baldur_requests_tell(const char *why)

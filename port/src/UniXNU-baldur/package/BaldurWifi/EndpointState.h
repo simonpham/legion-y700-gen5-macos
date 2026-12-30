@@ -40,7 +40,8 @@ public:
         config.write(pcie_ + kControl2, control2_);
         for (unsigned n = 0; n < count_; ++n) config.write(msi_ + 4 + 4 * n, words_[n]);
         config.write(msi_, flags_ & ~kEnable);
-        return config.read(msi_ + 4) == words_[0] && config.read(msi_ + 4 + 4 * (count_ - 1)) == words_[count_ - 1];
+        for (unsigned n = 0; n < count_; ++n) if (config.read(msi_ + 4 + 4 * n) != words_[n]) return false;
+        return true;
     }
 };
 

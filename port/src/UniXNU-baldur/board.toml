@@ -413,8 +413,8 @@ kernel_args = [
   # The loader takes exactly owned_memory_size (payload.adt below).
   "window-auto=0",
   # The Metal driver: argument buffers of tier 2, and the waits between steps that use pointers (patches/nm213/0056); real samples (0069);
-  # a program gets no more command buffers at a time than its queue has (0067).
-  "nm-argbuf=1", "nm-msaa=1", "nm-queue-limit=1",
+  # a program gets no more command buffers at a time than its queue has (0067); hidden parts skipped early with several samples, too (0070).
+  "nm-argbuf=1", "nm-msaa=1", "nm-queue-limit=1", "nm-msaa-lrz=1",
 ]
 
 # The second boot argument line (patches/xnu-12377/0112): only the board's own kernel drivers read it. The line above is almost full

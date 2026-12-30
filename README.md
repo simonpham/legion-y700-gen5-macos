@@ -27,7 +27,7 @@ This repo puts **macOS** on it.
 - 🔋 **Made to be carried.** Press power and it locks like a closed lid, at about 0.6 W.
 
 <p align="center">
-  <img src="docs/images/about-this-mac.webp" alt="The macOS desktop on the tablet: About This Mac says Snapdragon 8 Elite Gen 5, with Activity Monitor behind it" width="820">
+  <img src="docs/images/about-this-mac.webp" alt="macOS on the tablet: About This Mac says Snapdragon 8 Elite Gen 5, and behind it this repo is open in Lumide, with a terminal that says macOS 27.3" width="820">
 </p>
 
 > 🧪 **Status: it's a hobby project, and I test it on ONE tablet: mine.** It can erase yours. Read [what can go wrong](docs/getting-started.md#%EF%B8%8F-what-can-go-wrong) first.

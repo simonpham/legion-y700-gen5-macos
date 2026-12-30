@@ -45,6 +45,7 @@ struct Look {
     bool boost = false;                                         // baldur-cpu-boost: a finger or pictures take the top rung
     uint8_t floors = 0;                                         // debug.baldur_cpu_floors: 0 as always, 1 lower floors, 2 none
     bool taken = false, monitor = false;                        // the boot program's request is ours; a picture on a monitor
+    uint8_t chase = 0;                                          // PictureChase.h: the least rung while it finds more pictures with higher clocks
 };
 
 class Governor {
@@ -55,6 +56,7 @@ public:
     uint32_t next(const Look &l)
     {
         uint32_t want = !l.lit ? 0 : l.boost && (l.touched || l.moving) ? kTop : l.floors >= 2 ? 0 : l.touched ? (l.floors ? 2 : 4) : l.moving ? (l.floors ? 1 : 3) : 0;
+        if (l.lit && l.chase > want) want = l.chase;
         const bool misses = l.bandwidth == kUnknown || l.bandwidth >= kMisses;
         for (unsigned c = 0; c < 2; ++c) {
             if (l.busy[c] < kBusy) continue;

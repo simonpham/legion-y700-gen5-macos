@@ -86,7 +86,7 @@ one BaldurPlatform/warmth "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/
 one BaldurPlatform/on_battery "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/on_battery.cpp"
 one BaldurPlatform/power_meter "$cpp package/BaldurPlatform/tests/power_meter.cpp"
 one BaldurPlatform/goodbye "$c -std=gnu11 -Ipackage/BaldurQcom package/BaldurPlatform/tests/goodbye.c package/BaldurQcom/QcomGlink.c"
-for t in load_policy memory_policy bandwidth_counter llcc_slices more_pages; do one BaldurPower/$t "$cpp -Ipackage/BaldurPower package/BaldurPower/tests/$t.cpp"; done
+for t in load_policy picture_chase memory_policy bandwidth_counter llcc_slices more_pages; do one BaldurPower/$t "$cpp -Ipackage/BaldurPower package/BaldurPower/tests/$t.cpp"; done
 # baldur-more-memory's ranges and owners: the header that the kernel patch makes
 sed -n '/^+++ b\/osfmk\/arm64\/baldur_more_memory.h/,/^--- /p' patches/xnu-12377/0135-baldur-more-memory.patch | sed -n 's/^+//p' | sed 1d >"$out/baldur_more_memory.h"
 one BaldurPower/more_memory "$c -I$out package/BaldurPower/tests/more_memory.c"

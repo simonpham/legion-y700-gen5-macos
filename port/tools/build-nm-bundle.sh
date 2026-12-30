@@ -7,6 +7,9 @@
 # repository's patch series, Mesa's compiler libraries at the pinned commit and tree, the Rust core, the C++ parts, the link, the
 # PAC rewrite and the 4 KiB ad-hoc signature. No prebuilt binary is used. Everything is written under work/nm.
 # Default REF: the bundle of mzakamin's installed system 7.16r5e (16 Dec 2026).
+#
+# NM_TRY=1: a driver to try, from the tree under work/ just as it is, with whatever was changed in it. Only what changed is compiled; the result lies in
+# out-try, and out, which images take, stays. Before an image: put the change into a patch and build without NM_TRY, which makes the tree new from the patches.
 set -euo pipefail
 L=$(cd "$(dirname "$0")/.." && pwd)
 REF=${1:-9a11129dc5baef7d607f2d6d1e11ef2c34dcd530}
@@ -33,15 +36,26 @@ step() { echo "== $(date +%H:%M:%S) $*"; }
 retry() { local n; for n in 1 2 3 4 5 6; do "$@" && return 0; echo "retry $n: $1 $2"; sleep 5; done; return 1; }
 mkdir -p "$W"; cd "$W"
 
+TRY=${NM_TRY:-0}
+o=objs out=out lib=.
+if [ "$TRY" = 1 ]; then
+  o=objs-try out=out-try lib=out-try
+  [ -f nm/Cargo.toml ] && [ -f build-tag.txt ] && [ -f objs/nmv2.o ] || { echo "NM_TRY needs a finished build in $W"; exit 1; }
+  [ -d $o ] && [ $o/base -nt objs/nmv2.o ] || { rm -rf $o; cp -cpR objs $o; touch $o/base; }
+fi
+# Does OBJECT have to be made again: always, or in a try only when its source or a header is newer.
+due() { [ "$TRY" != 1 ] || [ ! -f "$1" ] || [ "$2" -nt "$1" ] || [ -n "$(find nm/cpp nm/schema nm/objc \( -name '*.h' -o -name '*.hpp' -o -name '*.inc' \) -newer "$1" -print -quit)" ]; }
+
 step "host tools"
 # Homebrew does not put its rustup in the path, or links rustup alone, without cargo.
 command -v rustup > /dev/null && command -v cargo > /dev/null || export PATH=$(brew --prefix rustup)/bin:$PATH
-retry rustup toolchain install "$RUST" --profile minimal --component rust-src --component llvm-tools --no-self-update
-retry python3 -m pip install --quiet 'meson==1.7.2' 'mako==1.3.10' pyyaml packaging
+[ "$TRY" = 1 ] || retry rustup toolchain install "$RUST" --profile minimal --component rust-src --component llvm-tools --no-self-update
+[ "$TRY" = 1 ] || retry python3 -m pip install --quiet 'meson==1.7.2' 'mako==1.3.10' pyyaml packaging
 [ -x /opt/homebrew/opt/bison/bin/bison ] || retry brew install bison
 export PATH=/opt/homebrew/opt/bison/bin:$PATH
 bison --version | head -1; flex --version; meson --version
 
+if [ "$TRY" != 1 ]; then
 step "sources ($REF)"
 rm -rf ci && mkdir ci && git -C "$SRC" archive "$REF" | tar -xf - -C ci
 git -C "$SRC" rev-parse "$REF^{commit}" > ref.txt
@@ -76,9 +90,15 @@ for p in nm/patches/[0-9]*.patch; do echo "mesa: $p"; patch -s -d mesa -p1 < "$p
 NM_BUILD_TAG=$("$L/tools/nm-tag.sh" "$(python3 -I ci/scripts/nm-build-tag.py "$NM_COMMIT" ci)" "$P")
 [[ "$NM_BUILD_TAG" =~ ^[0-9a-f]{12}$ ]]
 echo "build tag $NM_BUILD_TAG"; echo "$NM_BUILD_TAG" > build-tag.txt
+else
+  # A tag of its own, new with every try that touches the compiler: a try must not leave shaders in the cache of the real driver.
+  NM_BUILD_TAG=$(cat build-tag.txt $(find nm/cpp/air-to-nir -name '*.cpp' -o -name '*.h' -o -name '*.hpp') | shasum -a 256 | cut -c1-12); echo "try, build tag $NM_BUILD_TAG"
+  [ "$(cat $o/tag 2>/dev/null)" = "$NM_BUILD_TAG" ] || rm -f $o/air_*.o
+  echo "$NM_BUILD_TAG" > $o/tag
+fi
 
 key=$(cat nm/patches/[0-9]*.patch <(echo "$MESA_OPTS $MESA_LIBS $TARGET $mesa_tree $(xcodebuild -version | tr -d '\n')") | shasum -a 256 | cut -c1-16)
-if [ ! -f "build-mesa/.done-$key" ]; then
+if [ "$TRY" != 1 ] && [ ! -f "build-mesa/.done-$key" ]; then
   step "Mesa compiler libraries"
   cat > cross.ini <<EOF
 [binaries]
@@ -110,7 +130,7 @@ sed -n 's/.*native-static-libs: //p' rust-build.log | tail -n 1 > rust-native-li
 echo "rust native libs: $(cat rust-native-libs.txt)"
 
 step "C++"
-N=nm; M=mesa; B=build-mesa; o=objs; rm -rf $o && mkdir -p $o
+N=nm; M=mesa; B=build-mesa; [ "$TRY" = 1 ] || rm -rf $o; mkdir -p $o
 cxx="xcrun clang++ -target $TARGET -isysroot $SDK_PATH -std=c++20 -O3 -DNDEBUG -Wall -Wno-unused-function
      -fno-exceptions -fno-cxx-exceptions -fno-rtti -fvisibility-inlines-hidden"
 inc="-I$N/schema/include -I$N/cpp/pm4-a740/include -I$N/cpp/pm4-a740/third_party/mesa-registers/generated -I$N/cpp/pm4-a8xx/include -I$N/cpp/pm4-a830/include"
@@ -121,26 +141,31 @@ air="-DNM_ICELAND_BUILD_TAG=\"$NM_BUILD_TAG\"
      -isystem $M/src/compiler/nir -isystem $M/src/freedreno -isystem $M/src/freedreno/common -isystem $M/src/freedreno/ir3
      -isystem $B/src -isystem $B/src/compiler -isystem $B/src/compiler/nir -isystem $B/src/freedreno/ir3 -isystem $B/src/freedreno/isa"
 {
-  for f in $N/cpp/pm4-a740/src/*.cpp; do $cxx $inc -c "$f" -o "$o/pm4_$(basename "$f" .cpp).o"; done
-  for f in $N/cpp/pm4-a8xx/src/*.cpp; do $cxx $inc -c "$f" -o "$o/pm4a8_$(basename "$f" .cpp).o"; done
-  $cxx $inc -c $N/cpp/pm4-a830/src/descriptors_a830.cpp -o $o/pm4a8_descriptors_a830.o
-  $cxx $inc -I$N/cpp/compiler-shim/include -c $N/cpp/compiler-shim/src/compiler_shim.cpp -o $o/shim_compiler_shim.o
+  # The A8xx files include the A740 ones, so in a try all of them go together.
+  pm4=no; for f in $N/cpp/pm4-a740/src/*.cpp; do ! due "$o/pm4_$(basename "$f" .cpp).o" "$f" || pm4=yes; done
+  for f in $N/cpp/pm4-a8xx/src/*.cpp; do ! due "$o/pm4a8_$(basename "$f" .cpp).o" "$f" || pm4=yes; done
+  if [ $pm4 = yes ]; then
+    for f in $N/cpp/pm4-a740/src/*.cpp; do $cxx $inc -c "$f" -o "$o/pm4_$(basename "$f" .cpp).o"; done
+    for f in $N/cpp/pm4-a8xx/src/*.cpp; do $cxx $inc -c "$f" -o "$o/pm4a8_$(basename "$f" .cpp).o"; done
+    $cxx $inc -c $N/cpp/pm4-a830/src/descriptors_a830.cpp -o $o/pm4a8_descriptors_a830.o
+    $cxx $inc -I$N/cpp/compiler-shim/include -c $N/cpp/compiler-shim/src/compiler_shim.cpp -o $o/shim_compiler_shim.o
+  fi
   for f in mtlb_parser bitcode_reader air_metadata air_to_nir ir3_pipeline air_to_nir_cabi air_cache; do
-    $cxx $air -c $N/cpp/air-to-nir/src/$f.cpp -o $o/air_$f.o; done
+    ! due $o/air_$f.o $N/cpp/air-to-nir/src/$f.cpp || $cxx $air -c $N/cpp/air-to-nir/src/$f.cpp -o $o/air_$f.o; done
 } > cxx-build.log 2>&1 || { tail -60 cxx-build.log; exit 1; }
-rm -f libpm4_a740.a libair_to_nir.a
-xcrun ar rcs libpm4_a740.a $o/pm4_*.o $o/pm4a8_*.o $o/shim_*.o
-xcrun ar rcs libair_to_nir.a $o/air_*.o
+rm -rf $out && mkdir -p $out
+rm -f $lib/libpm4_a740.a $lib/libair_to_nir.a
+xcrun ar rcs $lib/libpm4_a740.a $o/pm4_*.o $o/pm4a8_*.o $o/shim_*.o
+xcrun ar rcs $lib/libair_to_nir.a $o/air_*.o
 
 step "link, PAC rewrite, checks"
-out=out; rm -rf $out && mkdir -p $out
-xcrun clang -target $TARGET -isysroot "$SDK_PATH" -O2 -c $N/objc/NativeAdrenoMetalV2/RustPacBoundary.c -o objs/pac.o
-xcrun clang++ -target $TARGET -isysroot "$SDK_PATH" -std=c++20 -O3 -DNDEBUG -fobjc-arc -fno-exceptions \
+xcrun clang -target $TARGET -isysroot "$SDK_PATH" -O2 -c $N/objc/NativeAdrenoMetalV2/RustPacBoundary.c -o $o/pac.o
+! due $o/nmv2.o $N/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm || xcrun clang++ -target $TARGET -isysroot "$SDK_PATH" -std=c++20 -O3 -DNDEBUG -fobjc-arc -fno-exceptions \
   -fno-cxx-exceptions -fno-objc-exceptions -fno-objc-arc-exceptions -fno-rtti -fvisibility-inlines-hidden \
   -fno-objc-msgsend-selector-stubs -Wno-deprecated-declarations \
   -I"$L/src/UniXNU-baldur/package/adreno840" -I$N/schema/include -I$N/objc/NativeAdrenoMetalV2 -I$N/cpp/air-to-nir/include -I$N/cpp/pm4-a740/include \
   -I$N/cpp/pm4-a740/third_party/mesa-registers/generated -I$N/cpp/pm4-a8xx/include \
-  -c $N/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o objs/nmv2.o > $out/objc-compile.txt 2>&1 || { tail -60 $out/objc-compile.txt; exit 1; }
+  -c $N/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm -o $o/nmv2.o > $out/objc-compile.txt 2>&1 || { tail -60 $out/objc-compile.txt; exit 1; }
 rust_a=$N/target/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a
 sysroot=$(rustup run "$RUST" rustc --print sysroot)
 host=$(rustup run "$RUST" rustc -vV | sed -n 's/^host: //p')
@@ -148,11 +173,12 @@ objcopy="$sysroot/lib/rustlib/$host/bin/llvm-objcopy"
 pac_imports="_pthread_create __tlv_atexit _atexit ___cxa_atexit __dyld_register_func_for_add_image __Unwind_Backtrace _dlsym"
 renames=""
 for s in $pac_imports; do w=${s#_}; w=${w#_}; w=${w#_}; renames="$renames --redefine-sym=$s=_nmb_pac_$w"; done
-mkdir -p pac
-"$objcopy" $renames "$rust_a" pac/libnative_metal_v2_ffi.a
+pac=pac; [ "$TRY" != 1 ] || pac=$out/pac
+mkdir -p $pac
+"$objcopy" $renames "$rust_a" $pac/libnative_metal_v2_ffi.a
 nm="${objcopy%/*}/llvm-nm --no-llvm-bc -u -j"
 $nm "$rust_a" 2>/dev/null | sort -u > $out/rust-imports-before.txt
-$nm pac/libnative_metal_v2_ffi.a 2>/dev/null | sort -u > $out/rust-imports.txt
+$nm $pac/libnative_metal_v2_ffi.a 2>/dev/null | sort -u > $out/rust-imports.txt
 left=""
 for s in $pac_imports; do
   w=${s#_}; w=${w#_}; w=${w#_}
@@ -162,13 +188,13 @@ for s in $pac_imports; do
 done
 [ -z "$left" ] || { echo "Rust objects still import unwrapped:$left"; exit 1; }
 echo "PAC import wrappers bound: $(grep -c '^_nmb_pac_' $out/rust-imports.txt || true)"
-libs="libpm4_a740.a libair_to_nir.a pac/libnative_metal_v2_ffi.a"
+libs="$lib/libpm4_a740.a $lib/libair_to_nir.a $pac/libnative_metal_v2_ffi.a"
 for l in $MESA_LIBS; do libs="$libs $B/$l"; done
 bin=$out/NMAdrenoMetal
 # shellcheck disable=SC2046,SC2086
 xcrun clang++ -target $TARGET -isysroot "$SDK_PATH" -bundle -Wl,-undefined,error -Wl,-dead_strip -Wl,-map,$out/link.map \
   -F"$SDK_PATH/System/Library/PrivateFrameworks" -framework IOGPU -framework Metal -framework IOSurface \
-  -framework IOKit -framework Foundation -lz objs/nmv2.o objs/pac.o $libs $(cat rust-native-libs.txt) -o $bin
+  -framework IOKit -framework Foundation -lz $o/nmv2.o $o/pac.o $libs $(cat rust-native-libs.txt) -o $bin
 python3 -I ux/scripts/rust-pac-rewrite.py $bin $out/link.map libnative_metal_v2_ffi.a | tee $out/pac-rewrite.txt
 grep -q ', 0 x30 left' $out/pac-rewrite.txt
 xcrun lipo -archs $bin | grep -qx arm64e

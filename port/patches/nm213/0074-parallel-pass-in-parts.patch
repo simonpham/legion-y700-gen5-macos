@@ -1,0 +1,779 @@
+A parallel pass is recorded by several threads at once
+
+MTLParallelRenderCommandEncoder exists so that several threads can prepare one pass. Ours wrote down every call as a block and replayed them all in
+endEncoding, on one thread: slower than drawing without it (400 draws a pass, tablet: 290,000 draws a second with one thread, 157,000 with four).
+
+Now every encoder it gives out is a real one, with a command buffer of its own that has the same pass open. endEncoding opens the real pass and puts the
+finished commands behind each other (CommandPlan::append_pass_part). What a part noted beside its commands becomes the whole buffer's too: surfaces in use,
+earlier writes it waits for, copies of constants at the commit, its error. Counting visible pixels and pictures of several planes stay with the replay.
+
+An encoder starts with everything at its default, the chip with what the part before left behind: _resetSubEncoderState says it all again, and now also a
+blend color of 0 in an encoder that has noted 0 already.
+
+The core's test compares the bytes of a pass put together from parts with the same pass recorded in one go; the driver's test compares the state every draw
+meets with that of a pass of its own; tools/parttest compares the pictures, 20 kinds.
+
+nm-parallel=0 or NATIVE_METAL_DISABLE_PARALLEL=1: always the replay.
+
+diff -ru a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12925,6 +12925,7 @@
+     NMV2DeviceState *_deviceState; // R13 P0-3: cached state ref (no objc_getAssociatedObject per draw/dispatch)
+     NMV2BackendBox *_backendBox;
+     NMV2CommandQueue *_queue;
++    NMV2CommandBuffer *_partOf;   // baldur: the buffer whose parallel pass this one records a part of; such a part has no queue and is never committed
+     NmV2CommandBatch *_batch;
+     NMV2RenderSlotTable *_renderSlotTable; // Lazily allocated once per CB, reused across render passes
+     BOOL _renderSlotTableInUse;
+@@ -13059,6 +13060,7 @@
+ - (NSMutableDictionary *)userDictionary;
+ - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
+ - (BOOL)_sealCurrentBatchSegment;
++- (void)_takePassPart:(NMV2CommandBuffer *)part;
+ - (BOOL)_recordCommandAccesses:(const std::vector<NMV2CmdPhysAccess> &)accesses
+                     allowSplit:(BOOL)allowSplit
+                    outDidSplit:(BOOL *)outDidSplit;
+@@ -13340,6 +13342,7 @@
+     MTLRenderPassDescriptor *_descriptor;
+     NMV2Lock _lock;
+     NSMutableArray<NMV2DeferredRenderCommandEncoder *> *_subEncoders;
++    NSMutableArray<NMV2RenderCommandEncoder *> *_parts;   // baldur: nil when this pass is recorded and replayed, see nm_v2_pass_in_parts
+     BOOL _ended;
+ }
+ @property(copy, nullable) NSString *label;
+@@ -18637,10 +18640,13 @@
+     const size_t copyBytes = (size_t)std::min<uint64_t>(sz, 262144ULL);
+     const size_t allocBytes = (copyBytes + 63u) & ~((size_t)63u);
+     NMV2DeviceState *st = nm_v2_state(device);
++    // baldur: a part of a parallel pass has no past of its own: who wrote these bytes before is a question for its command buffer, and that one's queue.
++    NMV2CommandBuffer *const whole = cmdBuf->_partOf ? cmdBuf->_partOf : cmdBuf;
+     const BOOL writtenInCurrentBatch =
+-        nm_v2_cb_has_write_to_buffer_in_current_batch(st, cmdBuf, buf, offset, (uint64_t)copyBytes);
++        nm_v2_cb_has_write_to_buffer_in_current_batch(st, cmdBuf, buf, offset, (uint64_t)copyBytes) ||
++        (whole != cmdBuf && nm_v2_cb_has_write_to_buffer_in_current_batch(st, whole, buf, offset, (uint64_t)copyBytes));
+     const BOOL writtenInSameCB =
+-        writtenInCurrentBatch || nm_v2_cb_has_write_to_buffer(st, cmdBuf, buf, offset, (uint64_t)copyBytes);
++        writtenInCurrentBatch || nm_v2_cb_has_write_to_buffer(st, whole, buf, offset, (uint64_t)copyBytes);
+     // W3 G13: a CPU-mapped, owned-coherent, non-aliasable buffer whose UBO slice is dword aligned and
+     // at most 64 KiB can always be staged by a GPU copy into the CB's staging BO (see nm_v2_ubo_stage_on).
+     const BOOL canCoherentGpuBlitStage =
+@@ -18683,21 +18689,21 @@
+     }
+     // #510 P1 #8 + Pass 3 P1 #5: Only defer staging when at least one encoded cross-queue / CPU
+     // event wait is still UNSATISFIED (never fail render-pass draws on already-signaled events!).
+-    if (!needsDeferredStage && cmdBuf && nm_v2_cb_has_unsatisfied_event_wait(cmdBuf)) {
++    if (!needsDeferredStage && nm_v2_cb_has_unsatisfied_event_wait(whole)) {
+         needsDeferredStage = YES;
+     }
+-    if (!writtenInSameCB && !needsDeferredStage && st && st->_dev && buf->_res.token_id != 0 && cmdBuf && cmdBuf->_queue) {
++    if (!writtenInSameCB && !needsDeferredStage && st && st->_dev && buf->_res.token_id != 0 && whole->_queue) {
+         // Collect strictly EARLIER CBs in exact Metal queue order:
+         //   _currentExecutingCB -> _readyToSubmit (stopping at cmdBuf) -> _enqueuedOrder (stopping at cmdBuf).
+         // This never falsely includes CBs enqueued AFTER `cmdBuf` (even if committed early!).
+-        NMV2CommandQueue *q = cmdBuf->_queue;
++        NMV2CommandQueue *q = whole->_queue;
+         NSMutableArray<NMV2CommandBuffer *> *candidates = nil;
+         [q->_queueCond lock];
+         if (q->_currentExecutingCB || q->_readyToSubmit.count > 0 || q->_enqueuedOrder.count > 0) {
+             candidates = [[NSMutableArray alloc] init];
+             BOOL reachedSelf = NO;
+             if (q->_currentExecutingCB) {
+-                if (q->_currentExecutingCB == cmdBuf) {
++                if (q->_currentExecutingCB == whole) {
+                     reachedSelf = YES;
+                 } else {
+                     [candidates addObject:q->_currentExecutingCB];
+@@ -18706,14 +18712,14 @@
+             if (!reachedSelf) {
+                 for (NMV2CommandBuffer *other in q->_readyToSubmit) {
+                     if (!other) continue;
+-                    if (other == cmdBuf) { reachedSelf = YES; break; }
++                    if (other == whole) { reachedSelf = YES; break; }
+                     [candidates addObject:other];
+                 }
+             }
+             if (!reachedSelf) {
+                 for (NMV2CommandBuffer *other in q->_enqueuedOrder) {
+                     if (!other) continue;
+-                    if (other == cmdBuf) break;
++                    if (other == whole) break;
+                     [candidates addObject:other];
+                 }
+             }
+@@ -22676,6 +22682,34 @@
+     return on;
+ }
+ 
++// What every command buffer starts with: one that a queue gives out, and a part of a parallel pass.
++static NMV2CommandBuffer *nm_v2_new_command_buffer(id<MTLDevice> device, NMV2DeviceState *st) {
++    NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
++    cb->_device = device;
++    cb->_deviceState = st;
++    cb->_backendBox = st->_backendBox;
++    cb->_status = MTLCommandBufferStatusNotEnqueued;
++    cb->_retainedReferences = YES;
++    // R7: Lazy-allocate rarely-used per-CB ObjC collections on first insert (nil-safe on all readers),
++    // saving 7 heap alloc + 7 dealloc pairs on every command buffer (~500+ CBs/s).
++    cb->_userDictionary = nil;
++    cb->_scheduledHandlers = nil;
++    cb->_presentedDrawables = nil;
++    cb->_pendingEventWaits = nil;
++    cb->_pendingEventSignals = nil;
++    cb->_segments = nil;
++    cb->_curBatchShadowSyncs = nil;
++    cb->_retainedObjects = [[NSMutableArray alloc] initWithCapacity:32];
++    cb->_lastDirectAccIdx[0] = SIZE_MAX;
++    cb->_lastDirectAccIdx[1] = SIZE_MAX;
++    cb->_lastDirectAccIdx[2] = SIZE_MAX;
++    cb->_lastDirectAccIdx[3] = SIZE_MAX;
++    cb->_waitCond = [[NSCondition alloc] init];
++    cb->_submitDoneAtomic.store(false, std::memory_order_relaxed);
++    cb->_holdTicket.store(0u, std::memory_order_relaxed);   // WB U8
++    return nm_v2_batch_create(st->_dev, &cb->_batch) == NM_V2_OK ? cb : nil;
++}
++
+ @implementation NMV2CommandQueue
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandQueue"; }
+ - (void)_setMaxCommandBufferCount:(NSUInteger)count {   // before the first command buffer
+@@ -23322,35 +23356,14 @@
+                         _label ? _label.UTF8String : "", (unsigned long)_maxCommandBufferCount);
+         dispatch_semaphore_wait(_places, DISPATCH_TIME_FOREVER);
+     }
+-    NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
++    NMV2CommandBuffer *cb = nm_v2_new_command_buffer(_device, st);
++    if (!cb) {
++        if (_places) dispatch_semaphore_signal(_places);
++        return nil;
++    }
+     cb->_places = _places;
+     cb->_holdsPlace.store(_places != nil, std::memory_order_relaxed);
+-    cb->_device = _device;
+-    cb->_deviceState = st;
+-    cb->_backendBox = st->_backendBox;
+     cb->_queue = self;
+-    cb->_status = MTLCommandBufferStatusNotEnqueued;
+-    cb->_retainedReferences = YES;
+-    // R7: Lazy-allocate rarely-used per-CB ObjC collections on first insert (nil-safe on all readers),
+-    // saving 7 heap alloc + 7 dealloc pairs on every command buffer (~500+ CBs/s).
+-    cb->_userDictionary = nil;
+-    cb->_scheduledHandlers = nil;
+-    cb->_presentedDrawables = nil;
+-    cb->_pendingEventWaits = nil;
+-    cb->_pendingEventSignals = nil;
+-    cb->_segments = nil;
+-    cb->_curBatchShadowSyncs = nil;
+-    cb->_retainedObjects = [[NSMutableArray alloc] initWithCapacity:32];
+-    cb->_lastDirectAccIdx[0] = SIZE_MAX;
+-    cb->_lastDirectAccIdx[1] = SIZE_MAX;
+-    cb->_lastDirectAccIdx[2] = SIZE_MAX;
+-    cb->_lastDirectAccIdx[3] = SIZE_MAX;
+-    cb->_waitCond = [[NSCondition alloc] init];
+-    cb->_submitDoneAtomic.store(false, std::memory_order_relaxed);
+-    cb->_holdTicket.store(0u, std::memory_order_relaxed);   // WB U8
+-    if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
+-        return nil;
+-    }
+     const NMV2FramePacingAPI *fpApi = nullptr;
+     if (nm_v2_fp_tracking_active(&fpApi)) {
+         cb->_fpTracked = YES;
+@@ -23877,6 +23890,10 @@
+ }
+ - (void)useResidencySet:(id<MTLResidencySet>)residencySet {
+     if (!residencySet || ![residencySet isKindOfClass:[NMV2ResidencySet class]]) return;
++    if (_partOf) {
++        [_partOf useResidencySet:residencySet];
++        return;
++    }
+     NMV2ResidencySet *rs = (NMV2ResidencySet *)residencySet;
+     if (!nm_v2_seal_writes_enabled()) {
+         [self _useResidencySetNow:rs];
+@@ -26873,6 +26890,79 @@
+     (void)programInfoBuffer; (void)capacity;
+     return [self renderCommandEncoderWithDescriptor:descriptor];
+ }
++// baldur: a parallel pass exists so that several threads can prepare it at once. Ours wrote down every call as a block and replayed them all in endEncoding,
++// on one thread: slower than drawing without it. In parts each encoder it gives out is a real one, with a command buffer of its own that has the same pass
++// open; endEncoding only puts the finished commands behind each other. Counting visible pixels and pictures of several planes need one place for their
++// extra steps and stay with the replay. nm-parallel=0 on the boot line or NATIVE_METAL_DISABLE_PARALLEL=1: always the replay.
++static bool nm_v2_parallel_on(void) {
++    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_PARALLEL", "nm-parallel=0");
++    return on;
++}
++static BOOL nm_v2_pass_in_parts(MTLRenderPassDescriptor *desc) {
++    if (!nm_v2_parallel_on() || desc.visibilityResultBuffer) return NO;
++    for (NSUInteger i = 0; i < 8; ++i) {
++        MTLRenderPassColorAttachmentDescriptor *att = desc.colorAttachments[i];
++        NMV2Texture *t = nm_v2_as_texture(att.texture), *to = nm_v2_as_texture(att.resolveTexture);
++        if ((t && t->_planarPlanes[0]) || (to && to->_planarPlanes[0])) return NO;
++    }
++    return YES;
++}
++// The commands of a part go into the pass open here; what the part noted beside them becomes this buffer's too, and the part itself is kept until the
++// GPU is done, with everything it holds.
++- (void)_takePassPart:(NMV2CommandBuffer *)part {
++    std::vector<NMV2CmdPhysAccess> accesses;
++    accesses.reserve(part->_curBatchDirectAccesses.size());
++    for (const NMV2DirectAccessRecord &d : part->_curBatchDirectAccesses) {
++        NMV2CmdPhysAccess a{};
++        a.range = d.range;
++        a.directToken = d.token;
++        a.isWrite = d.isWrite;
++        accesses.push_back(a);
++    }
++    for (NMV2ShadowSyncEntry *e in part->_curBatchShadowSyncs) {
++        for (const uint32_t flag : {kNMV2ShadowAccessShadowRead, kNMV2ShadowAccessShadowWrite}) {
++            if (!e->_root || (e->_accessFlags & flag) == 0u) continue;
++            NMV2CmdPhysAccess a{};
++            a.shadowRoot = e->_root;
++            a.range = e->_root->_physRange;
++            a.isWrite = (flag == kNMV2ShadowAccessShadowWrite);
++            accesses.push_back(a);
++        }
++    }
++    for (const NmUcEntry &e : part->_ucEntries) {
++        [self _ucCollectSurface:(IOSurfaceRef)e.surface];
++    }
++    NSError *refused = part->_error;
++    if ([self _recordCommandAccesses:accesses allowSplit:NO outDidSplit:nullptr]) {
++        const int32_t rc = nm_v2_batch_append_pass_part(_batch, part->_batch);
++        if (rc != NM_V2_OK) {
++            nm_v2_oslog_err("a part of a parallel pass did not fit into it, rc=%d", rc);
++            if (!refused) refused = nm_make_error(rc, @"nm_v2_batch_append_pass_part failed");
++        }
++    }
++    NMV2_LOCK(self) {
++        if (!_error) _error = refused;
++        _hasLockableWrite |= part->_hasLockableWrite;
++        _hasDirectCaptureWrite |= part->_hasDirectCaptureWrite;
++        _hasSkippedCaptureWrite |= part->_hasSkippedCaptureWrite;
++        _capKeepBits |= part->_capKeepBits;
++        _curBatchHasGpuBufferWrite |= part->_curBatchHasGpuBufferWrite;
++        _diagDrawCount += part->_diagDrawCount;
++        _sharedArenaDirtyBos.insert(_sharedArenaDirtyBos.end(), part->_sharedArenaDirtyBos.begin(), part->_sharedArenaDirtyBos.end());
++        if (part->_curBatchDeferredUboCopies.count > 0) {
++            if (!_curBatchDeferredUboCopies) _curBatchDeferredUboCopies = [[NSMutableArray alloc] init];
++            [_curBatchDeferredUboCopies addObjectsFromArray:part->_curBatchDeferredUboCopies];
++        }
++        if (part->_commitTimeUboCopies.count > 0) {
++            if (!_commitTimeUboCopies) _commitTimeUboCopies = [[NSMutableArray alloc] init];
++            [_commitTimeUboCopies addObjectsFromArray:part->_commitTimeUboCopies];
++        }
++        [_retainedObjects addObject:part];
++    }
++    part->_partOf = nil;
++    nm_v2_batch_destroy(part->_batch);
++    part->_batch = nullptr;
++}
+ - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
+     if (!desc || !_batch) {
+         NMV2_LOCK(self) {
+@@ -26884,6 +26974,14 @@
+     penc->_cmdBuf = self;
+     penc->_descriptor = [desc copy];
+     penc->_subEncoders = [[NSMutableArray alloc] init];
++    if (nm_v2_pass_in_parts(penc->_descriptor)) {
++        // As _nmv2EncodeRenderPass: does, but before the first part asks what this buffer has written.
++        if (_hasGpuCommands && _curBatchHasGpuBufferWrite && nm_v2_seal_writes_enabled()) {
++            if (![self _sealCurrentBatchSegment]) return nil;
++            nm_v2_seal_note(g_nmv2SealPasses);
++        }
++        penc->_parts = [[NSMutableArray alloc] init];
++    }
+     penc->_ended = NO;
+     if (__builtin_expect(nm_v2_commit_wait_on(), 0)) [self _t1EncoderBegan:YES];   // T1 R3a: open until its endEncoding
+     return (id<MTLParallelRenderCommandEncoder>)penc;
+@@ -34988,7 +35086,9 @@
+     _primitiveRestartEnabled = YES;
+     _hasCustomPrimitiveRestartIndex = NO;
+     _primitiveRestartIndex = 0u;
+-    [self setBlendColorRed:0.0f green:0.0f blue:0.0f alpha:0.0f];
++    // Said even if it is 0 here already: a part of a parallel pass starts like that, and the chip still has the color of the part before.
++    memset(_blendColor, 0, sizeof(_blendColor));
++    _blendColorDirty = YES;
+     [self _flushViewportsAndScissors];
+ }
+ 
+@@ -35768,6 +35868,27 @@
+     NMV2DeferredRenderCommandEncoder *sub = nil;
+     NMV2_LOCK_RAW(_lock) {
+         if (_ended) return nil;
++        if (_parts) {
++            NMV2DeviceState *st = _cmdBuf ? nm_v2_state(_cmdBuf->_device) : nil;
++            NMV2CommandBuffer *part = (st && st->_dev) ? nm_v2_new_command_buffer(_cmdBuf->_device, st) : nil;
++            if (!part) return nil;
++            part->_partOf = _cmdBuf;
++            NMV2RenderCommandEncoder *enc = (NMV2RenderCommandEncoder *)[part _nmv2EncodeRenderPass:_descriptor];
++            if (!enc) {
++                NMV2_LOCK(_cmdBuf) {
++                    if (!_cmdBuf->_error) _cmdBuf->_error = part->_error;
++                }
++                return nil;
++            }
++            enc->_singleSampleResolveCount = 0u;   // copies behind the pass are the whole pass's, not a part's
++            if (_parts.count > 0) {
++                // An encoder starts with everything at its default, the hardware with what the part before left behind.
++                [enc _resetSubEncoderState];
++                enc->_hasDrawnInPass = YES;
++            }
++            [_parts addObject:enc];
++            return (id<MTLRenderCommandEncoder>)enc;
++        }
+         sub = [[NMV2DeferredRenderCommandEncoder alloc] init];
+         sub->_device = _cmdBuf ? _cmdBuf->_device : nil;
+         sub->_ops = [[NSMutableArray alloc] init];
+@@ -35820,6 +35941,7 @@
+ }
+ - (void)endEncoding {
+     NSArray<NMV2DeferredRenderCommandEncoder *> *subs = nil;
++    NSArray<NMV2RenderCommandEncoder *> *parts = nil;
+     MTLRenderPassDescriptor *desc = nil;
+     NMV2CommandBuffer *cb = nil;
+     NMV2_LOCK_RAW(_lock) {
+@@ -35827,12 +35949,24 @@
+         _ended = YES;
+         subs = [_subEncoders copy];
+         [_subEncoders removeAllObjects];
++        parts = _parts;
++        _parts = nil;
+         desc = _descriptor;
+         cb = _cmdBuf;
+     }
+     // T1 R3a: open until every path out of here, the replay included, has finished.
+     const NMV2T1EncoderEnd t1End{nm_v2_commit_wait_on() ? cb : nil, YES};
+     if (!cb || !desc) return;
++    if (parts) {
++        NMV2RenderCommandEncoder *pass = (NMV2RenderCommandEncoder *)[cb _nmv2EncodeRenderPass:desc];
++        if (!pass) return;
++        for (NMV2RenderCommandEncoder *part in parts) {
++            [part endEncoding];   // the program has done so; one it forgot still counts
++            [cb _takePassPart:part->_cmdBuf];
++        }
++        [pass endEncoding];
++        return;
++    }
+     NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];
+     if (!realEnc) return;
+     NSUInteger idx = 0;
+diff -ru a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -505,6 +505,8 @@
+ int32_t nm_v2_batch_set_depth_store_action(NmV2CommandBatch *batch, uint32_t store_action);
+ int32_t nm_v2_batch_set_stencil_store_action(NmV2CommandBatch *batch, uint32_t store_action);
+ int32_t nm_v2_batch_end_render_pass(NmV2CommandBatch *batch);
++/* baldur: puts what `part` recorded in its render pass behind the commands of the pass open in `batch`; `part` is empty then */
++int32_t nm_v2_batch_append_pass_part(NmV2CommandBatch *batch, NmV2CommandBatch *part);
+ int32_t nm_v2_batch_bind_render_pipeline(NmV2CommandBatch *batch, const NmV2RenderPipelineDesc *desc);
+ int32_t nm_v2_batch_set_viewport_scissor(NmV2CommandBatch *batch, float origin_x, float origin_y,
+                                          float width, float height, float znear, float zfar,
+diff -ru a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -6475,6 +6475,127 @@
+     }
+ }
+ 
++// baldur: parts of a parallel pass, recorded by several threads and finished in the wrong order, are one pass in which every draw meets the same state
++// as in a pass of its own.
++static void test_parallel_pass_in_parts(id<MTLDevice> dev) {
++    @autoreleasepool {
++        id<MTLCommandQueue> q = [dev newCommandQueue];
++        id<MTLTexture> rt = make_private_rgba8_64(dev);
++        id<MTLFunction> vs = make_reflected_function(dev, @"test_parts_vs", MTLFunctionTypeVertex, YES, 0u, NO);
++        id<MTLFunction> fs = make_reflected_function(dev, @"test_parts_fs", MTLFunctionTypeFragment, YES, NM_A740_SLOT_SAMPLER_BASE, YES);
++        id<MTLRenderPipelineState> p = make_reflected_pipeline(dev, vs, fs);
++        id<MTLBuffer> ib = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
++        id<MTLBuffer> vb = [dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
++        assert(q && rt && p && ib && vb);
++        NmV2Device *rawDev = nullptr;
++        get_ivar_bytes(object_getIvar(ib, class_getInstanceVariable(object_getClass(ib), "_backendBox")), "_dev", &rawDev, sizeof(rawDev));
++        assert(rawDev != nullptr);
++        auto pass = [&](bool first) {
++            MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
++            d.colorAttachments[0].texture = rt;
++            d.colorAttachments[0].loadAction = first ? MTLLoadActionClear : MTLLoadActionLoad;
++            d.colorAttachments[0].storeAction = MTLStoreActionStore;
++            return d;
++        };
++        // The odd parts set what the even ones leave alone.
++        void (^draw)(id<MTLRenderCommandEncoder>, NSUInteger) = ^(id<MTLRenderCommandEncoder> e, NSUInteger k) {
++            [e setRenderPipelineState:p];
++            if (k & 1u) {
++                [e setViewport:(MTLViewport){(double)k, 2, 20, 30, 0.25, 0.75}];
++                [e setScissorRect:(MTLScissorRect){k, 3, 9, 10}];
++                [e setBlendColorRed:0.1f * (float)k green:0.5f blue:0.75f alpha:1.0f];
++                [e setCullMode:MTLCullModeBack];
++                [e setStencilReferenceValue:(uint32_t)k];
++            }
++            for (NSUInteger i = 0; i < 3; ++i) {
++                [e setVertexBuffer:vb offset:256 * (k * 3 + i) atIndex:0];
++                [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16 indexBuffer:ib
++                       indexBufferOffset:(k * 3 + i) * 8 instanceCount:1 baseVertex:0 baseInstance:0];
++            }
++        };
++        struct Drawn { std::map<uint32_t, std::string> state; uint64_t what[2]; };
++        auto read = [&](id<MTLCommandBuffer> cb, uint32_t *passes) {
++            [cb commit];
++            [cb waitUntilCompleted];
++            assert(cb.status == MTLCommandBufferStatusCompleted);
++            std::vector<uint8_t> batch(1u << 20);
++            size_t len = 0;
++            uint64_t gen = 0;
++            assert(nm_v2_host_test_copy_last_frozen_batch(rawDev, batch.data(), batch.size(), &len, &gen) == NM_V2_OK);
++            const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(batch.data());
++            const auto *cmds = reinterpret_cast<const NmCommandRecord *>(batch.data() + hdr->commands_offset);
++            std::vector<Drawn> drawn;
++            Drawn now{};
++            *passes = 0u;
++            for (uint32_t ci = 0; ci < hdr->command_count; ++ci) {
++                const NmCommandRecord &c = cmds[ci];
++                if (c.opcode == NM_CMD_BEGIN_PASS) { ++*passes; now.state.clear(); }
++                if (c.opcode == NM_CMD_SET_VIEWPORT_SCISSOR || c.opcode == NM_CMD_SET_DEPTH_STENCIL_STATE || c.opcode == NM_CMD_SET_BLEND_COLOR ||
++                    c.opcode == NM_CMD_SET_DEPTH_BIAS || c.opcode == NM_CMD_BIND_RENDER_PIPELINE) {
++                    now.state[c.opcode] = std::string((const char *)c.inline_args, sizeof c.inline_args) +
++                        std::string((const char *)batch.data() + hdr->payload_offset + c.payload_offset, c.payload_bytes);
++                }
++                if (c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES) {
++                    now.what[0] = c.inline_args[0];
++                    now.what[1] = c.inline_args[1];
++                    drawn.push_back(now);
++                }
++            }
++            return drawn;
++        };
++        constexpr NSUInteger kParts = 6;
++        std::vector<Drawn> apart;
++        uint32_t passes = 0u;
++        for (NSUInteger k = 0; k < kParts; ++k) {
++            id<MTLCommandBuffer> cb = [q commandBuffer];
++            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(k == 0)];
++            draw(e, k);
++            [e endEncoding];
++            for (const Drawn &d : read(cb, &passes)) apart.push_back(d);
++        }
++        assert(apart.size() == kParts * 3);
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLParallelRenderCommandEncoder> all = [cb parallelRenderCommandEncoderWithDescriptor:pass(true)];
++        id<MTLRenderCommandEncoder> __strong part[kParts];
++        for (auto &e : part) e = [all renderCommandEncoder];
++        // A real encoder, not a list of calls to be repeated later: that is what makes several threads worth it.
++        assert(strcmp(class_getName(object_getClass(part[0])), "NMV2RenderCommandEncoder") == 0);
++        id<MTLRenderCommandEncoder> __strong *parts = part;
++        dispatch_apply(kParts, DISPATCH_APPLY_AUTO, ^(size_t k) {
++            draw(parts[kParts - 1 - k], kParts - 1 - k);
++            if (k != 2) [parts[kParts - 1 - k] endEncoding];   // one is forgotten: the end of the pass ends it
++        });
++        [all endEncoding];
++        std::vector<Drawn> together = read(cb, &passes);
++        assert(passes == 1u);
++        assert(together.size() == apart.size());
++        for (size_t i = 0; i < apart.size(); ++i) {
++            assert(memcmp(together[i].what, apart[i].what, sizeof(apart[i].what)) == 0);
++            assert(apart[i].state.count(NM_CMD_SET_VIEWPORT_SCISSOR) == (i / 3) % 2);   // only what is not the default is said
++            for (const auto &[key, value] : together[i].state) {
++                const auto alone = apart[i].state.find(key);
++                // A pass of its own does not say what is the default; then only what the part before left behind would be wrong.
++                const bool wrong = alone != apart[i].state.end() ? alone->second != value : i >= 3 && apart[i - 3].state.count(key) == 1 && value == together[i - 3].state[key];
++                if (wrong) printf("FAIL: draw %zu meets another state (command %u) than in a pass of its own\n", i, key);
++                assert(!wrong);
++            }
++            for (const auto &[key, value] : apart[i].state) assert(together[i].state.count(key) == 1);
++        }
++        // What one part does wrong is an error of the whole command buffer.
++        id<MTLCommandBuffer> bad = [q commandBuffer];
++        all = [bad parallelRenderCommandEncoderWithDescriptor:pass(true)];
++        id<MTLRenderCommandEncoder> good = [all renderCommandEncoder], wrong = [all renderCommandEncoder];
++        draw(good, 0);
++        SEL mesh = sel_registerName("drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:");
++        ((void (*)(id, SEL, MTLSize, MTLSize, MTLSize))objc_msgSend)(wrong, mesh, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
++        [good endEncoding];
++        [wrong endEncoding];
++        [all endEncoding];
++        assert(bad.error != nil);
++        printf("PASS: test_parallel_pass_in_parts\n");
++    }
++}
++
+ static void test_occlusion_query_validation_dedup_batching_and_lazy_scratch(id<MTLDevice> dev) {
+     @autoreleasepool {
+         id<MTLCommandQueue> q = [dev newCommandQueue];
+@@ -7076,6 +7197,7 @@
+         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
+         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
+         NMV2_RUN_TEST(test_table_pool_holds_three_frames, dev);
++        NMV2_RUN_TEST(test_parallel_pass_in_parts, dev);
+         NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
+         NMV2_RUN_TEST(test_nmx_rb_drain_counts_render_barriers, dev);
+         NMV2_RUN_TEST(test_nmx_seal_writes_before_render_pass, dev);
+diff -ru a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -2590,6 +2590,115 @@
+         self.ops.push(op);
+     }
+ 
++    /// baldur: a part of a parallel render pass, recorded in a plan of its own by another thread: its commands go behind those of the pass open here, in
++    /// the order of the calls. The part opened (and ended) the same pass for itself, that is left out; what it copied before its pass goes before ours.
++    /// `part` gives its commands away. On an error neither plan has changed.
++    pub fn append_pass_part(&mut self, part: &mut CommandPlan) -> Result<(), PlanError> {
++        if self.active_pass_id == 0 {
++            return Err(PlanError::PassNotOpen);
++        }
++        let begins = |ops: &[PlannedOp]| ops.iter().rposition(|o| matches!(o, PlannedOp::BeginPass { .. }));
++        let Some(part_begin) = begins(&part.ops) else {
++            return Err(PlanError::PassNotOpen);
++        };
++        let part_end = match part.ops.last() {
++            Some(PlannedOp::EndPass { .. }) => part.ops.len() - 1,
++            _ => part.ops.len(),
++        };
++        let part_pass = match part.ops[part_begin] {
++            PlannedOp::BeginPass { pass_id, .. } => pass_id,
++            _ => return Err(PlanError::PassNotOpen),
++        };
++        let Some(our_begin) = begins(&self.ops) else {
++            return Err(PlanError::PassNotOpen);
++        };
++        // Counting visible pixels needs one place for the counts, which a part does not have; a part holds one pass and no work of another kind.
++        if !part.pass_visibility.is_empty() || part.oq_scratch.is_some() || part_end < part_begin {
++            return Err(EmitStatus::InvalidArgument.into());
++        }
++        let fits = |op: &PlannedOp, before: bool| -> bool {
++            if let PlannedOp::BlitCopyBuffer { .. } = op {
++                return before;
++            }
++            if let PlannedOp::UseResource { .. } | PlannedOp::ExplicitBarrier { .. } | PlannedOp::FenceSync { .. } = op {
++                return true;
++            }
++            !before
++                && !matches!(
++                    op,
++                    PlannedOp::BeginPass { .. }
++                        | PlannedOp::EndPass { .. }
++                        | PlannedOp::SetVisibilityResult { mode: VisibilityResultMode::Boolean | VisibilityResultMode::Counting, .. }
++                        | PlannedOp::BindComputePipeline { .. }
++                        | PlannedOp::SetComputeBindless { .. }
++                        | PlannedOp::DispatchCompute { .. }
++                        | PlannedOp::DispatchComputeIndirect { .. }
++                        | PlannedOp::BlitFillBuffer { .. }
++                        | PlannedOp::BlitClearTexture { .. }
++                        | PlannedOp::BlitCopyTexture { .. }
++                        | PlannedOp::BlitCopyBufferToTexture { .. }
++                        | PlannedOp::BlitCopyTextureToBuffer { .. }
++                        | PlannedOp::BlitGenerateMipmaps { .. }
++                        | PlannedOp::PresentScanout { .. }
++                        | PlannedOp::PresentDrawable { .. }
++                )
++        };
++        if !part.ops[..part_begin].iter().all(|o| fits(o, true)) || !part.ops[part_begin + 1..part_end].iter().all(|o| fits(o, false)) {
++            return Err(EmitStatus::InvalidArgument.into());
++        }
++
++        // The stores of the part go behind ours; what refers to them moves by as much.
++        let at = self.arenas.mark();
++        let moved = |r: ArenaRange, by: usize| ArenaRange { start: r.start + by as u32, len: r.len };
++        self.arenas.render_pipelines.extend(part.arenas.render_pipelines.iter().map(|p| PlannedRenderPipeline {
++            ext2_bos: moved(p.ext2_bos, at.tokens),
++            ..*p
++        }));
++        self.arenas.viewports.extend_from_slice(&part.arenas.viewports);
++        self.arenas.vb_bindings.extend_from_slice(&part.arenas.vb_bindings);
++        self.arenas.vb_sizes.extend_from_slice(&part.arenas.vb_sizes);
++        self.arenas.vb_attrs.extend_from_slice(&part.arenas.vb_attrs);
++        self.arenas.bytes.extend_from_slice(&part.arenas.bytes);
++        self.arenas.resource_refs.extend_from_slice(&part.arenas.resource_refs);
++        self.arenas.tokens.extend_from_slice(&part.arenas.tokens);
++        let ours = |op: PlannedOp| -> PlannedOp {
++            if let PlannedOp::BindRenderPipeline { pipeline } = op {
++                PlannedOp::BindRenderPipeline { pipeline: pipeline + at.render_pipelines as u32 }
++            } else if let PlannedOp::SetGraphicsBindless { slot, pool, offset, slice_bytes, referenced_resources } = op {
++                PlannedOp::SetGraphicsBindless { slot, pool, offset, slice_bytes, referenced_resources: moved(referenced_resources, at.resource_refs) }
++            } else if let PlannedOp::SetVertexBuffers { bindings, binding_sizes, attrs } = op {
++                PlannedOp::SetVertexBuffers {
++                    bindings: moved(bindings, at.vb_bindings),
++                    binding_sizes: moved(binding_sizes, at.vb_sizes),
++                    attrs: moved(attrs, at.vb_attrs),
++                }
++            } else if let PlannedOp::SetGraphicsConstants { stage, dst_off_vec4s, bytes } = op {
++                PlannedOp::SetGraphicsConstants { stage, dst_off_vec4s, bytes: moved(bytes, at.bytes) }
++            } else if let PlannedOp::SetViewportsScissors { entries } = op {
++                PlannedOp::SetViewportsScissors { entries: moved(entries, at.viewports) }
++            } else {
++                op
++            }
++        };
++        self.ops.reserve(part_end);
++        self.ops.extend(part.ops[part_begin + 1..part_end].iter().map(|&o| ours(o)));
++        if part_begin > 0 {
++            self.ops.splice(our_begin..our_begin, part.ops[..part_begin].iter().map(|&o| ours(o)));
++        }
++        for (tok, access) in part.explicit_leases.iter() {
++            self.explicit_leases.add(tok, access);
++        }
++        if let Some(used) = part.pass_use_resources.remove(&part_pass) {
++            self.pass_use_resources.entry(self.active_pass_id).or_default().extend(used);
++        }
++        part.ops.clear();
++        part.arenas.clear();
++        part.explicit_leases.clear();
++        part.active_pass_id = 0;
++        part.active_pass_desc = None;
++        Ok(())
++    }
++
+     pub fn blit_clear_texture(&mut self, dst: NmResourceToken, clear_rgba_u32: [u32; 4]) {
+         self.explicit_leases.add(dst, ACCESS_WRITE);
+         self.ops.push(PlannedOp::BlitClearTexture {
+@@ -10664,6 +10773,119 @@
+         let small = freeze_allocs(2, &mut warm);
+         let large = freeze_allocs(12, &mut warm);
+         assert_eq!(small, large, "freeze allocations must not grow with draw count");
++    }
++
++    /// What one thread draws in a pass; `seed` makes every part's arguments its own, so that a range pointing into another part's store shows.
++    fn record_part(plan: &mut CommandPlan, t: &Toks, seed: u32) {
++        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: u64::from(seed) * 256, stride: 16, per_instance: false }];
++        let attrs = [VertexAttributeSpec { buffer_index: 0, offset: seed * 4, format: VertexFormat::Float2, dst_regid: 0 }];
++        // Before the pass: a copy of constants another command wrote.
++        plan.blit_copy_buffer_before_active_pass(t.ubo, u64::from(seed) * 512 + 4, t.vb, 32768 + u64::from(seed) * 256, 256);
++        plan.use_resource(t.tex, ACCESS_READ);
++        for d in 0..=seed {
++            let mut pso = pso(t);
++            pso.fs_constlen_vec4s = 4 + seed * 4;
++            let more = [[t.tex, t.vb][seed as usize & 1]];
++            plan.bind_render_pipeline_sds_slice(pso, None, None, None, &more, 0, 0, 0, None).unwrap();
++            plan.set_viewport_and_scissor(
++                ViewportRect { origin_x: 0.0, origin_y: 0.0, width: 256.0, height: 256.0, znear: 0.0, zfar: 1.0 },
++                ScissorRect { x: seed * 16, y: d * 8, width: 64, height: 64 },
++                0,
++            )
++            .unwrap();
++            let view = |i: u32| {
++                let at = (seed * 32 + i * 16) as f32;
++                (
++                    ViewportRect { origin_x: at, origin_y: 0.0, width: 64.0, height: 64.0, znear: 0.0, zfar: 1.0 },
++                    ScissorRect { x: seed * 32 + i * 16, y: 0, width: 64, height: 64 },
++                    i,
++                    0,
++                )
++            };
++            plan.set_viewports_and_scissors_with_flags_slice(&[view(0), view(1)]).unwrap();
++            let refs = [(t.tex, ACCESS_READ), (t.ubo, ACCESS_READ)];
++            plan.set_graphics_bindless_at_iter(0, t.pool, u64::from(seed * 4 + d) * 4096, 4096, refs.iter().take(1 + (seed as usize & 1)).copied())
++                .unwrap();
++            plan.set_graphics_constants_slice(0, 0, &[seed as u8 + 1; 64]).unwrap();
++            plan.set_graphics_constants_slice(4, 0, &[d as u8 + 0x40; 16]).unwrap();
++            plan.set_vertex_buffers_slice(&vb, &[u64::from(4096 + seed * 64)], &attrs).unwrap();
++            plan.draw_primitives(PrimitiveType::TriangleStrip, d * 4, 4 + seed, 1, 0).unwrap();
++        }
++    }
++
++    fn open_pass(plan: &mut CommandPlan, t: &Toks) {
++        let color = [RenderPassAttachment {
++            texture: t.rt,
++            resolve_texture: None,
++            load_action: LoadAction::Clear,
++            store_action: StoreAction::Store,
++            clear_value: [0; 4],
++        }];
++        plan.begin_render_pass_from_parts(&color, None, 256, 256, 1, RenderMode::Gmem, 0, 0, false, 0).unwrap();
++    }
++
++    /// The order of a batch's resource table is that of a hash map: it depends on what came first. Both sides of a comparison start with this plan.
++    fn plan_that_knows_all(t: &Toks) -> CommandPlan {
++        let mut plan = new_plan();
++        for tok in [t.rt, t.vs, t.fs, t.vb, t.ubo, t.pool, t.tex] {
++            plan.use_resource(tok, ACCESS_READ);
++        }
++        plan
++    }
++
++    #[test]
++    fn a_pass_put_together_from_parts_is_the_pass_recorded_in_one_go() {
++        let (reg, t) = setup();
++        let mut whole = plan_that_knows_all(&t);
++        open_pass(&mut whole, &t);
++        for seed in 0..4 {
++            record_part(&mut whole, &t, seed);
++        }
++        whole.end_render_pass().unwrap();
++        let declared = whole.pass_use_resources.clone();
++        let mut cache = CacheOwnershipTracker::default();
++        let expect = whole.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++
++        // The parts come from threads, so they are finished in any order; what counts is the order in which they are put together.
++        let mut parts: Vec<CommandPlan> = (0..4).map(|_| new_plan()).collect();
++        for seed in [2u32, 0, 3, 1] {
++            let part = &mut parts[seed as usize];
++            open_pass(part, &t);
++            record_part(part, &t, seed);
++            part.end_render_pass().unwrap();
++        }
++        let mut plan = plan_that_knows_all(&t);
++        open_pass(&mut plan, &t);
++        for part in &mut parts {
++            plan.append_pass_part(part).unwrap();
++            assert!(part.ops.is_empty() && part.explicit_leases.len() == 0, "a part gives its commands away");
++        }
++        plan.end_render_pass().unwrap();
++        assert_eq!(plan.pass_use_resources, declared, "what the parts declared belongs to the one pass");
++        let mut cache = CacheOwnershipTracker::default();
++        let got = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++        assert_eq!(got.batch_bytes, expect.batch_bytes);
++        assert_eq!(got.leases.len(), expect.leases.len());
++    }
++
++    #[test]
++    fn a_part_that_does_not_fit_changes_nothing() {
++        let (_reg, t) = setup();
++        let mut part = new_plan();
++        open_pass(&mut part, &t);
++        record_part(&mut part, &t, 1);
++        part.end_render_pass().unwrap();
++        let mut plan = new_plan();
++        assert!(plan.append_pass_part(&mut part).is_err(), "no pass is open");
++        open_pass(&mut plan, &t);
++        // A step of another kind behind its pass.
++        part.blit_fill_buffer(t.vb, 0, 64, 0);
++        let (ops, mark, part_ops) = (plan.ops.len(), plan.arenas.mark(), part.ops.len());
++        assert!(plan.append_pass_part(&mut part).is_err());
++        assert_eq!((plan.ops.len(), part.ops.len()), (ops, part_ops));
++        assert_eq!(plan.arenas.mark().bytes, mark.bytes);
++        // Never opened a pass at all.
++        assert!(plan.append_pass_part(&mut new_plan()).is_err());
+     }
+ 
+     #[test]
+diff -ru a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -5835,6 +5835,28 @@
+     })
+ }
+ 
++/// baldur: puts what `part` recorded in its render pass behind the commands of the pass open in `batch`, see `CommandPlan::append_pass_part`.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_append_pass_part(batch: *mut NmV2CommandBatch, part: *mut NmV2CommandBatch) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() || part.is_null() || batch == part {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let (b, p) = unsafe { (&*batch, &*part) };
++        if b.owner_device_id != p.owner_device_id {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        // The batch before its part: a part is never a batch with parts itself.
++        let (Ok(mut plan), Ok(mut part_plan)) = (b.plan.lock(), p.plan.lock()) else {
++            return NM_V2_ERR_FAULT;
++        };
++        match plan.append_pass_part(&mut part_plan) {
++            Ok(()) => NM_V2_OK,
++            Err(_) => NM_V2_ERR_PLAN,
++        }
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_batch_set_color_store_action(
+     batch: *mut NmV2CommandBatch,

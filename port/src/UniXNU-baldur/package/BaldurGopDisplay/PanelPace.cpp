@@ -82,13 +82,14 @@ void publish(void *, wait_result_t)
 }  // namespace
 
 // One caller at a time: PanelTurn.cpp's lock.
-static volatile uint32_t gCount;
+static baldur_pace::Last gLast;
 static uint64_t gLastShown;
-extern "C" uint32_t baldur_pace_count(void) { return __atomic_load_n(&gCount, __ATOMIC_RELAXED); }
+extern "C" uint32_t baldur_pace_count(void) { return gLast.count(); }
+extern "C" uint32_t baldur_pace_last(uint64_t *us) { return gLast.read(us); }
 
 extern "C" void baldur_pace_picture(uint64_t swapped, uint64_t shown, bool apart)
 {
-    (void)__atomic_add_fetch(&gCount, 1, __ATOMIC_RELAXED);
+    gLast.add(microseconds(shown));
     if (baldur_cpu_moved && shown > gLastShown && microseconds(shown - gLastShown) >= 100000) baldur_cpu_moved();   // an animation begins
     gLastShown = shown;
     if (gWanted == ~0u) {

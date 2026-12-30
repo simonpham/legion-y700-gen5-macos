@@ -16,6 +16,8 @@
 // the temperature allows and the memory its top rung, from the first picture on (the display driver's baldur_cpu_moved); an experiment after
 // round 67, where the clocks held high all the time took the small late pictures away. baldur-cpu-ab=<s>: on and off in turns, the GPU's iceland-gpu-burst-busy with it, each with a line about clocks, temperatures and the
 // battery's power.
+// baldur-cpu-chase=1 (sysctl debug.baldur_cpu_chase): higher clocks for as long as they make more pictures (PictureChase.h); 2 to 6: its steps 1 to 5 for as
+// long as pictures come, for measuring. debug.baldur_cpu_pictures says what it does.
 // baldur-cpu-night=1 (sysctl debug.baldur_cpu_night): the two big cores rest while no display is lit (LoadPolicy.h, BigCores).
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -28,6 +30,7 @@
 #include "../BaldurPlatform/Patience.h"
 #include "../BaldurQcom/Scmi.h"
 #include "LoadPolicy.h"
+#include "PictureChase.h"
 
 extern "C" void baldur_cpufreq_start(void);
 extern "C" int32_t iceland_soc_max_temp_deci(void);   // read by the GPU's clock policy
@@ -41,7 +44,10 @@ extern "C" unsigned baldur_idle_level(void) __attribute__((weak_import));
 extern "C" int baldur_idle_power(void) __attribute__((weak_import));
 extern "C" uint32_t baldur_pace_count(void) __attribute__((weak_import));   // BaldurGopDisplay: pictures shown so far
 extern "C" void baldur_memory_start(void);              // BaldurMemory.cpp
-extern "C" void baldur_memory_look(const uint32_t mhz[2], const uint32_t busy[2], bool lit, bool touched, bool moving, bool saving, bool boost, uint8_t floors);
+extern "C" uint32_t baldur_pace_last(uint64_t *us) __attribute__((weak_import));        // the same, and when the last of them came
+extern "C" unsigned native_legacy_refresh_hz(void) __attribute__((weak_import));        // BaldurGopDisplay: the panel's rate
+extern "C" void baldur_memory_look(const uint32_t mhz[2], const uint32_t busy[2], bool lit, bool touched, bool moving, bool saving, bool boost, uint8_t floors,
+                                   uint8_t chase);
 extern "C" volatile uint32_t iceland_pm_lpm;           // macOS's Low Power Mode (BaldurPlatform; else the GPU driver's stand-in, 0)
 extern "C" processor_t cpu_to_processor(int cpu);
 extern "C" bool baldur_dp_live(void);                    // package/BaldurDp: a picture on a monitor
@@ -178,6 +184,9 @@ struct sysctl_oid gBoostOid, gDrawOid;
 
 volatile uint32_t gFloors;                              // debug.baldur_cpu_floors
 struct sysctl_oid gFloorsOid;
+volatile uint32_t gChase;                               // baldur-cpu-chase, debug.baldur_cpu_chase
+struct sysctl_oid gChaseOid, gPicturesOid;
+struct { volatile uint32_t step, rate, tries, helped; } gChased;                // for debug.baldur_cpu_pictures: the worker's last word
 volatile uint32_t gNight;                               // baldur-cpu-night, debug.baldur_cpu_night: the big cores rest while it is dark
 struct sysctl_oid gNightOid;
 
@@ -201,6 +210,17 @@ int drawSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
 
 int boostSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request) { return turn(oid, request, gBoost, 1); }
 int loadSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request) { return turn(oid, request, gLoad, 2); }
+int chaseSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request) { return turn(oid, request, gChase, 1 + baldur_load::kChaseTop); }
+int picturesSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
+{
+    char text[128];
+    const auto get = [](const volatile uint32_t &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); };
+    const uint32_t rate = get(gChased.rate), step = get(gChased.step);
+    const int n = snprintf(text, sizeof text, "step %u of %u (%u %% of the clocks at least), %u.%u pictures a second, tried %u times, helped %u times", step,
+                           baldur_load::kChaseTop, baldur_load::kChase[step <= baldur_load::kChaseTop ? step : 0].percent, rate / 1000, rate / 100 % 10,
+                           get(gChased.tries), get(gChased.helped));
+    return SYSCTL_OUT(request, text, size_t(n) + 1);
+}
 int nightSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request) { return turn(oid, request, gNight, 1); }
 struct sysctl_oid gLoadOid;
 
@@ -218,6 +238,8 @@ void bigCores(bool allowed, bool lit, uint32_t crowd)
 
 struct Load {
     baldur_load::Governor governor[2];
+    baldur_load::Chase chase;
+    uint32_t step;                                       // of the chase, in the last look
     unsigned long long idle[8], at, counted;             // of the last look; counted: when the pictures were
     uint32_t pictures, movedSeen;                        // movedSeen: gMoved at the last look
     unsigned long long movingUntil;                      // a first picture after a pause counts as moving until then
@@ -238,13 +260,14 @@ struct Load {
         const uint64_t passed = t - at;
         const bool usable = known && passed > kSecond / 1000 && passed < kSecond;
         most[0] = most[1] = 0;
-        uint32_t small = 0;
+        uint32_t small = 0, all = 0;
         fresh = t - touched < kSecond;
         if (known && !usable && passed < kSecond) return false;
         for (unsigned n = 0; n < 8; ++n) {
             const uint32_t b = baldur_load::busyOf(idle[n], idleNow[n], passed);
             if (b > most[n >= 6]) most[n >= 6] = b;
             if (n < 6) small += b;
+            all += b;
             idle[n] = idleNow[n];
         }
         crowd = small / 6;
@@ -264,13 +287,26 @@ struct Load {
         const bool boost = __atomic_load_n(&gBoost, __ATOMIC_RELAXED) != 0;
         if (boost && lit && (fresh || moving)) ++boosted;
         const uint8_t floors = uint8_t(__atomic_load_n(&gFloors, __ATOMIC_RELAXED));
+        if (baldur_pace_last && native_legacy_refresh_hz) {
+            const uint32_t mode = __atomic_load_n(&gChase, __ATOMIC_RELAXED);
+            uint64_t shown = 0;
+            const uint32_t p = baldur_pace_last(&shown);
+            step = chase.next({milliseconds() + 1, p, shown, native_legacy_refresh_hz(), all,
+                               mode == 1 && lit && !__atomic_load_n(&iceland_pm_lpm, __ATOMIC_RELAXED)});
+            if (mode > 1) step = moving && lit ? mode - 1 : 0;
+            __atomic_store_n(&gChased.step, step, __ATOMIC_RELAXED);
+            __atomic_store_n(&gChased.rate, chase.rate(), __ATOMIC_RELAXED);
+            __atomic_store_n(&gChased.tries, chase.tries(), __ATOMIC_RELAXED);
+            __atomic_store_n(&gChased.helped, chase.helped(), __ATOMIC_RELAXED);
+        }
         ++looks;
         if (fresh) ++fingers;
         if (moving) ++pictured;
         for (unsigned d = 0; d < 2; ++d) {
             levels[d] += passed * now[d];
             busy[d] += passed * most[d];
-            want[d] = governor[d].next(baldur_load::kShape[d], now[d], {top_[d], allow[d], most[d], lit, fresh, moving, boost, floors});
+            want[d] = governor[d].next(baldur_load::kShape[d], now[d], {top_[d], allow[d], most[d], lit, fresh, moving, boost, floors,
+                                                                                    baldur_load::kChase[step].percent});
         }
         if (now[1] >= allow[1]) top += passed;
         return true;
@@ -416,7 +452,7 @@ void worker(void *, wait_result_t)
                 const uint32_t mhz[2] = {baldur_load::kShape[0].mhz(set[0]), baldur_load::kShape[1].mhz(set[1])};
                 baldur_memory_look(mhz, seen ? gLoads.most : kAll, !rest, seen && gLoads.fresh, seen && gLoads.moving,
                                    __atomic_load_n(&iceland_pm_lpm, __ATOMIC_RELAXED) || now[1] < top[1] / 2, __atomic_load_n(&gBoost, __ATOMIC_RELAXED) != 0,
-                                   uint8_t(__atomic_load_n(&gFloors, __ATOMIC_RELAXED)));
+                                   uint8_t(__atomic_load_n(&gFloors, __ATOMIC_RELAXED)), seen ? baldur_load::kChase[gLoads.step].rung : 0);
             }
             if (seen && gLoads.governed) want[0] = wanted[0], want[1] = wanted[1];
             else if (load && gLoads.known && gLoads.governed)                       // too soon after the last look: as it is, but never above what is allowed
@@ -508,6 +544,12 @@ void baldur_cpufreq_start(void)
     gFloors = floors > 2 ? 2 : floors;
     baldur_switch::publish(gFloorsOid, "baldur_cpu_floors", floorsSysctl, "BaldurCpuFreq: the clocks kept however little there is to do: 0 as always, 1 lower, 2 hardly any",
                            baldur_switch::Who::Screen);
+    uint32_t chase = 0;
+    (void)PE_parse_boot_argn("baldur-cpu-chase", &chase, sizeof(chase));
+    gChase = chase > 1 + baldur_load::kChaseTop ? 0 : chase;
+    baldur_switch::publish(gChaseOid, "baldur_cpu_chase", chaseSysctl, "BaldurCpuFreq: 1 higher clocks for as long as they make more pictures, 2 to 6 always that step",
+                           baldur_switch::Who::Screen);
+    baldur_switch::publishText(gPicturesOid, "baldur_cpu_pictures", picturesSysctl, "BaldurCpuFreq: what debug.baldur_cpu_chase does");
     uint32_t night = 0;
     (void)PE_parse_boot_argn("baldur-cpu-night", &night, sizeof(night));
     gNight = night ? 1 : 0;

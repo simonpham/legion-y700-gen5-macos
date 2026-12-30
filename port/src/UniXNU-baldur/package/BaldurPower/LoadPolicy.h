@@ -26,6 +26,7 @@ struct Look {
     bool lit, touched, moving;          // the panel; a finger within the last second; pictures keep coming
     bool boost = false;                 // baldur-cpu-boost: a finger or pictures take the highest level allowed, at once
     uint8_t floors = 0;                 // debug.baldur_cpu_floors: 0 as always, 1 lower floors, 2 hardly any (by the work alone)
+    uint8_t chase = 0;                  // PictureChase.h: percent of the top level that made more pictures; 0: none
 };
 constexpr uint8_t kFloors[3][4] = {{20, 78, 58, 30}, {20, 50, 30, 15}, {4, 4, 4, 4}};   // percent of the top level: dark, touched, moving, still
 
@@ -34,7 +35,8 @@ inline uint32_t least(const Look &l)
 {
     if (l.boost && l.lit && (l.touched || l.moving)) return l.limit ? l.limit : 1;
     const uint8_t *f = kFloors[l.floors < 3 ? l.floors : 0];
-    const uint32_t percent = !l.lit ? f[0] : l.touched ? f[1] : l.moving ? f[2] : f[3], level = l.top * percent / 100;
+    const uint32_t usual = !l.lit ? f[0] : l.touched ? f[1] : l.moving ? f[2] : f[3], percent = l.lit && l.chase > usual ? l.chase : usual;
+    const uint32_t level = l.top * percent / 100;
     return level ? level : 1;
 }
 

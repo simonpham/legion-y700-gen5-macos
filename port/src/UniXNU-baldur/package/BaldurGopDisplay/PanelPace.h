@@ -9,10 +9,35 @@ typedef void (*baldur_turn_ended)(OSObject *display, const void *request, bool d
 // A picture has just been handed to the panel. swapped: when macOS handed it over (0: not known); apart: turned by a thread of its own.
 extern "C" void baldur_pace_picture(uint64_t swapped, uint64_t shown, bool apart);
 extern "C" uint32_t baldur_pace_count(void);    // pictures shown so far, always counted
+extern "C" uint32_t baldur_pace_last(uint64_t *us);     // the same, and when the last of them came
 
 namespace baldur_pace {
 
 struct Picture {uint64_t us; uint32_t waited, apart;};              // since the machine's start; from the swap to here, 0: not known
+
+// How many there were and when the last one came, always from the same moment: the time that belongs to a number. One writer, any readers.
+class Last {
+    uint64_t us_[2] = {};
+    uint32_t count_ = 0;
+
+public:
+    uint32_t count() const { return __atomic_load_n(&count_, __ATOMIC_ACQUIRE); }
+    void add(uint64_t us)
+    {
+        const uint32_t n = __atomic_load_n(&count_, __ATOMIC_RELAXED) + 1;
+        __atomic_store_n(&us_[n & 1], us, __ATOMIC_RELAXED);
+        __atomic_store_n(&count_, n, __ATOMIC_RELEASE);
+    }
+    uint32_t read(uint64_t *us) const
+    {
+        for (;;) {
+            const uint32_t n = count();
+            *us = __atomic_load_n(&us_[n & 1], __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (count() == n) return n;                             // one more, and the next may be writing over this place
+        }
+    }
+};
 
 // One writer (the thread that draws), one reader.
 struct Ring {

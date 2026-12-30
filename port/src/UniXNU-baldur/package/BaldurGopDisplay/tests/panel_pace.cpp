@@ -32,6 +32,15 @@ int main()
     }
     writer.join();
     CHECK(seen + gone == kMany);
+    {   // a number and its time always belong together
+        static Last last;
+        uint64_t us = 1;
+        CHECK(last.read(&us) == 0 && us == 0);
+        std::thread adds([] { for (uint64_t i = 1; i <= kMany; ++i) last.add(i * 7); });
+        for (uint32_t k = 0; k < kMany;) { k = last.read(&us); CHECK(us == uint64_t(k) * 7); }
+        adds.join();
+        CHECK(last.count() == kMany);
+    }
     uint32_t n[5];
     const auto is = [&](const char *t) { return command(t, uint32_t(strlen(t)), "tap", n, 3); };
     CHECK(command("drag 1 2 3 4 5000\n", 18, "drag", n, 5) && n[0] == 1 && n[3] == 4 && n[4] == 5000 && !command("drag 1 2 3 4", 12, "drag", n, 5) && !command("tap 1 2 3", 9, "drag", n, 5));

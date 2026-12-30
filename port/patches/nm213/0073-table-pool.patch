@@ -1,0 +1,131 @@
+The binding tables of a frame with many draws came from the kernel every time
+
+Every draw that changes a binding writes a table of its own. A sampler lies at place 160 of it, so that is 10 to 11 KB a draw: 44 MB for a frame of
+4,000 draws, and two or three frames are under way. The pool for used pieces held 32 MB and let 64 pieces of 1 MB wait for the chip. All the rest went
+back to the kernel and was allocated and mapped anew for every frame: tools/threadtest 4000 draws, 62 % of the drawing thread's time in two kernel calls.
+
+The pool takes 256 MB, and 256 pieces may wait. It is not more memory than such a program had in use anyway: 1.5 s after their last use the pieces
+go, and at once when memory is short. WindowServer keeps its 16 MB. On the tablet, 4,000 draws a frame: 168,000 -> 383,000 draws a second.
+
+Also: taking a slice of a table looked up the device through a weak reference, a lock that all threads share. Now only when the direct one is missing.
+
+nm-table-pool=0 or NATIVE_METAL_DISABLE_TABLE_POOL=1: 32 MB and 64 pieces.
+
+diff -ru a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4465,9 +4465,20 @@
+ static constexpr NSUInteger kNMV2MaxVertexStride = 4095u;
+ static constexpr uint64_t kNMV2DescArenaChunkBytesWs = 1024ULL * 1024ULL;
+ static constexpr uint64_t kNMV2DescArenaChunkBytesClient = 1024ULL * 1024ULL;
++// baldur: every draw that changes a binding writes a table of its own, and a sampler lies at place 160 of it: 10 to 11 KB a draw, 44 MB for a
++// frame of 4,000 draws. With two or three frames under way the 32 MB of this pool were gone at once: the rest went to the kernel and came back
++// for every frame, a third of the time in which the program draws. Now 256 MB fit, and as many 1 MB pieces may wait for the GPU. It is not more
++// memory than such a program had in use anyway: 1.5 s after their last use the pieces go, and at once when memory is short.
++// nm-table-pool=0 on the boot line or NATIVE_METAL_DISABLE_TABLE_POOL=1: 32 MB and 64 pieces.
++static bool nm_v2_table_pool_enabled(void) {
++    static const bool enabled = !nm_v2_is_window_server_proc() && nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_TABLE_POOL", "nm-table-pool=0");
++    return enabled;
++}
+ static inline uint64_t nm_v2_transient_pool_max_bytes(void) {
+-    return nm_v2_is_window_server_proc() ? kNMV2TransientPoolMaxTotalBytesWs : kNMV2TransientPoolMaxTotalBytesClient;
++    if (nm_v2_is_window_server_proc()) return kNMV2TransientPoolMaxTotalBytesWs;
++    return nm_v2_table_pool_enabled() ? 256ULL * 1024ULL * 1024ULL : kNMV2TransientPoolMaxTotalBytesClient;
+ }
++static inline size_t nm_v2_transient_pool_max_pending(void) { return nm_v2_table_pool_enabled() ? 256u : kNMV2PendingSharedTransientMax; }
+ static inline uint64_t nm_v2_data_arena_chunk_bytes(void) {
+     return nm_v2_is_window_server_proc() ? kNMV2DataArenaChunkBytesWs : kNMV2DataArenaChunkBytesClient;
+ }
+@@ -5066,7 +5077,7 @@
+         uint64_t retryDeadline = 0ULL;
+         NMV2_LOCK(self) {
+             if (epoch == _transientBoPoolEpoch &&
+-                _pendingSharedTransientBos.size() < kNMV2PendingSharedTransientMax) {
++                _pendingSharedTransientBos.size() < nm_v2_transient_pool_max_pending()) {
+                 _pendingSharedTransientBos.emplace_back(res, epoch);
+                 _hasPendingSharedTransientBos.store(true, std::memory_order_release);
+                 queued = YES;
+@@ -5177,7 +5188,7 @@
+         }
+         for (const auto &it : stillBusy) {
+             if (it.second == _transientBoPoolEpoch &&
+-                _pendingSharedTransientBos.size() < kNMV2PendingSharedTransientMax) {
++                _pendingSharedTransientBos.size() < nm_v2_transient_pool_max_pending()) {
+                 _pendingSharedTransientBos.push_back(it);
+                 const uint64_t retry500 = (nowNs <= UINT64_MAX - 500ULL * 1000ULL * 1000ULL)
+                     ? (nowNs + 500ULL * 1000ULL * 1000ULL) : UINT64_MAX;
+@@ -24771,7 +24782,8 @@
+     uint64_t *outOffset) {
+     if (outChunk) *outChunk = nil;
+     if (outOffset) *outOffset = 0ULL;
+-    if (!cb || allocBytes == 0 || allocBytes > SIZE_MAX - 63u || !cb->_device) return NO;
++    // baldur: the strong reference first. _device is weak, and loading it takes Objective-C's lock for that object, twice a draw in every thread.
++    if (!cb || allocBytes == 0 || allocBytes > SIZE_MAX - 63u || (!cb->_deviceState && !cb->_device)) return NO;
+     const size_t sliceBytes = (allocBytes + 63u) & ~((size_t)63u);
+     // R15-5 fast path: per-CB adaptive sub-bump block (4 KiB first refill -> 16 KiB subsequent
+     // refills), eliminating `_sharedArenaLock`, `@synchronized(cb)`, `objc_msgSend`, and ARC
+@@ -24874,7 +24886,7 @@
+     uint64_t *outOffset) {
+     if (outChunk) *outChunk = nil;
+     if (outOffset) *outOffset = 0ULL;
+-    if (!cb || poolBytes == 0 || poolBytes > SIZE_MAX - 63u || !cb->_device) return NO;
++    if (!cb || poolBytes == 0 || poolBytes > SIZE_MAX - 63u || (!cb->_deviceState && !cb->_device)) return NO;
+     // R15-2: A740 SP_*_BINDLESS_BASE / FDL6_TEX_CONST_DWORDS requires 64-byte alignment
+     // (hardware-verified against Mesa Turnip `tu_cmd_buffer.cc` & `a6xx.xml.h`).
+     const size_t descAlign = nm_v2_desc_page_align_enabled() ? 4096u : 64u;
+@@ -43564,6 +43576,20 @@
+ extern "C" BOOL nm_v2_host_test_texture_pack_a740_desc(id<MTLTexture> tex, uint32_t outDwords[16]) {
+     if (![(id)tex isKindOfClass:[NMV2Texture class]] || !outDwords) return NO;
+     return [(NMV2Texture *)tex _packA740Descriptor:outDwords];
++}
++
++// baldur: draws with a table each, as many pieces of memory as they fill; how many of them the pool did not have.
++extern "C" uint64_t nm_v2_host_test_table_pieces(id<MTLDevice> device, NSUInteger pieces) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    const uint64_t before = st->_diagTransientPoolMisses.load(std::memory_order_relaxed);
++    @autoreleasepool {
++        NSMutableArray *held = [NSMutableArray array];
++        for (NSUInteger i = 0; i < pieces; ++i) {
++            uint64_t off = 0;
++            [held addObject:[st _allocSharedArenaSliceForDevice:device isDesc:YES sliceBytes:(size_t)nm_v2_desc_arena_chunk_bytes() outOffset:&off]];
++        }
++    }
++    return st->_diagTransientPoolMisses.load(std::memory_order_relaxed) - before;
+ }
+ 
+ extern "C" void nm_v2_host_test_owned_pool_stats(id<MTLDevice> device,
+diff -ru a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -216,6 +216,7 @@
+ extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs, void (^acquired)(void));
+ extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf);
+ extern "C" const void *nm_v2_host_test_shared_desc_arena_ptr(id<MTLDevice> device);
++extern "C" uint64_t nm_v2_host_test_table_pieces(id<MTLDevice> device, NSUInteger pieces);
+ extern "C" int32_t nm_v2_host_test_poll_device_status(id<MTLDevice> device, NmV2DeviceStatus *outStatus);
+ extern "C" int32_t nm_v2_host_test_set_kernel_status(id<MTLDevice> device, uint64_t faults, uint64_t suspends);
+ extern "C" int32_t nm_v2_host_test_lose_next_submit(id<MTLDevice> device);
+@@ -3927,6 +3928,15 @@
+ // nothing is counted as re-initialised.
+ // baldur (0072): the depth target is not wiped when it is made but before the first job sees it, so a pass loads it before its bytes are
+ // read, and it is not in the counts. NATIVE_METAL_DISABLE_RT_POOL=1: wiped when it is made, and counted.
++// baldur: 44 pieces of 1 MB are the tables of a frame of 4,000 draws, 132 those of three frames under way. The second time none may come from the kernel.
++static void test_table_pool_holds_three_frames(id<MTLDevice> dev) {
++    (void)nm_v2_host_test_table_pieces(dev, 132);
++    const uint64_t missing = nm_v2_host_test_table_pieces(dev, 132);
++    if (missing > 1) printf("FAIL: %llu of 132 pieces were not in the pool\n", (unsigned long long)missing);
++    assert(missing <= 1);   // the one that is open now belongs to nobody yet
++    printf("PASS: test_table_pool_holds_three_frames\n");
++}
++
+ static void test_prst_pool_reinit_zeroes_recycled_textures(id<MTLDevice> dev) {
+     const char *offEnv = getenv("NATIVE_METAL_DISABLE_POOL_REINIT");
+     const bool reinitOff = (offEnv != nullptr && offEnv[0] == '1');
+@@ -7065,6 +7075,7 @@
+         NMV2_RUN_TEST(test_iosurface_written_while_another_texture_reads_it, dev);
+         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
+         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
++        NMV2_RUN_TEST(test_table_pool_holds_three_frames, dev);
+         NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
+         NMV2_RUN_TEST(test_nmx_rb_drain_counts_render_barriers, dev);
+         NMV2_RUN_TEST(test_nmx_seal_writes_before_render_pass, dev);

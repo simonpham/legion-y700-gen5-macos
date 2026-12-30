@@ -85,6 +85,17 @@ int main()
         busy.floors = 2;
         CHECK(g.next(baldur_load::kShape[0], 1, busy) == 27);
     }
+    {   // the chase's step is a floor like the others: the higher of the two, never above what the temperature allows, and nothing in the dark
+        Look l{26, 26, 100, true, false, true, false, 1, 86};
+        CHECK(baldur_load::least(l) == 26 * 86 / 100);
+        l.chase = 20;
+        CHECK(baldur_load::least(l) == 26 * 30 / 100);
+        l.chase = 100, l.limit = 12;
+        Governor g;
+        CHECK(g.next(kShape[1], 5, l) == 12);
+        l.lit = false;
+        CHECK(baldur_load::least(l) == 26 * 20 / 100);
+    }
     // the boost: a finger or pictures take the limit at once, nothing else changes
     {
         Life c{1, 26, 5, {}};

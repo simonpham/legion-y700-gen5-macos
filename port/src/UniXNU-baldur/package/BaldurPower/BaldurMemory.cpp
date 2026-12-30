@@ -22,7 +22,8 @@
 #include "MemoryPolicy.h"
 
 extern "C" void baldur_memory_start(void);
-extern "C" void baldur_memory_look(const uint32_t mhz[2], const uint32_t busy[2], bool lit, bool touched, bool moving, bool saving, bool boost, uint8_t floors);
+extern "C" void baldur_memory_look(const uint32_t mhz[2], const uint32_t busy[2], bool lit, bool touched, bool moving, bool saving, bool boost, uint8_t floors,
+                                   uint8_t chase);
 extern "C" uint32_t baldur_memory_mhz(void);
 extern "C" bool baldur_memory_rest(bool rest, uint32_t *address, uint32_t *word);
 extern "C" bool baldur_dp_live(void) __attribute__((weak_import));             // BaldurDp: a picture on the monitor
@@ -310,7 +311,8 @@ bool baldur_memory_rest(bool rest, uint32_t *address, uint32_t *word)
     return false;
 }
 
-void baldur_memory_look(const uint32_t mhz[2], const uint32_t busy[2], bool lit, bool touched, bool moving, bool saving, bool boost, uint8_t floors)
+void baldur_memory_look(const uint32_t mhz[2], const uint32_t busy[2], bool lit, bool touched, bool moving, bool saving, bool boost, uint8_t floors,
+                        uint8_t chase)
 {
     static uint32_t before;
     static uint64_t turn;
@@ -332,7 +334,8 @@ void baldur_memory_look(const uint32_t mhz[2], const uint32_t busy[2], bool lit,
     }
     const uint32_t bandwidth = traffic(now);
     if (!gTold.begun) gTold.begun = now;
-    const baldur_memory::Look look = {{mhz[0], mhz[1]}, {busy[0], busy[1]}, bandwidth, lit, touched, moving, saving, boost, floors, base || gTaken, baldur_dp_live && baldur_dp_live()};
+    const baldur_memory::Look look = {{mhz[0], mhz[1]}, {busy[0], busy[1]}, bandwidth, lit, touched, moving, saving, boost, floors, base || gTaken, baldur_dp_live && baldur_dp_live(),
+                                      chase};
     uint32_t want = gGovernor.next(look);
     if (mode == 3) want = baldur_memory::kTop;
     if (mode == 1 && !gTaken) want = 0;

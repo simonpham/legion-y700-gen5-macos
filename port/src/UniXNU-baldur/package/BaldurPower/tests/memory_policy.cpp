@@ -93,6 +93,15 @@ int main()
     CHECK(rungAt(kBig, 614) == 1 && rungAt(kBig, 615) == 2 && rungAt(kBig, 4366) == kTop && rungAt(kSmall, 3628) == 6 && rungAt(kSmall, 340) == 1);
 
     const Look rest = {{700, 700}, {50, 50}, 100, true, false, false, false};
+    {   // the chase's rung is a least one, and nothing in the dark or beyond what heat allows
+        Look c = rest;
+        c.chase = 7;
+        CHECK(settle(c) == 7);
+        c.saving = true;
+        CHECK(settle(c) == 5);
+        c.saving = false, c.lit = false;
+        CHECK(settle(c) == 0);
+    }
     CHECK(settle(rest) == 0);
     Look l = rest;
     l.moving = true; CHECK(settle(l) == 3);

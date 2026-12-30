@@ -1,5 +1,6 @@
 // tools/texspy: which textures and buffers does a program make while it runs, how often, how long does the driver take for one, and how long do commit and waitUntilScheduled take? A library to load into the program:
-//   DYLD_INSERT_LIBRARIES=~/.y700/texspy.dylib PROGRAM         writes to stderr, or to the file in TEXSPY_OUT, every 5 s: a line for each kind with calls, ms for one, MB a second
+//   DYLD_INSERT_LIBRARIES=~/.y700/texspy.dylib PROGRAM         writes to stderr, or to the file in TEXSPY_OUT, every 5 s: the pictures a second and the longest
+// gap between two (CAMetalLayer's nextDrawable; a program without that layer, as Flutter's, waits until scheduled once a picture), then a line for each kind with calls, ms for one, MB a second
 // TEXSPY_BONJOUR=1: DNSServiceProcessResult returns at once while there is no reply yet (a game whose Bonjour plugin waits for it on the main thread stands still until
 // somebody has answered macOS's question about the local network; the permission itself stays as it is).
 // Build: clang -dynamiclib -O1 -fobjc-arc -arch arm64 -arch arm64e -mmacosx-version-min=12.0 -framework Foundation -framework Metal texspy.m -o texspy.dylib
@@ -40,14 +41,21 @@ static id newBuffer(id self, SEL sel, NSUInteger length, MTLResourceOptions o)
     note([NSString stringWithFormat:@"buffer up to %lu KB, options %lu", (unsigned long)(size >> 10), (unsigned long)o], ms, (double)length);
     return b;
 }
+static double gLast, gGap; static unsigned gPictures; static bool gLayer;
+static void picture(double at) { os_unfair_lock_lock(&gLock); if (gLast > 0 && at - gLast > gGap) gGap = at - gLast; gLast = at; ++gPictures; os_unfair_lock_unlock(&gLock); }
+static id (*gDrawable)(id, SEL);
+static id drawable(id self, SEL sel) { const double from = now(); id d = gDrawable(self, sel); const double at = now(); gLayer = true; note(@"nextDrawable", at - from, 0); picture(at); return d; }
 static void (*gCommit)(id, SEL); static void commit(id self, SEL sel) { const double from = now(); gCommit(self, sel); note(@"commit", now() - from, 0); }
-static void (*gScheduled)(id, SEL); static void scheduled(id self, SEL sel) { const double from = now(); gScheduled(self, sel); note(@"waitUntilScheduled", now() - from, 0); }
+static void (*gScheduled)(id, SEL); static void scheduled(id self, SEL sel) { const double from = now(); gScheduled(self, sel); const double at = now(); note(@"waitUntilScheduled", at - from, 0); if (!gLayer) picture(at); }
 static void tell(void)
 {
+    static double since; const double at = now();
+    os_unfair_lock_lock(&gLock); const unsigned pictures = gPictures; const double gap = gGap; gPictures = 0; gGap = 0; os_unfair_lock_unlock(&gLock);
     os_unfair_lock_lock(&gLock); NSDictionary *seen = gSeen; gSeen = [NSMutableDictionary dictionary]; os_unfair_lock_unlock(&gLock);
     NSArray *kinds = [seen keysSortedByValueUsingComparator:^(NSArray *a, NSArray *b) { return [b[1] compare:a[1]]; }];
     double ms = 0; for (NSArray *a in seen.allValues) ms += [a[1] doubleValue];
     fprintf(gOut, "== texspy: 5 s, %.0f ms of them in %lu kinds of calls\n", ms, (unsigned long)seen.count);
+    fprintf(gOut, "%.1f frames/s, longest gap %.1f ms\n", since > 0 ? pictures * 1000 / (at - since) : pictures / 5.0, gap); since = at;
     NSUInteger n = 0; for (NSString *k in kinds) { NSArray *a = seen[k]; if (++n > 24) break;
         fprintf(gOut, "%7.1f ms  %5.0f calls  %6.3f ms each, %6.2f at most  %7.1f MB/s  %s\n", [a[1] doubleValue], [a[0] doubleValue], [a[1] doubleValue] / [a[0] doubleValue], [a[3] doubleValue], [a[2] doubleValue] / 5e6, k.UTF8String); }
     fflush(gOut);
@@ -57,7 +65,8 @@ __attribute__((constructor)) static void begin(void)
 {
     @autoreleasepool {
         const char *path = getenv("TEXSPY_OUT"); gOut = path ? fopen(path, "w") : NULL; if (!gOut) gOut = stderr;
-        gSeen = [NSMutableDictionary dictionary]; id<MTLDevice> d = MTLCreateSystemDefaultDevice(); if (!d) return;
+        gSeen = [NSMutableDictionary dictionary]; Class layer = NSClassFromString(@"CAMetalLayer"); if (layer) take(layer, @selector(nextDrawable), (IMP)drawable, (IMP *)&gDrawable);
+        id<MTLDevice> d = MTLCreateSystemDefaultDevice(); if (!d) return;
         take(object_getClass(d), @selector(newTextureWithDescriptor:), (IMP)newTexture, (IMP *)&gTexture);
         take(object_getClass(d), @selector(newBufferWithLength:options:), (IMP)newBuffer, (IMP *)&gBuffer);
         id<MTLCommandBuffer> cb = [[d newCommandQueue] commandBuffer];

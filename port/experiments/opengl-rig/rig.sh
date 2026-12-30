@@ -1,6 +1,6 @@
 #!/bin/bash
 # The rig: our Metal plug-in, with its mock transport as an Adreno 840, under Apple's own OpenGL renderer on this Mac.
-#   rig.sh build             builds it from work/nm (tools/build-nm-bundle.sh) into /private/tmp (about a minute, no network)
+#   rig.sh build             builds it from work/nm (NM_WORK: another folder, tools/build-nm-bundle.sh) into /private/tmp (about a minute, no network)
 #   rig.sh run PROGRAM ...   runs PROGRAM (arm64e, not hardened) in it. RIG_RD=PATH keeps every packet stream as PATH-N.rd for pm4look.py
 # Calls, shader compiles and packets are real; nothing is drawn. Needs Rust 1.98.0 and the results of tools/build-nm-bundle.sh in work/nm.
 set -euo pipefail
@@ -31,7 +31,7 @@ for s in _pthread_create __tlv_atexit _atexit ___cxa_atexit __dyld_register_func
   w=${s#_}; w=${w#_}; w=${w#_}; names+=("--redefine-sym=$s=_nmb_pac_$w"); done
 "$sysroot/lib/rustlib/$host/bin/llvm-objcopy" "${names[@]}" cargo/arm64e-apple-darwin/release/libnative_metal_v2_ffi.a pac/libnative_metal_v2_ffi.a
 SDK=$(xcrun --sdk macosx --show-sdk-path)
-inc="-Inm/schema/include -Inm/objc/NativeAdrenoMetalV2 -Inm/cpp/air-to-nir/include -Inm/cpp/pm4-a740/include -Inm/cpp/pm4-a740/third_party/mesa-registers/generated -Inm/cpp/pm4-a8xx/include"
+inc="-Inm/schema/include -Inm/objc/NativeAdrenoMetalV2 -Inm/cpp/air-to-nir/include -Inm/cpp/pm4-a740/include -Inm/cpp/pm4-a740/third_party/mesa-registers/generated -Inm/cpp/pm4-a8xx/include -I$L/src/UniXNU-baldur/package/adreno840"   # the last: PackedPicture.h, shared with the kernel
 cxx="xcrun clang++ -target arm64e-apple-macos27.0 -isysroot $SDK -std=c++20 -fobjc-arc $inc"
 $cxx -O1 -g -DNM_V2_HOST_TEST=1 -fno-exceptions -fno-cxx-exceptions -fno-objc-exceptions -fno-objc-arc-exceptions -fno-rtti -fvisibility-inlines-hidden \
   -fno-objc-msgsend-selector-stubs -Wno-deprecated-declarations -DIOConnectCallScalarMethod=rig_IOConnectCallScalarMethod -c $F -o front.o
@@ -45,6 +45,7 @@ xcrun clang++ -target arm64e-apple-macos27.0 -isysroot "$SDK" -dynamiclib -Wl,-d
 python3 -I "$NMW/ux/scripts/rust-pac-rewrite.py" librig.dylib link.map libnative_metal_v2_ffi.a
 codesign --force --sign - librig.dylib
 xcrun clang -target arm64e-apple-macos14.0 -isysroot "$SDK" -O1 -w "$here/gl-wide.c" -o gl-wide -framework OpenGL
+xcrun clang -target arm64e-apple-macos14.0 -isysroot "$SDK" -O1 -fobjc-arc -Wno-deprecated-declarations "$here/answers.m" -o answers -framework Foundation -framework Metal -framework OpenGL
 xcrun clang -target arm64e-apple-macos14.0 -isysroot "$SDK" -O1 -fobjc-arc "$L/src/UniXNU-baldur/package/BaldurDesktop/gl/baldur-gl-window.m" -o gl-window \
   -framework AppKit -framework Foundation -framework OpenGL
 echo "rig: $W/librig.dylib, exercises: $W/gl-wide, $W/gl-window"

@@ -8,6 +8,9 @@ real; nothing is drawn, because there is no Adreno. That is enough to find missi
     bash experiments/opengl-rig/rig.sh build
     bash experiments/opengl-rig/rig.sh run /private/tmp/baldur-gl-rig/gl-wide      # 41 features of OpenGL 2.1 to 4.1
     bash experiments/opengl-rig/rig.sh run /private/tmp/baldur-gl-rig/gl-window    # two windows for four seconds
+    bash experiments/opengl-rig/rig.sh run /private/tmp/baldur-gl-rig/answers      # what Apple's renderer calls and our objects don't answer
+
+A driver in another folder: `NM_WORK=work/nm213`, as for `tools/build-nm-bundle.sh`.
 
 | file | what it is |
 | --- | --- |
@@ -15,6 +18,7 @@ real; nothing is drawn, because there is no Adreno. That is enough to find missi
 | `rig-window.cpp` | the kernel's part of a window: which surface belongs to which drawable |
 | `rig-only-mock-emits-packets.patch` | only for the rig: the mock transport stops before the packets |
 | `gl-wide.c` | the features, each in a process of its own |
+| `answers.m` | the renderer's methods, held against our objects and this Mac's own |
 | `hang.c`, `pm4look.py` | a program that hangs, for the rig itself; a look into the packet streams `RIG_RD=PATH` leaves behind |
 
 `gl-window` is `package/BaldurDesktop/gl/baldur-gl-window.m` of the board repository; with `--colours` and without the rig it checks a real GPU.

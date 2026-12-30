@@ -66,8 +66,17 @@ MiaM1ku's v0.2.5 (0a96f51) adds the same parts for its older plug-in. There was 
 
 ## Slow, but should work
 
-- Geometry and tessellation shaders, transform feedback, `textureQueryLod`, line stipple, polygon mode "point": the renderer does these on the processors. Our shader compiler lacks vertex input for compute shaders and the LOD query.
+- Geometry and tessellation shaders, transform feedback, `textureQueryLod`, line stipple, polygon mode "point": the renderer does these on the processors. Our shader compiler lacks vertex input for compute shaders. It has the LOD query since nm213/0063, for pixel shaders.
 - One small compute job more per draw: the renderer puts the vertices in OpenGL's order itself, because our vendor name selects its NVIDIA table.
+
+## The driver of 30 December, in the rig
+
+- `gl-wide`: 41 of 41, as before.
+- `answers` (new) compares what Apple's renderer calls with what our objects answer. Of 359 methods 7 are missing. Each of them is only reached on the way for Apple's own chips, or
+  after the renderer has asked whether it is there.
+- **Methods that are there and do nothing**, although the renderer calls them: `setPointSize:`, `setLineWidth:`, `setSampleCoverage:`, `setSampleCoverageInvert:`, `setSampleMask:`,
+  `setSamplePositions:count:`, `setProvokingVertexMode:`, `setDepthStencilWriteDisabled:`. None of them can crash. Each can show as a wrong picture: points of the wrong size, smooth
+  edges that are missing, a flat colour from the wrong corner. Which of them a game notices is open.
 
 ## First run on the tablet
 

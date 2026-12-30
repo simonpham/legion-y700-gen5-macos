@@ -2447,6 +2447,48 @@ void run10(unsigned mode) {
 
 IOService *gAccelerator;
 
+void nameChip(IOService *service) {
+    static constexpr uint32_t kQualcommVendorId = 0x5143u;
+    if (OSData *vid = OSData::withBytes(&kQualcommVendorId, sizeof kQualcommVendorId)) {
+        service->setProperty("vendor-id", vid);
+        vid->release();
+    }
+    if (OSData *did = OSData::withBytes(&gDeviceInfo.chip_id, sizeof gDeviceInfo.chip_id)) {
+        service->setProperty("device-id", did);
+        did->release();
+    }
+}
+
+// What the accelerator hangs below. baldur-sgx=1: the chip as a Mac has it, an AppleARMIODevice of the type "sgx". Unreal Engine looks for exactly that and
+// for the accelerator below it, and crashes at its start when there is none (tools/gpufind looks the same way). The class is Apple's own, from
+// AppleARMPlatform. No Apple driver can start on this one: its getResources() fails without registers of its own or an Apple bus above it.
+// Default 0 until it has run: the platform itself, as before.
+IOService *acceleratorParent() {
+    IOService *const platform = IOService::getPlatform();
+    unsigned want = 0;
+    (void)PE_parse_boot_argn("baldur-sgx", &want, sizeof want);
+    if (!want) return platform;
+    const OSSymbol *name = OSSymbol::withCString("AppleARMIODevice");
+    if (name && !OSMetaClass::getMetaClassWithName(name)) (void)OSKextLoadKextWithIdentifier("com.apple.driver.AppleARMPlatform");
+    OSSafeReleaseNULL(name);
+    IOService *chip = OSDynamicCast(IOService, OSMetaClass::allocClassWithName("AppleARMIODevice"));
+    if (!chip || !chip->init() || !chip->attach(platform)) {
+        IOLog("iceland-gpu: no sgx device (%s), the accelerator stays below the platform\n", chip ? "refused" : "no class");
+        OSSafeReleaseNULL(chip);
+        return platform;
+    }
+    static constexpr char kType[] = "sgx";
+    chip->setName(kType);
+    if (OSData *type = OSData::withBytes(kType, sizeof kType)) {
+        chip->setProperty("device_type", type);
+        type->release();
+    }
+    nameChip(chip);
+    chip->registerService();
+    IOLog("iceland-gpu: the chip is published as sgx\n");
+    return chip;                                                       // never released: it is there as long as macOS runs
+}
+
 void publishMetal() {
     Metal &m = gMetal;
     m.stage = 1;
@@ -2495,17 +2537,9 @@ void publishMetal() {
     baldur_gpu_use_start();
     baldur_gpu_calls_start();
     if (openGL) accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
-    static constexpr uint32_t kQualcommVendorId = 0x5143u;
-    if (OSData *vid = OSData::withBytes(&kQualcommVendorId, sizeof kQualcommVendorId)) {
-        accelerator->setProperty("vendor-id", vid);
-        vid->release();
-    }
-    if (OSData *did = OSData::withBytes(&gDeviceInfo.chip_id, sizeof gDeviceInfo.chip_id)) {
-        accelerator->setProperty("device-id", did);
-        did->release();
-    }
+    nameChip(accelerator);
     m.stage = 4;
-    if (!accelerator->attach(IOService::getPlatform())) {
+    if (!accelerator->attach(acceleratorParent())) {
         accelerator->release();
         m.status = kIOReturnNotAttached;
         return;

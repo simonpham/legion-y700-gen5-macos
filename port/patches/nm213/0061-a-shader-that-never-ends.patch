@@ -1,0 +1,80 @@
+Metal: a shader that never ends no longer crashes the program
+
+`while (true)` in a shader, or a loop that only discards, is legal: a Mac compiles it, and it fails only if somebody runs it. Our compiler crashed on it, and the program
+with it, because Mesa removed the shader's end together with the code nobody reaches. Mesa keeps the end now, as its own comment says it should (today's Mesa has the
+same fault). Found by tools/shaderfarm of the notes in 14 of macOS's own ray-tracing shaders (30 December).
+
+tools/shaderfarm/test.sh: 7 endless shaders; three crash without this patch.
+
+--- a/manifests/mesa_pin.json
++++ b/manifests/mesa_pin.json
+@@ -239,6 +239,11 @@
+       "patch": "patches/0010-ir3-report-waves-of-a-barrier-workgroup.patch",
+       "kind": "nm-native",
+       "merge_request": null
++    },
++    {
++      "patch": "patches/0011-ir3-keep-an-unreachable-end-block.patch",
++      "kind": "nm-native",
++      "merge_request": null
+     }
+   ]
+ }
+--- /dev/null
++++ b/patches/0011-ir3-keep-an-unreachable-end-block.patch
+@@ -0,0 +1,55 @@
++Subject: [PATCH] ir3: keep the end block when nothing reaches it
++
++delete_block() keeps an unreachable end block on purpose, emptied and without
++sources, but ir3_remove_unreachable() took it off the list all the same. A
++shader without a way out (a loop that never ends, or that only discards) then
++had no end instruction: ir3_find_end() reached its UNREACHABLE and the process
++that compiled the shader crashed. The block now stays, as its comment says.
++Every other shader gets the same machine code as before.
++
++SPDX-License-Identifier: MIT
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++
++diff --git a/src/freedreno/ir3/ir3_remove_unreachable.c b/src/freedreno/ir3/ir3_remove_unreachable.c
++--- a/src/freedreno/ir3/ir3_remove_unreachable.c
+++++ b/src/freedreno/ir3/ir3_remove_unreachable.c
++@@ -11,7 +11,8 @@
++  * and reroutes the physical edge past it.
++  */
++ 
++-static void
+++/* Returns whether the block itself is to go. */
+++static bool
++ delete_block(struct ir3 *ir, struct ir3_block *block)
++ {
++    struct ir3_instruction *end = NULL;
++@@ -34,7 +35,7 @@
++             list_delinit(&instr->node);
++       }
++       end->srcs_count = 0;
++-      return;
+++      return false;
++    }
++ 
++    for (unsigned i = 0; i < 2; i++) {
++@@ -63,6 +64,8 @@
++       }
++       succ->predecessors_count--;
++    }
+++
+++   return true;
++ }
++ 
++ bool
++@@ -70,8 +73,8 @@
++ {
++    bool progress = false;
++    foreach_block_safe (block, &ir->block_list) {
++-      if (block != ir3_start_block(ir) && block->predecessors_count == 0) {
++-         delete_block(ir, block);
+++      if (block != ir3_start_block(ir) && block->predecessors_count == 0 &&
+++          delete_block(ir, block)) {
++          list_del(&block->node);
++          progress = true;
++       }

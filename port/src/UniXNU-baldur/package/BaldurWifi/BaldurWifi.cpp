@@ -629,7 +629,7 @@ int linkRestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *reque
 // their clocks go (LinkOff.h). Back, the firmware is loaded anew and macOS joins by itself. debug.baldur_wifi_keep, with baldur-sleep-lab: what stays then.
 uint32_t gSleepMode, gSleepKeep;
 struct sysctl_oid gSleepModeOid, gSleepKeepOid;
-volatile bool gRestWanted, gRests;
+volatile bool gRests;
 baldur_away::Turn gRestTurn;
 bool gRadioOff;                                                 // worker thread: at rest by losing its power
 int sleepModeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
@@ -676,10 +676,10 @@ int switchOn()
         radioBack();
         return state;
     }
-    __atomic_store_n(&gDead, 1u, __ATOMIC_RELEASE);
     WLOG("the radio does not come back after the sleep (%d): Wi-Fi is gone until the next restart", state);
     baldur_wifi_net_failed();
     pcieStop("lost in a sleep");
+    __atomic_store_n(&gDead, 1u, __ATOMIC_RELEASE);             // last: the sleep does not wait for a dead one, and its record would end while registers are written
     return state;
 }
 int switchOff()
@@ -700,9 +700,9 @@ int switchOff()
 // On the worker, before anything else of a round. True: the radio rests, and nothing of it may be touched.
 bool atRest()
 {
-    const bool wanted = __atomic_load_n(&gRestWanted, __ATOMIC_ACQUIRE);
+    const bool wanted = gRestTurn.wish();
     if (wanted == gRests) {
-        (void)gRestTurn.finish();                               // asked for what is already so
+        (void)gRestTurn.finish(wanted, wanted);                 // asked for what is already so
         if (gRests) waitFor(1000);
         return gRests;
     }
@@ -715,10 +715,10 @@ bool atRest()
         state = askCore(wanted);
     }
     __atomic_store_n(&gRests, wanted && (state == kResting || gRadioOff), __ATOMIC_RELEASE);
-    if (wanted && !gRests) __atomic_store_n(&gRestWanted, false, __ATOMIC_RELEASE);             // not again and again
     static unsigned told;
     if (state < 0 || told++ < 12) WLOG("%s for a sleep: %d after %llu ms", wanted ? "at rest" : "back", state, nowMs() - from);
-    if (!gRestTurn.finish() && &baldur_sleep_words_end) baldur_sleep_words_end();                // too late for the one that asked: the record ends here
+    // What it could not do is not wished for any more: not again and again.
+    if (!gRestTurn.finish(wanted, gRests) && &baldur_sleep_words_end) baldur_sleep_words_end();                // too late for the one that asked: the record ends here
     return gRests;
 }
 
@@ -904,9 +904,8 @@ extern "C" bool baldur_wifi_dead(void) { return dead(); }
 // still on its way, and baldur_sleep_words_end will tell when it is there.
 extern "C" int baldur_wifi_rest(bool rest)
 {
-    if (dead() || gLevel != Full || !gReadyAt || (rest ? !__atomic_load_n(&gSleepMode, __ATOMIC_ACQUIRE) : !gRests && !gRestWanted)) return 0;
-    __atomic_store_n(&gRestWanted, rest, __ATOMIC_RELEASE);
-    gRestTurn.begin();
+    if (dead() || gLevel != Full || !gReadyAt || (rest ? !__atomic_load_n(&gSleepMode, __ATOMIC_ACQUIRE) : !gRests && !gRestTurn.wish())) return 0;
+    gRestTurn.ask(rest);
     baldur_wifi_wake();
     for (unsigned ms = 0; ms < 8000 && gRestTurn.waiting() && !dead(); ms += 5) IOSleep(5);
     if (gRestTurn.giveUp() && !dead()) return -1;

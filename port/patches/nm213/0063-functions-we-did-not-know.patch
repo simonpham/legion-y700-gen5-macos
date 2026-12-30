@@ -1,0 +1,230 @@
+Metal: 91 functions that our compiler did not know
+
+A program whose shader used one of them got no pipeline. The commonest is no function at all: from `a > b ? a - b : 0` Apple's compiler makes `llvm.usub.sat`.
+
+- llvm.{u,s}{add,sub}.sat, as add_sat and sub_sat
+- quad_all, quad_any, quad_ballot, quad_is_first, quad_active_threads_mask, quad_broadcast_first, quad_prefix_{inclusive,exclusive}_{sum,product},
+  quad_shuffle_rotate_{up,down}, quad_shuffle_and_fill_{up,down}, simd_shuffle_and_fill_{up,down}
+- simd_vote and quad_vote: all() asks for every bit of a full group, as an M1 Pro answers in a group that is not full
+- calculate_clamped_lod and calculate_unclamped_lod of every texture, get_sample_position
+- atomic_float: add, sub, min and max; the chip has none, a loop with compare-and-exchange does them
+- a constant copy above 4 KB, in a loop
+
+Test: tools/shaderfarm/words.py of the notes, one small shader for each of Metal's functions: 98 of 1,005 refused without this patch, 8 with it. Those are features of
+their own: mesh and object shaders, tile memory, ray queries, tessellation, barycentric coordinates, rate maps, 64-bit atomics on textures.
+
+diff --color -ruN b/cpp/air-to-nir/src/air_to_nir.cpp c/cpp/air-to-nir/src/air_to_nir.cpp
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -695,6 +695,18 @@
+         return nir_find_lsb(&b_, simd32_ballot(nir_imm_true(&b_)));
+     }
+ 
++    // The threads of this thread's quad for which cond is true, bits 0 to 3; threads that do not run count as false.
++    nir_def *quad_ballot(nir_def *cond) {
++        nir_def *inv = nir_load_subgroup_invocation(&b_);
++        nir_def *word = nir_vector_extract(&b_, _nir_build_ballot(&b_, 4, 32, cond), nir_ushr_imm(&b_, inv, 5));
++        return nir_iand_imm(&b_, nir_ushr(&b_, word, nir_iand_imm(&b_, inv, 28)), 15);
++    }
++    // The thread with this lane in this thread's block of `size` threads (a power of two).
++    nir_def *lane_in_block(nir_def *lane, nir_def *size) {
++        nir_def *in = nir_iadd_imm(&b_, size, -1);
++        return nir_ior(&b_, nir_iand(&b_, nir_load_subgroup_invocation(&b_), nir_inot(&b_, in)), nir_iand(&b_, lane, in));
++    }
++
+     nir_def *simd32_vote_all(nir_def *cond) {
+         return simd32() ? nir_ieq_imm(&b_, simd32_ballot(nir_inot(&b_, cond)), 0) : _nir_build_vote_all(&b_, 1, cond);
+     }
+@@ -4945,6 +4957,34 @@
+             return true;
+         }
+ 
++        // 3b. The level that a sample would take: (tex, smp, coord without the layer, i32). It needs the neighbours' coordinates, so only a pixel shader can ask.
++        if (starts_with(name, "air.calculate_clamped_lod_") || starts_with(name, "air.calculate_unclamped_lod_")) {
++            if (args.size() < 3 || !args[1].is_ptr || !args[2].ssa || entry_.stage != AirStage::Fragment) {
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " outside a pixel shader, or without a sampler or coordinate");
++            }
++            const uint32_t n = is_array ? (ccomps - 1u) : ccomps;
++            nir_def *at = args[2].ssa->bit_size == 16 ? nir_f2f32(&b_, args[2].ssa) : args[2].ssa;
++            nir_tex_instr *tex = nir_tex_instr_create(b_.shader, opts_.bindless ? 3u : 1u);
++            tex->op = nir_texop_lod;
++            tex->sampler_dim = dim;
++            tex->is_array = is_array;
++            tex->coord_components = static_cast<uint8_t>(n);
++            tex->dest_type = nir_type_float32;
++            tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(at, n));
++            if (opts_.bindless) {
++                tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(tex_ptr));
++                tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, make_sampler_bindless_handle(args[1].ptr));
++            } else {
++                tex->texture_index = tex_ptr.metal_index;
++                tex->sampler_index = args[1].ptr.metal_index;
++            }
++            nir_def_init(&tex->instr, &tex->def, 2, 32);
++            nir_builder_instr_insert(&b_, &tex->instr);
++            out.type_id = inst.type_id;
++            out.ssa = nir_channel(&b_, &tex->def, starts_with(name, "air.calculate_clamped_lod_") ? 0 : 1);
++            return true;
++        }
++
+         // 4. Sample / Sample-Depth / Sample-Compare / Gather / Gather-Compare -> tex / txb / txl / txd / tg4
+         if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
+             starts_with(name, "air.sample_compare_") || starts_with(name, "air.gather_")) {
+@@ -5243,8 +5283,10 @@
+         if ((starts_with(name, "llvm.memcpy.") || starts_with(name, "llvm.memmove.")) &&
+             args.size() >= 3 && args[0].is_ptr && args[1].is_ptr) {
+             const AirConstant *len_c = cur_mod_->lookup_constant(cur_fn_, inst.operands[2]);
+-            if (!len_c || len_c->kind != ValueKind::ConstInt || len_c->int_val > 4096) {
+-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " with non-constant or >4KB length");
++            const bool large = len_c && len_c->int_val > 4096; // a loop does it, front to back: not for a move onto itself, nor for variables with pointers in them
++            if (!len_c || len_c->kind != ValueKind::ConstInt || len_c->int_val >= (1ull << 31) ||
++                (large && (starts_with(name, "llvm.memmove.") || args[0].ptr.kind == PtrKind::LocalAlloca || args[1].ptr.kind == PtrKind::LocalAlloca))) {
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " with non-constant length, or a large one with a variable");
+             }
+             uint32_t i32_tid = 0;
+             for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
+@@ -5333,6 +5375,25 @@
+             }
+ 
+             uint32_t off = 0;
++            if (large) {
++                nir_variable *at = create_temp_var(glsl_uint_type(), "copied");
++                nir_store_var(&b_, at, nir_imm_int(&b_, 0), 1);
++                ++dynamic_cf_depth_;
++                nir_loop *loop = nir_push_loop(&b_);
++                nir_def *done = nir_load_var(&b_, at);
++                nir_break_if(&b_, nir_uge_imm(&b_, done, nbytes & ~15u));
++                for (uint32_t k = 0; k < 16u; k += 4u) {
++                    PointerRef dp = args[0].ptr, sp = args[1].ptr;
++                    dp.byte_offset = nir_iadd(&b_, add_off(dp.byte_offset, k), done);
++                    sp.byte_offset = nir_iadd(&b_, add_off(sp.byte_offset, k), done);
++                    AirVal tmp;
++                    if (!lower_load(sp, i32_tid, 4, tmp) || !lower_store(dp, tmp, 4)) return false;
++                }
++                nir_store_var(&b_, at, nir_iadd_imm(&b_, done, 16), 1);
++                nir_pop_loop(&b_, loop);
++                --dynamic_cf_depth_;
++                off = nbytes & ~15u;
++            }
+             while (off + 4 <= nbytes) {
+                 PointerRef dp = args[0].ptr; dp.byte_offset = add_off(dp.byte_offset, off);
+                 PointerRef sp = args[1].ptr; sp.byte_offset = add_off(sp.byte_offset, off);
+@@ -5502,6 +5563,7 @@
+             starts_with(name, "air.atomic_exchange_explicit_texture_") ||
+             starts_with(name, "air.atomic_compare_exchange_weak_explicit_texture_") ||
+             starts_with(name, "air.gather_") ||
++            starts_with(name, "air.calculate_clamped_lod_") || starts_with(name, "air.calculate_unclamped_lod_") ||
+             starts_with(name, "air.get_width_texture_") || starts_with(name, "air.get_width_depth_") ||
+             starts_with(name, "air.get_height_texture_") || starts_with(name, "air.get_height_depth_") ||
+             starts_with(name, "air.get_depth_texture_") ||
+@@ -6237,6 +6299,15 @@
+             out.ssa = starts_with(op, "air.sinh.") ? nir_fsub(&b_, ep, em) : nir_fadd(&b_, ep, em);
+             return true;
+         }
++        // LLVM's own names for add_sat and sub_sat: Apple's compiler makes them of everyday code, a > b ? a - b : 0
++        if (starts_with(op, "llvm.") && contains(op, ".sat.") && a0() && a1()) {
++            const bool add = starts_with(op, "llvm.uadd.") || starts_with(op, "llvm.sadd."), sub = starts_with(op, "llvm.usub.") || starts_with(op, "llvm.ssub.");
++            if (add || sub) {
++                const bool is_signed = starts_with(op, "llvm.s");
++                out.ssa = integer_math(std::string(add ? "air.add_sat" : "air.sub_sat") + (is_signed ? ".s." : ".u."), a0(), a1(), nullptr);
++                return true;
++            }
++        }
+         if (a0() && (contains(op, ".s.") || contains(op, ".u."))) {
+             if (nir_def *v = integer_math(op, a0(), a1(), a2())) {
+                 out.ssa = v;
+@@ -6643,6 +6714,78 @@
+             nir_def *target = nir_iand_imm(&b_, is_down ? nir_iadd(&b_, ql, d) : nir_isub(&b_, ql, d), 3);
+             nir_def *sg_lane = nir_ior(&b_, nir_iand_imm(&b_, inv, ~3), target);
+             out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, sg_lane); });
++            return true;
++        }
++
++        // 6. Shuffles inside blocks of threads: what falls out of the block comes from the other end (rotate) or from the second value (and_fill)
++        for (const char *scope : {"simd", "quad"}) {
++            const std::string head = std::string("air.") + scope + "_shuffle_";
++            const bool is_quad = scope[0] == 'q', fill = op.compare(0, head.size() + 9, head + "and_fill_") == 0, rotate = is_quad && op.compare(0, head.size() + 7, head + "rotate_") == 0;
++            if ((!fill && !rotate) || !a0() || !a1() || (fill && (!a2() || args.size() < 4 || !args[3].ssa))) continue;
++            meta_.uses_subgroups = true;
++            const bool is_down = contains(op, "_down.");
++            nir_def *size = fill ? as_u32(args[3].ssa) : nir_imm_int(&b_, 4);
++            nir_def *delta = as_u32(fill ? a2() : a1());
++            nir_def *lane = nir_iand(&b_, nir_load_subgroup_invocation(&b_), nir_iadd_imm(&b_, size, -1));
++            nir_def *from = lane_in_block(is_down ? nir_iadd(&b_, lane, delta) : nir_isub(&b_, lane, delta), size);
++            nir_def *inside = is_down ? nir_ult(&b_, nir_iadd(&b_, lane, delta), size) : nir_uge(&b_, lane, delta);
++            const auto shuffle = [&](nir_def *v) { return apply_per_comp(v, [&](nir_def *one) -> nir_def * { return _nir_build_shuffle(&b_, one, from); }); };
++            nir_def *mine = shuffle(a0());
++            out.ssa = fill ? nir_bcsel(&b_, inside, mine, shuffle(a1())) : mine;
++            return true;
++        }
++        // 7. Quad votes
++        const auto as_bool = [&](nir_def *v) { return v->bit_size == 1 ? v : nir_ine_imm(&b_, v, 0); };
++        if (op == "air.quad_all" && a0()) { meta_.uses_subgroups = true; out.ssa = nir_ieq_imm(&b_, quad_ballot(nir_inot(&b_, as_bool(a0()))), 0); return true; }
++        if (op == "air.quad_any" && a0()) { meta_.uses_subgroups = true; out.ssa = nir_ine_imm(&b_, quad_ballot(as_bool(a0())), 0); return true; }
++        if (op == "air.quad_ballot" && a0()) { meta_.uses_subgroups = true; out.ssa = cast_sysval_to_type(quad_ballot(as_bool(a0())), inst.type_id); return true; }
++        if (starts_with(op, "air.quad_active_threads_mask")) { meta_.uses_subgroups = true; out.ssa = cast_sysval_to_type(quad_ballot(nir_imm_true(&b_)), inst.type_id); return true; }
++        // A vote's all(): every bit of a full group, also of threads that do not run; bits above the group do not count (seen on an M1 Pro).
++        if ((starts_with(op, "air.simd_vote_") || starts_with(op, "air.quad_vote_")) && a0() && (contains(op, "_vote_all") || contains(op, "_vote_any"))) {
++            const uint32_t bs = a0()->bit_size;
++            nir_def *full = nir_imm_intN_t(&b_, starts_with(op, "air.quad_") ? 15 : simd32() ? 0xffffffffu : ~0ull, bs);
++            if (starts_with(op, "air.simd_") && !simd32()) {
++                meta_.uses_subgroups = true;
++                nir_def *size = nir_load_subgroup_size(&b_), *one = nir_imm_intN_t(&b_, 1, bs);
++                full = nir_bcsel(&b_, nir_uge_imm(&b_, size, bs), full, nir_isub(&b_, nir_ishl(&b_, one, size), one));
++            }
++            nir_def *set = nir_iand(&b_, a0(), full);
++            out.ssa = contains(op, "_vote_all") ? nir_ieq(&b_, set, full) : nir_ine_imm(&b_, set, 0);
++            return true;
++        }
++        if (op == "air.quad_is_first") {
++            meta_.uses_subgroups = true;
++            out.ssa = nir_ieq(&b_, nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 3), nir_find_lsb(&b_, quad_ballot(nir_imm_true(&b_))));
++            return true;
++        }
++        if (starts_with(op, "air.quad_broadcast_first.") && a0()) {
++            meta_.uses_subgroups = true;
++            nir_def *from = lane_in_block(nir_find_lsb(&b_, quad_ballot(nir_imm_true(&b_))), nir_imm_int(&b_, 4));
++            out.ssa = apply_per_comp(a0(), [&](nir_def *c) { return _nir_build_shuffle(&b_, c, from); });
++            return true;
++        }
++        // 8. Quad prefix scans: the lanes before this one, if they run
++        if (starts_with(op, "air.quad_prefix_") && a0()) {
++            const bool with_own = contains(op, "_inclusive_"), product = contains(op, "_product."), sum = contains(op, "_sum.");
++            const bool is_fp = contains(op, "f32") || contains(op, "f16");
++            if (product || sum) {
++                meta_.uses_subgroups = true;
++                const nir_op rop = product ? (is_fp ? nir_op_fmul : nir_op_imul) : (is_fp ? nir_op_fadd : nir_op_iadd);
++                nir_def *lane = nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 3), *runs = quad_ballot(nir_imm_true(&b_));
++                out.ssa = apply_per_comp(a0(), [&](nir_def *c) {
++                    nir_def *none = simd32_identity(rop, c->bit_size), *all = none;
++                    for (uint32_t k = 0; k < 4u; ++k) {
++                        nir_def *counts = nir_iand(&b_, with_own ? nir_uge_imm(&b_, lane, k) : nir_ugt_imm(&b_, lane, k), nir_test_mask(&b_, runs, 1u << k));
++                        all = nir_build_alu2(&b_, rop, all, nir_bcsel(&b_, counts, _nir_build_quad_broadcast(&b_, c, nir_imm_int(&b_, k)), none));
++                    }
++                    return all;
++                });
++                return true;
++            }
++        }
++        // 9. Where a sample lies in its pixel
++        if (starts_with(op, "air.get_sample_position.") && a0() && entry_.stage == AirStage::Fragment) {
++            out.ssa = nir_load_sample_pos_from_id(&b_, 32, opts_.single_sample ? nir_imm_int(&b_, 0) : as_u32(a0()));
+             return true;
+         }
+ 
+diff --color -ruN b/cpp/air-to-nir/src/ir3_pipeline.cpp c/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1113,6 +1113,12 @@
+         return res;
+     }
+ 
++    // The chip has no atomics on floats: a loop with compare-and-exchange does them.
++    nir_lower_atomics(nir, [](const nir_instr *instr, const void *) {
++        const nir_atomic_op aop = nir_intrinsic_atomic_op(nir_instr_as_intrinsic(instr));
++        return aop != nir_atomic_op_fadd && aop != nir_atomic_op_fmin && aop != nir_atomic_op_fmax;
++    });
++
+     // Hard compile-time safety invariant (R5): Adreno a6xx/a7xx ir3_a6xx.c:emit_atomic() only
+     // supports integer atomic ops; float atomics (fadd/fmin/fmax) hit UNREACHABLE("boo").
+     // Reject unsupported atomic ops cleanly before calling ir3_shader_from_nir().

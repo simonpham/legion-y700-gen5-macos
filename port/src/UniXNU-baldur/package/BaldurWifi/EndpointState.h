@@ -32,15 +32,18 @@ public:
         control2_ = config.read(pcie + kControl2) & 0xffff;
         known_ = true;
     }
-    // False: the chip may not be used, its messages would go anywhere. They stay off: the driver switches them on.
+    // False: the chip may not be used, its messages would go anywhere, and they are off. Otherwise they are on or off as they were: after the reset the core may
+    // have switched them on already, and it does that once.
     template <class Config> bool restore(Config &config) const
     {
         if (!known_) return false;
+        const uint32_t on = config.read(msi_) & kEnable;
+        config.write(msi_, flags_ & ~kEnable);
         config.write(pcie_ + kControl, control_);
         config.write(pcie_ + kControl2, control2_);
         for (unsigned n = 0; n < count_; ++n) config.write(msi_ + 4 + 4 * n, words_[n]);
-        config.write(msi_, flags_ & ~kEnable);
         for (unsigned n = 0; n < count_; ++n) if (config.read(msi_ + 4 + 4 * n) != words_[n]) return false;
+        if (on) config.write(msi_, flags_ | kEnable);
         return true;
     }
 };

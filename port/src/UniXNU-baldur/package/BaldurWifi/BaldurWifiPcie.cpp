@@ -502,6 +502,7 @@ struct ConfigSpace {
     void write(uint32_t at, uint32_t value) const { wr32(gConfig.va, at, value); }
 };
 baldur_link::EndpointState gEndpointState;                      // worker thread; from the last time the firmware ran
+volatile uint32_t gByInterrupt;                                 // its messages come by themselves; 0: the receiver is asked
 }  // namespace
 
 // On the worker's thread, once the chip's firmware runs: its loader does not stand a sleeping link.
@@ -546,6 +547,7 @@ bool pcieRestoreAfterReset()
     if ((bar & ~0xfu) == kBarBase && (command & 6u) == 6u) return true;
     writeBar();
     if (ConfigSpace space; gEndpointState.known() && !gEndpointState.restore(space)) WLOG("the endpoint does not take the address of its messages back");
+    __atomic_store_n(&gByInterrupt, 0u, __ATOMIC_RELEASE);      // looked for until the first one comes by itself again
     wr32(gConfig.va, 4, (command & 0xffffu) | 6u | 1u << 10);
     if (++gRestored <= 4 || !(gRestored & 63)) WLOG("the endpoint had lost BAR 0 (%08x) or its command (%04x): restored (%u)", bar, command & 0xffffu, gRestored);
     return true;
@@ -634,7 +636,7 @@ int pcieConfigWrite(int offset, int size, uint32_t value)
 // The root complex takes a write to the address in MSI_ADDR for itself, sets the bit of the message's number and raises SPI 141. That this
 // line reaches us through the hypervisor is not proven on this SoC: until the first interrupt has brought a vector the driver polls.
 namespace {
-volatile uint32_t gPending, gByInterrupt, gMsiReady, gMsiMasked;
+volatile uint32_t gPending, gMsiReady, gMsiMasked;
 uint64_t gMsiSince, gLatchedSince;
 uint32_t gLatchedAt;
 bool gLatched, gToldConfirmed, gToldMissing;

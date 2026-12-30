@@ -1,0 +1,48 @@
+Metal: a struct that points to itself no longer crashes the program
+
+`struct Node { uint value; device Node *next; };` as a shader's argument: our compiler read the pointer's struct, there found the same pointer, read its struct again, and
+so on until the stack was full; the program died. The limit on depth began anew with every pointer. Of a pointer inside a struct only what it is itself is used, never
+the fields behind it, so they are not read any more. Found by tools/shaderfarm/words.py of the notes (30 December).
+
+Test: tools/shaderfarm/words.py, shader `gpu_pointer`; it crashes without this patch.
+
+diff --color -ruN a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -65,7 +65,8 @@
+     }
+ }
+ 
+-AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node);
++// with_fields false: without the fields of the struct behind a pointer. A pointer inside a struct needs only what it is itself, and a list points back to its own struct.
++AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node, bool with_fields = true);
+ 
+ void parse_struct_type_info(const AirModule &mod,
+                             const AirMetadata &sti,
+@@ -98,7 +99,7 @@
+                     const AirMetadata *fmd = get_md(mod, ops[j + 1]);
+                     j += 2;
+                     if (fmd && fmd->kind == MdKind::Node) {
+-                        AirArgMeta sub = parse_arg_node(mod, *fmd);
++                        AirArgMeta sub = parse_arg_node(mod, *fmd, false);
+                         f.kind = sub.kind;
+                         f.location_index = sub.location_index;
+                         f.array_length = sub.array_length;
+@@ -131,7 +132,7 @@
+     }
+ }
+ 
+-AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
++AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node, bool with_fields) {
+     AirArgMeta arg;
+     if (node.operands.empty()) return arg;
+     uint64_t v = 0;
+@@ -156,7 +157,7 @@
+                 const uint32_t md_id = node.operands[i++];
+                 arg.struct_type_info_md_id = md_id;
+                 const AirMetadata *sti = get_md(mod, md_id);
+-                if (sti && sti->kind == MdKind::Node) {
++                if (with_fields && sti && sti->kind == MdKind::Node) {
+                     parse_struct_type_info(mod, *sti, 0, arg.argbuf_fields);
+                 }
+             }

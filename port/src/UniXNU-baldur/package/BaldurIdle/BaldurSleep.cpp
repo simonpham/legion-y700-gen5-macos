@@ -252,11 +252,13 @@ void wordsEnd()
 {
     if (gAway.back() && gWordsWindow.va) gWords.forget();
 }
-// Tells the radio, a thread. True: it rests.
+// Tells the radio, a thread. True: it rests. It counts as away from before it is asked: a late one ends its part of the record itself.
 bool radio(bool rest)
 {
+    gAway.another();
     const int now = &baldur_wifi_rest ? baldur_wifi_rest(rest) : 0;
     gRadioLate = now < 0;
+    if (!gRadioLate) wordsEnd();
     if (gRadioLate) LOG("the radio is still on its way %s after 8 s", rest ? "to its rest" : "back");
     return now > 0;
 }
@@ -493,6 +495,7 @@ void before()               // a thread; the last chance to say something
     if (gLists && !gSent.rsc.va) openLists();
     gTries.count = gTried = 0;
     if (gLists && gLab && gListsProven) openTries();
+    if (gWordsWindow.va) wordsBegin(), words("a sleep begins, the radio is first");
     (void)radio(true);
     if (gRadioLate) gDeep = false, LOG("not that deep this time: nobody knows how much of the radio's link is still on");
     gStore = {};
@@ -500,7 +503,6 @@ void before()               // a thread; the last chance to say something
     if (gStore.level && !(&native_ufs_rest_open && native_ufs_rest_open())) gStore.level = 0, LOG("the storage cannot rest: its driver does not know how, or its registers cannot be reached");
     if (gWordsWindow.va) {
         char text[160];
-        wordsBegin();
         (void)snprintf(text, sizeof text, "a sleep in %s, storage %u, lists %u%s; the cores stop", gDeep ? "the deepest state" : gRetain ? "retention" : "WFI",
                        gStore.level, gLists ? gListsWanted : 0, gListsProven ? " (proven)" : "");
         words(text);
@@ -748,7 +750,6 @@ void rested()
     if (gSerial.asked && !baldur_bluetooth_rest(false, &why)) LOG("Bluetooth's serial line: %s", why);
     words("Bluetooth's line is back, the radio is next");
     (void)radio(false);
-    if (gRadioLate) gAway.another();
     words(gRadioLate ? "the radio is still on its way, the sensors are next" : "the radio is back, the sensors are next");
     if (&baldur_sensors_rest) (void)baldur_sensors_rest(false, 0);
     wordsEnd();

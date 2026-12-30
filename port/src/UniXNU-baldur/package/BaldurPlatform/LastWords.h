@@ -28,9 +28,12 @@ public:
         m.wr(0, kSign);
         for (uint32_t n = 0; n < kOursBytes; ++n) put(kOurs[n]);
         close();
+        open = true;
     }
+    // Nothing without a begin: a sleep that is called off on its way in has none, and its lines would open the record of the one before again.
     void say(const char *text)
     {
+        if (!open) return;
         while (*text) put(*text++);
         put('\n');
         close();
@@ -48,7 +51,7 @@ public:
         return n;
     }
     // Read once: the next start is not to tell the same again.
-    void forget() { m.wr(8, 0), m.wr(4, 0); }
+    void forget() { open = false, m.wr(8, 0), m.wr(4, 0); }
 private:
     char get(uint32_t n) const { return char(m.rd((kHead + n) & ~3u) >> (kHead + n) % 4 * 8); }
     void put(char c)
@@ -60,6 +63,7 @@ private:
     void close() { m.wr(4, used), m.wr(8, used); }        // after the text: a stop in between leaves the lines before it whole
     const Memory &m;
     uint32_t used = 0;
+    bool open = false;
 };
 
 }  // namespace baldur_words

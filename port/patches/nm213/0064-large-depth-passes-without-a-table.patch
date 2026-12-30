@@ -1,0 +1,175 @@
+Metal: draws of a large shadow map no longer test against another pass's depth table
+
+The chip can throw hidden blocks of 16 x 16 pixels away early, with a small table of depths (LRZ) that a pass sets up. In a tiled pass our draws switched that test on as
+soon as the pass cleared its depth, but the setup declines a pass whose table does not fit its slot of 1 MiB. A shadow map of 4096 x 4096 needs 1.2 MiB, so its draws
+tested against the table of an earlier pass, and visible blocks could go missing. Setup and draws ask the same function now. After NativeMetal's 4a82259, with this
+chip's layout.
+
+Test: a8xx_perf_rules_test gmemlrz-on, case "A840 GMEM depth 4096x4096": fails without this patch. The other 65 modes print the same with and without it.
+
+diff --color -ruN a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -714,6 +714,8 @@
+     bool keep_for_next_pass = false;
+ };
+ 
++// Whether an LRZ image of `bytes` can serve this pass: what emit_sysmem_lrz_begin decides by, and the draws must not enable LRZ without it.
++bool lrz_supported(const NmRenderPassBeginPayload &rp, uint32_t bytes, bool is_reuse);
+ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+                                    uint32_t lrz_scratch_bytes,
+                                    const NmRenderPassBeginPayload &rp,
+diff --color -ruN a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -3498,10 +3498,8 @@
+                             limits.vsc_bo_va != 0ULL &&
+                             limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES &&
+                             limits.lrz_tracker &&
+-                            limits.lrz_tracker->slot_bytes >= 0x2000u &&
+-                            rp.has_depth_stencil &&
+                             rp.depth_stencil.va != 0ULL &&
+-                            rp.depth_stencil.pixel_format != NM_FMT_STENCIL8 &&
++                            lrz_supported(rp, limits.lrz_tracker->slot_bytes, rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD) &&
+                             scan_pass_fb_fetch_mask(ci, end_ci) == 0u) {
+                             const auto &ds = rp.depth_stencil;
+                             if (ds.load_action == NM_LOAD_ACTION_CLEAR) {
+diff --color -ruN a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -4062,38 +4062,20 @@
+     return NM_EMIT_OK;
+ }
+ 
+-NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+-                                   uint32_t lrz_scratch_bytes,
+-                                   const NmRenderPassBeginPayload &rp,
+-                                   NmSysmemLrzState &lrz_out,
+-                                   bool is_reuse,
+-                                   uint32_t saved_clear_depth_bits) {
+-    lrz_out = NmSysmemLrzState{};
+-    if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
+-        return NM_EMIT_OK;
+-    }
+-    if (!rp.has_depth_stencil || (rp.sample_count > 1u) || (rp.reserved > 1u)) {
+-        return NM_EMIT_OK;
+-    }
++// The LRZ image of a pass, if one of `bytes` can serve it. The one answer for the pass's setup and for its draws: a draw that tests without a setup
++// tests against the image of an earlier pass, and visible blocks go missing.
++struct LrzLayout {
++    enum a6xx_depth_format format = DEPTH6_NONE;
++    uint32_t pitch = 0u, slice_pitch = 0u;
++    uint64_t layer_size = 0u;
++};
++static bool lrz_layout(const NmRenderPassBeginPayload &rp, uint32_t bytes, bool is_reuse, LrzLayout &out) {
+     const auto &ds = rp.depth_stencil;
+-    if (ds.pixel_format == NM_FMT_STENCIL8) {
+-        return NM_EMIT_OK;
+-    }
+-    if (!is_reuse && ds.load_action != NM_LOAD_ACTION_CLEAR) {
+-        return NM_EMIT_OK;
+-    }
+-    if (is_reuse && ds.load_action != NM_LOAD_ACTION_LOAD) {
+-        return NM_EMIT_OK;
+-    }
+-    const enum a6xx_depth_format dfmt = map_depth_format(ds.pixel_format);
+-    if (dfmt == DEPTH6_NONE) {
+-        return NM_EMIT_OK;
+-    }
+-    const uint32_t w = rp.render_width;
+-    const uint32_t h = rp.render_height;
+-    if (w == 0u || h == 0u) {
+-        return NM_EMIT_OK;
+-    }
++    const uint32_t w = rp.render_width, h = rp.render_height;
++    if (bytes < 0x2000u || !rp.has_depth_stencil || rp.sample_count > 1u || rp.reserved > 1u || ds.pixel_format == NM_FMT_STENCIL8) return false;
++    if (ds.load_action != (is_reuse ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR)) return false;
++    out.format = map_depth_format(ds.pixel_format);
++    if (out.format == DEPTH6_NONE || w == 0u || h == 0u) return false;
+ #if NM_PM4_GEN8
+     // Adreno 840, the only gen8 chip whose emit config carries LRZ (nm_pm4_a8xx emit entry). The values are
+     // those of Mesa's fdl6_lrz_layout_init<A8XX> and fdl6_lrz_get_fc_size<A8XX> for this chip at 1x, one layer
+@@ -4114,6 +4096,7 @@
+     const uint32_t lrz_fc_slice_bytes = ((lrz_slice_pitch * 2u / 256u + 255u) & ~255u) / 8u;
+     const uint32_t lrz_fc_bytes = (lrz_fc_slice_bytes * kLrzSlices + 63u) & ~63u;
+     const uint64_t lrz_layer_size = static_cast<uint64_t>(lrz_slice_pitch) * kLrzSlices;
++    out.slice_pitch = lrz_slice_pitch;
+ #else
+     // Exact Mesa fdl6_lrz_layout_init<A7XX> & fdl6_lrz_get_fc_size<A7XX> (1x, 1 layer).
+     constexpr uint32_t kLrzFcBytesMax = 1024u;
+@@ -4127,18 +4110,39 @@
+     const uint32_t lrz_height = (blk_h + 31u) & ~31u;
+     const uint64_t lrz_layer_size = static_cast<uint64_t>(lrz_pitch) * lrz_height * 2ULL;
+ #endif
++    out.pitch = lrz_pitch;
++    out.layer_size = lrz_layer_size;
+     // The fast-clear bits must cover the whole LRZ image: LRZ_CLEAR clears only what they cover.
+     if (lrz_fc_bytes == 0u || lrz_fc_bytes > kLrzFcBytesMax) {
+-        return NM_EMIT_OK;
++        return false;
+     }
+     if (((lrz_height - 1u) >> 14u) != 0u) {
+-        return NM_EMIT_OK;
++        return false;
+     }
+-    const uint64_t lrz_dbl_size = lrz_layer_size * 2ULL;
+-    const uint64_t lrz_total_size = lrz_dbl_size + kLrzFcLayoutBytes;
+-    if (lrz_total_size > static_cast<uint64_t>(lrz_scratch_bytes)) {
++    return lrz_layer_size * 2ULL + kLrzFcLayoutBytes <= bytes;
++}
++
++bool lrz_supported(const NmRenderPassBeginPayload &rp, uint32_t bytes, bool is_reuse) {
++    LrzLayout layout;
++    return lrz_layout(rp, bytes, is_reuse, layout);
++}
++
++NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
++                                   uint32_t lrz_scratch_bytes,
++                                   const NmRenderPassBeginPayload &rp,
++                                   NmSysmemLrzState &lrz_out,
++                                   bool is_reuse,
++                                   uint32_t saved_clear_depth_bits) {
++    lrz_out = NmSysmemLrzState{};
++    LrzLayout layout;
++    if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || !lrz_layout(rp, lrz_scratch_bytes, is_reuse, layout)) {
+         return NM_EMIT_OK;
+     }
++    const auto &ds = rp.depth_stencil;
++    const enum a6xx_depth_format dfmt = layout.format;
++    const uint32_t lrz_pitch = layout.pitch;
++    const uint64_t lrz_layer_size = layout.layer_size;
++    const uint64_t lrz_dbl_size = lrz_layer_size * 2ULL;
+ 
+     const uint64_t lrz_va = lrz_scratch_va;
+     const uint64_t lrz_fc_va = lrz_scratch_va + lrz_dbl_size;
+@@ -4153,7 +4157,7 @@
+     const auto lrz_cb = GRAS_LRZ_CB_CNTL(
+         NM_PM4_CHIP, .double_buffer_pitch = static_cast<uint32_t>(lrz_layer_size));
+ #if NM_PM4_GEN8
+-    const auto lrz_slice = GRAS_LRZ_BUFFER_SLICE_PITCH(NM_PM4_CHIP, .gras_lrz_buffer_slice_pitch = lrz_slice_pitch);
++    const auto lrz_slice = GRAS_LRZ_BUFFER_SLICE_PITCH(NM_PM4_CHIP, .gras_lrz_buffer_slice_pitch = layout.slice_pitch);
+ #endif
+ 
+     const std::pair<uint32_t, uint32_t> lrz_buf_crb[] = {
+diff --color -ruN a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -1728,6 +1728,9 @@
+          {G, 2048, 1536, 20, C, false, true, false, 0, 0, NM_FMT_DEPTH32_FLOAT, false, NM_STORE_ACTION_STORE, 0, true}, false},
+         {"A840 GMEM MSAA4x mt", kA840, true,
+          {G, 3392, 2400, 20, C, false, true, false, 0, 0, NM_FMT_DEPTH32_FLOAT, false, NM_STORE_ACTION_STORE, 0, false, 4}, false},
++        // The LRZ image of a 4096 x 4096 shadow map does not fit a slot of 1 MiB: its draws must not test against another pass's image.
++        {"A840 GMEM depth 4096x4096", kA840, true, {G, 4096, 4096, 20, C, false, true}, false},
++        {"A840 GMEM depth 4096x2048", kA840, true, {G, 4096, 2048, 20, C, false, true}, true},
+         {"A740 GMEM depth CLEAR mt", kA740, false, {G, 1024, 768, 20, C, false, true}, false},
+     };
+     for (const auto &k : cases) {
+@@ -1759,7 +1762,7 @@
+                   "%s: gmem=%llu sysmem=%llu same_as_plain=%d, want a GMEM LRZ stream", k.name,
+                   static_cast<unsigned long long>(ps.gmem_emitted),
+                   static_cast<unsigned long long>(ps.sysmem_emitted), same ? 1 : 0);
+-            CHECK(s.has_image(kLrzVa, 0x0011d005u, 97280u, 291840u),
++            CHECK(k.pass.w != 3392u || s.has_image(kLrzVa, 0x0011d005u, 97280u, 291840u),
+                   "%s: LRZ image regs (3392x2400 A840 layout) missing, pitch=0x%08x slice=%u cb=%u", k.name,
+                   s.last(kRegLrzPitch), s.last(kRegLrzSlicePitch), s.last(kRegLrzCbCntl));
+             CHECK(i_clear >= 0 && i_bstart > i_clear && i_bend > i_flush && i_flush >= 0,

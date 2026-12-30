@@ -18,15 +18,23 @@ int main()
     a.begin(), a.another(), a.begin(); CHECK(a.back());         // a new sleep starts anew
 
     Turn t;
-    CHECK(!t.finish());
-    t.begin(); CHECK(t.waiting() && t.finish() && !t.waiting() && !t.giveUp());     // in time
-    t.begin(); CHECK(t.giveUp() && !t.finish());                                    // late
+    CHECK(!t.finish(false, false) && !t.wish());
+    t.ask(true); CHECK(t.waiting() && t.wish() && t.finish(true, true) && !t.waiting() && !t.giveUp() && t.wish());       // in time
+    t.ask(true); CHECK(t.giveUp() && !t.finish(true, true) && t.wish());                                                    // late
+    t.ask(true); CHECK(t.finish(true, false) && !t.wish());                         // it could not: not again and again
+    t.ask(true); CHECK(t.giveUp() && !t.finish(true, false) && !t.wish());
+    // The worker has read the old wish when the new one comes: "already so" is no answer to it.
+    t.ask(false); CHECK(t.finish(false, false));
+    { const bool read = t.wish(); t.ask(true); CHECK(!t.finish(read, read) && t.waiting() && t.wish() && t.finish(true, true)); }
+    // Given up on the way down, then asked to come back: the end of the way down answers nobody, and the wish to come back stays.
+    t.ask(true); CHECK(t.giveUp()); t.ask(false); CHECK(!t.finish(true, true) && t.waiting() && !t.wish() && t.finish(false, false));
     unsigned late = 0;
     for (unsigned round = 0; round < 20000; ++round) {
-        t.begin(), a.begin();
+        const bool wish = round & 1;
+        t.ask(wish), a.begin();
         std::atomic<unsigned> ended{0};
         std::atomic<bool> go{false};
-        std::thread radio([&] { while (!go) {} if (!t.finish() && a.back()) ++ended; });
+        std::thread radio([&] { while (!go) {} if (!t.finish(wish, wish) && a.back()) ++ended; });
         go = true;
         for (unsigned n = 0; n < round % 97 && t.waiting(); ++n) {}
         if (t.giveUp()) ++late, a.another();

@@ -21,7 +21,7 @@ struct RateRule {
     static constexpr uint64_t kMotionHold = 700, kFingerHold = 2000;    // ms after the last of them, after a finger
     static constexpr uint64_t kNever = 0;
 
-    uint64_t picture = kNever, motion = kNever, finger = kNever;        // moments in us, + 1
+    uint64_t picture = kNever, motion = kNever, finger = kNever, began = kNever;        // moments in us, + 1
     uint32_t row = 0;
     uint32_t pictures = 0, motions = 0;                                 // all of them; how often motion began
 
@@ -39,6 +39,9 @@ struct RateRule {
     // Any thread: a finger, or the screen has just been lit.
     void touched(uint64_t us) { __atomic_store_n(&finger, us + 1, __ATOMIC_RELEASE); }
 
+    // macOS has started its frame clock: a use of the screen by the first rule, even if no picture comes of it.
+    void clockBegan(uint64_t us) { __atomic_store_n(&began, us + 1, __ATOMIC_RELEASE); }
+
     bool moving(uint64_t us) const { return within(motion, us, kMotionHold) || within(finger, us, kFingerHold); }
 
     // which: baldur-idle. clock: macOS's frame clock runs.
@@ -46,7 +49,7 @@ struct RateRule {
     {
         if (!which) return kFull;
         const bool recent = within(picture, us, kFirstHold) || within(finger, us, kFirstHold), still = !within(picture, us, kStill) && !within(finger, us, kStill);
-        if (which == 1) return clock || recent ? kFull : still ? kSlowest : kHalf;
+        if (which == 1) return clock || recent || within(began, us, kFirstHold) ? kFull : still && !within(began, us, kStill) ? kSlowest : kHalf;
         return moving(us) ? kFull : still && !clock ? kSlowest : kHalf;
     }
 

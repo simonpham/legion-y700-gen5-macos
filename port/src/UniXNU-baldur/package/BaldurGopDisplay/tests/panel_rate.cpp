@@ -70,6 +70,16 @@ int main()
     b = run(0, false, 60, never);
     assert(b.full > 99 && !b.changes);
 
+    // The first rule: the frame clock for half a second and no picture, a minute after the last one. Full for two seconds from its start, half until the 30th.
+    RateRule quiet;
+    quiet.drew(0);
+    const uint64_t start = 60000000;
+    assert(quiet.level(1, false, start) == RateRule::kSlowest);
+    quiet.clockBegan(start);
+    assert(quiet.level(1, true, start) == RateRule::kFull && quiet.level(1, false, start + 600000) == RateRule::kFull);
+    assert(quiet.level(1, false, start + 2100000) == RateRule::kHalf && quiet.level(1, false, start + 30100000) == RateRule::kSlowest);
+    assert(quiet.level(2, false, start + 600000) == RateRule::kSlowest);         // the second looks at pictures and fingers only
+
     // The very beginning of the clock is a moment as any other, and a picture long ago is not "soon".
     RateRule rule;
     assert(!rule.moving(0) && !rule.drew(0) && !rule.drew(10) && rule.drew(20) && !rule.drew(30) && rule.motions == 1 && rule.pictures == 4);

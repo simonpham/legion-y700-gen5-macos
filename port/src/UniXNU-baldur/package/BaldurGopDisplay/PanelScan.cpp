@@ -1177,6 +1177,7 @@ extern "C" void sheng_dpu_vblank_arm(bool on)
     if (!gTick) return;
     const bool before = __atomic_exchange_n(&gArmed, on, __ATOMIC_ACQ_REL);
     if (!on || before) return;
+    gRule.clockBegan(nanoseconds(mach_absolute_time()) / 1000);
     drawn(false);
     uint32_t at, lines;
     {

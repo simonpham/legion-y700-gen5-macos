@@ -53,6 +53,11 @@ int main()
     next.forget();
     CHECK(!next.read(text, sizeof text) && linux(m).empty());
 
+    // A sleep that ended, then one that is called off before it begins its record: nothing of the first may show up again.
+    page.begin(), page.say("a sleep that ended well"), page.forget();
+    page.say("the radio is back");
+    CHECK(!next.read(text, sizeof text) && linux(m).empty());
+
     // No parity of an older text is left that could change this one: Linux corrects up to eight bytes of a block.
     page.begin();
     for (uint32_t at = kHead + kRoom + 3 & ~3u; at + 16 <= kBytes; at += 16) {

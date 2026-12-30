@@ -1,0 +1,18 @@
+Metal: shaders with a large table of constants compile at once
+
+A table arrives as one store for each number, and one of Mesa's steps compares every pair of them: 4,096 numbers took 1.1 s, and three of macOS's own wallpapers more than
+15 minutes on another port. Tables above 8 KB go into the shader's constant data before that step, where they ended up anyway: the instructions are the same.
+NativeMetal's 719ad81. Here: 1.10 s became 0.00 s, astc_enc_statistics_6x6 of macOS 6.8 s became 5.3 s.
+
+diff --color -ruN c/cpp/air-to-nir/src/ir3_pipeline.cpp d/cpp/air-to-nir/src/ir3_pipeline.cpp
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -502,6 +502,8 @@
+     mark_readonly_global_loads(nir);
+     nir_lower_global_vars_to_local(nir);
+     nir_opt_deref(nir);
++    // A constant table arrives as one store for each word, and nir_opt_copy_prop_vars compares every pair of them: large ones go into the shader's constant data first.
++    nir_opt_large_constants(nir, glsl_get_vec4_size_align_bytes, 2048 * 4);
+     nir_opt_find_array_copies(nir);
+     nir_opt_copy_prop_vars(nir);
+     nir_opt_dead_write_vars(nir);

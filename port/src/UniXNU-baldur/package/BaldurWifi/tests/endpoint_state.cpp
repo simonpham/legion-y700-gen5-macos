@@ -54,6 +54,13 @@ int main()
                 CHECK(without.firstMessage() == 0);             // what stopped the machine
             }
             CHECK(state.restore(chip) && chip.firstMessage() == ~0u);       // still off
+            {
+                Chip early = chip;                              // the core was faster than the look after the reset, which comes each 100 ms
+                early.reset(), early.messages(true);
+                CHECK(state.restore(early) && early.firstMessage() == kTarget);
+                early.reset(), early.messages(true), early.deafAt = kMsi + 4;
+                CHECK(!state.restore(early) && early.firstMessage() == ~0u);    // no address: none
+            }
             chip.messages(true);
             CHECK(chip.firstMessage() == kTarget && (chip.read(kMsi) >> 20 & 7) == 5);
             CHECK((chip.read(kPcie + 0x08) & 0xffff) == 0x283f && chip.read(kPcie + 0x28) == 0x0409);

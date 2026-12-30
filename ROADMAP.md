@@ -21,7 +21,6 @@ What I'm working on, in order. What works today is in the [README](README.md#-wh
 - 🧠 Mesh shaders and indirect command buffers in the Metal driver
 - 📼 The chip's video encoder
 - 🖊️ Pen, light ring, NFC, microSD
-- 🎧 Bluetooth headphones
 
 ## Not going to happen
 

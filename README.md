@@ -103,10 +103,11 @@ Last update: 30 December 2026.
 |---|---|---|
 | ✅ | Wi-Fi | Comes back by itself, also after its chip crashed |
 | ✅ | Bluetooth | |
+| ✅ | Bluetooth headphones | Used by hand |
 | ✅ | AirDrop | Found in 0.4 s. 10.9 Mbit/s in, only 3.7 out: the firmware's limit |
 | 🟡 | AirDrop with an iPhone | The new speed is only measured with a Mac |
 | ❌ | NFC | No driver |
-| ⬜ | Bluetooth headphones, network shares | |
+| ⬜ | Network shares | |
 
 ### Ports and monitor
 

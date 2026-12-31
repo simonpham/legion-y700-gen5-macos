@@ -34,6 +34,14 @@ Repo này mang **macOS** lên máy.
   <img src="docs/images/about-this-mac.webp" alt="macOS chạy trên tablet: About This Mac hiện Snapdragon 8 Elite Gen 5, phía sau là repo này mở trong Lumide, terminal hiện macOS 27.3" width="820">
 </p>
 
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/images/photo-about.webp" alt="Cầm tablet trên tay, màn hình chạy macOS và đang mở About This Mac"><br>About This Mac, đã che số serial</td>
+    <td align="center" width="33%"><img src="docs/images/photo-camera-back.webp" alt="Photo Booth trên tablet đang quay cây ukulele phía sau"><br>Photo Booth, camera sau</td>
+    <td align="center" width="33%"><img src="docs/images/photo-camera-front.webp" alt="Photo Booth trên tablet đang thấy chính chiếc điện thoại chụp tấm này"><br>Photo Booth, camera trước</td>
+  </tr>
+</table>
+
 > 🧪 **Tình trạng: đây là dự án cá nhân, mình chỉ test trên ĐÚNG MỘT máy: máy của mình.** Bạn có thể mất sạch dữ liệu trên máy. Đọc kỹ [các rủi ro](docs/getting-started.md#%EF%B8%8F-what-can-go-wrong) trước khi làm.
 
 Docs hiện chỉ có tiếng Anh.

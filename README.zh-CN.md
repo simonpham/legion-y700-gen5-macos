@@ -34,6 +34,14 @@
   <img src="docs/images/about-this-mac.webp" alt="平板上的 macOS：“关于本机”显示 Snapdragon 8 Elite Gen 5，后面是在 Lumide 里打开的本仓库，终端里显示 macOS 27.3" width="820">
 </p>
 
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/images/photo-about.webp" alt="手持平板，屏幕上运行着 macOS，打开了“关于本机”"><br>关于本机，序列号已遮住</td>
+    <td align="center" width="33%"><img src="docs/images/photo-camera-back.webp" alt="平板上的 Photo Booth 拍到后面的尤克里里"><br>Photo Booth，后置摄像头</td>
+    <td align="center" width="33%"><img src="docs/images/photo-camera-front.webp" alt="平板上的 Photo Booth 拍到正在拍照的手机"><br>Photo Booth，前置摄像头</td>
+  </tr>
+</table>
+
 > 🧪 **现状：这是个人业余项目，只在一台平板上测试过，就是我自己这台。** 有可能清空你平板上的数据。动手之前，先看[风险说明](docs/getting-started.md#%EF%B8%8F-what-can-go-wrong)。
 
 文档目前只有英文。

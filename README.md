@@ -34,6 +34,14 @@ This repo puts **macOS** on it.
   <img src="docs/images/about-this-mac.webp" alt="macOS on the tablet: About This Mac says Snapdragon 8 Elite Gen 5, and behind it this repo is open in Lumide, with a terminal that says macOS 27.3" width="820">
 </p>
 
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/images/photo-about.webp" alt="The tablet in a hand, with macOS on its screen and About This Mac open"><br>About This Mac, serial number covered</td>
+    <td align="center" width="33%"><img src="docs/images/photo-camera-back.webp" alt="Photo Booth on the tablet shows the ukulele behind it"><br>Photo Booth, back camera</td>
+    <td align="center" width="33%"><img src="docs/images/photo-camera-front.webp" alt="Photo Booth on the tablet shows the phone that takes this photo"><br>Photo Booth, front camera</td>
+  </tr>
+</table>
+
 > 🧪 **Status: it's a hobby project, and I test it on ONE tablet: mine.** It can erase yours. Read [what can go wrong](docs/getting-started.md#%EF%B8%8F-what-can-go-wrong) first.
 
 ## 🚦 What works, what doesn't

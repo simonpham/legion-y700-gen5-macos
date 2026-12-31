@@ -1,0 +1,153 @@
+GPUStartTime and GPUEndTime: the kernel is asked when the program asks
+
+Patch 0108 fetched the GPU's own times at the end of every command buffer, before anybody was told that it was done: one more call into the kernel for each,
+about 20 us, more than a small job takes. On an Adreno 840 a clear of 64x64 pixels took 130 us from commit to its end with it and 109 us without, and 8 % fewer of
+them went through in a second (tools/smalljobs). Hardly any program looks at the times.
+
+They are fetched once, when GPUStartTime or GPUEndTime is read, or for the frame pacing service where it follows the buffer. The kernel keeps the last 4096 jobs;
+of an older one the processor's guess stays, as with a kernel that does not know the question. The rule that gave up after 16 misses is gone with its reason.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3065,7 +3065,6 @@
+     std::shared_ptr<nm_v2_rt_sync::RealtimeExecutor> _rtCompletionExecutor;
+     BOOL _useRealtimeExecutors;
+     std::atomic<int8_t> _kernelGuardsSurfaces;  // nm_v2_kernel_guards_surfaces: 0 not asked yet, 1 yes, -1 no
+-    std::atomic<uint32_t> _jobTimesMissed;      // how often in a row the kernel had no times for a command buffer: then nobody asks any more
+     dispatch_queue_t _presentQueue; // #510 F1: dedicated FIFO present queue decoupled from fence/lease retirement!
+     std::atomic<uint32_t> _pendingDeferredPresents; // v79: FIFO barrier between post-retire shadowed presents and scheduled-time direct presents
+     dispatch_queue_t _deferredReleaseQueue; // #510 P5-6: async drop queue for weak-loaded NMV2Buffer owners (never runs deallocator under locks/reservations!)
+@@ -12951,6 +12950,7 @@
+     NMV2TransientBO *_oqScratchBo; // Lazily allocated 64 KiB scratch BO only when OQ is used in this CB
+     uint64_t _fenceValue;
+     uint64_t _firstJob, _lastJob;   // the kernel's numbers of this buffer's jobs: GPUStartTime is the first one's begin, GPUEndTime the last one's end
++    BOOL _gpuTimesLeft;             // finished, and the kernel has not been asked for them yet
+     MTLCommandBufferStatus _status;
+     NSError *_error;
+     NSMutableDictionary *_userDictionary;
+@@ -23916,8 +23916,14 @@
+ - (NSUInteger)getListIndex { return 0; }
+ - (CFTimeInterval)kernelStartTime { NMV2_LOCK(self) { return _kernelStartTime; } }
+ - (CFTimeInterval)kernelEndTime { NMV2_LOCK(self) { return _kernelEndTime; } }
+-- (CFTimeInterval)GPUStartTime { NMV2_LOCK(self) { return _gpuStartTime; } }
+-- (CFTimeInterval)GPUEndTime { NMV2_LOCK(self) { return _gpuEndTime; } }
++- (CFTimeInterval)GPUStartTime {
++    [self _askForGpuTimes];
++    NMV2_LOCK(self) { return _gpuStartTime; }
++}
++- (CFTimeInterval)GPUEndTime {
++    [self _askForGpuTimes];
++    NMV2_LOCK(self) { return _gpuEndTime; }
++}
+ - (void)pushDebugGroup:(NSString *)string { (void)string; }
+ - (void)popDebugGroup {}
+ - (void)setResponsibleTaskIDs:(const uint32_t *)taskIDs count:(uint32_t)count {
+@@ -25339,19 +25345,18 @@
+     _lastJob = fence;
+ }
+ // When the GPU really began and ended, in seconds of the uptime. The processor's own guess, the moment of the hand-over and the moment it heard of the end,
+-// has the time in the line in it and can be nothing at all for a long job.
+-- (BOOL)_timesOfTheGpu:(NMV2DeviceState *)st begin:(double *)begin end:(double *)end {
+-    constexpr uint32_t kGiveUp = 16;
+-    if (!st || !st->_dev || _firstJob == 0 || st->_jobTimesMissed.load(std::memory_order_relaxed) >= kGiveUp) return NO;
+-    uint64_t from = 0, to = 0;
+-    if (nm_v2_job_times(st->_dev, _firstJob, _lastJob, &from, &to) != NM_V2_OK) {
+-        st->_jobTimesMissed.fetch_add(1u, std::memory_order_relaxed);
+-        return NO;
++// has the time in the line in it and can be nothing at all for a long job. The kernel knows the last few thousand jobs; it is asked once, when somebody wants
++// to know: a call into it costs more than a small job, and hardly any program looks at these times.
++- (void)_askForGpuTimes {
++    NMV2_LOCK(self) {   // held until the answer is there: another thread that asks for the other end waits for it
++        if (!_gpuTimesLeft) return;
++        _gpuTimesLeft = NO;
++        NMV2DeviceState *st = nm_v2_state(_device);
++        uint64_t from = 0, to = 0;
++        if (!st || !st->_dev || nm_v2_job_times(st->_dev, _firstJob, _lastJob, &from, &to) != NM_V2_OK) return;
++        _gpuStartTime = (double)from / 1e9;
++        _gpuEndTime = (double)to / 1e9;
+     }
+-    st->_jobTimesMissed.store(0u, std::memory_order_relaxed);
+-    *begin = (double)from / 1e9;
+-    *end = (double)to / 1e9;
+-    return YES;
+ }
+ - (void)_completeWithWaitCode:(int32_t)wrc
+                  fenceRetired:(BOOL)fenceRetired
+@@ -25404,24 +25409,18 @@
+     NSArray<NMV2PendingPresent *> *presents = nil;
+     NSArray<NMV2PendingEventOp *> *signals = nil;
+     BOOL shouldPresent = NO;
+-    double fpGpuStart = 0.0;
+-    double fpGpuEnd = 0.0;
+     BOOL fpNotifyComplete = NO;
+     const double nowSec = nm_v2_uptime_sec();
+-    double gpuBegan = 0.0, gpuEnded = 0.0;
+-    const BOOL gpuTimed = fenceRetired && [self _timesOfTheGpu:shadowSt begin:&gpuBegan end:&gpuEnded];
+     NMV2_LOCK(self) {
+         if (_completing || _finished) return;
+         _completing = YES;
+-        _gpuEndTime = gpuTimed ? gpuEnded : nowSec;
+-        if (gpuTimed) _gpuStartTime = gpuBegan;
++        _gpuEndTime = nowSec;
++        _gpuTimesLeft = fenceRetired && _firstJob != 0;
+         if (_gpuStartTime == 0.0) _gpuStartTime = nowSec;
+         if (_kernelEndTime == 0.0) _kernelEndTime = nowSec;
+         if (_kernelStartTime == 0.0) _kernelStartTime = nowSec;
+         if (_fpTracked) {
+             fpNotifyComplete = YES;
+-            fpGpuStart = _gpuStartTime;
+-            fpGpuEnd = (_gpuEndTime >= fpGpuStart) ? _gpuEndTime : fpGpuStart;
+         }
+         if (wrc != NM_V2_OK) {
+             _status = MTLCommandBufferStatusError;
+@@ -25447,6 +25446,7 @@
+                                       : (fenceRetired ? NM_UC_END_ERROR : NM_UC_END_UNRETIRED))];
+     if (fpNotifyComplete) {
+         if (const NMV2FramePacingAPI *fpApi = nm_v2_fp_api()) {
++            const double fpGpuStart = self.GPUStartTime, fpGpuEnd = MAX(self.GPUEndTime, fpGpuStart);
+             fpApi->cbCompleted(fpApi->svc, fpApi->selCompleted, (__bridge void *)self, fpGpuStart, fpGpuEnd);
+         }
+     }
+@@ -43702,7 +43702,6 @@
+ extern "C" void nm_v2_host_test_job_times(id<MTLDevice> device, uint64_t beginNs, uint64_t endNs, uint64_t *outFirst, uint64_t *outLast) {
+     NMV2DeviceState *st = nm_v2_state(device);
+     (void)nm_v2_host_mock_job_times(st->_dev, beginNs, endNs, outFirst, outLast);
+-    if (endNs != 0) st->_jobTimesMissed.store(0);
+ }
+ // The surface a job only read, told last, and how often one was told.
+ extern "C" uint32_t nm_v2_host_test_surface_reads(id<MTLDevice> device, uint32_t *outSurface) {
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -7613,7 +7613,7 @@
+ }
+ 
+ // GPUStartTime and GPUEndTime are the GPU's own, which the kernel knows: from the first job's begin to the last one's end. Of a kernel that does not know,
+-// the processor's guess stays, and after a while nobody asks it any more.
++// the processor's guess stays. The kernel is asked when the program asks, not at the end of every command buffer: a question costs more than a small job.
+ static void test_gpu_times_are_the_gpus_own(id<MTLDevice> dev) {
+     id<MTLCommandQueue> q = [dev newCommandQueue];
+     id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+@@ -7637,12 +7637,21 @@
+     [two waitUntilCompleted];
+     assert(two.GPUStartTime == 6.0 && two.GPUEndTime == 6.000001);
+     uint64_t begin = 0, end = 0;
+-    nm_v2_host_test_job_times(dev, 0, 0, &begin, &end);
++    nm_v2_host_test_job_times(dev, 6000000000ull, 6000001000ull, &begin, &end);
+     assert(begin == first + 1u && end == begin + 1u);
++    id<MTLCommandBuffer> unasked = commit_one_fill(q, buf);
++    [unasked waitUntilCompleted];
++    usleep(20000);
++    nm_v2_host_test_job_times(dev, 7000000000ull, 7000002000ull, &first, &last);
++    assert(first == begin && last == end);   // nobody has asked for this one's times ...
++    assert(unasked.GPUEndTime == 7.000002 && unasked.GPUStartTime == 7.0);
++    nm_v2_host_test_job_times(dev, 8000000000ull, 8000002000ull, &first, &last);
++    assert(first == end + 1u && last == first && unasked.GPUStartTime == 7.0 && unasked.GPUEndTime == 7.000002);   // ... and now once
++    nm_v2_host_test_job_times(dev, 0, 0, &begin, &end);
+     for (unsigned n = 0; n < 20; ++n) {
+         id<MTLCommandBuffer> late = commit_one_fill(q, buf);
+         [late waitUntilCompleted];
+-        assert(late.GPUStartTime > 6.1 && late.GPUEndTime >= late.GPUStartTime);
++        assert(late.GPUStartTime > 8.1 && late.GPUEndTime >= late.GPUStartTime);
+     }
+     nm_v2_host_test_job_times(dev, 0, 0, &first, &last);
+     assert(first == begin && last == end);

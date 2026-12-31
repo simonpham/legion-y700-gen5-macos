@@ -199,12 +199,17 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     size = size < FirstSendBytes ? FirstSendBytes : (size + page_size - 1) & ~uint64_t(page_size - 1);
     if (size > MaxSendBytes + page_size) { baldur_video_vtpv_buffer_fail = 5; return kIOReturnNoMemory; }
     if (!queue) {
-        queue = IOSharedDataQueue::withCapacity(QueueBytes);
-        if (!queue) { baldur_video_vtpv_buffer_fail = 1; return kIOReturnNoMemory; }
-        IOMemoryDescriptor *memory = queue->getMemoryDescriptor();
-        queueMap = memory ? memory->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
+        // The queue and its mapping, or neither: a queue kept without one was taken for complete by the next call, which used the missing mapping.
+        IOSharedDataQueue *made = IOSharedDataQueue::withCapacity(QueueBytes);
+        if (!made) { baldur_video_vtpv_buffer_fail = 1; return kIOReturnNoMemory; }
+        IOMemoryDescriptor *memory = made->getMemoryDescriptor();
+        IOMemoryMap *map = memory ? memory->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
         OSSafeReleaseNULL(memory);
-        if (!queueMap) { baldur_video_vtpv_buffer_fail = 2; return kIOReturnNoMemory; }
+        if (!map) { baldur_video_vtpv_buffer_fail = 2; made->release(); return kIOReturnNoMemory; }
+        IOLockLock(sendLock);                   // the host's workers look for it under this one
+        queue = made;
+        queueMap = map;
+        IOLockUnlock(sendLock);
     }
     if (!send || size > capacity) {
         IOBufferMemoryDescriptor *buffer =

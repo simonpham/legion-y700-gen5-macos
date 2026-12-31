@@ -43,6 +43,13 @@ static std::vector<Case> cases() {
     simd("product", "G_product(s)", W(fold(l, 1, [](int64_t a, int64_t b) { return a * (b % 7 == 0 ? 2 : 1); })));
     simd("prefix_inclusive_product", "G_prefix_inclusive_product(s)", W(fold(before(l, me, true), 1, [](int64_t a, int64_t b) { return a * (b % 7 == 0 ? 2 : 1); })));
     simd("prefix_exclusive_product", "G_prefix_exclusive_product(s)", W(fold(before(l, me, false), 1, [](int64_t a, int64_t b) { return a * (b % 7 == 0 ? 2 : 1); })));
+    const size_t products = both.size() - 3; for (size_t k = 0; k < 3; ++k) { both.push_back(both[products + k]); both.back().quad = true; }
+    auto quad = [&](const char *n, const char *t, Want w) { both.push_back({n, t, true, w}); };
+    quad("shuffle_own_index", "quad_shuffle(v, ushort((lane * 3 + 1) & 3))", at([](uint32_t me, uint32_t) { return (me * 3 + 1) & 3; }));
+    quad("shuffle_xor3", "quad_shuffle(v, ushort(lane ^ 3))", at([](uint32_t me, uint32_t) { return me ^ 3; }));
+    quad("rotate_down3", "quad_shuffle_rotate_down(v, 3)", at([](uint32_t me, uint32_t) { return (me + 3) & 3; }));
+    quad("shuffle_and_fill_down", "quad_shuffle_and_fill_down(v, T(77), 1)", [](const Lanes &l, uint32_t me, uint32_t, int64_t *w) { if (me == 3) { *w = 77; return l.count(0) != 0; } if (!l.count(me + 1)) return false; *w = l.at(me + 1); return true; });
+    quad("shuffle_and_fill_up", "quad_shuffle_and_fill_up(v, T(77), 1)", [](const Lanes &l, uint32_t me, uint32_t, int64_t *w) { if (!me) { *w = 77; return l.count(3) != 0; } if (!l.count(me - 1)) return false; *w = l.at(me - 1); return true; });
     simd("shuffle_down5", "G_shuffle_down(v, 5)", at([](uint32_t me, uint32_t n) { return me + 5 < n ? int64_t(me + 5) : -1; }));
     simd("shuffle_up5", "G_shuffle_up(v, 5)", at([](uint32_t me, uint32_t) { return int64_t(me) - 5; }));
     simd("rotate_down5", "G_shuffle_rotate_down(v, 5)", at([](uint32_t me, uint32_t n) { return (me + 5) % n; }));

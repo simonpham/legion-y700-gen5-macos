@@ -163,7 +163,7 @@ Test 40 with level 2: the hang was noticed after 1.4 s and the GPU ran again 22 
 
 ### What counts as a hang
 
-`baldur-gpuhang-mode=2` on the boot line, the everyday setting since 2026-12-30; `sysctl -w debug.baldur_gpu_hang_rule=0` goes back in a running system, `=3` tries the third. Code:
+`baldur-gpuhang-mode=3` on the boot line, the everyday setting since 2027-01-01 (2 before); `sysctl -w debug.baldur_gpu_hang_rule=0` or `=2` goes back in a running system. **Rule 3 on the tablet, 1 January:** computations of 5 and 9 s, 6 s of nothing but copies, 6 s of nothing but clears and the 16 scenes of `tools/passbench` finish, their counters moving in every look; a known hang (a pass without the picture its pipeline draws into) is over after 2.0 s instead of 10. Code:
 `package/adreno840/BaldurGpuHang.h`, taken over from the port author's 074ea44 (the idea is counhopig's). Tried with `tools/killtest` (in the notes): computations of 5 and
 9 s finish, which rule 0 threw away after 1.4 s; one of 14 s is stopped after 10,146 ms, and the desktop goes on.
 
@@ -247,9 +247,10 @@ record showed them. The fence is the one in the Metal driver's own reports, so a
 **What a program is told (`GPUStartTime`, `GPUEndTime`).** With `gpu-timeline=1` the ring has the chip's clock written before and after every job, the end one by
 the event that comes when the work is done (`RB_DONE_TS`): a plain register copy came before that. `package/adreno840/JobTimes.h` knows how far the chip's clock is
 from the processor's, from two things that are always true: no job begins before it was given, none ends after its end was seen. Each job narrows it down (to
-within 6 us in the test); when the block was off and its clock began anew, so does this. The last 1024 jobs are kept, and a program can ask for its own
-(call 65, answered without the driver's lock). The Metal driver asks when a command buffer is done (patch 0108). Without the boot word, or with a kernel that
-does not know the call, the two times are the processor's as before.
+within 6 us in the test); when the block was off and its clock began anew, so does this. The last 4096 jobs are kept, and a program can ask for its own
+(call 65, answered without the driver's lock). The Metal driver asks when the program does (patch 0110): asking after every command buffer cost 20 us each, 8 % of
+the clears and 4 % of the copies a second in a program of nothing but small jobs, and hardly any program ever reads the times. Without the boot word, or with a
+kernel that does not know the call, the two times are the processor's as before.
 
 **Activity Monitor shows it too** (menu Window, GPU History; columns "% GPU" and "GPU Time"). It asks `SafeEjectGPU.framework`, and that reads the registry: the
 accelerator's `PerformanceStatistics` ("Device Utilization %") and, on every program's connection, `IOUserClientCreator` and `AppUsage` with `accumulatedGPUTime` in

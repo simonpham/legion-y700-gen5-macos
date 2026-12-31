@@ -1006,8 +1006,25 @@ void testScalarBplistParity()
 
 } // namespace
 
+// VTCompressionProperties.h: "both limits will be enforced - requiring a keyframe every X frames or every Y seconds, whichever comes first".
+static void keyFrameLimits()
+{
+  struct { uint32_t fps, frames, ms, want; } cases[] = {
+    {30, 120, 1000, 30}, {30, 15, 1000, 15}, {60, 60, 500, 30}, {30, 0, 1000, 30}, {30, 90, 0, 90}, {30, 0, 0, 60}, {120, 600, 10000, 600}, {30, 120, 10, 1},
+  };
+  for (const auto &c : cases) {
+    EncSettings p;
+    p.fps = c.fps;
+    p.maxKeyFrameInterval = c.frames;
+    p.maxKeyFrameDurationMs = c.ms;
+    if (p.effectiveGopFrames() + 1 != c.want) printf("%u a second, every %u pictures, every %u ms: %u, not %u\n", c.fps, c.frames, c.ms, p.effectiveGopFrames() + 1, c.want);
+    assert(p.effectiveGopFrames() + 1 == c.want);
+  }
+}
+
 int main()
 {
+  keyFrameLimits();
   testInventoryAndProperties();
   testAnnexBAndAvccAndSbuf();
   testHevcSettingsAnnexBHvcCAndSbuf();

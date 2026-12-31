@@ -458,9 +458,10 @@ struct EncSettings {
   {
     if (!allowTemporal) return 0;
     uint32_t interval = maxKeyFrameInterval;
-    if (!interval && maxKeyFrameDurationMs) {
+    if (maxKeyFrameDurationMs) {                // both limits hold, "whichever comes first" (VTCompressionProperties.h)
       const uint64_t frames = (uint64_t(maxKeyFrameDurationMs) * uint64_t(fps) + 500) / 1000;
-      interval = frames > 1 ? uint32_t(frames) : 1;
+      const uint32_t within = frames > 1 ? uint32_t(frames) : 1;
+      if (!interval || within < interval) interval = within;
     }
     if (!interval) interval = fps * 2;
     if (interval > 600) interval = 600;

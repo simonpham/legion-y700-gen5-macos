@@ -44,10 +44,11 @@ struct IOMemoryMap : OSObject {
   uint64_t at = 0;
   uint64_t getAddress() const { return at; }
 };
+static thread_local unsigned refuseMappings;                  // the next so many into a program fail, as when its address space is full
 class IOMemoryDescriptor : public OSObject {
 public:
   std::vector<uint8_t> bytes;
-  IOMemoryMap *createMappingInTask(task_t, uint64_t, IOOptionBits) { auto *m = new IOMemoryMap; m->at = uint64_t(reinterpret_cast<uintptr_t>(bytes.data())); return m; }
+  IOMemoryMap *createMappingInTask(task_t, uint64_t, IOOptionBits) { if (refuseMappings) return --refuseMappings, nullptr; auto *m = new IOMemoryMap; m->at = uint64_t(reinterpret_cast<uintptr_t>(bytes.data())); return m; }
 };
 struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
   static IOBufferMemoryDescriptor *inTaskWithOptions(task_t, IOOptionBits, size_t n, size_t) { auto *b = new IOBufferMemoryDescriptor; b->bytes.resize(n); return b; }
@@ -57,7 +58,7 @@ struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
 };
 struct IOSharedDataQueue : OSObject {
   static IOSharedDataQueue *withCapacity(uint32_t) { return new IOSharedDataQueue; }
-  IOMemoryDescriptor *getMemoryDescriptor() { return new IOMemoryDescriptor; }
+  IOMemoryDescriptor *getMemoryDescriptor() { auto *d = new IOMemoryDescriptor; d->bytes.resize(16); return d; }
   bool enqueue(void *, uint32_t) { return true; }
   void setNotificationPort(mach_port_t) {}
 };
@@ -112,8 +113,30 @@ int baldur_video_vthost_message(void *host, const uint8_t *, uint32_t, const uin
 }
 }
 
+// A queue the program could not be given is not kept: the next call would use its missing mapping, in the kernel.
+static void aRefusedMapping()
+{
+  for (unsigned refused = 1; refused <= 2; ++refused) {
+    IOService provider;
+    auto *client = new AppleVideoToolboxParavirtualizationUserClient();
+    assert(client->initWithTask(reinterpret_cast<task_t>(uintptr_t(77)), nullptr, 0, nullptr) && client->start(&provider));
+    refuseMappings = refused;
+    if (refused == 1) assert(client->registerNotificationPort(1, 0, 0) == kIOReturnNoMemory);      // no queue, no port on it
+    uint64_t in[1] = {FirstSendBytes}, out[3] = {};
+    IOExternalMethodArguments a = {in, 1, nullptr, 0, out, 3};
+    while (refuseMappings) assert(client->externalMethod(0, &a, nullptr, nullptr, nullptr) == kIOReturnNoMemory && !out[1] && !out[2]);
+    a = {in, 1, nullptr, 0, out, 3};
+    assert(!client->externalMethod(0, &a, nullptr, nullptr, nullptr) && out[1] && out[2]);
+    assert(client->registerNotificationPort(1, 0, 0) == kIOReturnSuccess);
+    client->clientClose();
+    client->release();
+  }
+  puts("a refused mapping: the next call makes the queue anew");
+}
+
 int main()
 {
+  aRefusedMapping();
   constexpr unsigned kPrograms = 8, kMessages = 40000;
   std::vector<std::thread> programs;
   for (unsigned n = 1; n <= kPrograms; ++n) programs.emplace_back([n] {

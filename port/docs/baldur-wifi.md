@@ -89,6 +89,9 @@ decides: if a variant `local/wifi-fw/bdwlan/bdwlan.*` has that id, copy it over 
 Networks are chosen in **macOS's own Wi-Fi menu or System Settings**. airportd talks to en0 (a user client, else ioctls); the driver passes the
 join to `unixnu-wpa_supplicant`, a root daemon that does the WPA handshake. **Without the daemon there are no scans and no joins.**
 
+**Reading the list of networks.** macOS asks for one network at a time until EIO, and airportd does so on several threads at once. Each has a place of its own in the list
+(`ScanReaders.h`); with one for all, two readers each got a part of the networks. Test: `tests/scan_list.cpp`.
+
 - Build: `build-baldur-wifi.py OUT macos27` (arm64e, signed ad hoc, 4 KiB pages). It has the shape of `[payload.runtime] wifi_tool`.
 - Places: `/private/var/ngpu/bin/unixnu-wpa_supplicant`, `/private/var/ngpu/etc/wifi/wpa_supplicant.conf` (no network in it),
   `/Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist`. Its CDHash must be in our trust bundle; the runtime builder does that by itself.

@@ -1,0 +1,127 @@
+Tables of constants in the constant registers, not as branches
+
+A table of constants that a program reads at a place known only at run time, up to 128 values, became an if-else tree for every read, and every component of a
+float4 a tree of its own. The step that was made for local arrays came before the one that lifts tables into the shader's constant data, and that one had been set to
+large tables only, for the time to compile (patch 0065). Now it runs once more right before the trees, with Mesa's own limit. Read 64 times by each of a million threads
+on an Adreno 840: a table of 16 float4 12.8 ms, now 2.3; 32 float4 at one place for all threads 39.9, now 3.4; 64 floats 2.2 as before.
+
+Apple's shaders of 188 libraries: 220 of 11179 change, together from 1.55 to 0.99 million instructions, and five no longer keep registers in memory.
+
+A program that is too large for the register allocator was compiled again with its loops, or with its arrays in memory, by two places that did not know of each other:
+one that grew too large late never got its loops back. One place decides now, in one order.
+
+tools/consttables: 720 tables of 22 types and 3 to 600 entries, all right.
+
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -53,6 +53,7 @@
+     bool capture_disasm = false;
+     bool safe_constlen = false; // ir3_shader_key.safe_constlen (NM_AIR_FLAG_SAFE_CONSTLEN)
+     bool binning_pass = false;  // VS: ir3_shader_get_variant(..., binning_pass=true) (NM_AIR_FLAG_BINNING_PASS)
++    bool keep_loops = false;        // no loop is unrolled
+     bool arrays_in_memory = false;  // local arrays of more than 64 bytes that are indexed at run time stay in memory instead of becoming branches
+     uint32_t raster_sample_count = 1u;
+     uint32_t local_size_override[3] = {0, 0, 0};
+@@ -128,6 +129,7 @@
+ struct LoweringResult {
+     NmAirStatus status = NM_AIR_OK;
+     bool no_place = false; // LoweringOptions::large_gate had no place: nothing was compiled and nothing is held
++    bool had_loops = false; // it has loops that can be unrolled: with keep_loops it would become another program
+     bool too_large = false; // more blocks and values than the register allocator can take
+     std::string error_detail;
+     std::string nir_text;
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -497,7 +497,7 @@
+ bool nm_shader_has_loop(nir_shader *nir);
+ bool optimize_frontend_nir(nir_shader *nir, bool unroll, bool arrays_in_memory, std::string &budget_err);
+ 
+-bool run_frontend_nir_passes(nir_shader *&nir, bool arrays_in_memory, std::string &budget_err) {
++bool run_frontend_nir_passes(nir_shader *nir, const LoweringOptions &opts, bool &had_loops, std::string &budget_err) {
+     promote_readonly_ssbo_can_reorder(nir);
+     mark_readonly_global_loads(nir);
+     nir_lower_global_vars_to_local(nir);
+@@ -525,19 +525,8 @@
+         nir_lower_compute_system_values(nir, &cs_opts);
+     }
+ 
+-    // Unrolled loops can make a program too large for ir3, above all with arrays that are indexed at run time. It is
+-    // slower with its loops, but it runs.
+-    nir_shader *with_loops = nm_shader_has_loop(nir) ? nir_shader_clone(nullptr, nir) : nullptr;
+-    bool ok = optimize_frontend_nir(nir, true, arrays_in_memory, budget_err);
+-    if (!ok && with_loops) {
+-        ralloc_free(nir);
+-        nir = with_loops;
+-        with_loops = nullptr;
+-        budget_err.clear();
+-        ok = optimize_frontend_nir(nir, false, arrays_in_memory, budget_err);
+-    }
+-    if (with_loops) ralloc_free(with_loops);
+-    return ok;
++    had_loops = nm_shader_has_loop(nir);
++    return optimize_frontend_nir(nir, !opts.keep_loops, opts.arrays_in_memory, budget_err);
+ }
+ 
+ bool optimize_frontend_nir(nir_shader *nir, bool unroll, bool arrays_in_memory, std::string &budget_err) {
+@@ -597,6 +586,17 @@
+         progress |= opt_undef_phi_cycles(nir);
+         progress |= nir_opt_undef(nir);
+         if (!progress) break;
++    }
++
++    // A table of constants that is still read at a place known only at run time: into the shader's constant data, which ir3 puts into the constant registers
++    // (Mesa's own limit, two values). As if-else trees every component of a float4 is a tree of its own: 16 of them, read 64 times by each thread, took 12.8 ms
++    // on an Adreno 840 and take 2.3 so.
++    if (nir_opt_large_constants(nir, glsl_get_vec4_size_align_bytes, 32)) {
++        nir_opt_constant_folding(nir);
++        nir_opt_algebraic(nir);
++        nir_opt_cse(nir);
++        nir_opt_dce(nir);
++        nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+     }
+ 
+     // Lower any remaining runtime-indexed local arrays (up to 128 elements) to if-else trees so
+@@ -1071,7 +1071,7 @@
+     nir_validate_shader(nir, "air-to-nir raw");
+ #endif
+     std::string budget_err;
+-    if (!run_frontend_nir_passes(nir, opts.arrays_in_memory, budget_err)) {
++    if (!run_frontend_nir_passes(nir, opts, res.had_loops, budget_err)) {
+         ralloc_free(nir);
+         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+         res.error_detail = std::move(budget_err);
+@@ -1908,19 +1908,27 @@
+ #endif
+ }
+ 
+-// A local array indexed at run time becomes branches, one for each element at every access. On an Adreno 840 that is 4 to 170 times faster than the thread's own
+-// memory, but a large program with large arrays grows past what the compiler takes: only then it is compiled again, with its arrays of more than 64 bytes in memory.
++// Two things make a program faster and can make it too large for the register allocator. Its loops are unrolled. A local array indexed at run time becomes branches,
++// one for each element at every access: on an Adreno 840 that is 4 to 170 times faster than the thread's own memory. A program that is too large then keeps its
++// loops, if it has any; if that is not enough, its arrays of more than 64 bytes go into memory, first with the loops unrolled again.
+ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+                                         uint32_t chip_id,
+                                         const AirModule &mod,
+                                         const AirEntryPointMeta &entry,
+                                         const LoweringOptions &opts,
+                                         void *mesa_ir3_safe_compiler) {
+-    LoweringResult res = compile_entry_once(mesa_ir3_compiler, chip_id, mod, entry, opts, mesa_ir3_safe_compiler);
+-    if (!res.too_large || opts.arrays_in_memory) return res;
+-    LoweringOptions in_memory = opts;
+-    in_memory.arrays_in_memory = true;
+-    return compile_entry_once(mesa_ir3_compiler, chip_id, mod, entry, in_memory, mesa_ir3_safe_compiler);
++    LoweringResult res;
++    for (const bool in_memory : {false, true}) {
++        for (const bool keep_loops : {false, true}) {
++            if ((opts.arrays_in_memory && !in_memory) || (opts.keep_loops && !keep_loops) || (keep_loops && !opts.keep_loops && !res.had_loops)) continue;
++            LoweringOptions o = opts;
++            o.arrays_in_memory = in_memory;
++            o.keep_loops = keep_loops;
++            res = compile_entry_once(mesa_ir3_compiler, chip_id, mod, entry, o, mesa_ir3_safe_compiler);
++            if (!res.too_large) return res;
++        }
++    }
++    return res;
+ }
+ 
+ } // namespace nm::air

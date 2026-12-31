@@ -144,6 +144,80 @@ stores() { FARM_ONLY=$1 FARM_SHOW=1 "$farm" "$d/rows.metallib" 2>&1 | /usr/bin/g
 [ "$(stores rows)" = "u16.4 u16.4 " ] || bad="$bad rows($(stores rows))"; [ "$(stores array)" = "u32.4 " ] || bad="$bad array($(stores array))"
 echo "== rows of an odd length: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
 
+# A blur that fetches all its texels first and then adds them up in pairs. In the compiler's usual order all of them live at once and go through private memory.
+{ echo '#include <metal_stdlib>'; echo 'using namespace metal;'
+  for n in 65 129 243; do
+    echo "kernel void blur$n(texture2d<float> in [[texture(0)]], texture2d<float, access::write> out [[texture(1)]], constant float *w [[buffer(0)]], uint2 at [[thread_position_in_grid]]) {"
+    echo 'constexpr sampler s(coord::pixel, filter::linear, address::clamp_to_edge); float2 p = float2(at) + 0.5f; float4 sum = 0;'
+    for ((i = 0; i < n; ++i)); do echo "float4 t$i = in.sample(s, p + float2($((i - n / 2)).25f, 0));"; done
+    for ((i = 0; i < n / 2; ++i)); do echo "sum += (t$i + t$((n - 1 - i))) * w[$i];"; done
+    echo "out.write(sum + t$((n / 2)) * w[$((n / 2))], at); }"
+  done; } > "$d/blur.metal"
+"$d/mklib" "$d/blur.metal" "$d/blur.metallib" > /dev/null; bad=$(FARM_STATS=1 "$farm" "$d/blur.metallib" 2>&1 | /usr/bin/awk '$1 == "STAT"{n++; if ($6) printf "%s(%s bytes) ", $3, $6} END{if (n != 3) print "not all three tried"}')
+echo "== wide blurs, registers in memory: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
+
+# A table of constants read at a place that each thread works out for itself is one read from the constant registers. As branches a float4 of 32 was 2208 instructions.
+{ echo '#include <metal_stdlib>'; echo 'using namespace metal;'
+  for n in 16 32 100; do
+    printf 'constant float4 t%d[%d] = {' "$n" "$n"; for ((i = 0; i < n; ++i)); do printf '{%d.5,%d.25,%d,%d},' "$i" $((i * 3 % 7)) $((i * 5 % 11)) $((i * i % 13)); done; echo '};'
+    echo "kernel void f$n(device float4 *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { float4 x = 0; for (uint n = 0; n < 64; ++n) x += t$n[(i + n * 5) % $n]; o[i] = x; }"
+  done; } > "$d/tables.metal"
+"$d/mklib" "$d/tables.metal" "$d/tables.metallib" > /dev/null; bad=$(FARM_STATS=1 "$farm" "$d/tables.metallib" 2>&1 | /usr/bin/awk '$1 == "STAT"{n++; if ($5 > 200) printf "%s(%s instructions) ", $3, $5} END{if (n != 3) print "not all three tried"}')
+echo "== tables of constants: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
+
+# Atomics. A counter for all threads: a thread group counts its threads (cbits), one of them goes to memory. From a fragment program too, where helper pixels do not
+# count. And a float atomic in a program whose reciprocals crowd the registers: the variant without them moved out of the loop had lost the atomic without a word.
+{ echo '#include <metal_stdlib>'; echo 'using namespace metal;'
+  echo 'kernel void counter(device atomic_uint *a [[buffer(0)]]) { atomic_fetch_add_explicit(a, 1, memory_order_relaxed); }'
+  echo 'fragment float4 pixels(float4 at [[position]], device atomic_uint *a [[buffer(0)]]) { if (at.x > 90) discard_fragment(); return atomic_fetch_add_explicit(a, 1, memory_order_relaxed); }'
+  echo 'kernel void crowded(device atomic_float *sum [[buffer(0)]], const device float *in [[buffer(1)]], constant uint &many [[buffer(2)]], device float *out [[buffer(3)]], uint i [[thread_position_in_grid]]) {'
+  echo 'float a = in[i], b = in[i + 1]; for (uint r = 0; r < many; ++r) {'; for ((i = 0; i < 56; ++i)); do echo "a = a / (b + $((i + 2)).0f) + float(r & $i);"; done
+  echo '} out[i] = a; atomic_fetch_add_explicit(sum + (i & 63), a, memory_order_relaxed); }'; } > "$d/atomics.metal"
+"$d/mklib" "$d/atomics.metal" "$d/atomics.metallib" > /dev/null; bad=
+for f in counter:cbits pixels:cbits crowded:atomic.b.cmpxchg; do FARM_ONLY=${f%:*} FARM_SHOW=1 "$farm" "$d/atomics.metallib" 2>&1 | tr -d '\000' > "$d/out" || true; /usr/bin/grep -q "${f#*:}" "$d/out" && /usr/bin/grep -q "atomic\.b\." "$d/out" && ! /usr/bin/grep -q "^FAILED" "$d/out" || bad="$bad${f%:*} "; done
+echo "== atomics: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
+
+# Groups and lists. A quad's sum without a loop of turns, one of 64 textures without a branch, helper threads for a program that has only a simd_sum, and the second of
+# two samplers waits until the first has been read: (ss) in front of the mova1 in a branch (jp).
+{ echo '#include <metal_stdlib>'; echo 'using namespace metal;'
+  echo 'kernel void sums(device uint *out [[buffer(0)]], const device uint *in [[buffer(1)]], uint i [[thread_position_in_grid]]) { out[i] = quad_sum(in[i]); }'
+  echo 'kernel void list(array<texture2d<float>, 64> t [[texture(0)]], device float4 *out [[buffer(0)]], uint2 i [[thread_position_in_grid]]) { out[i.x] = t[i.y & 63].read(i); }'
+  echo 'fragment float4 edge(float4 at [[position]]) { return simd_sum(1u); }'
+  echo 'kernel void two(texture2d<float> t [[texture(0)]], sampler a [[sampler(0)]], sampler b [[sampler(1)]], device float4 *out [[buffer(0)]], uint i [[thread_position_in_grid]]) { float2 p = i * 0.3f; float4 r; if (i % 3) r = t.sample(a, p); else r = t.sample(b, p); out[i] = r; }'
+} > "$d/groups.metal"
+"$d/mklib" "$d/groups.metal" "$d/groups.metallib" > /dev/null; bad=
+for f in sums list edge two; do FARM_ONLY=$f FARM_SHOW=1 "$farm" "$d/groups.metallib" 2>&1 | tr -d '\000' > "$d/$f.out" || true; done
+! /usr/bin/grep -q 'jump' "$d/sums.out" && /usr/bin/grep -q 'quad_shuffle\|brcst' "$d/sums.out" || bad="$bad sums"
+/usr/bin/grep -q 'isam' "$d/list.out" && ! /usr/bin/grep -q '^br \|jump' "$d/list.out" || bad="$bad list"
+/usr/bin/grep -q 'helper threads take part' "$d/edge.out" || bad="$bad edge"
+/usr/bin/grep 'mova1' "$d/two.out" | /usr/bin/grep '(jp)' | /usr/bin/grep -q '(ss)' || bad="$bad two"
+echo "== groups: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
+
+# A buffer the shader only reads, and no other argument reaches (Apple's compiler promises it), goes through the texture path: isam, two to three times as fast as
+# ldib (tools/bufread). Not where the program wants to see what others write: coherent, volatile, atomic, or a barrier for device memory (tools/rereads).
+cat > "$d/reads.metal" <<'METAL'
+#include <metal_stdlib>
+using namespace metal;
+#define B device float *b [[buffer(1)]], uint i [[thread_position_in_grid]]
+kernel void fast_plain(device const float *a [[buffer(0)]], B) { b[i] = a[i + 1]; }
+kernel void fast_unwritten(device float *a [[buffer(0)]], B) { b[i] = a[i + 1]; }
+kernel void fast_bytes(device const uchar *a [[buffer(0)]], B) { b[i] = a[i + 1]; }
+kernel void fast_groupbarrier(device const float *a [[buffer(0)]], B) { float x = a[i + 1]; b[i] = x; threadgroup_barrier(mem_flags::mem_threadgroup); b[i + 9] = a[i + 2]; }
+kernel void fast_pair(device const ushort2 *a [[buffer(0)]], B) { ushort2 v = a[i + 1]; b[i] = v.x * v.y; }
+kernel void slow_written(device float *a [[buffer(0)]], B) { b[i] = a[i + 1]; a[i] = 1; }
+kernel void slow_coherent(device const coherent float *a [[buffer(0)]], B) { b[i] = a[i + 1]; }
+kernel void slow_volatile(device const volatile float *a [[buffer(0)]], B) { b[i] = a[i + 1]; }
+kernel void slow_atomic(device const atomic_uint *a [[buffer(0)]], B) { b[i] = atomic_load_explicit(a + i, memory_order_relaxed); }
+kernel void slow_barrier(device const float *a [[buffer(0)]], B) { float x = a[i + 1]; b[i] = x; threadgroup_barrier(mem_flags::mem_device); b[i + 9] = a[i + 2]; }
+METAL
+"$d/mklib" "$d/reads.metal" "$d/reads.metallib" > /dev/null; bad=
+for f in $(sed -n 's/^kernel void \([a-z_]*\).*/\1/p' "$d/reads.metal"); do
+  FARM_ONLY=$f FARM_SHOW=1 "$farm" "$d/reads.metallib" 2>&1 | tr -d '\000' > "$d/$f.out" || true
+  case $f in fast_*) /usr/bin/grep -q '^isam\|)isam' "$d/$f.out" && ! /usr/bin/grep -q 'ldib' "$d/$f.out" || bad="$bad $f";; *) /usr/bin/grep -q 'ldib' "$d/$f.out" && ! /usr/bin/grep -q 'isam' "$d/$f.out" || bad="$bad $f";; esac
+done
+/usr/bin/grep -q 'isam.*(u32)(x)' "$d/fast_pair.out" || bad="$bad pair"
+echo "== reads: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
+
 # Copies a SIMD group shares out among its threads: 22 ways in and out of threadgroup memory. What they write is compared on the tablet (tools/simdcopy).
 "$d/mklib" "$here/../simdcopy/copies.metal" "$d/stand-in.metallib" > /dev/null; python3 -I "$here/../simdcopy/rename.py" "$d/stand-in.metallib" "$d/copies.metallib" > /dev/null
 bad=$("$farm" "$d/copies.metallib" 2>&1 | /usr/bin/grep "^FAILED" | head -2 || true); [ "$("$farm" "$d/copies.metallib" 2>&1 | /usr/bin/grep -c "^== 22 functions, 0 failed" || true)" = 1 ] || bad="$bad not 22"

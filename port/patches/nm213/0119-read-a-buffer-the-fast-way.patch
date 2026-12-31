@@ -1,0 +1,448 @@
+Read a buffer the fast way when Apple's compiler promises that nothing else reaches it
+
+The chip reads a buffer in two ways: as storage (ldib) and as a texture (isam). The second is two to three times as fast, but only right for memory that does not
+change while the shader runs. A shader that writes anywhere, so nearly every kernel, read all its device buffers the first way, because the write might reach them.
+
+Apple's compiler answers that: every buffer argument of an entry point carries "air-buffer-no-alias", no other argument reaches the same memory, and "readonly" when
+the shader never writes through it, whatever the source declares. Our reader of its bitcode skipped the attributes. It reads them now, and such a buffer may be
+read in any order: through the texture path, and what is the same for all threads once for the whole job, in the preamble.
+
+Not where a program wants to see what others write: coherent, volatile, atomic, or a barrier with mem_flags::mem_device. Apple's compiler joins two reads across a
+write to another buffer, but not across a barrier, and an M1 Pro with one buffer bound twice then shows the new values.
+
+Mesa patch 0017: a pair of 16-bit values is one texel instead of two.
+
+A million threads with 32 reads each, ms before and now (tools/bufread): float beside each other 0.61 -> 0.18, half 0.55 -> 0.15, half4 1.10 -> 0.33, float4 1.83 ->
+0.63; here and there in 64 KB 2.37 -> 1.23; bytes in order 2.38 -> 0.68. Wide values in strict order lose: float2 7.8 -> 10.4, half4 6.6 -> 8.4, float4 22.3 -> 23.2.
+So does a kernel that copies 48 bytes or more in each thread: four float4 a thread 17 -> 8 GB/s, one float4 a thread 33 as before. Reading alone is 72 GB/s either
+way and writing alone 64; it is many reads and writes mixed in one thread that cost, whatever the distance of the two buffers (an M1 Pro falls from 92 to 32 too).
+3516 of Apple's 8885 kernels change, 639 with fewer registers and 18 with more. A convolution of Espresso, the library under Core ML, runs 360 instructions
+a thread instead of 1007: its weights are read and unpacked in the preamble.
+
+The texture path has a cache of its own. tools/rereads changes a buffer in 13 ways and reads it again: 0 of 74 cases old, and 28 of 74 with a driver that leaves out
+the packet that clears this cache. tools/shaderfarm/test.sh, "reads", fails without this patch; the unit test "b-3" compares a buffer with the promise and
+one without.
+
+The unit tests (tools/test-air.sh) are up to date again: a SIMD-group's sum is one reduce since 0115, and float atomics and the null test of a constant buffer
+compile. 0 failures.
+
+--- /dev/null
++++ b/patches/0017-ir3-a-pair-of-16-bit-values-is-one-texel.patch
+@@ -0,0 +1,29 @@
++From: Simon Pham <8846657+simonpham@users.noreply.github.com>
++Subject: [PATCH] ir3: a pair of 16-bit values is one texel
++
++isam reads two 16-bit values as two texels, but as one when they are a single
++32-bit value. The address has to be a multiple of 4, which is known once the
++loads have been vectorized, so decide it where the widths are chosen anyway.
++
++Adreno 840, a million invocations of 32 loads each: ushort2 in order 8.4 ->
++2.0 ms, beside each other 0.30 -> 0.22; half2 3.6 -> 2.0 and 0.30 -> 0.19.
++
++SPDX-License-Identifier: MIT
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++--- a/src/freedreno/ir3/ir3_nir.c
+++++ b/src/freedreno/ir3/ir3_nir.c
++@@ -1254,6 +1254,13 @@
++        intrin == nir_intrinsic_load_push_constant)
++       bit_size = 32;
++ 
+++   /* isam reads a pair of 16-bit values as two texels, but as one when it is
+++    * a single 32-bit value.
+++    */
+++   if (intrin == nir_intrinsic_load_ssbo && bytes == 4 && align >= 4 &&
+++       (access & ACCESS_CAN_REORDER))
+++      bit_size = 32;
+++
++    return (nir_mem_access_size_align){
++       .num_components = MAX2(1, MIN2(bytes / (bit_size / 8), 4)),
++       .bit_size = bit_size,
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -154,6 +154,12 @@
+     uint32_t index = 0; // Index into globals / functions / args / constants / inst_map
+ };
+ 
++// What the compiler promises about a pointer argument (LLVM parameter attributes).
++struct AirArgPromise {
++    bool no_alias = false;  // "air-buffer-no-alias": no other argument reaches the same memory. Apple's compiler puts it on every buffer argument of an entry point
++    bool read_only = false; // readonly: the function never writes through it, whatever the source declares
++};
++
+ struct AirFunction {
+     std::string name;
+     uint32_t value_id = 0;
+@@ -164,6 +170,7 @@
+ 
+     std::vector<uint32_t> arg_value_ids;
+     std::vector<uint32_t> arg_type_ids;
++    std::vector<AirArgPromise> arg_promises; // by argument; shorter than the arguments when the last ones have none
+     std::vector<AirBasicBlock> blocks;
+ 
+     // Per-function value table (starts at module_value_count; includes args, local constants, insts).
+--- a/cpp/air-to-nir/src/bitcode_reader.cpp
++++ b/cpp/air-to-nir/src/bitcode_reader.cpp
+@@ -360,6 +360,12 @@
+     AirModule &mod_;
+     std::unordered_map<uint32_t, std::vector<AbbrevDef>> blockinfo_abbrevs_;
+     std::vector<DeferredOldMdVal> deferred_old_md_values_;
++    struct AttributeGroup {
++        uint32_t arg = 0;
++        AirArgPromise promise;
++    };
++    std::unordered_map<uint32_t, AttributeGroup> attribute_groups_;
++    std::vector<std::vector<uint64_t>> attribute_lists_;
+     uint32_t mod_version_ = 0;
+     size_t next_fn_body_idx_ = 0;
+ 
+@@ -1770,11 +1776,70 @@
+                 } else if (ref.kind == ValueKind::GlobalVar && ref.index < mod_.globals.size()) {
+                     if (mod_.globals[ref.index].name.empty()) {
+                         mod_.globals[ref.index].name = std::move(name);
++                    }
++                }
++                return true;
++            },
++            err);
++    }
++
++    // PARAMATTR_GROUP: [group id, 0 result / 1.. argument / ~0 function, attributes...]. An attribute is 0 key | 1 key value | 3 "key" 0 | 4 "key" 0 "value" 0 |
++    // 5 key | 6 key type. A form newer than these ends the reading of its group: what stood before it counts, and what follows is a promise not used.
++    bool parse_attribute_groups(unsigned abbrev_w, size_t end_pos, std::string &err) {
++        constexpr uint32_t kEntry = 3;
++        constexpr uint64_t kReadNone = 20, kReadOnly = 21;
++        return walk_block(
++            BLK_PARAMATTR_GROUP, abbrev_w, end_pos,
++            [&](uint32_t, unsigned, size_t, std::string &) { return true; },
++            [&](const Record &rec, std::string &) {
++                const auto &v = rec.vals;
++                if (rec.code != kEntry || v.size() < 2 || v[1] == 0 || v[1] >= 0xffffffffu) return true;
++                AttributeGroup g;
++                g.arg = static_cast<uint32_t>(v[1] - 1);
++                for (size_t i = 2; i < v.size(); ++i) {
++                    const uint64_t form = v[i];
++                    if (form == 0 || form == 1 || form == 5 || form == 6) {
++                        if (++i >= v.size()) break;
++                        if (form == 0 && (v[i] == kReadOnly || v[i] == kReadNone)) g.promise.read_only = true;
++                        if (form == 1 || form == 6) ++i;
++                    } else if (form == 3 || form == 4) {
++                        std::string key;
++                        for (++i; i < v.size() && v[i] != 0; ++i) key.push_back(static_cast<char>(v[i]));
++                        if (form == 4) for (++i; i < v.size() && v[i] != 0; ++i) {}
++                        if (key == "air-buffer-no-alias") g.promise.no_alias = true;
++                    } else {
++                        break;
+                     }
+                 }
++                attribute_groups_[static_cast<uint32_t>(v[0])] = g;
+                 return true;
+             },
+             err);
++    }
++
++    // PARAMATTR: each entry is one list of groups; a function names its list by number, counted from 1.
++    bool parse_attribute_lists(unsigned abbrev_w, size_t end_pos, std::string &err) {
++        constexpr uint32_t kEntry = 2;
++        return walk_block(
++            BLK_PARAMATTR, abbrev_w, end_pos,
++            [&](uint32_t, unsigned, size_t, std::string &) { return true; },
++            [&](const Record &rec, std::string &) {
++                if (rec.code == kEntry) attribute_lists_.emplace_back(rec.vals.begin(), rec.vals.end());
++                return true;
++            },
++            err);
++    }
++
++    std::vector<AirArgPromise> arg_promises(uint64_t list) const {
++        std::vector<AirArgPromise> out;
++        if (list == 0 || list > attribute_lists_.size()) return out;
++        for (const uint64_t id : attribute_lists_[list - 1]) {
++            const auto g = attribute_groups_.find(static_cast<uint32_t>(id));
++            if (g == attribute_groups_.end() || g->second.arg >= 4096u) continue;
++            if (out.size() <= g->second.arg) out.resize(g->second.arg + 1u);
++            out[g->second.arg] = g->second.promise;
++        }
++        return out;
+     }
+ 
+     bool parse_module_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
+@@ -1794,8 +1859,12 @@
+                         return parse_metadata_block(saw, sub_end, e);
+                     case BLK_FUNCTION:
+                         return parse_function_block(saw, sub_end, e);
++                    case BLK_PARAMATTR_GROUP:
++                        return parse_attribute_groups(saw, sub_end, e);
++                    case BLK_PARAMATTR:
++                        return parse_attribute_lists(saw, sub_end, e);
+                     default:
+-                        // PARAMATTR, PARAMATTR_GROUP, METADATA_ATTACHMENT, USELIST
++                        // METADATA_ATTACHMENT, USELIST
+                         return true;
+                 }
+             },
+@@ -1877,7 +1946,7 @@
+                         (void)(idx < rec.vals.size() ? rec.vals[idx++] : 0); // cc
+                         const bool is_proto = (idx < rec.vals.size()) && (rec.vals[idx++] != 0);
+                         (void)(idx < rec.vals.size() ? rec.vals[idx++] : 0); // linkage
+-                        (void)(idx < rec.vals.size() ? rec.vals[idx++] : 0); // paramattr
++                        const uint64_t attributes = idx < rec.vals.size() ? rec.vals[idx++] : 0;
+                         (void)(idx < rec.vals.size() ? rec.vals[idx++] : 0); // align
+                         const uint32_t sec_idx = idx < rec.vals.size() ? static_cast<uint32_t>(rec.vals[idx++]) : 0;
+ 
+@@ -1896,6 +1965,7 @@
+                         fn.func_type_id = fn_tid;
+                         fn.ptr_type_id = ptr_tid;
+                         fn.is_declaration = is_proto;
++                        fn.arg_promises = arg_promises(attributes);
+                         if (sec_idx > 0 && sec_idx <= mod_.sections.size()) {
+                             fn.section = mod_.sections[sec_idx - 1];
+                         }
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -115,6 +115,7 @@
+     nir_def *byte_offset = nullptr; // 32-bit byte offset from base
+     nir_def *global_va = nullptr;   // 64-bit GPU VA / gpuResourceID for PtrKind::GlobalAddr
+     bool is_constant_space = false; // Metal addrspace(2) immutable constant buffer pointer
++    bool only_read = false;         // no other argument reaches this buffer and the shader never writes it (AirArgPromise)
+ };
+ 
+ static uint64_t mask_for_bits(unsigned bs) {
+@@ -1043,6 +1044,24 @@
+     void note_device_write(const PointerRef &p) { written_ssbo_slots_.insert(p.desc_slot); }
+     void note_global_write() { has_global_store_ = true; }
+ 
++    // A barrier or fence for device memory (mem_flags::mem_device): the program wants to see what other threads wrote. Apple's compiler reads again after it even
++    // from a buffer it holds to be only read, and one buffer bound twice then shows the new values (tried on an M1 Pro). So there the promise is not used.
++    static constexpr uint64_t kMemDevice = 1u;
++    bool orders_device_memory_ = false;
++    void forget_promises_across_barriers() {
++        if (!orders_device_memory_) return;
++        nir_foreach_function_impl (impl, b_.shader) {
++            nir_foreach_block (block, impl) {
++                nir_foreach_instr (instr, block) {
++                    if (instr->type != nir_instr_type_intrinsic) continue;
++                    nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
++                    if (load->intrinsic != nir_intrinsic_load_ssbo) continue;
++                    nir_intrinsic_set_access(load, static_cast<enum gl_access_qualifier>(nir_intrinsic_access(load) & ~ACCESS_RESTRICT));
++                }
++            }
++        }
++    }
++
+     void prune_unwritten_device_buffer_access() {
+         if (!opts_.bindless || has_global_store_) return;
+         if (nm_air_ro_prune_off()) return;
+@@ -1061,6 +1080,7 @@
+         // Quad and SIMD-group functions count the helper threads beside a triangle too: the chip starts them only for a program that asks for whole quads.
+         if (b_.shader->info.stage == MESA_SHADER_FRAGMENT && meta_.uses_subgroups) b_.shader->info.fs.require_full_quads = true;
+         prune_unwritten_device_buffer_access();
++        forget_promises_across_barriers();
+     }
+ 
+     bool ptr_base_matches_result_ptr_type(const PointerRef &base, uint32_t res_ptr_tid) const {
+@@ -2960,6 +2980,10 @@
+             AirVal av;
+             if (!bind_single_entry_arg(arg, tid, explicit_frag_vars, next_frag_var, next_vert_attr, av)) {
+                 return false;
++            }
++            if (av.is_ptr && av.ptr.kind == PtrKind::DeviceBuffer && arg.arg_index < fn.arg_promises.size()) {
++                const AirArgPromise &p = fn.arg_promises[arg.arg_index];
++                av.ptr.only_read = p.no_alias && p.read_only;
+             }
+             vals[vid] = std::move(av);
+         }
+@@ -4100,6 +4124,8 @@
+                 // MSL `constant` memory cannot change during the draw/dispatch, so the load may be
+                 // reordered (ir3 can then hoist uniform loads into the preamble and use isam.v).
+                 idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++            } else if (ptr.only_read) {
++                idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_RESTRICT);
+             } else if (!(ptr.access & NM_AIR_ACCESS_WRITE)) {
+                 idx.access = ACCESS_NON_WRITEABLE;
+             }
+@@ -6082,6 +6108,9 @@
+             struct _nir_barrier_indices idx{};
+             const bool is_simd = (name == "air.simdgroup.barrier");
+             if (is_simd) meta_.uses_subgroups = true;
++            uint64_t flags = kMemDevice;
++            if (!args.empty() && args[0].ssa) (void)eval_const_u64(args[0].ssa, flags);
++            orders_device_memory_ |= (flags & kMemDevice) != 0u;
+             idx.execution_scope = is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP;
+             idx.memory_scope = (is_simd && simd32()) ? SCOPE_WORKGROUP : (is_simd ? SCOPE_SUBGROUP : SCOPE_WORKGROUP);
+             idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
+@@ -6318,6 +6347,7 @@
+ 
+         // Memory fence & device-coherent load/store
+         if (name == "air.atomic.fence") {
++            orders_device_memory_ = true;
+             struct _nir_barrier_indices idx{};
+             idx.execution_scope = SCOPE_NONE;
+             idx.memory_scope = SCOPE_DEVICE;
+@@ -6332,7 +6362,9 @@
+             return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing pointer");
+         }
+         if (starts_with(name, "air.load.device_coherent.") && !args.empty() && args[0].is_ptr) {
+-            return lower_load(args[0].ptr, inst.type_id, 4, out);
++            PointerRef shared = args[0].ptr;
++            shared.only_read = false; // the program asks for what others write meanwhile
++            return lower_load(shared, inst.type_id, 4, out);
+         }
+         if ((starts_with(name, "llvm.fshl.") || starts_with(name, "llvm.fshr.")) &&
+             args.size() >= 3 && args[0].ssa && args[1].ssa && args[2].ssa) {
+@@ -8315,6 +8347,7 @@
+                 return lower_store(pv.ptr, vv, inst.alignment);
+             }
+             case InstKind::Fence: {
++                orders_device_memory_ = true;
+                 struct _nir_barrier_indices idx{};
+                 idx.execution_scope = SCOPE_NONE;
+                 idx.memory_scope = SCOPE_DEVICE;
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -292,10 +292,8 @@
+     }
+ }
+ 
+-// A read-only buffer load may be reordered when nothing in the shader writes buffer or image memory
+-// (a write through another binding could alias it). ACCESS_CAN_REORDER lets ir3 hoist uniform loads
+-// into the preamble and use isam.v for the rest.
+-void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
++// Does the shader write buffer or image memory anywhere?
++bool writes_memory(nir_shader *nir) {
+     nir_foreach_function_impl (impl, nir) {
+         nir_foreach_block (block, impl) {
+             nir_foreach_instr (instr, block) {
+@@ -314,23 +312,29 @@
+                     case nir_intrinsic_bindless_image_store:
+                     case nir_intrinsic_bindless_image_atomic:
+                     case nir_intrinsic_bindless_image_atomic_swap:
+-                        return;
++                        return true;
+                     default:
+                         break;
+                 }
+             }
+         }
+     }
++    return false;
++}
++
++// A read-only buffer load may be reordered when nothing in the shader can change what it reads: the shader writes no buffer or image memory at all, or Apple's
++// compiler promises that no other argument reaches this buffer (ACCESS_RESTRICT, set by the translator). ACCESS_CAN_REORDER lets ir3 hoist uniform loads into
++// the preamble and read the rest through the texture path (isam.v), which on the A840 is two to three times as fast as ldib (tools/bufread).
++void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
++    const unsigned enough = writes_memory(nir) ? ACCESS_NON_WRITEABLE | ACCESS_RESTRICT : ACCESS_NON_WRITEABLE;
+     nir_foreach_function_impl (impl, nir) {
+         nir_foreach_block (block, impl) {
+             nir_foreach_instr (instr, block) {
+                 if (instr->type != nir_instr_type_intrinsic) continue;
+                 nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                 if (intr->intrinsic != nir_intrinsic_load_ssbo) continue;
+-                const enum gl_access_qualifier acc = nir_intrinsic_access(intr);
+-                if ((acc & ACCESS_NON_WRITEABLE) && !(acc & ACCESS_CAN_REORDER)) {
+-                    nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_REORDER));
+-                }
++                const unsigned acc = nir_intrinsic_access(intr);
++                if ((acc & enough) == enough) nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc | ACCESS_CAN_REORDER));
+             }
+         }
+     }
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -3719,7 +3719,8 @@
+ 
+     // b-2. Compute shader WITH store_ssbo: read-only device buf stays ldib (aliasing-safe),
+     //        while unbounded constant buf in the same shader STILL uses isam.v!
+-    {
++    // b-3. The same with the compiler's promise that nothing else reaches the first buffer: isam.v for both.
++    for (const bool promised : {false, true}) {
+         ModBuilder mb;
+         const uint32_t tv = mb.t_void();
+         const uint32_t ti32 = mb.t_int(32);
+@@ -3752,6 +3753,7 @@
+         ep.stage = AirStage::Compute;
+         ep.func_val_id = mb.mod.functions[fidx].value_id;
+         ep.func_name = "b1_mixed_write_cs";
++        if (promised) mb.mod.functions[fidx].arg_promises = {AirArgPromise{true, true}};
+         ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+         AirArgMeta b_ro_dev = make_buf_arg(0, 0, 1);
+         b_ro_dev.access = NM_AIR_ACCESS_READ;
+@@ -3763,9 +3765,10 @@
+         opts.capture_disasm = true;
+         LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+         if (res.status != NM_AIR_OK ||
+-            res.disasm_text.find("ldib") == std::string::npos ||
++            (res.disasm_text.find("ldib") == std::string::npos) != promised ||
+             res.disasm_text.find("isam.v") == std::string::npos) {
+-            std::fprintf(stderr, "[FAIL] ro-ssbo #b-2 CS with store must keep ro-device=ldib & constant=isam.v: st=%d err=%s\nIR3:\n%s\n",
++            std::fprintf(stderr, "[FAIL] ro-ssbo #%s: st=%d err=%s\nIR3:\n%s\n",
++                         promised ? "b-3 CS with store and a promise must read both with isam.v" : "b-2 CS with store must keep ro-device=ldib & constant=isam.v",
+                          res.status, res.error_detail.c_str(), res.disasm_text.c_str());
+             return false;
+         }
+@@ -4474,8 +4477,8 @@
+                     res.reflection.fs_primid_loc);
+     }
+ 
+-    // Part B: Unsupported Adreno FP atomic (air.atomic.global.add.f.f32) must fail closed
+-    // with NM_AIR_ERR_UNSUPPORTED_INTRINSIC instead of triggering ir3_a6xx.c UNREACHABLE("boo").
++    // Part B: the chip has no atomic for floats (air.atomic.global.add.f.f32): a loop with a compare-and-exchange,
++    // instead of ir3_a6xx.c UNREACHABLE("boo") or nothing at all (0114).
+     {
+         ModBuilder mb;
+         const uint32_t tv = mb.t_void();
+@@ -4503,13 +4506,14 @@
+         ep.inputs = {make_buf_arg(0, 0, 1), make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
+ 
+         LoweringOptions opts{};
++        opts.capture_disasm = true;
+         LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+-        if (res.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
+-            std::fprintf(stderr, "[FAIL] r5_fp_atomic_cs expected NM_AIR_ERR_UNSUPPORTED_INTRINSIC, got st=%d err=%s\n",
+-                         res.status, res.error_detail.c_str());
++        if (res.status != NM_AIR_OK || res.disasm_text.find("cmpxchg") == std::string::npos) {
++            std::fprintf(stderr, "[FAIL] r5_fp_atomic_cs wants a compare-and-exchange, got st=%d err=%s\n%s\n",
++                         res.status, res.error_detail.c_str(), res.disasm_text.c_str());
+             return false;
+         }
+-        std::printf("[PASS] r5_fp_atomic_cs: Adreno FP atomic fails closed (%s)\n", res.error_detail.c_str());
++        std::printf("[PASS] r5_fp_atomic_cs: a sum of floats is a compare-and-exchange\n");
+     }
+ 
+     // Part C: air_cache.cpp pack pread (allow_mmap=0) HIT, MISS, and post-open truncate CORRUPT.
+@@ -5173,9 +5177,9 @@
+ }
+ 
+ // nm-vfx, what the shaders of VFX.framework (Weather's sky) need: the amplification inputs of a vertex and a fragment
+-// function (id 0, count 1; read from the AIR metadata), a null test of a device buffer in both stages (size query of the
+-// slot in set 0 / 1), and a compare-and-exchange whose expected value is given by address. A null test of a uniform buffer
+-// and amplification inputs of a kernel stay refused. With NATIVE_METAL_DISABLE_VFX=1 in the environment all are.
++// function (id 0, count 1; read from the AIR metadata), a null test of a buffer in both stages (size query of the
++// slot in set 0 / 1), and a compare-and-exchange whose expected value is given by address. Amplification
++// inputs of a kernel stay refused. With NATIVE_METAL_DISABLE_VFX=1 in the environment all are.
+ static bool test_vfx_inputs(struct ir3_compiler *ir3) {
+     const char *env = std::getenv("NATIVE_METAL_DISABLE_VFX");
+     const bool off = env && env[0] == '1';
+@@ -5288,7 +5292,7 @@
+     expect("amplification kernel", drawing(AirStage::Compute, kAmplification), false, "");
+     expect("null device buffer VS", drawing(AirStage::Vertex, kNullDevice), !off, "imm.base0 r");
+     expect("null device buffer FS", drawing(AirStage::Fragment, kNullDevice), !off, "imm.base1 r");
+-    expect("null uniform buffer VS", drawing(AirStage::Vertex, kNullUniform), false, "");
++    expect("null uniform buffer VS", drawing(AirStage::Vertex, kNullUniform), !off, "imm.base0 r");
+     const LoweringResult c = cas();
+     expect("compare and exchange by address", c, !off, "cmpxchg");
+     if (!off && good) {
+@@ -5822,10 +5826,10 @@
+         const bool a840 = c == ir3_840;
+         LoweringResult res =
+             compile_air_entry_to_ir3(c, a840 ? NM_AIR_CHIP_ADRENO_840 : NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+-        size_t reduces = 0;
++        size_t reduces = 0; // one, for a SIMD-group with gaps in it; a whole one adds up by exchanges
+         for (size_t at = res.nir_text.find("@reduce"); at != std::string::npos; at = res.nir_text.find("@reduce", at + 1))
+             ++reduces;
+-        ok = res.status == NM_AIR_OK && !res.ir3_bytes.empty() && reduces == (a840 ? 2u : 4u) &&
++        ok = res.status == NM_AIR_OK && !res.ir3_bytes.empty() && reduces == 1u &&
+              (res.reflection.flags & NM_AIR_REFL_CS_SIMD32) && res.nir_text.find("@elect") == std::string::npos;
+         if (!ok) {
+             std::fprintf(stderr, "[FAIL] compute simd32 (%s): st=%d flags=0x%x reduces=%zu err=%s\n", a840 ? "a840" : "a740",

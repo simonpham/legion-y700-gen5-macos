@@ -30,3 +30,6 @@ Changes for native PianoVideo V5a (copyright Leo Zhang):
   * dcan format query, terminal drain and joined invalidation;
   * bounded shared-input snapshot and per-client UUID ownership.
 No Apple payload, firmware, VM transport or third-party Linux source is included.
+
+The queue to a program and its mapping are made together or not at all (Sm8750VideoVTParavirt.cpp, buffers): the fault was found by
+yzddmr6/onepluspad-2pro-macos 1cff542 (30 December 2026); the code and the test are ours.

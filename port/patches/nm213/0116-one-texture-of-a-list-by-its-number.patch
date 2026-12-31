@@ -1,0 +1,133 @@
+One texture of a list by its number
+
+A shader with an array of textures or samplers and a place in it known only at run time became a tree of branches, one for each of them: 1828 instructions for 64
+textures. They lie in a row in the table of descriptors, so the place is a number to add. Reads and writes at a level and of a cube's faces keep a second description
+for each texture and level: those are in a row as well.
+
+A million threads on an Adreno 840, one of 64 textures: the same for all 1.19 ms, now 0.17. Where neighbouring threads take different ones the chip needs a round for
+each: 2 in a group 0.18, now 0.41; 4 in a group 0.32, now 0.41; 16 in a group 1.18, now 1.24; each its own 0.75, now 2.41.
+
+tools/texlists: 173 cases, all right. tools/shaderfarm/test.sh, "groups": fails without it.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -103,6 +103,9 @@
+     nir_def *sel_cond = nullptr;      // i1 condition for PtrKind::Selected
+     std::shared_ptr<PointerRef> sel_true;
+     std::shared_ptr<PointerRef> sel_false;
++    std::shared_ptr<PointerRef> run;  // PtrKind::Selected: the same choice as one texture or sampler of a row of slots
++    nir_def *slot_index = nullptr;    // there: which one, counted from desc_slot
++    uint32_t slot_count = 1;
+     std::shared_ptr<std::vector<AirArgBufField>> argbuf_fields;
+     std::string argbuf_name;
+     uint32_t vft_location = 0;
+@@ -1021,7 +1024,7 @@
+     std::map<std::pair<uint64_t, uint64_t>, uint32_t> inline_sampler_slot_by_raw_;
+     // Second descriptions of textures (make_texel_handle): the first slot by the texture's own slot, the level and how many levels in a row
+     static constexpr uint32_t kTextureSlotsEnd = 160u, kTexelLevels = 15u;
+-    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, uint32_t> texel_slots_;
++    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, uint32_t> texel_slots_;
+     uint32_t next_texel_slot_ = 32u;
+     std::unordered_map<const nir_variable *, std::vector<uint32_t>> const_global_shadow_;
+     std::unordered_map<const nir_variable *, std::unordered_map<uint64_t, PtrSlot>> local_alloca_ptrs_;
+@@ -1174,7 +1177,14 @@
+                                 : nir_ult(&b_, off, nir_imm_intN_t(&b_, static_cast<uint64_t>(mid) * 8u, off->bit_size));
+             return combine_selected_ptrs(cond, self(self, lo, mid), self(self, mid, hi), pointee_tid);
+         };
+-        return build_tree(build_tree, 0u, count);
++        PointerRef chosen = build_tree(build_tree, 0u, count);
++        // Textures and samplers of an array lie in a row: the chip finds one by its number, without a branch for each half.
++        if (chosen.kind == PtrKind::Selected && (arr_ptr.kind == PtrKind::Texture || arr_ptr.kind == PtrKind::Sampler)) {
++            chosen.run = std::make_shared<PointerRef>(make_resource_array_elem(arr_ptr, 0u, pointee_tid, false));
++            chosen.run->slot_index = nir_umin_imm(&b_, as_u32(nir_ushr_imm(&b_, off, 3)), count - 1u);
++            chosen.run->slot_count = count;
++        }
++        return chosen;
+     }
+ 
+     void collect_type_ptr_offsets(uint32_t tid,
+@@ -2006,11 +2016,17 @@
+         return nir_bcsel(&b_, in_range, lo, nir_imm_int(&b_, 0));
+     }
+ 
++    // The slot of a texture or sampler, of a row with an index known only at run time too.
++    nir_def *make_slot_handle(const PointerRef &p) {
++        if (!p.slot_index) return make_bindless_handle(stage_desc_set(), p.desc_slot);
++        return make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, p.slot_index, p.desc_slot));
++    }
++
+     nir_def *make_tex_bindless_handle(const PointerRef &p) {
+         if (p.kind == PtrKind::GlobalAddr) {
+             return make_bindless_handle_dynamic(2u, tier2_slot_from_va(p, 65536u));
+         }
+-        return make_bindless_handle(stage_desc_set(), p.desc_slot);
++        return make_slot_handle(p);
+     }
+ 
+     // The description for a texture's texels by coordinates, from LEVEL on. The chip's store has no level at all, and neither it nor a texel read takes the face
+@@ -2034,33 +2050,36 @@
+         if (p.desc_slot < 32u || p.desc_slot >= kTextureSlotsEnd) return make_tex_bindless_handle(p);   // the old argument buffers (slots from 256): level 0 only
+         const uint32_t levels = fixed ? 1u : kTexelLevels;
+         const uint32_t first_level = fixed ? static_cast<uint32_t>(std::min<uint64_t>(fixed_level, kTexelLevels - 1u)) : 0u;
+-        auto [it, fresh] = texel_slots_.try_emplace(std::make_tuple(p.desc_slot, first_level, levels), 0u);
++        const uint32_t many = p.slot_count;   // of a row each texture has its own, one after the other
++        auto [it, fresh] = texel_slots_.try_emplace(std::make_tuple(p.desc_slot, first_level, levels, many), 0u);
+         if (fresh) {
+             for (const auto &b : meta_.bindings) {
+                 if (b.kind == NM_AIR_BIND_TEXTURE && b.desc_slot < kTextureSlotsEnd) next_texel_slot_ = std::max(next_texel_slot_, b.desc_slot + 1u);
+             }
+-            if (next_texel_slot_ + levels > kTextureSlotsEnd) {
++            if (next_texel_slot_ + many * levels > kTextureSlotsEnd) {
+                 fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + ": no free texture slot for the description of a single level or of a cube's faces");
+                 return make_tex_bindless_handle(p);
+             }
+             it->second = next_texel_slot_;
+-            next_texel_slot_ += levels;
+-            for (uint32_t i = 0u; i < levels; ++i) {
++            next_texel_slot_ += many * levels;
++            for (uint32_t i = 0u; i < many * levels; ++i) {
+                 NmAirBinding b{};
+                 b.kind = NM_AIR_BIND_TEXEL_LEVEL;
+-                b.metal_index = p.metal_index;
++                b.metal_index = p.metal_index + i / levels;
+                 b.desc_set = stage_desc_set();
+                 b.desc_slot = it->second + i;
+                 b.access = p.access;
+                 b.address_space = 1u;
+                 b.tex_dim = cube ? 2u : p.tex_dim;
+                 b.tex_array = (cube || p.tex_array) ? 1u : 0u;
+-                b.type_size = first_level + i;
++                b.type_size = first_level + i % levels;
+                 meta_.bindings.push_back(b);
+             }
+         }
+-        if (fixed) return make_bindless_handle(stage_desc_set(), it->second);
+-        return make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, nir_umin_imm(&b_, as_u32(level), kTexelLevels - 1u), it->second));
++        if (fixed && !p.slot_index) return make_bindless_handle(stage_desc_set(), it->second);
++        nir_def *slot = fixed ? nir_imm_int(&b_, 0) : nir_umin_imm(&b_, as_u32(level), kTexelLevels - 1u);
++        if (p.slot_index) slot = nir_iadd(&b_, slot, nir_imul_imm(&b_, p.slot_index, levels));
++        return make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, slot, it->second));
+     }
+ 
+     nir_def *tex_level_count(const PointerRef &p, enum glsl_sampler_dim dim) {
+@@ -2127,7 +2146,7 @@
+         if (p.kind == PtrKind::GlobalAddr) {
+             return make_bindless_handle_dynamic(3u, tier2_slot_from_va(p, 4096u));
+         }
+-        return make_bindless_handle(stage_desc_set(), p.desc_slot);
++        return make_slot_handle(p);
+     }
+ 
+     static void parse_tex_dim_from_intrinsic(const std::string &name, uint32_t &dim, bool &is_array) {
+@@ -4976,6 +4995,11 @@
+                 next_args[arg_idx].ptr = bv ? *sp.sel_true : *sp.sel_false;
+                 return lower_texture_call(name, inst, next_args, out);
+             }
++            if (opts_.bindless && sp.run) {
++                std::vector<AirVal> next_args = args;
++                next_args[arg_idx].ptr = *sp.run;
++                return lower_texture_call(name, inst, next_args, out);
++            }
+             const bool t_valid = is_valid_tex_or_smp(*sp.sel_true);
+             const bool f_valid = is_valid_tex_or_smp(*sp.sel_false);
+             if (t_valid && !f_valid) {

@@ -1,0 +1,453 @@
+Buffer copies: by the 2D engine from and to any place, and no wait between copies that don't touch
+
+Only copies of 64 KB and more whose source and destination were alike in their last 6 bits went through the 2D engine. The command processor did the others word by
+word: 1.4 GB/s instead of 27. On an Adreno 840 16 MB from offset 4 to offset 12 took 11.5 ms, now 0.61. On gen8 the engine takes a source at any value of 32 bits
+if it is called a buffer and not a picture (Turnip, r2d_src_buffer_unaligned), and a single row may begin anywhere in the first 64 bytes of its line. So every copy
+from 64 bytes on goes that way: one row up to the line, rows of 4 KB, one row for the rest, all in one format, because the CCU does not know a line again in
+another. What stays the same in a row of copies is set once. The first starts after clean caches (Turnip, handle_buffer_unaligned_store).
+
+And every second copy into the same buffer waited for the one before: the plan knew that a buffer was written, not where. CopyRun knows the places of up to 64
+copies in a row. 256 copies of 256 bytes took 0.48 ms, now 0.077.
+
+tools/copytest checks random copies against the processor's: 0 of 410 rounds of 40 wrong. A7XX keeps its way, and there lines shared by two copies are written
+back in between.
+
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -6756,9 +6756,10 @@
+                 }();
+                 static const uint64_t a2d_copy_min_bytes = []() -> uint64_t {
+                     const char *v = getenv("NATIVE_METAL_A2D_COPY_MIN_BYTES");
+-                    if (!v || !v[0]) return 65536ULL;
++                    const uint64_t usual = nm::kPm4Gen8 ? 64ULL : 65536ULL;
++                    if (!v || !v[0]) return usual;
+                     long long x = strtoll(v, nullptr, 10);
+-                    return (x >= 4096LL) ? static_cast<uint64_t>(x) : 65536ULL;
++                    return (x >= (nm::kPm4Gen8 ? 4LL : 4096LL)) ? static_cast<uint64_t>(x) : usual;
+                 }();
+                 static const bool log_blit_stats = []() {
+                     const char *v = getenv("NATIVE_METAL_LOG_BLIT_STATS");
+@@ -6772,18 +6773,13 @@
+                     return v && v[0] == '0';
+                 }();
+                 auto is_a2d_copy_buf_cmd = [&](const NmCommandRecord &c) -> bool {
+-                    // iceland NMUP7 (0047) gated the A2D buffer copy off gen8 wholesale. Lifted
+-                    // for the aligned case behind NM_A840_A2D_COPY: every A2D register below is
+-                    // NM_PM4_CHIP-templated (the same builders the gen8 texture copy/clear paths
+-                    // already run), and the A8XX source form matches Turnip tu_clear_blit.cc
+-                    // r2d_src (CHIP >= A8XX: exact VA, start_offset_texels = 0 — the CP_MEM_TO_MEM
+-                    // head span above 64-aligns both ends, as the s/d mod-64 test requires).
+-                    // Unaligned / overlapping copies keep the CP_MEMCPY fallback below.
++                    // Gen8: from 64 bytes on, at any place; =0 of NM_A840_A2D_COPY switches it off. A7XX: from 64 KiB on, and only where source and
++                    // destination are alike in their last 64 bytes. Everything else, and copies that overlap, by the command processor below.
+                     if ((nm::kPm4Gen8 && a840_a2d_copy_disabled) || disable_a2d_copy_buf ||
+                         c.opcode != NM_CMD_BLIT_COPY_BUFFER) return false;
+                     const uint64_t s = c.inline_args[0], d = c.inline_args[1], sz = c.inline_args[2];
+                     if (s == 0 || d == 0 || sz < a2d_copy_min_bytes || ((s | d | sz) & 3u) != 0u) return false;
+-                    if (((s & 63u) != (d & 63u))) return false;
++                    if (!nm::kPm4Gen8 && ((s & 63u) != (d & 63u))) return false;
+                     return (d >= s + sz) || (s >= d + sz);
+                 };
+                 auto emit_m2m_span = [&](uint64_t s_va, uint64_t d_va, uint64_t span_bytes) -> NmEmitStatus {
+@@ -6817,6 +6813,110 @@
+                     return NM_EMIT_OK;
+                 };
+ 
++                // Gen8: the 2D engine copies from any place to any place, a value of 32 bits being the least (tools/copytest: 27 GB/s; CP_MEMCPY 1.4). The source
++                // may begin at any value if it is called a buffer and not a picture (Turnip r2d_src_buffer_unaligned). Rows are written from a multiple of 64
++                // bytes on, a single row may begin within the first 64: so one row up to there, then rows of 4 KiB, then one for the rest. One format for all
++                // parts and copies: the CCU does not know a line again in another format, and neighbours would overwrite each other (Turnip
++                // handle_buffer_unaligned_store).
++                if constexpr (nm::kPm4Gen8) if (is_a2d_copy_buf_cmd(cmd)) {
++                    const bool goes_on = ci > 0u && is_a2d_copy_buf_cmd(commands[ci - 1u]);     // what does not change is set already
++                    uint32_t segment = goes_on ? writer.segment_count() : ~0u;
++                    uint64_t cur_src = src_va, cur_dst = dst_va, rem = size_bytes;
++                    if (!goes_on) {     // what was drawn or cleared before in another format: out of the caches first
++                        st = writer.ensure_budget(40, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
++                        if (st == NM_EMIT_OK) st = writer.emit_a740_barrier(true, false, true);
++                        if (st == NM_EMIT_OK) st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++                        if (st != NM_EMIT_OK) return st;
++                    }
++                    while (rem > 0) {
++                        const uint32_t in = static_cast<uint32_t>(cur_dst & 63u);
++                        const bool rows = rem >= 16384u;
++                        uint64_t bytes = rows ? 64u - in : rem;
++                        uint32_t width = static_cast<uint32_t>(bytes / 4u), height = 1u;
++                        if (rows && in == 0u) {
++                            width = 1024u;
++                            height = static_cast<uint32_t>(std::min<uint64_t>(rem / 4096u, 4096u));
++                            bytes = 4096ULL * height;
++                        }
++                        const uint32_t pitch = height > 1u ? 4096u : (in + width * 4u + 63u) & ~63u, x = in / 4u;
++                        st = writer.ensure_budget(80, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
++                        if (st != NM_EMIT_OK) return st;
++                        if (cur_src == src_va || writer.segment_count() != segment) {
++                            st = attach_cmd_refs();
++                            if (st != NM_EMIT_OK) return st;
++                        }
++                        if (writer.segment_count() != segment) {
++                            segment = writer.segment_count();
++                            st = writer.emit_disable_all_draw_states();
++                            if (st != NM_EMIT_OK) return st;
++                            const uint32_t marker = pack_set_marker(RM6_BLIT2DSCALE);
++                            st = writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
++                            if (st != NM_EMIT_OK) return st;
++                            const auto pcntl = A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED);
++                            const auto rb_blt = A6XX_RB_A2D_BLT_CNTL(.rotate = ROTATE_0, .color_format = FMT6_32_UINT, .mask = 0xFu, .ifmt = R2D_INT32,
++                                                                     .raster_mode = TYPE_TILED);
++                            const auto gras_blt = GRAS_A2D_BLT_CNTL(NM_PM4_CHIP, .rotate = ROTATE_0, .color_format = FMT6_32_UINT, .mask = 0xFu,
++                                                                    .ifmt = R2D_INT32, .raster_mode = TYPE_TILED);
++                            const auto tpl_blt = TPL1_A2D_BLT_CNTL(NM_PM4_CHIP, .type = A6XX_TEX_IMG_BUFFER, .start_offset_texels = 0);
++                            const auto sp_out = SP_A2D_OUTPUT_INFO(NM_PM4_CHIP, .half_precision = false, .ifmt_type = OUTPUT_IFMT_2D_UINT,
++                                                                   .color_format = FMT6_32_UINT, .srgb = false, .mask = 0xFu);
++                            for (const auto &reg : {std::pair<uint32_t, uint32_t>(pcntl.reg, static_cast<uint32_t>(pcntl.value)),
++                                                    std::pair<uint32_t, uint32_t>(rb_blt.reg, static_cast<uint32_t>(rb_blt.value)),
++                                                    std::pair<uint32_t, uint32_t>(gras_blt.reg, static_cast<uint32_t>(gras_blt.value)),
++                                                    std::pair<uint32_t, uint32_t>(tpl_blt.reg, static_cast<uint32_t>(tpl_blt.value)),
++                                                    std::pair<uint32_t, uint32_t>(sp_out.reg, static_cast<uint32_t>(sp_out.value))}) {
++                                st = writer.emit_pkt4(reg.first, &reg.second, 1);
++                                if (st != NM_EMIT_OK) return st;
++                            }
++                            const uint32_t zero_flags[3] = {0u, 0u, 0u};
++                            st = writer.emit_pkt4(__TPL1_A2D_SRC_TEXTURE_FLAG_BASE<NM_PM4_CHIP>({}).reg, zero_flags, 3);
++                            if (st == NM_EMIT_OK) st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, zero_flags, 3);
++                            if (st != NM_EMIT_OK) return st;
++                        }
++                        const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(NM_PM4_CHIP, .color_format = FMT6_32_UINT, .tile_mode = TILE6_LINEAR, .color_swap = WZYX,
++                                                                        .flags = false, .srgb = false, .samples = MSAA_ONE, .unk20 = true, .unk22 = true);
++                        const auto src_size = TPL1_A2D_SRC_TEXTURE_SIZE(NM_PM4_CHIP, .width = width, .height = height);
++                        const auto src_pitch = TPL1_A2D_SRC_TEXTURE_PITCH(NM_PM4_CHIP, .pitch = pitch);
++                        const uint32_t src_regs[5] = {static_cast<uint32_t>(src_info.value), static_cast<uint32_t>(src_size.value), static_cast<uint32_t>(cur_src),
++                                                      static_cast<uint32_t>(cur_src >> 32), static_cast<uint32_t>(src_pitch.value)};
++                        st = writer.emit_pkt4(src_info.reg, src_regs, 5);
++                        if (st != NM_EMIT_OK) return st;
++                        const uint64_t row_va = cur_dst - in;
++                        const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(.color_format = FMT6_32_UINT, .tile_mode = TILE6_LINEAR, .color_swap = WZYX, .flags = false,
++                                                                           .srgb = false, .samples = MSAA_ONE);
++                        const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = pitch);
++                        const uint32_t dst_regs[4] = {static_cast<uint32_t>(dst_info.value), static_cast<uint32_t>(row_va), static_cast<uint32_t>(row_va >> 32),
++                                                      static_cast<uint32_t>(dst_pitch.value)};
++                        st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
++                        if (st != NM_EMIT_OK) return st;
++                        const auto tl = GRAS_A2D_DEST_TL(NM_PM4_CHIP, .x = x, .y = 0);
++                        const auto br = GRAS_A2D_DEST_BR(NM_PM4_CHIP, .x = x + width - 1, .y = height - 1);
++                        const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
++                        st = writer.emit_pkt4(tl.reg, rect, 2);
++                        if (st != NM_EMIT_OK) return st;
++                        const uint32_t src_win[4] = {0u, (width - 1) << 8, 0u, (height - 1) << 8};
++                        st = writer.emit_pkt4(GRAS_A2D_SRC_XMIN(NM_PM4_CHIP, .gras_a2d_src_xmin = 0).reg, src_win, 4);
++                        if (st != NM_EMIT_OK) return st;
++                        const auto sc_tl = GRAS_A2D_SCISSOR_TL(NM_PM4_CHIP, .x = x, .y = 0);
++                        const auto sc_br = GRAS_A2D_SCISSOR_BR(NM_PM4_CHIP, .x = x + width - 1, .y = height - 1);
++                        const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
++                        st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
++                        if (st != NM_EMIT_OK) return st;
++                        const uint32_t blit = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
++                        st = writer.emit_pkt7(CP_BLIT, &blit, 1);
++                        if (st != NM_EMIT_OK) return st;
++                        cur_src += bytes;
++                        cur_dst += bytes;
++                        rem -= bytes;
++                    }
++                    if (!(ci + 1u < hdr.command_count && is_a2d_copy_buf_cmd(commands[ci + 1u]))) {
++                        st = writer.ensure_budget(32, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
++                        if (st == NM_EMIT_OK) st = writer.emit_a740_barrier(true, true, true);
++                        if (st != NM_EMIT_OK) return st;
++                    }
++                    break;
++                }
++
+                 // Hardware A2D 2D blit buffer copy (>=4 KiB, matching mod-64 alignment):
+                 // runs on full Adreno 750 2D engine at ~35 GB/s instead of single-threaded SQE CP_MEMCPY (~1 GB/s).
+                 if (is_a2d_copy_buf_cmd(cmd)) {
+@@ -6993,8 +7093,11 @@
+                         if (st != NM_EMIT_OK) return st;
+                     }
+                     if (used_a2d) {
++                        // Only full lines here come from the 2D engine, their ends from the command processor: one that shares a line with the next copy
++                        // has to be written back first.
+                         const bool next_is_a2d_copy =
+-                            (ci + 1u < hdr.command_count) && is_a2d_copy_buf_cmd(commands[ci + 1u]);
++                            (ci + 1u < hdr.command_count) && is_a2d_copy_buf_cmd(commands[ci + 1u]) &&
++                            ((dst_va | size_bytes | commands[ci + 1u].inline_args[1] | commands[ci + 1u].inline_args[2]) & 255u) == 0u;
+                         if (!next_is_a2d_copy) {
+                             st = writer.ensure_budget(32, 0, 0, NM_IB_SEG_CONTAINS_BLIT);
+                             if (st != NM_EMIT_OK) return st;
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -5448,6 +5448,61 @@
+         CHECK(colour && clean && idle && drained, "copy of %u bytes a row (%s): starts before the caches are clean (colour %d, cache %d, idle %d, drained %d)", bytes,
+               up ? "up" : "down", colour, clean, idle, drained);
+         CHECK(empty, "copy of %u bytes a row (%s): the cache keeps what it knew", bytes, up ? "up" : "down");
++    }
++}
++
++// Buffer copies of 64 bytes and more are the 2D engine's, wherever they begin (by the command processor 1.4 GB/s instead of 27). Every rectangle is worked out as the
++// chip does it: each byte is written once, from its place in the source, and nothing beside it. A run of copies says what stays the same once, in one format, after
++// clean caches, and ends with empty ones.
++void test_buffer_copies() {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    constexpr uint64_t kA = 0x0000000110000000ULL, kB = 0x0000000120000000ULL, kLong = 32u << 20;
++    struct Copy { uint64_t from, to, size; };
++    const std::vector<std::vector<Copy>> runs = {{{0, 0, 16u << 20}}, {{4, 12, 16u << 20}}, {{20, 0, 65536}}, {{0, 60, 16384}}, {{0, 60, 16380}}, {{64, 60, 100000}}, {{8, 36, 64}},
++        {{4, 0, 20u << 20}}, {{0, 0, 256}, {512, 512, 256}, {1020, 1028, 256}, {2048, 1284, 4096}, {8192, 5380, 70000}}};
++    for (const auto &run : runs) {
++        std::vector<NmCommandRecord> cmds;
++        for (const Copy &c : run) {
++            NmCommandRecord r{}; r.opcode = NM_CMD_BLIT_COPY_BUFFER; r.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT; r.resource_count = 2;
++            r.inline_args[0] = kA + c.from; r.inline_args[1] = kB + c.to; r.inline_args[2] = c.size; cmds.push_back(r);
++        }
++        std::vector<uint32_t> w;
++        const NmEmitStatus st = emit(kA840, true, build_batch(cmds, {make_res(1, NM_RES_BUFFER, kA, kLong), make_res(2, NM_RES_BUFFER, kB, kLong)}, {}, {}), &w);
++        const unsigned long long size = run[0].size; const unsigned from = unsigned(run[0].from), to = unsigned(run[0].to);
++        CHECK(st == NM_EMIT_OK, "buffer copy of %llu bytes, +%u to +%u: rc=%d", size, from, to, int(st));
++        uint32_t reg[0x10000] = {}, blits = 0, slow = 0, markers = 0, formats = 0; bool clean = false, idle = false, empty = false;
++        std::vector<Copy> pieces;     // what the rectangles write, row by row, joined
++        for (size_t i = 0; i < w.size();) {
++            const uint32_t h = w[i], n = (h >> 28) == 7u ? h & 0x7FFFu : (h >> 28) == 4u ? h & 0x7Fu : 0u, op = (h >> 16) & 0x7Fu;
++            if ((h >> 28) == 4u) for (uint32_t k = 0; k < n; ++k) reg[((h >> 8) & 0x3FFFFu) + k & 0xFFFFu] = w[i + 1 + k];
++            if ((h >> 28) == 7u) {
++                slow += op == CP_MEMCPY || op == CP_MEM_TO_MEM; markers += op == CP_SET_MARKER && blits > 0u;
++                const uint32_t event = op == CP_EVENT_WRITE7 ? (w[i + 1] & CP_EVENT_WRITE7_0_EVENT__MASK) >> CP_EVENT_WRITE7_0_EVENT__SHIFT : ~0u;
++                if (!blits) { clean |= event == CCU_CLEAN_COLOR; idle |= clean && op == CP_WAIT_FOR_IDLE; }
++                if (event == CACHE_INVALIDATE7) empty = true;
++                if (op == CP_BLIT) {
++                    ++blits; empty = false;
++                    const uint32_t src = __TPL1_A2D_SRC_TEXTURE_INFO<A8XX>({}).reg, dst = REG_A6XX_RB_A2D_DEST_BUFFER_INFO, tl = reg[__GRAS_A2D_DEST_TL<A8XX>({}).reg],
++                                   br = reg[__GRAS_A2D_DEST_BR<A8XX>({}).reg], x0 = tl & 0x3FFFu, x1 = br & 0x3FFFu, rows = (br >> 16 & 0x3FFFu) + 1u;
++                    formats += (reg[src] & 0xFFu) != FMT6_32_UINT || (reg[dst] & 0xFFu) != FMT6_32_UINT;
++                    const uint64_t s = reg[src + 2] | uint64_t(reg[src + 3]) << 32, d = reg[dst + 1] | uint64_t(reg[dst + 2]) << 32;
++                    const uint32_t sp = reg[src + 4] >> 3, dp = (reg[dst + 3] & 0xFFFFu) << 6;
++                    CHECK((d & 63u) == 0u && (tl >> 16) == 0u && (rows == 1u || (x0 == 0u && sp == dp && dp == (x1 + 1u) * 4u)), "buffer copy of %llu bytes, +%u to +%u: rectangle %u: %u rows from %u "
++                          "to %u, source pitch %u, destination pitch %u", size, from, to, blits, rows, x0, x1, sp, dp);
++                    const Copy piece = {s - kA, d + x0 * 4u - kB, uint64_t(x1 - x0 + 1u) * 4u * rows};
++                    if (!pieces.empty() && pieces.back().to + pieces.back().size == piece.to && pieces.back().from + pieces.back().size == piece.from) pieces.back().size += piece.size;
++                    else pieces.push_back(piece);
++                }
++            }
++            i += 1u + n;
++        }
++        bool same = pieces.size() == run.size();
++        for (size_t k = 0; same && k < run.size(); ++k) same = pieces[k].from == run[k].from && pieces[k].to == run[k].to && pieces[k].size == run[k].size;
++        CHECK(slow == 0u, "buffer copy of %llu bytes, +%u to +%u: %u packets of the command processor", size, from, to, slow);
++        CHECK(same, "buffer copy of %llu bytes, +%u to +%u: %zu pieces, the first +%llu to +%llu, %llu bytes", size, from, to, pieces.size(), pieces.empty() ? 0ULL : (unsigned long long)pieces[0].from,
++              pieces.empty() ? 0ULL : (unsigned long long)pieces[0].to, pieces.empty() ? 0ULL : (unsigned long long)pieces[0].size);
++        CHECK(idle && empty && formats == 0u && markers == 0u, "buffer copy of %llu bytes, +%u to +%u: starts clean %d, ends empty %d, %u other formats, set up again %u times", size, from, to, idle, empty,
++              formats, markers);
+     }
+ }
+ 
+@@ -5705,6 +5760,7 @@
+     }
+     if (std::strcmp(argv[1], "copies") == 0) {
+         test_cp_copies();
++        test_buffer_copies();
+         if (g_fail) {
+             std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
+             return 1;
+--- a/rust/metal-plan/src/sync.rs
++++ b/rust/metal-plan/src/sync.rs
+@@ -548,6 +548,52 @@
+             flush_gpu_writes,
+             invalidate_gpu_reads,
+         );
++    }
++}
++
++/// Buffer copies in a row, nothing between them. `HazardTracker` knows that a buffer was written, not where: every copy into the same buffer waited for the
++/// one before. This knows the places. An access needs no look at the tracker when its buffer was written in this row (what came before the row was settled
++/// then: a write waits for everything) and its place touches none of the row's. The tracker's record of that write goes on standing for all of them.
++#[derive(Debug, Default)]
++pub struct CopyRun {
++    next: usize,
++    reads: Vec<(u64, u64)>,
++    writes: Vec<(u64, u64)>,
++    written: Vec<(u64, u32)>,
++}
++
++impl CopyRun {
++    /// So many copies are compared with each other, then the next one starts a new row.
++    pub const MOST: usize = 64;
++
++    /// Does a copy (addresses from, to and behind it) that becomes command number `at` go on with this row, and touch nothing that the row wrote or, with what
++    /// it writes itself, read?
++    pub fn goes_on(&self, at: usize, src: (u64, u64), dst: (u64, u64)) -> bool {
++        let meet = |a: &(u64, u64), b: (u64, u64)| a.0 < b.1 && b.0 < a.1;
++        at == self.next
++            && !self.writes.is_empty()
++            && self.writes.len() < Self::MOST
++            && !self.writes.iter().any(|w| meet(w, src) || meet(w, dst))
++            && !self.reads.iter().any(|r| meet(r, dst))
++    }
++
++    pub fn wrote(&self, token: NmResourceToken) -> bool {
++        self.written.contains(&(token.id, token.generation))
++    }
++
++    /// The copy is command number `at`; a row that it does not go on with ends here.
++    pub fn add(&mut self, at: usize, dst_token: NmResourceToken, src: (u64, u64), dst: (u64, u64)) {
++        if !self.goes_on(at, src, dst) {
++            self.reads.clear();
++            self.writes.clear();
++            self.written.clear();
++        }
++        self.reads.push(src);
++        self.writes.push(dst);
++        if !self.wrote(dst_token) {
++            self.written.push((dst_token.id, dst_token.generation));
++        }
++        self.next = at + 1;
+     }
+ }
+ 
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -153,7 +153,7 @@
+ };
+ use crate::resource::{ResourceError, ResourceLeaseSet, ResourceRegistry};
+ use crate::sync::{
+-    validate_fence_dependency, CacheAction, CacheOwnershipTracker, HazardTracker, ACCESS_EXEC,
++    validate_fence_dependency, CacheAction, CacheOwnershipTracker, CopyRun, HazardTracker, ACCESS_EXEC,
+     ACCESS_READ, ACCESS_WRITE,
+ };
+ 
+@@ -3218,6 +3218,7 @@
+ 
+         let mut cur_pass_id = 0u32;
+         let mut cur_pass_unsplittable = false;
++        let mut copy_run = CopyRun::default();
+ 
+         // R16-2: 2-slot MRU cache avoids FxHashMap lookup on repeated IB/pool/shader/RT tokens.
+         let mut last_res0: ((u64, u32), u32) = ((0, 0), 0);
+@@ -6787,24 +6788,33 @@
+                         .va
+                         .checked_add(dst_offset)
+                         .ok_or(EmitStatus::BoundsOverflow)?;
+-                    emit_barrier_if_needed(
+-                        hazards,
+-                        &mut commands,
+-                        cur_pass_id,
+-                        cur_pass_unsplittable,
+-                        src,
+-                        stage_mask::BLIT,
+-                        ACCESS_READ,
+-                    );
+-                    emit_barrier_if_needed(
+-                        hazards,
+-                        &mut commands,
+-                        cur_pass_id,
+-                        cur_pass_unsplittable,
+-                        dst,
+-                        stage_mask::BLIT,
+-                        ACCESS_WRITE,
+-                    );
++                    let (src_at, dst_at) = ((src_va, src_va + size_bytes), (dst_va, dst_va + size_bytes));
++                    let at = commands.len();
++                    let apart = copy_run.goes_on(at, src_at, dst_at);
++                    if !(apart && copy_run.wrote(src)) {
++                        emit_barrier_if_needed(
++                            hazards,
++                            &mut commands,
++                            cur_pass_id,
++                            cur_pass_unsplittable,
++                            src,
++                            stage_mask::BLIT,
++                            ACCESS_READ,
++                        );
++                    }
++                    // A wait for the source ended the row: then the tracker has to hear of this write.
++                    if !(apart && copy_run.wrote(dst) && commands.len() == at) {
++                        emit_barrier_if_needed(
++                            hazards,
++                            &mut commands,
++                            cur_pass_id,
++                            cur_pass_unsplittable,
++                            dst,
++                            stage_mask::BLIT,
++                            ACCESS_WRITE,
++                        );
++                    }
++                    copy_run.add(commands.len(), dst, src_at, dst_at);
+                     let cmd_idx = commands.len() as u32;
+                     commands.push(NmCommandRecord {
+                         opcode: CommandOpcode::BlitCopyBuffer as u16,
+@@ -11736,6 +11746,79 @@
+             "a BLIT-sourced barrier orders the staging copies before the pass reads them"
+         );
+     }
++
++    /// The commands of a plan of copies as letters: c a copy, b a wait.
++    fn copies_as_letters(reg: &ResourceRegistry, copies: &[(NmResourceToken, u64, NmResourceToken, u64, u64)]) -> String {
++        let mut plan = CommandPlan::new(50, BackendKind::XnuAdreno, 0, 0);
++        for &(src, from, dst, to, size) in copies {
++            plan.blit_copy_buffer(src, from, dst, to, size);
++        }
++        let mut cache = CacheOwnershipTracker::default();
++        let frozen = plan.freeze_to_batch_inprocess(reg, &mut cache, 1).unwrap();
++        let (cmds, _) = decode_batch(&frozen.batch_bytes);
++        cmds.iter()
++            .filter_map(|c| match c.opcode {
++                o if o == CommandOpcode::BlitCopyBuffer as u16 => Some('c'),
++                o if o == CommandOpcode::Barrier as u16 && (c.inline_args[0] as u32 & stage_mask::BLIT) != 0 => Some('b'),
++                _ => None,
++            })
++            .collect()
++    }
++
++    #[test]
++    fn copies_wait_only_for_copies_they_touch() {
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let a = reg_buf(&mut reg, 3, 65536);
++        let b = reg_buf(&mut reg, 4, 65536);
++        let c = reg_buf(&mut reg, 5, 65536);
++        // Side by side into one buffer: no wait. One after another into the same place, or half of it: a wait.
++        assert_eq!(copies_as_letters(&reg, &[(a, 0, b, 0, 256), (a, 512, b, 256, 256), (a, 0, b, 1024, 64)]), "ccc");
++        assert_eq!(copies_as_letters(&reg, &[(a, 0, b, 0, 256), (a, 512, b, 0, 256)]), "cbc");
++        assert_eq!(copies_as_letters(&reg, &[(a, 0, b, 0, 256), (a, 512, b, 252, 256)]), "cbc");
++        // Reading on from what was just written, or writing over what was just read: a wait.
++        assert_eq!(copies_as_letters(&reg, &[(a, 0, b, 0, 256), (b, 128, c, 0, 64)]), "cbc");
++        assert_eq!(copies_as_letters(&reg, &[(a, 0, b, 0, 256), (c, 0, a, 128, 256)]), "cbc");
++        // Another place of a buffer that was written: none.
++        assert_eq!(copies_as_letters(&reg, &[(a, 0, b, 0, 256), (b, 4096, b, 8192, 256), (b, 4352, b, 512, 256)]), "ccc");
++        // The third copy reads what the second wrote: it waits, for c and for b. That settles b's first place too, the fourth goes on at once.
++        assert_eq!(
++            copies_as_letters(&reg, &[(a, 0, b, 0, 256), (a, 0, c, 0, 256), (c, 0, b, 256, 256), (a, 0, b, 0, 256)]),
++            "ccbbcc"
++        );
++        // A long row is cut now and then.
++        let many: Vec<_> = (0..200u64).map(|n| (a, n * 256, b, n * 256, 256)).collect();
++        let letters = copies_as_letters(&reg, &many);
++        assert_eq!(letters.matches('c').count(), 200);
++        assert_eq!(letters.matches('b').count(), 199 / CopyRun::MOST);
++    }
++
++    #[test]
++    fn a_copy_in_a_row_still_waits_for_what_came_before_it() {
++        // b was written by a fill, then a row begins with a copy into c, and only its second copy writes b.
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let a = reg_buf(&mut reg, 3, 65536);
++        let b = reg_buf(&mut reg, 4, 65536);
++        let c = reg_buf(&mut reg, 5, 65536);
++        let mut plan = CommandPlan::new(51, BackendKind::XnuAdreno, 0, 0);
++        plan.blit_fill_buffer(b, 0, 65536, 7);
++        plan.blit_copy_buffer(a, 0, c, 0, 256);
++        plan.blit_copy_buffer(a, 0, b, 512, 256);
++        plan.blit_copy_buffer(a, 0, b, 1024, 256);
++        plan.blit_fill_buffer(b, 4096, 256, 9);
++        let mut cache = CacheOwnershipTracker::default();
++        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++        let (cmds, _) = decode_batch(&frozen.batch_bytes);
++        let kinds: String = cmds
++            .iter()
++            .map(|c| match c.opcode {
++                o if o == CommandOpcode::BlitCopyBuffer as u16 => 'c',
++                o if o == CommandOpcode::BlitFillBuffer as u16 => 'f',
++                o if o == CommandOpcode::Barrier as u16 => 'b',
++                _ => '.',
++            })
++            .collect();
++        assert!(kinds.contains("fcbccbf"), "{kinds}");
++    }
+ }
+ 
+ #[cfg(test)]

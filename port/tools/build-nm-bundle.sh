@@ -100,7 +100,7 @@ NM_BUILD_TAG=$("$L/tools/nm-tag.sh" "$(python3 -I ci/scripts/nm-build-tag.py "$N
 echo "build tag $NM_BUILD_TAG"; echo "$NM_BUILD_TAG" > build-tag.txt
 else
   # A tag of its own, new with every try that touches the compiler: a try must not leave shaders in the cache of the real driver.
-  NM_BUILD_TAG=$(cat build-tag.txt $(find nm/cpp/air-to-nir -name '*.cpp' -o -name '*.h' -o -name '*.hpp') | shasum -a 256 | cut -c1-12); echo "try, build tag $NM_BUILD_TAG"
+  NM_BUILD_TAG=$(cat build-tag.txt build-mesa/src/freedreno/ir3/libfreedreno_ir3.a $(find nm/cpp/air-to-nir -name '*.cpp' -o -name '*.h' -o -name '*.hpp') | shasum -a 256 | cut -c1-12); echo "try, build tag $NM_BUILD_TAG"
   [ "$(cat $o/tag 2>/dev/null)" = "$NM_BUILD_TAG" ] || rm -f $o/air_*.o
   echo "$NM_BUILD_TAG" > $o/tag
 fi
@@ -148,18 +148,21 @@ air="-DNM_ICELAND_BUILD_TAG=\"$NM_BUILD_TAG\"
      -I$N/cpp/air-to-nir/include -I$N/cpp/air-to-nir/src -isystem $M/include -isystem $M/src -isystem $M/src/compiler
      -isystem $M/src/compiler/nir -isystem $M/src/freedreno -isystem $M/src/freedreno/common -isystem $M/src/freedreno/ir3
      -isystem $B/src -isystem $B/src/compiler -isystem $B/src/compiler/nir -isystem $B/src/freedreno/ir3 -isystem $B/src/freedreno/isa"
+# A group before || goes on after a command that failed: what did not compile is remembered.
+failed=; compile() { $cxx "$@" || failed=1; }
 {
   # The A8xx files include the A740 ones, so in a try all of them go together.
   pm4=no; for f in $N/cpp/pm4-a740/src/*.cpp; do ! due "$o/pm4_$(basename "$f" .cpp).o" "$f" || pm4=yes; done
   for f in $N/cpp/pm4-a8xx/src/*.cpp; do ! due "$o/pm4a8_$(basename "$f" .cpp).o" "$f" || pm4=yes; done
   if [ $pm4 = yes ]; then
-    for f in $N/cpp/pm4-a740/src/*.cpp; do $cxx $inc -c "$f" -o "$o/pm4_$(basename "$f" .cpp).o"; done
-    for f in $N/cpp/pm4-a8xx/src/*.cpp; do $cxx $inc -c "$f" -o "$o/pm4a8_$(basename "$f" .cpp).o"; done
-    $cxx $inc -c $N/cpp/pm4-a830/src/descriptors_a830.cpp -o $o/pm4a8_descriptors_a830.o
-    $cxx $inc -I$N/cpp/compiler-shim/include -c $N/cpp/compiler-shim/src/compiler_shim.cpp -o $o/shim_compiler_shim.o
+    for f in $N/cpp/pm4-a740/src/*.cpp; do compile $inc -c "$f" -o "$o/pm4_$(basename "$f" .cpp).o"; done
+    for f in $N/cpp/pm4-a8xx/src/*.cpp; do compile $inc -c "$f" -o "$o/pm4a8_$(basename "$f" .cpp).o"; done
+    compile $inc -c $N/cpp/pm4-a830/src/descriptors_a830.cpp -o $o/pm4a8_descriptors_a830.o
+    compile $inc -I$N/cpp/compiler-shim/include -c $N/cpp/compiler-shim/src/compiler_shim.cpp -o $o/shim_compiler_shim.o
   fi
   for f in mtlb_parser bitcode_reader air_metadata air_to_nir ir3_pipeline air_to_nir_cabi air_cache; do
-    ! due $o/air_$f.o $N/cpp/air-to-nir/src/$f.cpp || $cxx $air -c $N/cpp/air-to-nir/src/$f.cpp -o $o/air_$f.o; done
+    ! due $o/air_$f.o $N/cpp/air-to-nir/src/$f.cpp || compile $air -c $N/cpp/air-to-nir/src/$f.cpp -o $o/air_$f.o; done
+  [ -z "$failed" ]
 } > cxx-build.log 2>&1 || { tail -60 cxx-build.log; exit 1; }
 rm -rf $out && mkdir -p $out
 rm -f $lib/libpm4_a740.a $lib/libair_to_nir.a

@@ -36,6 +36,7 @@ extern "C" {
 #include "WifiLink.h"
 #include "WifiScan.h"
 #include "WifiScanResult.h"
+#include "ScanReaders.h"
 #include "WifiScanPolicy.h"
 
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
@@ -174,7 +175,8 @@ bool gNewJoinLayout, gJoinWaits;
 int gJoinResult = kJoinPending;
 uint32_t gConnection, gPowerSaveMode;                           // gPowerSaveMode: what macOS asked for last
 uint32_t gPowerSave;                                            // baldur-wifi-ps, debug.baldur_wifi_ps: see radioMayDoze
-unsigned gScanCursor, gScanning, gResultsLogged;
+unsigned gScanning, gResultsLogged;
+ScanReaders gScanReaders;                                       // how far each of airportd's threads is in the list
 uint64_t gScanSinceMs;                                          // the start of a scan on the air whose networks macOS has not read yet; 0: none
 uint64_t gScanHeard;                                            // the scan (its gScanSinceMs) of which macOS has read a network heard since its start
 sheng_wifi_air gAir;                                            // when each channel was last scanned (WifiScanPolicy.h)
@@ -339,13 +341,12 @@ int waitForDisconnect()
 // ---- what the core reports (worker thread; these must not block) ----
 void onScanDone()
 {
-    gScanCursor = 0;
+    gScanReaders.listReplaced();
     __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
     postEvent(kEvScanDone);
 }
 void cachedScanDone(thread_call_param_t, thread_call_param_t)   // an answer from memory: a scan of the radio may be under way beside it
 {
-    gScanCursor = 0;
     postEvent(kEvScanDone);
 }
 
@@ -898,10 +899,8 @@ int startScan(const Request &rq, uint8_t *scratch, size_t scratchBytes)
         ++logged;
         NLOG("scan asked for: type %u, %s, %u channels, %d networks held", scanType, nameLength ? "one name" : "every name", frequencies, held);
     }
-    if (scanType == kScanTypeCached && held > 0) {
-        gScanCursor = 0;
-        return 0;
-    }
+    gScanReaders.over(thread_tid(current_thread()));            // who asks for a scan reads from the beginning; the others go on
+    if (scanType == kScanTypeCached && held > 0) return 0;
     // During a join and on a fresh link the radio stays on its channel, or the handshake and the DHCP answers are missed; later a scan goes
     // on the air unless its channels were just there (WifiScanPolicy.h). Otherwise the networks held are the answer, after the time a
     // short scan takes: answered at once, airportd asks again straight away.
@@ -910,14 +909,12 @@ int startScan(const Request &rq, uint8_t *scratch, size_t scratchBytes)
     else if (!gLinkUpMs) gLinkUpMs = now;
     const sheng_wifi_link link = status.state == NW_STA_UP ? ShengWifiLinkUp : status.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
     if (gCachedScan && !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, held > 0, mhz, frequencies, now)) {
-        gScanCursor = 0;
         uint64_t deadline;
         clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
         thread_call_enter_delayed(gCachedScan, deadline);
         return 0;
     }
     const bool merged = __atomic_exchange_n(&gScanning, 1u, __ATOMIC_ACQ_REL) != 0;   // joins the scan under way, whose channels may differ
-    gScanCursor = 0;
     if (nameLength > 32) nameLength = 0;
     if (const int result = nw_wifi_scan_frequencies(nameLength ? name : nullptr, nameLength, frequencies ? mhz : nullptr, frequencies)) {
         if (!merged) __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);     // the scan under way goes on
@@ -1223,22 +1220,25 @@ int getRequest(Request &rq, Answer &out)
         return copyOut(rq, &out.info, sizeof out.info);
     }
     case kScanResult: {                                         // the next network; EIO after the last. One not heard for a minute is left out
+        const uint64_t reader = thread_tid(current_thread());
+        unsigned next = gScanReaders.next(reader, bootMs());
         nw_bss_info network = {};
         uint64_t now;                                           // before the age is taken, so that a network heard before the scan never counts
         do {
             now = bootMs();
-            if (!networkHeld(static_cast<int>(gScanCursor), network)) {
-                gScanCursor = 0;
+            if (!networkHeld(static_cast<int>(next), network)) {
+                gScanReaders.over(reader);
                 scanListRead();
                 return EIO;
             }
-            ++gScanCursor;
+            ++next;
         } while (sheng_wifi_held_stale(network.age_ms));
+        gScanReaders.read(reader, next);
         const uint64_t since = __atomic_load_n(&gScanSinceMs, __ATOMIC_ACQUIRE);
         fillResult(out.network, network, rq.length);
         if (gResultsLogged < 12) {
             ++gResultsLogged;
-            NLOG("network %u handed to macOS: %u MHz, %d dBm", gScanCursor, network.freq_mhz, network.signal_dbm);
+            NLOG("network %u handed to macOS: %u MHz, %d dBm", next, network.freq_mhz, network.signal_dbm);
         }
         const int result = copyOut(rq, &out.network, sizeof out.network);
         if (!result && since && now >= since && network.age_ms <= now - since) __atomic_store_n(&gScanHeard, since, __ATOMIC_RELEASE);

@@ -1,0 +1,79 @@
+A sample call in one branch no longer gets the other branch's sampler
+
+if (a) x = t.sample(s1, p); else x = t.sample(s2, p); gave part of the threads the wrong sampler: a wave runs one side after the other, and the second wrote its
+sampler into a register that the first had not read yet. A fault of Mesa's compiler, see the patch. 37 of Apple's 11179 shaders change, among them textFragment,
+variable_blur_frag_lph and vfx_generate_clustered_lighting.
+
+tools/texlists, "samplers": with three of them 256 of 1366 threads wrong for the first and 512 of 1365 for the second, now none. tools/shaderfarm/test.sh, "groups": fails without it.
+
+--- /dev/null
++++ b/patches/0016-ir3-wait-for-a1-across-physical-edges.patch
+@@ -0,0 +1,68 @@
++From: Simon Pham <8846657+simonpham@users.noreply.github.com>
++Subject: [PATCH] ir3: wait for a1.x and shared registers across physical edges
++
++A sam that takes its sampler from a1.x does not read the register at once, so
++the next write of a1.x needs (ss). Legalization knows that, but only along the
++logical edges of the control flow. The two sides of a divergent if have none
++between them, and yet the wave runs one after the other:
++
++   br !p0.x, #l1
++   mova1 a1.x, 1304
++   saml ..., a1.x
++   jump #l2
++l1:
++   mova1 a1.x, 1296          <- needs (ss)
++   saml ..., a1.x
++
++The threads of the first side then got the sampler of the second. Seen on an
++Adreno 840 with three samplers in an if/else: 768 of 4096 threads wrong.
++
++a1.x exists once for a wave, just like the shared registers, whose other states
++already go along the physical edges. Pass on the write-after-read states too,
++for both.
++
++SPDX-License-Identifier: MIT
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++--- a/src/freedreno/ir3/ir3.h
+++++ b/src/freedreno/ir3/ir3.h
++@@ -3333,11 +3333,19 @@
++       dst->nongpr[i] = a->nongpr[i] | b->nongpr[i];
++ }
++ 
+++/* The registers that a wave has once for all of its fibers: the shared ones and
+++ * a1.x.
+++ */
++ static inline void
++ regmask_or_shared(regmask_t *dst, regmask_t *a, regmask_t *b)
++ {
++    for (unsigned i = 0; i < ARRAY_SIZE(dst->shared); i++)
++       dst->shared[i] = a->shared[i] | b->shared[i];
+++
+++   /* a1.x is a half register, see create_addr1() */
+++   const unsigned a1 = regid(REG_A0, 1) - NONGPR_REG_START;
+++   if (BITSET_TEST(a->nongpr, a1) || BITSET_TEST(b->nongpr, a1))
+++      BITSET_SET(dst->nongpr, a1);
++ }
++ 
++ static inline void
++--- a/src/freedreno/ir3/ir3_legalize.c
+++++ b/src/freedreno/ir3/ir3_legalize.c
++@@ -444,6 +444,17 @@
++       regmask_or_shared(&state->needs_ss_or_sy_scalar_war,
++                         &state->needs_ss_or_sy_scalar_war,
++                         &pstate->needs_ss_or_sy_scalar_war);
+++
+++      /* The branch that ran before this one may not have read them yet: a sam
+++       * that takes its sampler from a1.x would get the one that this branch
+++       * writes there.
+++       */
+++      regmask_or_shared(&state->needs_ss_war, &state->needs_ss_war,
+++                        &pstate->needs_ss_war);
+++      regmask_or_shared(&state->needs_sy_war, &state->needs_sy_war,
+++                        &pstate->needs_sy_war);
+++      regmask_or_shared(&state->needs_ss_or_sy_war, &state->needs_ss_or_sy_war,
+++                        &pstate->needs_ss_or_sy_war);
++    }
++ 
++    mesa_shader_stage stage = block->shader->type;

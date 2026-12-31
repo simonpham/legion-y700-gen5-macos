@@ -1,0 +1,71 @@
+One atomic for a whole thread group, and none lost in a second attempt
+
+A counter that every thread adds to is one place in memory that a million threads queue for. A thread group now adds up first, one of its threads goes to memory, and
+each works out what it would have got back (Mesa's nir_opt_uniform_atomics; ir3 does not know its "last of the active threads", so that becomes the highest of them).
+Measured with a million threads on an Adreno 840: a counter 1.02 ms, now 0.15; the largest number of all 1.02, now 0.15; a place in a list by a counter 0.71, now 0.15;
+floats at one place 2400, now 3, because the compare-and-exchange loop that stands for them lets only one thread through at a time.
+
+The rewriting of float atomics came after the shader had been copied for further attempts, so an attempt from the copy still had an atomic that the chip does not know,
+and the compiler dropped it without a word. Seen in a kernel with 56 divisions in a loop: the attempt with fewer registers was taken, and nothing was added. Both steps
+now come before the first copy.
+
+Apple's shaders of 188 libraries: 215 of 11179 change, all still compile.
+
+tools/sharedatomics: 180 cases, all right. tools/shaderfarm/test.sh, "atomics": fails without either half.
+
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -494,6 +494,24 @@
+     return any_progress;
+ }
+ 
++// Atomics of all threads on one address: a thread group adds up first, one of its threads goes to memory, and each works out what it would have got back. A counter
++// for a million threads takes 0.15 ms on an Adreno 840 instead of 1.02; for floats, a loop with compare-and-exchange where only one thread gets through at a time,
++// 3 ms instead of 2400.
++void one_atomic_for_a_group(nir_shader *nir) {
++    nir_divergence_analysis(nir);
++    if (!nir_opt_uniform_atomics(nir, false)) return;
++    nir_shader_intrinsics_pass(nir, [](nir_builder *b, nir_intrinsic_instr *intr, void *) {
++        if (intr->intrinsic != nir_intrinsic_last_invocation) return false;     // ir3 does not know it: the highest of the active threads
++        b->cursor = nir_before_instr(&intr->instr);
++        nir_def_replace(&intr->def, nir_ballot_find_msb(b, nir_ballot(b, 4, 32, nir_imm_true(b))));
++        return true;
++    }, nir_metadata_control_flow, nullptr);
++    nir_opt_constant_folding(nir);
++    nir_opt_algebraic(nir);
++    nir_opt_cse(nir);
++    nir_opt_dce(nir);
++}
++
+ bool nm_shader_has_loop(nir_shader *nir);
+ bool optimize_frontend_nir(nir_shader *nir, bool unroll, bool arrays_in_memory, std::string &budget_err);
+ 
+@@ -1084,6 +1102,15 @@
+ #ifndef NDEBUG
+     nir_validate_shader(nir, "air-to-nir post-frontend");
+ #endif
++
++    // Atomics: before ir3_finalize_nir, which also answers the step's question whether a pixel is only a helper, and before the copies for further attempts below,
++    // so that every attempt has them.
++    one_atomic_for_a_group(nir);
++    // The chip has no atomics on floats: a loop with compare-and-exchange does them.
++    nir_lower_atomics(nir, [](const nir_instr *instr, const void *) {
++        const nir_atomic_op aop = nir_intrinsic_atomic_op(nir_instr_as_intrinsic(instr));
++        return aop != nir_atomic_op_fadd && aop != nir_atomic_op_fmin && aop != nir_atomic_op_fmax;
++    });
+ 
+     struct ir3_shader_nir_options ir3_nir_opts{};
+     ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
+@@ -1118,12 +1145,6 @@
+         return res;
+     }
+ 
+-    // The chip has no atomics on floats: a loop with compare-and-exchange does them.
+-    nir_lower_atomics(nir, [](const nir_instr *instr, const void *) {
+-        const nir_atomic_op aop = nir_intrinsic_atomic_op(nir_instr_as_intrinsic(instr));
+-        return aop != nir_atomic_op_fadd && aop != nir_atomic_op_fmin && aop != nir_atomic_op_fmax;
+-    });
+-
+     // Hard compile-time safety invariant (R5): Adreno a6xx/a7xx ir3_a6xx.c:emit_atomic() only
+     // supports integer atomic ops; float atomics (fadd/fmin/fmax) hit UNREACHABLE("boo").
+     // Reject unsupported atomic ops cleanly before calling ir3_shader_from_nir().

@@ -1,0 +1,281 @@
+baldur: a shader whose registers run out is scheduled once more, for short lives
+
+Mesa patch 0015. A wide blur that fetches all its texels and then adds them up in pairs kept every texel alive: 48 registers, the rest through private memory. A
+picture of 256 x 256 pixels took 27.6 ms with 129 texels a pixel and 81.9 ms with 243, on a Mac with an M1 Pro 0.24 and 0.47. Now 0.087 and 0.162, the same pictures.
+
+The order of the fetches is what does it: look past a fetch for the use of its coordinates (bobsixsixsix-boop, by way of MiaM1ku/Y700-5th-Gen-macOS), and let through
+whoever waits for a fetch once eight are under way (Rishav Sanjay, Mesa merge request 47680). For everything it is not the better order: of 11179 shaders in macOS and
+its frameworks 85 need more private memory with it and 15 less. So a shader is tried in this order only when the usual one left registers in memory or room for few
+waves, and the better of the two is kept, by the rule that already chooses between the ways to hoist code out of loops.
+
+Test: tools/shaderfarm/test.sh, wide blurs (two of three fail without); tools/widetaps on the tablet.
+
+--- /dev/null
++++ b/patches/0015-ir3-a-schedule-for-short-lives.patch
+@@ -0,0 +1,193 @@
++From: Simon Pham <8846657+simonpham@users.noreply.github.com>
++Subject: [PATCH] ir3: a schedule for short lives, chosen by the shader key
++
++A shader that fetches a hundred texels and then adds them up in pairs, a wide
++blur, kept all of them alive: 48 registers and the rest in private memory. Two
++changes to the scheduler avoid that:
++
++- the use that counts for a coordinate is that of the texel it fetches, for the
++  texel lives on in its place (bobsixsixsix-boop/Y700-Gen5-macOS, by way of
++  MiaM1ku/Y700-5th-Gen-macOS patches/nativemetal/mesa/0024)
++- a dependency that only keeps an order is no use of a result, and whoever waits
++  for a fetch is let through once eight are under way (Rishav Sanjay, Mesa merge
++  request 47680, commits d5be14e4 and 392c450a, open on 1 January 2027)
++
++For most shaders the usual order is as good or better, so both are behind
++ir3_shader_key::short_lives here. The driver asks for that variant when the first
++one spilled or left room for few waves, and keeps the better of the two, as
++turnip does with safe_constlen.
++
++SPDX-License-Identifier: MIT
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++
++--- a/src/freedreno/ir3/ir3.h
+++++ b/src/freedreno/ir3/ir3.h
++@@ -2327,7 +2327,7 @@
++ 
++ /* scheduling: */
++ bool ir3_sched_add_deps(struct ir3 *ir);
++-int ir3_sched(struct ir3 *ir);
+++int ir3_sched(struct ir3 *ir, bool short_lives);
++ 
++ struct ir3_context;
++ bool ir3_postsched(struct ir3 *ir, struct ir3_shader_variant *v);
++--- a/src/freedreno/ir3/ir3_compiler_nir.c
+++++ b/src/freedreno/ir3/ir3_compiler_nir.c
++@@ -6369,7 +6369,7 @@
++    /* At this point, all the dead code should be long gone: */
++    assert(!IR3_PASS(ir, ir3_dce, so));
++ 
++-   ret = ir3_sched(ir);
+++   ret = ir3_sched(ir, so->key.short_lives);
++    if (ret) {
++       DBG("SCHED failed!");
++       goto out;
++--- a/src/freedreno/ir3/ir3_sched.c
+++++ b/src/freedreno/ir3/ir3_sched.c
++@@ -93,6 +93,8 @@
++ 
++    unsigned visit_gen;
++ 
+++   bool short_lives; /* ir3_shader_key::short_lives */
+++
++    bool error;
++ 
++    unsigned ip;
++@@ -183,7 +185,11 @@
++                                   struct ir3_sched_ctx *),
++                      struct ir3_sched_ctx *ctx)
++ {
++-   foreach_ssa_src (src, instr) {
+++   foreach_ssa_src_n (src, n, instr) {
+++      /* A dependency that only keeps an order is no use of the result. */
+++      if (ctx->short_lives && __is_false_dep(instr, n))
+++         continue;
+++
++       /* meta:split/collect aren't real instructions, the thing that
++        * we actually care about is *their* srcs
++        */
++@@ -614,6 +620,32 @@
++    }
++ 
++    return true;
+++}
+++
+++/* The first use that ends a value, by instr->ip: past the splits and collects
+++ * that only pass its components on, and past one fetch that it is a coordinate
+++ * of, for the texel lives on in its place. A shader that fetches a hundred
+++ * texels and then adds the first to the last would otherwise fetch in that
+++ * order, and keep them all. Past one fetch and no more: where each texel is the
+++ * coordinate of the next, both its components would lead to all that follow.
+++ */
+++static unsigned
+++nearest_end(struct ir3_instruction *instr, bool past_fetch)
+++{
+++   unsigned nearest = ~0;
+++   foreach_ssa_use (use, instr) {
+++      if (is_scheduled(use))
+++         continue;
+++
+++      unsigned ip = ~0;
+++      if (use->opc == OPC_META_SPLIT || use->opc == OPC_META_COLLECT)
+++         ip = nearest_end(use, past_fetch);
+++      else if (past_fetch && is_tex(use))
+++         ip = nearest_end(use, false);
+++      nearest = MIN2(nearest, ip == ~0u ? use->ip : ip);
+++   }
+++
+++   return nearest;
++ }
++ 
++ /* Find the instr->ip of the closest use of an instruction, in
++@@ -628,12 +660,16 @@
++  * dEQP-GLES31.functional.atomic_counter.layout.reverse_offset.inc_dec.8_counters_5_calls_1_thread
++  */
++ static int
++-nearest_use(struct ir3_instruction *instr)
+++nearest_use(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
++ {
++    unsigned nearest = ~0;
++-   foreach_ssa_use (use, instr)
++-      if (!is_scheduled(use))
++-         nearest = MIN2(nearest, use->ip);
+++   if (ctx->short_lives) {
+++      nearest = nearest_end(instr, true);
+++   } else {
+++      foreach_ssa_use (use, instr)
+++         if (!is_scheduled(use))
+++            nearest = MIN2(nearest, use->ip);
+++   }
++ 
++    /* slight hack.. this heuristic tends to push bary.f's to later
++     * in the shader, closer to their uses.  But we actually would
++@@ -716,13 +752,20 @@
++       if (sched_check_src_cond(instr, is_outstanding_ss, ctx))
++          return true;
++    }
+++
+++   /* No further fetch is started once this many are under way. */
+++   bool sy_limit = ctx->sy_index - ctx->first_outstanding_sy_index >= 8;
++ 
++    /* We mostly just want to try to schedule another texture fetch
++     * before scheduling something that would (sy) sync, so we can
++     * limit this rule to cases where there are remaining texture
++     * fetches
+++    *
+++    * For short lives, whoever waits for a fetch is let through at the limit:
+++    * with both put off, the scheduler takes unrelated instructions, whose
+++    * results all need registers.
++     */
++-   if (ctx->sy_delay && ctx->remaining_tex) {
+++   if (ctx->sy_delay && ctx->remaining_tex && !(ctx->short_lives && sy_limit)) {
++       if (sched_check_src_cond(instr, is_outstanding_sy, ctx))
++          return true;
++    }
++@@ -733,7 +776,7 @@
++     * and prevents unacceptably large increases in register pressure from too
++     * many outstanding texture instructions.
++     */
++-   if (ctx->sy_index - ctx->first_outstanding_sy_index >= 8 && is_sy_producer(instr))
+++   if (sy_limit && is_sy_producer(instr))
++       return true;
++ 
++    if (ctx->ss_index - ctx->first_outstanding_ss_index >= 8 && is_ss_producer(instr))
++@@ -906,7 +949,7 @@
++       else
++          rank = INC_DISTANCE;
++ 
++-      unsigned distance = nearest_use(n->instr);
+++      unsigned distance = nearest_use(ctx, n->instr);
++ 
++       if (!chosen || rank > chosen_rank ||
++           (rank == chosen_rank && distance < chosen_distance)) {
++@@ -1351,12 +1394,13 @@
++ }
++ 
++ int
++-ir3_sched(struct ir3 *ir)
+++ir3_sched(struct ir3 *ir, bool short_lives)
++ {
++    struct ir3_sched_ctx *ctx = rzalloc(NULL, struct ir3_sched_ctx);
++ 
++    ctx->ir = ir;
++    ctx->compiler = ir->compiler;
+++   ctx->short_lives = short_lives;
++ 
++    foreach_block (block, &ir->block_list) {
++       foreach_instr (instr, &block->instr_list) {
++--- a/src/freedreno/ir3/ir3_shader.h
+++++ b/src/freedreno/ir3/ir3_shader.h
++@@ -423,6 +423,12 @@
++           * SYSTEM_VALUE_VIEW_INDEX sysval.
++           */
++          unsigned sw_multiview : 1;
+++
+++         /* Schedule for short lives, not for few waits: for a shader whose
+++          * registers went to private memory, or left room for few waves. No
+++          * other difference, the driver keeps the better of the two variants.
+++          */
+++         unsigned short_lives : 1;
++       };
++       uint32_t global;
++    };
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1343,25 +1343,42 @@
+     const unsigned wave_step = compiler->info->wave_granularity ? compiler->info->wave_granularity : 1u;
+     auto nm_waves = [](const struct ir3_shader_variant *x) -> unsigned {
+         return x->info.max_waves > 0 ? static_cast<unsigned>(x->info.max_waves) : 0u;
++    };
++    auto is_better = [&](const struct ir3_shader_variant *x, unsigned min_wave_gain, uint32_t max_dwords) -> bool {
++        return x && x->bin && x->info.size > 0 && x->info.sizedwords > 0 &&
++               x->info.double_threadsize == v->info.double_threadsize && x->info.sizedwords <= max_dwords &&
++               ((x->pvtmem_size < v->pvtmem_size) ||
++                (x->pvtmem_size == 0u && v->pvtmem_size == 0u && nm_waves(x) >= nm_waves(v) + min_wave_gain));
++    };
++    auto log_better = [&](const struct ir3_shader_variant *x, const char *label) {
++        if (!s_log_fs_spill) return;
++        std::fprintf(stderr, "[NM-AIR] %s fn=%s pvt=%u->%u regs=%d->%d waves=%u->%u\n", label, entry.func_name.c_str(),
++                     v->pvtmem_size, x->pvtmem_size, v->info.max_reg + 1, x->info.max_reg + 1, v->info.max_waves, x->info.max_waves);
+     };
++    auto needs_registers = [&]() -> bool { return v->pvtmem_size > 0u || nm_waves(v) <= 2u * wave_step; };
++    // The same shader once more, scheduled for short lives (patches/0015-*). A wide blur that fetches all its texels and then
++    // adds them up kept them all: 129 texels a pixel, 256 x 256 pixels, took 27.6 ms through private memory, and 0.09 without.
++    // Not for every shader: of 11179 in macOS and its frameworks 85 need more private memory in this order, 15 less.
++    if (needs_registers()) {
++        struct ir3_shader_key short_key = key;
++        short_key.short_lives = 1u;
++        struct ir3_shader_variant *v_s =
++            ir3_shader_get_variant(shader, &short_key, want_binning, opts.capture_disasm, nullptr, nullptr);
++        if (is_better(v_s, wave_step, UINT32_MAX)) {
++            log_better(v_s, "SHORT-LIVES");
++            v = v_s;
++            key = short_key;  // whatever is rebuilt below keeps the order
++        }
++    }
++
+     auto adopt_candidate = [&](nir_shader *cand_nir, const char *label, unsigned min_wave_gain,
+                                uint32_t max_dwords = UINT32_MAX) -> bool {
+         nir_shader *cand_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, cand_nir) : nullptr;
+         struct ir3_shader *s_c = ir3_shader_from_nir(compiler, cand_nir, &final_sh_opts);
+         struct ir3_shader_variant *v_c =
+             s_c ? ir3_shader_get_variant(s_c, &key, want_binning, opts.capture_disasm, nullptr, nullptr) : nullptr;
+-        const bool better =
+-            s_c && v_c && v_c->bin && v_c->info.size > 0 && v_c->info.sizedwords > 0 &&
+-            v_c->info.double_threadsize == v->info.double_threadsize && v_c->info.sizedwords <= max_dwords &&
+-            ((v_c->pvtmem_size < v->pvtmem_size) ||
+-             (v_c->pvtmem_size == 0u && v->pvtmem_size == 0u &&
+-              nm_waves(v_c) >= nm_waves(v) + min_wave_gain));
+-        if (better) {
+-            if (s_log_fs_spill) {
+-                std::fprintf(stderr, "[NM-AIR] %s fn=%s pvt=%u->%u regs=%d->%d waves=%u->%u\n", label,
+-                             entry.func_name.c_str(), v->pvtmem_size, v_c->pvtmem_size, v->info.max_reg + 1,
+-                             v_c->info.max_reg + 1, v->info.max_waves, v_c->info.max_waves);
+-            }
++        if (is_better(v_c, min_wave_gain, max_dwords)) {
++            log_better(v_c, label);
+             ir3_shader_destroy(shader);
+             shader = s_c;
+             v = v_c;
+@@ -1380,12 +1397,9 @@
+         return c;
+     };
+     if (pre_licm_nir) {
+-        auto needs_licm_fb = [&]() -> bool {
+-            return v->pvtmem_size > 0u || nm_waves(v) <= 2u * wave_step;
+-        };
+-        if (needs_licm_fb()) adopt_candidate(licm_variant(NmLicmMode::EfuSpec), "LICM-FALLBACK(efu-spec)", wave_step);
+-        if (needs_licm_fb()) adopt_candidate(licm_variant(NmLicmMode::DomOnly), "LICM-FALLBACK(dom-only)", wave_step);
+-        if (needs_licm_fb()) adopt_candidate(licm_variant(NmLicmMode::None), "LICM-FALLBACK(no-licm)", wave_step);
++        if (needs_registers()) adopt_candidate(licm_variant(NmLicmMode::EfuSpec), "LICM-FALLBACK(efu-spec)", wave_step);
++        if (needs_registers()) adopt_candidate(licm_variant(NmLicmMode::DomOnly), "LICM-FALLBACK(dom-only)", wave_step);
++        if (needs_registers()) adopt_candidate(licm_variant(NmLicmMode::None), "LICM-FALLBACK(no-licm)", wave_step);
+     }
+ 
+     // W4 G23: W64 compute occupancy retry (upstream W8-OCC-RETRY "w64 cs boost" method). A spill-free

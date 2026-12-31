@@ -5,6 +5,7 @@
 // FARM_ONLY=NAME: only the functions with NAME in their name. FARM_STAGE=v|f|c|o: only vertex, fragment, compute or other functions.
 // FARM_PART=2/6: the second of six parts of every library, to use several processors for a large one.
 // FARM_BINNING=1: the version of a vertex shader that only places the triangles (boot word nm-binvs-strip=1). FARM_SHOW=1: their machine code, too; FARM_NIR=1: Mesa's own code before its last steps.
+// FARM_STATS=1: a line "STAT library function kind instructions bytes-of-memory-for-registers full-registers half-registers sum" for each, to compare two compilers (stats.py).
 // Ends with the time each kind took (one thread; compare two compilers on the same files).
 #include "air_to_nir/air_to_nir_cabi.h"
 #include <chrono>
@@ -106,6 +107,9 @@ int main(int count, char **words)
                     const NmAirStatus s = nm_air_compile(c, &req, &out);
                     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                     dprintf(p[1], "=%c %.4f\n", kind, ms);
+                    if (const NmAirReflection &r = out.reflection; s == NM_AIR_OK && getenv("FARM_STATS"))
+                        dprintf(p[1], "#%c %u %u %d %d %02x%02x%02x%02x\n", kind, r.sizedwords / 2, r.pvtmem_size_bytes, r.max_full_reg + 1, r.max_half_reg + 1,
+                                r.binary_sha256[0], r.binary_sha256[1], r.binary_sha256[2], r.binary_sha256[3]);
                     if (s != NM_AIR_OK) dprintf(p[1], "!%d %s\n", (int)s, out.error_detail_utf8 ? out.error_detail_utf8 : "no reason given");
                     else if (ms > 1500) dprintf(p[1], "~%.0f\n", ms);
                     if (show && out.disasm_utf8) fprintf(stderr, "== %s\n%s\n", fs[i].name, out.disasm_utf8);
@@ -114,6 +118,7 @@ int main(int count, char **words)
                         if (x.kind == NM_AIR_BIND_TEXEL_LEVEL) fprintf(stderr, "slot %u: texture %u from level %u%s\n", x.desc_slot, x.metal_index, x.type_size, x.tex_array ? ", an array" : "");
                         if (x.desc_slot == 31 && !strcmp(x.name, "__nm_buf_va_table")) fprintf(stderr, "slot 31: the buffers' addresses\n");
                     }
+                    if (show && out.reflection.flags & NM_AIR_REFL_NEED_FULL_QUAD) fprintf(stderr, "helper threads take part\n");
                     if (getenv("FARM_NIR") && out.nir_utf8) fprintf(stderr, "== %s, before Mesa's last steps\n%s\n", fs[i].name, out.nir_utf8);
                     nm_air_shader_free(&out);
                     if (cs) nm_air_metallib_free_function_constants(cs);
@@ -128,6 +133,7 @@ int main(int count, char **words)
                 if (line[0] == '@') { at = (uint32_t)atoi(line + 1); ++all; }
                 else if (line[0] == '=') { took[line[1]].first += atof(line + 3); ++took[line[1]].second; }
                 else if (line[0] == '!') { ++bad; ++why[line + 1]; printf("FAILED %s %s: %s\n", base, fs[at].name, line + 1); }
+                else if (line[0] == '#') printf("STAT %s %s %s\n", base, fs[at].name, line + 1);
                 else if (line[0] == '~') { ++slow; printf("SLOW %s %s: %s ms\n", base, fs[at].name, line + 1); }
             }
             fclose(in);

@@ -30,7 +30,7 @@ struct Offset {
 };
 
 struct Table {
-    static constexpr unsigned Rows = 1024;                            // a second and more of a busy desktop
+    static constexpr unsigned Rows = 4096;                            // several seconds of a busy desktop: the Metal driver asks when the program does
     struct Row {
         uint32_t fence;                                               // 0: empty, or being written
         int32_t pid;

@@ -47,6 +47,7 @@ void baldur_screen_cover(bool near);
 void baldur_panel_turn_request(uint32_t turn, bool fromSensor);
 bool baldur_panel_portrait(void);                       // PanelHold.cpp: four directions, which it shares out between this driver and macOS
 void baldur_panel_held(uint32_t held);
+bool baldur_panel_follows(void);                        // no: the owner has locked the direction
 void boot_log_flush_now(void) __attribute__((weak_import));
 }
 
@@ -667,8 +668,10 @@ void sensorThread(void *, wait_result_t)
         if (g->level >= 2 && g->serving) {
             const uint32_t wish = __atomic_load_n(&g->rest, __ATOMIC_ACQUIRE);
             const bool still = wish & 1, lit = baldur_screen_lit() && !still;
-            if (!lit) g->turn.forget();
-            g->hub.tick(now(), lit);                                // not ms: samples have come since, and turning the picture takes half a second
+            const bool follows = baldur_panel_follows();
+            if (!lit || !follows) g->turn.forget();
+            if (!follows) g->turned = 0;                            // unlocked: it is said again, even if nothing has changed
+            g->hub.tick(now(), lit && follows);                                // not ms: samples have come since, and turning the picture takes half a second
             if (g->hub.failures != g->failures && g->reports++ < 8) report("trouble");
             g->failures = g->hub.failures;
             if (g->light) {

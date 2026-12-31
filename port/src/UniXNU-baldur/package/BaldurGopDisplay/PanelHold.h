@@ -47,6 +47,7 @@ class IOService;
 class OSDictionary;
 extern "C" {
 bool baldur_panel_portrait(void);                       // boot argument baldur-portrait
+bool baldur_panel_follows(void);                        // no: the direction is locked, nobody needs the accelerometer
 void baldur_panel_held(uint32_t held);                  // from the accelerometer, when it has changed
 uint32_t baldur_panel_shown(void);                      // turn + desktop: for what does not go through WindowServer's own turning (the pen)
 uint32_t baldur_panel_desktop(void);                    // what macOS has turned the desktop by

@@ -9,7 +9,7 @@ cd "$(dirname "$0")" || exit 1
 pkill -x supertuxkart; sleep 1; a=\$(sysctl -n debug.baldur_gpu_clock); before=\$(date +%s)
 ${*:+export $*;} ./SuperTuxKart.app/Contents/MacOS/supertuxkart --windowed --screensize=${SIZE:-1280x720} --benchmark $OPTIONS > /tmp/stk.out 2> /tmp/stk.err < /dev/null &
 for i in \$(seq 30); do sleep 1; grep -qa 'benchmark_black_forest.replay' /tmp/stk.out && break; done; sleep 12
-for i in 1 2 3; do sysctl -n debug.baldur_gpu_clock | sed 's/; memory.*GPU/; GPU/; s/; total.*//'; sysctl -n debug.baldur_cpu_pictures | cut -c1-90; ps -Ao %cpu,comm | grep 'supertuxkar[t]' | awk '{print \$1\" % of a core\"}'; sleep 5; done
+for i in 1 2 3; do sysctl -n debug.baldur_gpu_clock | sed 's/; memory.*GPU/; GPU/; s/; total.*//'; sysctl -n debug.baldur_cpu_pictures | cut -c1-150; ps -Ao %cpu,comm | grep 'supertuxkar[t]' | awk '{print \$1\" % of a core\"}'; sleep 5; done
 sysctl -n debug.baldur_gpu_programs | head -4 | cut -c1-200
 for i in \$(seq 60); do pgrep -x supertuxkart >/dev/null || break; sleep 1; done
 grep -a 'Profiler: Frame count' /tmp/stk.out | sed 's/.*Profiler: //' | awk -F\"'\" '{printf \"%s; average %.1f\n\", \$0, \$2*1000/\$4}'; pkill -x supertuxkart; osascript -e 'set volume output muted false'"

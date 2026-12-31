@@ -487,11 +487,13 @@ extern "C" void baldur_panel_turn_request(uint32_t turn, bool fromSensor)
     IOLockUnlock(gFrame);
 }
 
-// Off: the direction is locked. On again: at once as the tablet is held now.
+// Off: the direction is locked, and the sensor stops. On again: as the tablet is held then, within a second.
+extern "C" bool baldur_panel_turns_by_sensor(void) {return __atomic_load_n(&gBySensor, __ATOMIC_SEQ_CST);}
 extern "C" void baldur_panel_turn_by_sensor(bool on)
 {
     const bool before = __atomic_exchange_n(&gBySensor, on, __ATOMIC_SEQ_CST);
     const uint32_t sensed = __atomic_load_n(&gSensed, __ATOMIC_SEQ_CST);
+    if (!on) __atomic_store_n(&gSensed, 0, __ATOMIC_SEQ_CST);
     if (on && !before && sensed) baldur_panel_turn_request(sensed, true);
 }
 

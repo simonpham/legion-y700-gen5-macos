@@ -187,7 +187,7 @@ volatile uint32_t gFloors;                              // debug.baldur_cpu_floo
 struct sysctl_oid gFloorsOid;
 volatile uint32_t gChase;                               // baldur-cpu-chase, debug.baldur_cpu_chase
 struct sysctl_oid gChaseOid, gPicturesOid;
-struct { volatile uint32_t step, rate, tries, helped, left, back; } gChased;    // for debug.baldur_cpu_pictures: the worker's last word
+struct { volatile uint32_t step, rate, tries, helped, left, back, work; } gChased;    // for debug.baldur_cpu_pictures: the worker's last word
 volatile uint32_t gNight;                               // baldur-cpu-night, debug.baldur_cpu_night: the big cores rest while it is dark
 struct sysctl_oid gNightOid;
 
@@ -217,7 +217,7 @@ int picturesSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
     char text[256];
     const auto get = [](const volatile uint32_t &v) { return __atomic_load_n(&v, __ATOMIC_RELAXED); };
     const int n = baldur_load::tell({get(gChased.step), get(gChased.rate), get(gChased.tries), get(gChased.helped), get(gChased.left),
-                                     baldur_load::Chase::Back(get(gChased.back))}, text, sizeof text, snprintf);
+                                     baldur_load::Chase::Back(get(gChased.back)), get(gChased.work)}, text, sizeof text, snprintf);
     return SYSCTL_OUT(request, text, size_t(n < int(sizeof text) ? n : int(sizeof text) - 1) + 1);
 }
 int nightSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request) { return turn(oid, request, gNight, 1); }
@@ -299,6 +299,7 @@ struct Load {
             __atomic_store_n(&gChased.rate, chase.rate(), __ATOMIC_RELAXED);
             __atomic_store_n(&gChased.tries, chase.tries(), __ATOMIC_RELAXED);
             __atomic_store_n(&gChased.helped, chase.helped(), __ATOMIC_RELAXED);
+            __atomic_store_n(&gChased.work, chase.work(), __ATOMIC_RELAXED);
         }
         ++looks;
         if (fresh) ++fingers;

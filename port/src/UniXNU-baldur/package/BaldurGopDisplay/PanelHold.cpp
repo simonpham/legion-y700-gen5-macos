@@ -22,6 +22,7 @@
 
 extern "C" uint32_t baldur_panel_turn(void);            // PanelTurn.cpp
 extern "C" void baldur_panel_turn_request(uint32_t turn, bool fromSensor);
+extern "C" bool baldur_panel_turns_by_sensor(void);
 
 namespace {
 
@@ -71,6 +72,9 @@ extern "C" bool baldur_panel_portrait(void)
 extern "C" uint32_t baldur_panel_desktop(void) {return __atomic_load_n(&gDesktop, __ATOMIC_SEQ_CST);}
 extern "C" uint32_t baldur_panel_shown(void) {return baldur_hold::shown(baldur_panel_turn(), baldur_panel_desktop());}
 
+// Whether anybody wants to know how the tablet is held. Locked: the accelerometer is not even asked (BaldurSensors.cpp).
+extern "C" bool baldur_panel_follows(void) {return baldur_panel_portrait() ? __atomic_load_n(&gFollows, __ATOMIC_SEQ_CST) : baldur_panel_turns_by_sensor();}
+
 extern "C" void baldur_panel_held(uint32_t edge)
 {
     if (!baldur_hold::isAngle(edge)) return;
@@ -103,7 +107,8 @@ extern "C" bool baldur_panel_hold_told(OSDictionary *wishes)
     if (!baldur_panel_portrait()) return false;
     if (OSBoolean *follows = OSDynamicCast(OSBoolean, wishes->getObject("BaldurTurnBySensor"))) {
         const bool now = follows->isTrue(), before = __atomic_exchange_n(&gFollows, now, __ATOMIC_SEQ_CST);
-        if (now && !before) settle("unlocked");
+        if (!now) __atomic_store_n(&gSensed, kUnknown, __ATOMIC_SEQ_CST);        // the sensor stops: by the time it is unlocked this is no longer true
+        if (now && !before) settle("unlocked");                                 // the sensor says it anew within a second
         baldur_panel_hold_publish(nullptr);
         return true;
     }

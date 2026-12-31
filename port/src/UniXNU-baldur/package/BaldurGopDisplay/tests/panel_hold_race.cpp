@@ -13,6 +13,7 @@ static std::atomic<uint32_t> driver {90}, turn {0}, done {0};
 extern "C" int PE_parse_boot_argn(const char *, void *out, int) {const uint32_t one = 1; memcpy(out, &one, 4); return 1;}
 extern "C" void testLog(const char *, ...) {}
 extern "C" uint32_t baldur_panel_turn(void) {return driver;}
+extern "C" bool baldur_panel_turns_by_sensor(void) {return true;}
 extern "C" void baldur_panel_turn_request(uint32_t to, bool) {driver = to;}
 
 int main()

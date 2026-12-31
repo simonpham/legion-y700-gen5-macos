@@ -15,6 +15,7 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
+#include <machine/machine_routines.h>
 #include <ptrauth.h>
 #include <string.h>
 
@@ -84,8 +85,34 @@ thread_call_t gTimer;
 volatile uint32_t gQuiet;           // nothing is connected; the first interrupt of the line, which a plug causes, ends it
 Window gRegs;
 uint32_t gRuntime;                  // RTSOFF
+bool gMfindexTimeout;
 uint32_t gInterruptsSeen;
 uint64_t gBusyUntil;
+
+// On TB323FU a completed MFINDEX read took 787 us and tripped XNU's 500 us
+// MMIO panic. Only the first 32-bit runtime register needs the extra time.
+constexpr uint32_t kMfindexOffset = 0x1000;
+constexpr uint32_t kMfindexReadUs = 1000;
+
+void setMfindexTimeout()
+{
+    if (gRuntime != kMfindexOffset || gMfindexTimeout) return;
+    const int error = ml_io_increase_timeouts_phys(kCorePa + kMfindexOffset, sizeof(uint32_t), kMfindexReadUs, 0);
+    if (error) {
+        usb_log("MFINDEX read timeout registration failed (%d)", error);
+        return;
+    }
+    gMfindexTimeout = true;
+    usb_log("MFINDEX read timeout %u us", kMfindexReadUs);
+}
+
+void resetMfindexTimeout()
+{
+    if (!gMfindexTimeout) return;
+    const int error = ml_io_reset_timeouts_phys(kCorePa + kMfindexOffset, sizeof(uint32_t));
+    if (error) usb_log("MFINDEX read timeout removal failed (%d)", error);
+    else gMfindexTimeout = false;
+}
 
 void armTimer(uint32_t ms)
 {
@@ -438,7 +465,7 @@ extern "C" int baldur_usb_host_enter(void)
     if (!watchPorts()) usb_log("ports will not be held at full power: a device may stop answering after it was found");
     if (!gRegs.open(kCorePa, kXhciBytes)) return -11;
     const uint32_t runtime = gRegs.get(0x18) & ~0x1fu;
-    gRuntime = runtime && runtime + 0x80 <= kXhciBytes ? runtime : 0;
+    gRuntime = runtime && runtime <= kXhciBytes - 0x80 ? runtime : 0;
     if (!gTimer) gTimer = thread_call_allocate(timer, nullptr);
     if (!gTimer) return -12;
 
@@ -461,6 +488,7 @@ extern "C" int baldur_usb_host_enter(void)
         if (!attached) step = -14;
     }
     if (!step) {
+        setMfindexTimeout();
         nub->registerService();
         gActive = nub;
         fence();
@@ -490,6 +518,7 @@ extern "C" int baldur_usb_host_enter(void)
     if (attached) nub->terminate(kIOServiceSynchronous);
     nobody();
     OSSafeReleaseNULL(nub);
+    resetMfindexTimeout();
     return step;
 }
 
@@ -501,6 +530,7 @@ extern "C" void baldur_usb_host_leave(void)
     gHost = nullptr;
     gNub->release();
     gNub = nullptr;
+    resetMfindexTimeout();
 }
 
 extern "C" bool baldur_usb_line_lend(bool (*serve)(void))

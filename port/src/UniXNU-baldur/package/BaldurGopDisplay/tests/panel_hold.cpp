@@ -19,6 +19,7 @@ static uint32_t argument, driver = 90, flips;                       // driver: w
 extern "C" int PE_parse_boot_argn(const char *name, void *out, int) {CHECK(!strcmp(name, "baldur-portrait")); memcpy(out, &argument, 4); return 1;}
 extern "C" void testLog(const char *, ...) {}
 extern "C" uint32_t baldur_panel_turn(void) {return driver;}
+extern "C" bool baldur_panel_turns_by_sensor(void) {return true;}
 extern "C" void baldur_panel_turn_request(uint32_t turn, bool fromSensor)
 {
     CHECK(fromSensor && (turn == 90 || turn == 270));               // 0 would mean "the other way round"
@@ -149,6 +150,18 @@ int main()
             CHECK(baldur_panel_shown() == still && !service.properties["BaldurFollows"]);
             if (n % 14 == 0) tell("BaldurDesktop", OSNumber(dice() % 4 * 90));             // System Settings
             tell("BaldurTurnBySensor", OSBoolean(true));
+            tool();
+            CHECK(baldur_panel_shown() == edge);
+        }
+        if (n % 17 == 0) {                                          // locked, turned over by hand, unlocked: nothing moves before the sensor has spoken again
+            tell("BaldurTurnBySensor", OSBoolean(false));
+            CHECK(!baldur_panel_follows());
+            driver = 360 - driver;
+            const uint32_t still = baldur_panel_shown(), turns = flips + macTurns, edge = dice() % 4 * 90;
+            tell("BaldurTurnBySensor", OSBoolean(true));
+            tool();
+            CHECK(baldur_panel_follows() && baldur_panel_shown() == still && flips + macTurns == turns);
+            baldur_panel_held(edge);
             tool();
             CHECK(baldur_panel_shown() == edge);
         }

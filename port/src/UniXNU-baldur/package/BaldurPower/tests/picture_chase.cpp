@@ -254,14 +254,36 @@ int main()
         w.still = true;
         for (int n = 0; n < 8; ++n) w.heat = Heat::By::Processors, w.run(2), w.heat = Heat::By::Nobody, w.run(n & 1 ? 1 : 6);
         w.still = false;
-        w.run(5);
+        w.run(7);
         CHECK(w.chase.step() >= 4);
+    }
+    {   // the lock screen on 1 January 2027: 8.6 pictures a second that no clock changes, 15 for a moment now and then, the processors almost idle. It was held at
+        // the highest clocks for 56 seconds in a row in this test, for minutes on the tablet. Not one try; and with much work for another reason: tries, but
+        // not one of them believed
+        for (const uint32_t busy : {160u, 350u, 600u}) for (const double fast : {0.6, 1.5, 3.0}) {
+            World w{0.1, 116, 120};
+            w.busy = busy;
+            double longest = 0, high = 0;
+            for (int n = 0; n < 1200; ++n) {
+                w.rest = n % 10 < 9 ? 116 : 67;
+                for (double s = 0; s < (n % 10 < 9 ? 1.1 + n * 7 % 5 / 10.0 : fast); s += 0.1) w.run(0.1), high = w.chase.step() ? high + 0.1 : 0, longest = high > longest ? high : longest;
+            }
+            CHECK(!w.chase.helped() && longest < 2 && w.share(kChaseTop) < 0.06 && (busy > 160 || !w.chase.tries()));
+        }
+    }
+    {   // the slow animation gives way to a game: that one is helped as fast as any
+        World w{0.1, 116, 120};
+        w.busy = 160;
+        w.run(300);
+        w.busy = 600, w.work = 4, w.rest = 7;
+        w.run(5);
+        CHECK(w.chase.step() >= 4 && w.rate(20) > 80);
     }
     {   // what it says
         char text[256];
         const auto says = [&](Chased c) { const int n = tell(c, text, sizeof text, std::snprintf); CHECK(n > 0 && n < 200 && size_t(n) == std::strlen(text)); return std::string(text); };
-        CHECK(says({3, 90123, 7, 2, 100, Chase::Back::No}) == "step 3 of 5 (72 % of the clocks at least), 90.1 pictures a second, tried 7 times, helped 2 times");
-        CHECK(says({0, 0, 7, 2, 78, Chase::Back::Battery}) == "step 0 of 5 (0 % of the clocks at least), 0.0 pictures a second, tried 7 times, helped 2 times; it stands back: "
+        CHECK(says({3, 90123, 7, 2, 100, Chase::Back::No, 645}) == "step 3 of 5 (72 % of the clocks at least), 90.1 pictures a second at 64 % of one core, tried 7 times, helped 2 times");
+        CHECK(says({0, 0, 7, 2, 78, Chase::Back::Battery}) == "step 0 of 5 (0 % of the clocks at least), 0.0 pictures a second at 0 % of one core, tried 7 times, helped 2 times; it stands back: "
                                                               "the battery is too warm and leaves 78 % of the clocks");
         CHECK(says({0, 0, 7, 2, 100, Chase::Back::Processors}).ends_with("; it stands back: the processors are too hot"));
         CHECK(says({0, 0, 7, 2, 100, Chase::Back::Cooling}).ends_with("; it stands back: it was too hot a moment ago"));

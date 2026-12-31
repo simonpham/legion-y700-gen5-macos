@@ -151,5 +151,9 @@ int main()
     CHECK(read(head, values, t, r) && looks >= 8);
     head.on = [](Bytes &h, uint32_t at) { if (at == 8) h.put<uint64_t>(8, 7); };
     CHECK(!read(head, values, t, r));                                   // stands still while it writes: given up, no endless loop
+
+    // A sleep that never got down: the same count as before. Nothing is claimed where the firmware counts nothing, and a count that begins anew is a new one.
+    CHECK(stayedUp(true, {10, 71468}, {10, 71468}) && !stayedUp(true, {8, 55397}, {10, 71468}) && !stayedUp(true, {10, 71468}, {11, 71468}));
+    CHECK(!stayedUp(false, {0, 0}, {0, 0}) && stayedUp(true, {0, 0}, {0, 0}) && !stayedUp(true, {~0u, 5}, {0, 6}));
     std::printf("chip depth: all good\n");
 }

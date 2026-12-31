@@ -26,6 +26,7 @@
 #include <sys/errno.h>
 #include <sys/vnode.h>
 #include <stdarg.h>
+#include "../BaldurQcom/PlainIo.h"
 #include "BaldurVideoLog.h"
 #include "LogLine.h"
 extern "C" {
@@ -204,15 +205,9 @@ void stage(int32_t value, const char *what)
   if (value == sm8750video::kStepBoot) gHurry = 1;
 }
 
-// Explicit ldr/str, as Sm8750Dpu, Sm8750Audio and Sm8750Wifi do: every store comes from a general register, never wzr (Qualcomm's
-// trapped SMMU registers need that). Level 1 calls only load(); store() is reached only from VideoBringup.h (levels 2-4).
-inline uint32_t rd32(uintptr_t a)
-{
-  uint32_t v;
-  __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
-  return v;
-}
-inline void wr32(uintptr_t a, uint32_t v) { __asm__ volatile("str %w0, [%1]" ::"r"(v), "r"(a) : "memory"); }
+// Level 1 calls only load(); store() is reached only from VideoBringup.h (levels 2-4).
+inline uint32_t rd32(uintptr_t a) { return baldur_io::load32(a); }
+inline void wr32(uintptr_t a, uint32_t v) { baldur_io::put32(a, v); }
 inline void dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
 
 // ------------------------------------------------------------------------------------------------ MMIO pages, mapped on demand

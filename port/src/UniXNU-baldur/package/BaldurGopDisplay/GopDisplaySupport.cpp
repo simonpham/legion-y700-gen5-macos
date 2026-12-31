@@ -594,7 +594,7 @@ int panelSleepSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req
     int changed;
     uint32_t now = 0, wanted;
     (void)baldur_panel_depth(&now, false);
-    const int error = baldur_switch::number(oid, request, now, 0, 6, &wanted, &changed);
+    const int error = baldur_switch::number(oid, request, now, 0, 7, &wanted, &changed);
     return error || !changed ? error : baldur_panel_depth(&wanted, true) ? 0 : ENOTSUP;
 }
 struct sysctl_oid gPanelStartOid;
@@ -624,7 +624,7 @@ extern "C" uint32_t native_legacy_panel_packs(IOService *display)
     display->retain();
     gPanelDisplay = display;
     baldur_switch::publish(gPanelSleepOid, "baldur_panelsleep", panelSleepSysctl, "The panel while it is dark: 0 only without light, 1 the glass sleeps, "
-                           "2 its links' clocks stand still as well, 3 the display controller's too, 4 their transmitters are off, 5 the controller's generators and supplies go down, 6 its way to the memory is given back", baldur_switch::Who::Screen);
+                           "2 its links' clocks stand still as well, 3 the display controller's too, 4 their transmitters are off, 5 the controller's generators and supplies go down, 6 its way to the memory is given back, 7 the display's whole power is off", baldur_switch::Who::Screen);
     baldur_switch::publish(gPanelStartOid, "baldur_panel_start", panelStartSysctl, "The panel wakes up: 0 out of its sleep, 1 from its reset, with everything Android's start has",
                            baldur_switch::Who::Screen);
     baldur_switch::publish(gPanelRateOid, "baldur_panel_rate", panelRateSysctl, "The panel's refreshes: 0 always all of them, 1 fewer when nothing at all is drawn, "

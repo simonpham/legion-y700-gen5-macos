@@ -7,6 +7,7 @@ power=/private/var/db/.baldur-power-2
 apps=/private/var/db/.baldur-no-relaunch-1
 powerkey=/private/var/db/.baldur-power-key-1
 spotlight=/private/var/db/.baldur-spotlight-1
+receipts=/private/var/db/receipts
 user=$(/usr/bin/defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null) || exit 0
 uid=$(/usr/bin/id -u "$user") || exit 0
 # Films put into the image at build time (BALDUR_DESKTOP_EXTRA) go to /Users/Shared, where Finder shows them; a newer film replaces the old one.
@@ -14,6 +15,10 @@ for film in "/Library/Application Support/UniXNU/Desktop"/*.mp4; do
     [ -f "$film" ] || continue
     /usr/bin/cmp -s "$film" "/Users/Shared/$(/usr/bin/basename "$film")" || { /bin/cp "$film" /Users/Shared/ && /bin/chmod 644 "/Users/Shared/$(/usr/bin/basename "$film")"; }
 done
+# Programs that come as a package (all from the App Store but the first ones, 30 December 2026: "Unable to install"). Apple's installer asks APFS whether the folder
+# of the receipts is a firmlink. On a Mac the answer is yes or no; here, with the system and the owner's files in two containers, it is an error, and for a folder
+# that is empty but has an attribute (com.apple.provenance) the installer takes that error for its own and gives up. With a file in it, it does not ask.
+[ -n "$(/bin/ls -A "$receipts" 2>/dev/null)" ] || /usr/bin/touch "$receipts/.keep"
 # Apple's own services for hardware that is not here (prngseedd, modelcatalogd, ModelCatalogAgent) cannot be switched off: macOS protects them.
 # launchd takes the wish, and at the next start it writes "Ignoring enabled state due to rootless restrictions" and runs them (29 December 2026).
 # The template keeps the display on with "caffeinate -d -i -s", which would also hide from Y700.app whether a film keeps it on. Y700.app turns

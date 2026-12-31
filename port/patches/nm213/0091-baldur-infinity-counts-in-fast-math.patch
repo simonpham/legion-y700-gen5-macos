@@ -1,0 +1,50 @@
+baldur: infinity counts in fast math, and safe and relaxed math are what they say
+
+A search for the nearest hit starts at INFINITY and asks "d < nearest". In fast math, what every program gets that asks for nothing, the answer was always
+no: 4096 of 4096 cases of tools/functest found nothing on the tablet. A rule of Mesa says that a number that is not negative is never smaller than one that
+is not positive, and because fast math may ignore infinities, the constant INFINITY passed for "not positive". So x * x < INFINITY, abs(x) < INFINITY and
+min(x * x, INFINITY) < y came out wrong, too; that is how ray tracers and distance searches begin.
+
+The translator had two sets of rules for all calculations: "fast" and "exact". LLVM's code says it more precisely, at each instruction, and now it is taken
+from there. Infinity always counts. Relaxed math keeps infinities and no-numbers, safe math also the sign of zero (before, a - a was 0 for infinity there).
+Casts, and calls that return no floating point number, say nothing; for those the whole library's mode counts.
+
+The shaders of macOS's desktop and of Flutter's applications (355 functions) get 0.16 % longer.
+Test: tools/shaderfarm/test.sh, part 6; tools/functest on the tablet.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1374,6 +1374,24 @@
+         const AirType &t = cur_mod_->types[tid];
+         if (t.kind == TypeKind::Vector) return is_fp_type(t.elem_type);
+         return t.kind == TypeKind::Half || t.kind == TypeKind::Float || t.kind == TypeKind::Double;
++    }
++
++    // What the program lets the compiler take for granted about a calculation's numbers. Every instruction that calculates with them says it itself
++    // (safe, relaxed and fast math, also for a part of the source); casts, and calls that return none, cannot: for those the whole library's mode counts.
++    // Infinity counts in fast math, too. A program promises there that none turns up, but it asks for INFINITY all the same ("nothing hit yet"). Mesa
++    // took the constant for a number that is not positive, so x * x < INFINITY was never true and a search for the nearest hit found nothing.
++    uint32_t math_rules(const AirInst &inst) const {
++        const bool says = inst.kind == InstKind::Cmp ? inst.opcode < 16u   // the comparisons of floating point
++                        : (inst.kind == InstKind::BinOp || inst.kind == InstKind::UnOp || inst.kind == InstKind::Select || inst.kind == InstKind::Call) &&
++                              is_fp_type(inst.type_id);
++        uint32_t may = says ? inst.flags : cur_mod_->fast_math_enabled ? ~0u : 0u;   // LLVM's FastMathMap
++        if (may & 1u) may = ~0u;                                                      // "fast" as old libraries say it
++        uint32_t rules = nir_fp_preserve_inf;
++        if (!(may & 2u)) rules |= nir_fp_preserve_nan;
++        if (!(may & 8u)) rules |= nir_fp_preserve_signed_zero;
++        if (!(may & 32u)) rules |= nir_fp_no_contract | nir_fp_no_transform;
++        if (!(may & 128u)) rules |= nir_fp_no_reassoc | nir_fp_no_transform;
++        return rules;
+     }
+ 
+     bool get_vec_info(uint32_t tid, uint32_t &ncomp, uint32_t &bit_size, bool &is_fp) const {
+@@ -7054,7 +7072,7 @@
+                 }
+             }
+         }
+-        b_.fp_math_ctrl = (inst.flags != 0 || cur_mod_->fast_math_enabled) ? nir_fp_fast_math : nir_fp_exact;
++        b_.fp_math_ctrl = math_rules(inst);
+         AirVal res;
+         res.type_id = inst.type_id;
+ 

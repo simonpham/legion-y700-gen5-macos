@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "../Overslept.h"
 #include <cstdio>
+#include <initializer_list>
 using namespace baldur_idle;
 static unsigned checks, bad;
 #define CHECK(what) (++checks, (what) ? (void)0 : (void)(++bad, printf("line %d: %s\n", __LINE__, #what)))
@@ -44,6 +45,26 @@ int main()
         CHECK(board.looks == 1 && board.calls[5] == 4);
         board.naps[5] = {7000, 7100};                           // another nap is another incident
         CHECK(lookAfter(board, told, 1, 9000, 100) == 1 && told[5].calls == 1 && told[5].since == 7000 && board.looks == 2);
+    }
+    for (const uint32_t deaf : {0u, 1u << 5, 0xffu}) {         // a change of the firmware's rule: everyone out first
+        struct Out : Board {
+            uint32_t deaf = 0;
+            uint64_t time = 5000;
+            unsigned pauses = 0;
+            uint64_t now() { return time; }
+            void pause()
+            {
+                ++pauses, time += 1000;
+                if (pauses == 1) naps[2].since = time - 990;            // had read the old rule, and went after it had changed
+                if (pauses == 2) naps[3].since = time - 10;             // a new wait, under the new rule: that one may stay
+            }
+            void call(unsigned n) { ++calls[n]; if (!(deaf >> n & 1)) naps[n].since = 0; }
+        } board;
+        board.deaf = deaf;
+        for (unsigned n = 0; n < 8; ++n) board.naps[n].since = n == 1 || n == 2 ? 0 : 1000 + n;
+        CHECK(stillIn(board, 8, 50) == (deaf & ~(1u << 1 | 1u << 3)));
+        CHECK(!board.calls[1] && board.calls[2] && board.calls[0] && board.calls[7]);
+        CHECK(deaf ? board.pauses == 51 && board.calls[5] == 51 : board.pauses == 2);
     }
     printf("overslept: %u checks, %u bad\n", checks, bad);
     return bad != 0;

@@ -1,0 +1,109 @@
+Rely on the alignment of a single number, not on the shader's word for a vector
+
+Every second row was wrong when Apple's tensor library multiplied two matrices of halves on this chip: 77 of 77 rows computed, 38 of them shifted by one number.
+
+Its kernel f16MatrixMultiplyNN_aligned stores half4 "align 8" into rows of 34 bytes. Metal's language forbids that, and Apple's chips do it all the same: an M1 Pro
+stores and loads any vector at any multiple of its single number (2 bytes for halves, 4 for floats and longs; tools/oddtest). We passed the shader's word on, Mesa
+joined two such stores into one of four 32-bit numbers, and the chip drops the lowest bits of that one's address.
+
+Mesa now hears the alignment of the single number. Where the address itself shows more, as in an array of half4, Mesa finds that out alone and still joins:
+2287 kernels of Apple's four libraries have 925,210 instructions, 925,397 before. Bytes keep the shader's word, because a byte's store costs two atomics here.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -3362,6 +3362,14 @@
+         return (nc == 1) ? lanes[0] : nir_vec(&b_, lanes, nc);
+     }
+ 
++    // What an address is a multiple of, for sure. A shader's word for a vector is not kept: Apple's f16MatrixMultiplyNN_aligned writes half4 "align 8" into rows of
++    // 34 bytes, and Apple's chips only need the single number to be aligned. Believed, Mesa joins two such stores into one of 32-bit numbers, and the chip drops the
++    // address's lowest bits. Where the address itself shows more (p[i] of a half4), Mesa finds that out alone. Bytes keep the shader's word: a byte's store costs two atomics.
++    static uint32_t sure_align(uint32_t align, uint32_t bits) {
++        const uint32_t size = std::max(1u, bits / 8u);
++        if (align == 0) return size;
++        return size == 1 ? align : std::min(align, size);
++    }
+     bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out) {
+         out.type_id = res_tid;
+         if (ptr.kind == PtrKind::PredicatedOff ||
+@@ -3630,7 +3638,7 @@
+                 if (ptr.is_constant_space) {
+                     gidx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+                 }
+-                gidx.align_mul = std::max(8u, align);
++                gidx.align_mul = 4u;
+                 gidx.align_offset = 0;
+                 nir_def *pair = _nir_build_load_global(&b_, 2, 32, addr, gidx);
+                 va64 = nir_pack_64_2x32(&b_, pair);
+@@ -3640,7 +3648,7 @@
+                                    ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
+                                    : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+                 struct _nir_load_ubo_indices idx{};
+-                idx.align_mul = std::max(4u, align);
++                idx.align_mul = 4u;
+                 idx.align_offset = 0;
+                 idx.range_base = 0;
+                 idx.range = ptr.buffer_size ? ptr.buffer_size : 65536u;
+@@ -3652,7 +3660,7 @@
+                                    ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
+                                    : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+                 struct _nir_load_ssbo_indices idx{};
+-                idx.align_mul = std::max(4u, align);
++                idx.align_mul = 4u;
+                 idx.align_offset = 0;
+                 nir_def *pair = _nir_build_load_ssbo(&b_, 2, 32, buf, off, idx);
+                 va64 = nir_pack_64_2x32(&b_, pair);
+@@ -3661,7 +3669,7 @@
+                 nir_def *sh_off = threadgroup_offset(ptr, off);
+                 struct _nir_load_shared_indices idx{};
+                 idx.base = 0;
+-                idx.align_mul = std::max(4u, align);
++                idx.align_mul = 4u;
+                 idx.align_offset = 0;
+                 nir_def *pair = _nir_build_load_shared(&b_, 2, 32, sh_off, idx);
+                 va64 = nir_pack_64_2x32(&b_, pair);
+@@ -3691,7 +3699,7 @@
+                                   (cur_mod_->types[res_tid].kind == TypeKind::Vector &&
+                                    cur_mod_->types[cur_mod_->types[res_tid].elem_type].kind == TypeKind::Half));
+         const uint32_t load_bs = (is_half_mem && !opts_.allow_fp16) ? 16u : (bs == 1 ? 8u : bs);
+-        const uint32_t eff_align = std::max(1u, align ? align : (load_bs / 8u));
++        const uint32_t eff_align = sure_align(align, load_bs);
+         nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+ 
+         if (ptr.kind == PtrKind::LocalAlloca) {
+@@ -4019,7 +4027,7 @@
+                 nir_def *addr = effective_global_va(ptr);
+                 struct _nir_store_global_indices gidx{};
+                 gidx.write_mask = 0x3u;
+-                gidx.align_mul = std::max(4u, align);
++                gidx.align_mul = 4u;
+                 gidx.align_offset = 0;
+                 note_global_write();
+                 _nir_build_store_global(&b_, pair, addr, gidx);
+@@ -4032,7 +4040,7 @@
+                                    : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+                 struct _nir_store_ssbo_indices idx{};
+                 idx.write_mask = 0x3u;
+-                idx.align_mul = std::max(4u, align);
++                idx.align_mul = 4u;
+                 idx.align_offset = 0;
+                 note_device_write(ptr);
+                 _nir_build_store_ssbo(&b_, pair, buf, off, idx);
+@@ -4044,7 +4052,7 @@
+                 struct _nir_store_shared_indices idx{};
+                 idx.base = 0;
+                 idx.write_mask = 0x3u;
+-                idx.align_mul = std::max(4u, align);
++                idx.align_mul = 4u;
+                 idx.align_offset = 0;
+                 _nir_build_store_shared(&b_, pair, sh_off, idx);
+                 return true;
+@@ -4074,7 +4082,7 @@
+             sv = nir_b2i8(&b_, sv);
+             bs = 8;
+         }
+-        const uint32_t eff_align = std::max(1u, align ? align : (bs / 8u));
++        const uint32_t eff_align = sure_align(align, bs);
+         nir_def *off = ptr.byte_offset ? ptr.byte_offset : nir_imm_int(&b_, 0);
+         const uint32_t wrmask = (1u << nc) - 1u;
+ 

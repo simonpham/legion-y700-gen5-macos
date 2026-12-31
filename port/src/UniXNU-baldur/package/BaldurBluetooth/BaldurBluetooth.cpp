@@ -43,6 +43,7 @@
 #else   // the kernel has none; the compiler puts nothing in its place for this form
 void *operator new(size_t, void *) noexcept;
 #endif
+#include "../BaldurQcom/PlainIo.h"
 #include "BaldurWcnPower.h"
 #include "../BaldurQcom/ClockVotes.h"
 #include "../BaldurPlatform/Patience.h"
@@ -84,13 +85,8 @@ void flushLog()
   if (&boot_log_flush_now) boot_log_flush_now();
 }
 
-inline uint32_t rd32(uintptr_t a)
-{
-  uint32_t v;
-  __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
-  return v;
-}
-inline void wr32(uintptr_t a, uint32_t v) { __asm__ volatile("str %w0, [%1]\n dsb sy" : : "r"(v), "r"(a) : "memory"); }
+inline uint32_t rd32(uintptr_t a) { return baldur_io::load32(a); }
+inline void wr32(uintptr_t a, uint32_t v) { baldur_io::store32(a, v); }
 
 uint64_t nowUs()
 {

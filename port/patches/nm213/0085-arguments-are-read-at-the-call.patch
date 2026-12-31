@@ -1,0 +1,62 @@
+What an asynchronous creation method is given is read at the call, always
+
+Metal lets a program change or reuse a descriptor or an options object as soon as newLibraryWithSource:options:completionHandler: and the like return. This driver
+copied them only with nm-par=1 and read them otherwise when the compile started. Godot 4 has one options object for all its shaders and sets preserveInvariance
+anew for each: now and then a vertex shader was compiled with the next one's setting, and its positions differed in the last bit from those of the depth pass.
+
+Seen on the tablet in 10 to 20 % of the starts of Godot's 3d_navigation: black stripes that stay until the program ends. Recorded in 15 runs: the commands were the same,
+one vertex shader's intermediate code was compiled with fast math instead of exact. Now 24 of 24 starts give the same picture.
+
+Test: test_async_compile_in_parallel, whose first half now runs without nm-par, too.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -11082,10 +11082,11 @@
+ }
+ 
+ // What an asynchronous creation method was given (a descriptor, options, constant values, a name), as it is at the call: Metal
+-// lets the program change or reuse the object as soon as the call returns, and the compile comes later. With nm-par=1 only;
+-// without it the object itself is read when the compile starts, as before.
++// lets the program change or reuse the object as soon as the call returns, and the compile comes later. Godot 4 has one
++// options object for all shaders and changes preserveInvariance between two calls: read late, a vertex shader lost its
++// exact position now and then, and the surfaces it shares with the depth pass got black holes.
+ static id nm_v2_async_argument(id argument) {
+-    if (!nm_v2_par_compile_on() || ![argument conformsToProtocol:@protocol(NSCopying)]) return argument;
++    if (![argument conformsToProtocol:@protocol(NSCopying)]) return argument;
+     return [argument copy];
+ }
+ 
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -2081,15 +2081,11 @@
+     printf("PASS: async compiles and reflection run at the caller's QoS, capped at USER_INITIATED\n");
+ }
+ 
+-// The asynchronous creation methods with nm-par on (here NATIVE_METAL_PAR_COMPILE=1 for the process). What they were given is
+-// read at the call, so the program may change it at once. And a completion handler may wait for another asynchronous request,
+-// also when more handlers do so than the three that run at a time without the word: they would wait for each other for ever.
++// What the asynchronous creation methods were given is read at the call, so the program may change it at once, with and without
++// nm-par: Godot 4 has one options object for all shaders. With nm-par on (NATIVE_METAL_PAR_COMPILE=1 for the process) a
++// completion handler may also wait for another asynchronous request, even when more handlers do so than the three that run at a
++// time without the word: they would wait for each other for ever.
+ static void test_async_compile_in_parallel(id<MTLDevice> dev) {
+-    const char *par = getenv("NATIVE_METAL_PAR_COMPILE");
+-    if (!par || par[0] != '1') {
+-        printf("PASS: asynchronous creation with nm-par (off here: as before, nothing checked)\n");
+-        return;
+-    }
+     id<MTLLibrary> lib = make_synthetic_visible_library(dev, @[@"first"], 6);
+     MTLFunctionConstantValues *noValues = nil;
+     dispatch_semaphore_t done = dispatch_semaphore_create(0);
+@@ -2114,6 +2110,11 @@
+         [name setString:@"second"];
+         assert(inTime(done));
+         assert(byDescriptor != nil && byName != nil);
++    }
++    const char *par = getenv("NATIVE_METAL_PAR_COMPILE");
++    if (!par || par[0] != '1') {
++        printf("PASS: asynchronous creation: arguments are read at the call (nm-par is off here: the handlers are not checked)\n");
++        return;
+     }
+     constexpr int kHandlers = 4;
+     auto inside = std::make_shared<std::atomic<int>>(0);

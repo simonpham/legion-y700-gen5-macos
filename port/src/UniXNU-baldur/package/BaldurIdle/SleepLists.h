@@ -10,6 +10,7 @@
 #pragma once
 #include <stdint.h>
 #include "QcomRpmh.h"
+#include "SleepSteps.h"
 
 namespace baldur_lists {
 
@@ -18,7 +19,8 @@ constexpr uint32_t kRunning = 3, kSleeping = 3, kWaking = 5, kEnd = 7;  // qcom,
 constexpr uint32_t kIssued = 1u << 8, kCompleted = 1u << 16;            // a command's status
 constexpr uint32_t kWrite = 1u << 16 | 8, kAnswer = 1u << 8;            // CMD_MSGID_WRITE, _LEN; _RESP_REQ
 constexpr uint32_t kBus = 5, kCommit = 1u << 30, kTraffic = 1u << 29;
-constexpr unsigned kMost = 16;                                          // a slot's room
+constexpr unsigned kPerSlot = 16, kEach = 2;                            // a slot's room, and the slots of each list; the controller sends both, one after the other
+constexpr unsigned kMost = kPerSlot * kEach;
 // What may go while all cores stand still, from which stage of baldur-sleep-lists on; it is back before one of them runs. Never SN4, Wi-Fi's way to the memory, nor
 // mmcx.lvl: without that the display's controller forgets everything (yzddmr6's port).
 // The last stage leaves no bus and not the crystal's clock, so the main supply (CX) goes, and the memory refreshes itself. Whoever could still send the chip there while
@@ -53,8 +55,8 @@ struct Request { uint32_t address, value; };
 
 constexpr bool isTraffic(uint32_t address, uint32_t value) { return (address >> 16 & 7) == kBus && value & kTraffic; }
 
-// Both lists: the buses that our drivers asked for, if the controller has acknowledged them, and of kMayGo those that the boot program left standing. Each word
-// commits by itself, so their order does not matter. TAKEN: how many the sleeping list takes away.
+// Both lists: the buses that our drivers asked for, if the controller has acknowledged them, and of kMayGo those that the boot program left standing.
+// TAKEN: how many the sleeping list takes away.
 struct Lists {Request asleep[kMost], waking[kMost]; unsigned count, taken;};
 inline void compose(const QcomRpmhAsked *asked, unsigned count, const Found (&found)[kGoing], uint32_t stage, Lists &out)
 {
@@ -86,8 +88,10 @@ inline void compose(const QcomRpmhAsked *asked, unsigned count, const Found (&fo
 }
 
 // For the lab: words like "SN0:0 xo.lvl:0:3", NAME:ASLEEP[:AWAKE] in hexadecimal, to see which request holds what. AWAKE is left out when it is known.
-constexpr unsigned kTries = 14;
-struct Try {char name[9]; bool given; uint32_t address, asleep, awake;};                       // address 0: there is no such request here
+// A supply has three requests: L1D_E0 its voltage, L1D_E0+4 on or off, L1D_E0+8 its mode. With "=" for the first ":" the request is not in the lists: the last
+// core takes it back itself, in the words' order (SleepSteps.h).
+constexpr unsigned kTries = 20;
+struct Try {char name[9]; bool given, step; uint32_t address, asleep, awake, at;};                       // address 0: there is no such request here
 struct Tries {Try all[kTries]; unsigned count;};
 inline const char *parse(const char *text, Tries &out)                                         // nullptr: every word was understood
 {
@@ -108,8 +112,13 @@ inline const char *parse(const char *text, Tries &out)                          
         if (out.count == kTries) return wrong("too many words");
         Try t = {};
         unsigned n = 0;
-        for (; *text && *text != ':' && *text != ' '; ++text) if (n < 8) t.name[n++] = *text; else return wrong("a name has eight letters at most");
-        if (!n || *text++ != ':' || !number(t.asleep)) return wrong("a word is NAME:ASLEEP or NAME:ASLEEP:AWAKE, in hexadecimal");
+        for (; *text && *text != ':' && *text != '=' && *text != ' ' && *text != '+'; ++text) if (n < 8) t.name[n++] = *text; else return wrong("a name has eight letters at most");
+        if (n && *text == '+') {
+            ++text;
+            if (!number(t.at) || (t.at != 4 && t.at != 8)) return wrong("after a name come +4 or +8, a supply's switch and its mode");
+        }
+        t.step = *text == '=';
+        if (!n || (*text != ':' && !t.step) || (++text, !number(t.asleep))) return wrong("a word is NAME:ASLEEP or NAME:ASLEEP:AWAKE, in hexadecimal");
         if (*text == ':') {
             ++text;
             if (!number(t.awake)) return wrong("a word is NAME:ASLEEP or NAME:ASLEEP:AWAKE, in hexadecimal");
@@ -119,10 +128,13 @@ inline const char *parse(const char *text, Tries &out)                          
         out.all[out.count++] = t;
     }
 }
-// Over what the lists have already. A request whose value awake nobody knows is left alone: it could not be given back. Returns how many went in.
-inline unsigned apply(const Tries &tries, const QcomRpmhAsked *asked, unsigned count, Lists &out)
+// Over what the lists have already, or out of them into the steps. A request whose value awake nobody knows is left alone: it could not be given back. Returns
+// how many went in.
+static_assert(kTries <= baldur_steps::kMost);
+inline unsigned apply(const Tries &tries, const QcomRpmhAsked *asked, unsigned count, Lists &out, baldur_steps::Steps &steps)
 {
     unsigned in = 0;
+    steps.count = steps.down = steps.silent = 0;
     for (unsigned n = 0; n < tries.count; ++n) {
         const Try &t = tries.all[n];
         if (!t.address) continue;
@@ -134,6 +146,14 @@ inline unsigned apply(const Tries &tries, const QcomRpmhAsked *asked, unsigned c
         if (!t.given && at < out.count) awake = out.waking[at].value;
         for (unsigned i = 0; !known && i < count; ++i)
             if (asked[i].address == t.address && asked[i].acknowledged) known = true, awake = asked[i].value;
+        if (t.step) {
+            if (!known) continue;
+            const uint32_t commit = bus ? kCommit : 0;
+            steps.all[steps.count++] = {t.address, t.asleep | commit, awake | commit};
+            if (at < out.count) --out.count, out.asleep[at] = out.asleep[out.count], out.waking[at] = out.waking[out.count];
+            ++in;
+            continue;
+        }
         if (!known || at >= kMost) continue;
         out.asleep[at] = {t.address, t.asleep | (bus ? kCommit : 0)};
         out.waking[at] = {t.address, awake | (bus ? kCommit : 0)};
@@ -143,17 +163,48 @@ inline unsigned apply(const Tries &tries, const QcomRpmhAsked *asked, unsigned c
     return in;
 }
 
-// The memory's clock as the witness: the base request, STANDING, asleep, and RAISED awake.
+// The memory's clock as the witness: the base request, STANDING, asleep, and RAISED awake. It is in the lists already when its driver's request is known.
 inline bool witness(uint32_t address, uint32_t standing, uint32_t raised, Lists &out)
 {
-    if (!address || out.count >= kMost) return false;
-    out.asleep[out.count] = {address, standing};
-    out.waking[out.count++] = {address, raised};
+    unsigned at = 0;
+    while (at < out.count && out.waking[at].address != address) ++at;
+    if (!address || at >= kMost) return false;
+    out.asleep[at] = {address, standing};
+    out.waking[at] = {address, raised};
+    if (at == out.count) ++out.count;
     return true;
 }
 enum class Said : uint8_t { Unclear, Sent, Nothing };                   // Unclear: it ran fast before, or its clock cannot be read
 constexpr uint32_t kSlow = 2600, kFast = 3000;                          // MHz: the base asks for 547, the raised word for 3187
 constexpr Said said(uint32_t before, uint32_t after) { return !before || !after || before > kSlow ? Said::Unclear : after >= kFast ? Said::Sent : Said::Nothing; }
+
+// Buses first, one clock domain after the other, and only a domain's last one commits: that is when the controller works the domain out anew. SN0 to SN5 are one,
+// SH0, SH1 and SH5 another. Android's driver does the same on this chip ("SH1 20000001, SH0 60fe1082"). Each used to commit by itself here, so on the way back a
+// domain was worked out up to four times while nothing else stood yet. A domain does not go on in the next slot. nullptr, or why it cannot be done.
+struct Domains {uint8_t of[QCOM_RPMH_BUSES];};
+inline const char *arrange(Lists &l, const Domains &domains, unsigned commands)
+{
+    constexpr uint32_t kSupply = 0x100;                                 // after all the buses, in the order they came
+    const auto rank = [&](unsigned i) -> uint32_t {
+        const uint32_t address = l.waking[i].address, number = (address & 0xffff) / 4;
+        return (address >> 16 & 7) != kBus ? kSupply : number < QCOM_RPMH_BUSES ? domains.of[number] : uint32_t(QCOM_RPMH_NO_DOMAIN);
+    };
+    for (unsigned i = 1; i < l.count; ++i)
+        for (unsigned j = i; j && rank(j - 1) > rank(j); --j) {
+            const Request asleep = l.asleep[j], waking = l.waking[j];
+            l.asleep[j] = l.asleep[j - 1], l.waking[j] = l.waking[j - 1];
+            l.asleep[j - 1] = asleep, l.waking[j - 1] = waking;
+        }
+    unsigned buses = 0;
+    for (; buses < l.count && rank(buses) != kSupply; ++buses) {
+        const uint32_t mine = rank(buses);
+        const bool last = mine == QCOM_RPMH_NO_DOMAIN || buses + 1 == l.count || rank(buses + 1) != mine;       // of a bus whose domain nobody knows: by itself
+        uint32_t &asleep = l.asleep[buses].value, &waking = l.waking[buses].value;
+        asleep = last ? asleep | kCommit : asleep & ~kCommit;
+        waking = last ? waking | kCommit : waking & ~kCommit;
+    }
+    return buses > commands ? "more buses than a slot has room for" : nullptr;
+}
 
 // Rsc: rd(offset), wr(offset, value) from the begin of the drv's registers.
 template <typename Rsc> bool clear(const Rsc &rsc, const QcomRscLayout &l)
@@ -167,14 +218,15 @@ template <typename Rsc> bool clear(const Rsc &rsc, const QcomRscLayout &l)
     return empty;
 }
 
-// nullptr: both lists are in place. Else why not, and then both are empty, or as somebody else left them.
-template <typename Rsc> const char *fill(const Rsc &rsc, const Lists &lists)
+// nullptr: both lists are in place, in the controller's order. Else why not, and then both are empty, or as somebody else left them.
+template <typename Rsc> const char *fill(const Rsc &rsc, Lists &lists, const Domains &domains)
 {
     const unsigned count = lists.count;
     const uint32_t config = rsc.rd(0x0c), slots = config >> 12 & 0x3f, commands = config >> 27 & 0x1f;                 // drv 2's share
-    if (slots < kEnd || slots > 16 || commands > 16) return "the controller has not the slots we know";
+    if (slots < kEnd || slots > 16 || !commands || commands > kPerSlot) return "the controller has not the slots we know";
     if (!count) return "no request of ours to put there";
-    if (count > commands) return "more requests than a list has room for";
+    if (count > commands * kEach) return "more requests than a list has room for";
+    if (const char *wrong = arrange(lists, domains, commands)) return wrong;
     const QcomRscLayout l = qcom_rsc_layout(rsc.rd(0));
     for (uint32_t slot = 0; slot < kRunning; ++slot) {
         const uint32_t base = kSlotsAt + l.tcs_stride * slot;
@@ -185,19 +237,22 @@ template <typename Rsc> const char *fill(const Rsc &rsc, const Lists &lists)
     bool whole = true;
     for (unsigned half = 0; half < 2; ++half) {
         const Request *list = half ? lists.waking : lists.asleep;
-        const uint32_t base = kSlotsAt + l.tcs_stride * (half ? kWaking : kSleeping);
         for (unsigned c = 0; c < count; ++c) {
-            const uint32_t at = base + l.cmd_stride * c;
+            const uint32_t at = kSlotsAt + l.tcs_stride * ((half ? kWaking : kSleeping) + c / commands) + l.cmd_stride * (c % commands);
             rsc.wr(at + l.cmd_msgid, kWrite | (half ? kAnswer : 0));    // nobody is there to hear an answer when the last core has gone
             rsc.wr(at + l.cmd_addr, list[c].address);
             rsc.wr(at + l.cmd_data, list[c].value);
             whole = whole && rsc.rd(at + l.cmd_addr) == list[c].address && rsc.rd(at + l.cmd_data) == list[c].value;
         }
     }
-    const auto on = [&](uint32_t slot) {
-        const uint32_t at = kSlotsAt + l.tcs_stride * slot + l.cmd_enable;
-        rsc.wr(at, (1u << count) - 1);
-        return rsc.rd(at) == (1u << count) - 1;
+    const auto on = [&](uint32_t first) {
+        bool good = true;
+        for (unsigned done = 0, slot = first; done < count; done += commands, ++slot) {
+            const uint32_t at = kSlotsAt + l.tcs_stride * slot + l.cmd_enable, bits = (1u << (count - done < commands ? count - done : commands)) - 1;
+            rsc.wr(at, bits);
+            good = good && rsc.rd(at) == bits;
+        }
+        return good;
     };
     whole = whole && on(kWaking) && on(kSleeping);                      // never the list that takes away without the one that gives back
     if (whole) return nullptr;
@@ -205,13 +260,14 @@ template <typename Rsc> const char *fill(const Rsc &rsc, const Lists &lists)
     return "they do not read back as written";
 }
 
-// One bit for each command of a list that has the MARK in its status.
-template <typename Rsc> uint32_t marked(const Rsc &rsc, uint32_t slot, unsigned count, uint32_t mark)
+// One bit for each command of a list, whose first slot is FIRST, that has the MARK in its status.
+template <typename Rsc> uint32_t marked(const Rsc &rsc, uint32_t first, unsigned count, uint32_t mark)
 {
     const QcomRscLayout l = qcom_rsc_layout(rsc.rd(0));
+    const uint32_t commands = rsc.rd(0x0c) >> 27 & 0x1f;
     uint32_t bits = 0;
-    for (unsigned c = 0; c < count; ++c)
-        bits |= uint32_t((rsc.rd(kSlotsAt + l.tcs_stride * slot + l.cmd_stride * c + l.cmd_status) & mark) != 0) << c;
+    for (unsigned c = 0; commands && c < count; ++c)
+        bits |= uint32_t((rsc.rd(kSlotsAt + l.tcs_stride * (first + c / commands) + l.cmd_stride * (c % commands) + l.cmd_status) & mark) != 0) << c;
     return bits;
 }
 

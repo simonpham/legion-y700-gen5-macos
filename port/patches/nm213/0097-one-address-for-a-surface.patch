@@ -1,0 +1,175 @@
+One address for a surface, whatever the texture on it looks like
+
+Two textures on one IOSurface shared its mapping only when they had the same format, size and pitch (or when the second one was read
+only). Any other writer got a second GPU address for the same pages. The hazard tracking knows memory by its address, so a step that wrote
+through one and a step that read or wrote through the other were unrelated work: no wait between them and no clean-up of the cache, whose
+lines go by address too. The older one's lines could then land on the newer one's work.
+
+Core Image does this with every longer chain: it takes a surface it no longer needs and puts a texture of another width on it. CIMotionBlur
+came out with whole rows of an earlier step in it, different in every run (tools/filtertest; tools/reusetest: 20 of 20 rounds wrong, now 0).
+
+The mapping is plain memory now and has no format, size or pitch at all: those belong to the texture's view, which had them already.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2265,10 +2265,6 @@
+     uint64_t _idleSinceNs;
+     uint64_t _cacheEpoch;
+     uint32_t _iosurfaceId;
+-    uint16_t _fmt;
+-    uint32_t _width;
+-    uint32_t _height;
+-    uint32_t _strideBytes;
+     uint32_t _gpuAccessMask; // 1 = RO (import ro coherent), 3 = RW (import rw)
+     uint32_t _lastSyncedSeed; // IOSurfaceGetSeed() snapshot at last CPU-dirty sync for RW idle LRU reuse
+     uint32_t _refCount;
+@@ -3331,10 +3327,6 @@
+                                       pageAlignedBase:(uint64_t)pageAlignedBase
+                                         totalPinBytes:(uint64_t)totalPinBytes
+                                           iosurfaceId:(uint32_t)iosurfaceId
+-                                          pixelFormat:(uint16_t)fmt
+-                                                width:(uint32_t)width
+-                                               height:(uint32_t)height
+-                                          strideBytes:(uint32_t)bpr
+                                       wantGpuReadOnly:(BOOL)wantGpuReadOnly
+                                                 outRc:(int32_t *)outRc
+                                      outAliasConflict:(BOOL *)outAliasConflict;
+@@ -7365,10 +7357,6 @@
+                                       pageAlignedBase:(uint64_t)pageAlignedBase
+                                         totalPinBytes:(uint64_t)totalPinBytes
+                                           iosurfaceId:(uint32_t)iosurfaceId
+-                                          pixelFormat:(uint16_t)fmt
+-                                                width:(uint32_t)width
+-                                               height:(uint32_t)height
+-                                          strideBytes:(uint32_t)bpr
+                                       wantGpuReadOnly:(BOOL)wantGpuReadOnly
+                                                 outRc:(int32_t *)outRc
+                                      outAliasConflict:(BOOL *)outAliasConflict {
+@@ -7457,9 +7445,7 @@
+                 }
+                 if (!overlaps) continue;
+                 const BOOL rIsRw = ((r->_gpuAccessMask & 2u) != 0u);
+-                const BOOL accessMatches = wantGpuReadOnly ||
+-                    (rIsRw && r->_fmt == fmt && r->_width == width &&
+-                     r->_height == height && r->_strideBytes == bpr);
++                const BOOL accessMatches = wantGpuReadOnly || rIsRw;
+                 const BOOL canHitIdle =
+                     accessMatches && surfaceNonVolatile && !_ioSurfaceCacheFaulted &&
+                     iosurfaceId != 0u && r->_iosurfaceId == iosurfaceId &&
+@@ -7503,9 +7489,10 @@
+                 if (!wantGpuReadOnly && !rIsRw && r->_res.coherency_mode == NM_COHERENCY_OWNED_COHERENT) {
+                     activeCachedRo = YES;
+                 }
+-                const BOOL canReuseActive = wantGpuReadOnly ||
+-                    (rIsRw && r->_fmt == fmt && r->_width == width &&
+-                     r->_height == height && r->_strideBytes == bpr);
++                // One address for a surface's pages, whatever the texture on them looks like: format, size and pitch belong to
++                // the view. A second address hides from the hazard tracking that both are the same memory, and the older
++                // one's cached lines can land on the newer one's work.
++                const BOOL canReuseActive = wantGpuReadOnly || rIsRw;
+                 if (canReuseActive && !activeHit &&
+                     r->_res.token_id != 0 &&
+                     r->_pageAlignedBase == pageAlignedBase &&
+@@ -7693,10 +7680,6 @@
+         pending->_vmObjectId = iosVmObjId;
+         pending->_vmObjectOffset = iosVmObjOff;
+         pending->_iosurfaceId = iosurfaceId;
+-        pending->_fmt = fmt;
+-        pending->_width = width;
+-        pending->_height = height;
+-        pending->_strideBytes = bpr;
+         pending->_gpuAccessMask = effWantRo ? 1u : 3u;
+         pending->_cacheEpoch = importEpoch;
+         pending->_state = NMV2IoSurfaceRootStateImporting;
+@@ -7733,8 +7716,8 @@
+     NmV2ResourceInfo rootInfo{};
+     uint32_t effGpuAccess = effWantRo ? 1u : 3u;
+     int32_t rc = nm_v2_resource_alloc_ex(
+-        _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, NM_LAYOUT_LINEAR,
+-        width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
++        _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, NM_FMT_NONE, NM_LAYOUT_LINEAR,
++        0u, 0u, 0u, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
+     if (rc != NM_V2_OK && rootInfo.token_id == 0 &&
+         (rc == NM_V2_ERR_BACKEND || rc == NM_V2_ERR_PLAN)) {
+         // Recover ONCE from hidden physical-page aliases (different VA/ID) or BO/IOVA/resident
+@@ -7748,8 +7731,8 @@
+             effGpuAccess = effWantRo ? 1u : 3u;
+             rootInfo = NmV2ResourceInfo{};
+             rc = nm_v2_resource_alloc_ex(
+-                _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, NM_LAYOUT_LINEAR,
+-                width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
++                _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, NM_FMT_NONE, NM_LAYOUT_LINEAR,
++                0u, 0u, 0u, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
+         }
+     }
+     if (rc != NM_V2_OK && rootInfo.token_id == 0 &&
+@@ -7762,8 +7745,8 @@
+         effGpuAccess = effWantRo ? 1u : 3u;
+         rootInfo = NmV2ResourceInfo{};
+         rc = nm_v2_resource_alloc_ex(
+-            _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, NM_LAYOUT_LINEAR,
+-            width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
++            _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, NM_FMT_NONE, NM_LAYOUT_LINEAR,
++            0u, 0u, 0u, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
+         os_log(nm_v2_os_log(), "nmv2-oomretry site=iosurface-import result=%{public}s", rc == NM_V2_OK ? "ok" : "fail");
+     }
+     if (rc != NM_V2_OK) {
+@@ -37227,10 +37210,6 @@
+                                                  pageAlignedBase:pageAlignedBase
+                                                    totalPinBytes:totalPinBytes
+                                                      iosurfaceId:surfId
+-                                                     pixelFormat:NM_FMT_NONE
+-                                                           width:(uint32_t)allocSize
+-                                                          height:1u
+-                                                     strideBytes:(uint32_t)allocSize
+                                                  wantGpuReadOnly:NO
+                                                            outRc:&rootRc
+                                                 outAliasConflict:nullptr];
+@@ -38282,10 +38261,6 @@
+                                         pageAlignedBase:pageAlignedBase
+                                           totalPinBytes:totalPinBytes
+                                             iosurfaceId:surfId
+-                                            pixelFormat:fmt
+-                                                  width:(uint32_t)desc.width
+-                                                 height:(uint32_t)desc.height
+-                                            strideBytes:(uint32_t)(p0NeedsShadow ? plane1Bpr : bpr)
+                                         wantGpuReadOnly:packed.bytes == 0u && nm_v2_is_strict_ro_texture_usage(desc.usage)
+                                                   outRc:&rootRc
+                                        outAliasConflict:&aliasConflict];
+@@ -38629,10 +38604,6 @@
+                                   pageAlignedBase:pageAlignedBase
+                                     totalPinBytes:totalPinBytes
+                                       iosurfaceId:surfId
+-                                      pixelFormat:fmt
+-                                            width:(uint32_t)desc.width
+-                                           height:(uint32_t)desc.height
+-                                      strideBytes:(uint32_t)bpr
+                                   wantGpuReadOnly:nm_v2_is_strict_ro_texture_usage(desc.usage)
+                                             outRc:&rootRc
+                                  outAliasConflict:&aliasConflict];
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -3355,6 +3355,23 @@
+     assert(hits4 == hits3 + 1);
+     assert(misses4 == misses3);
+ 
++    // 2c'. Written textures of another format and size on the same surface: the same address, live or idle. Two addresses
++    //      for one memory would hide a write through one from a read through the other.
++    @autoreleasepool {
++        MTLTextureDescriptor *half = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
++                                                                                        width:24
++                                                                                       height:64
++                                                                                    mipmapped:NO];
++        half.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++        id<MTLTexture> tHalf = [dev newTextureWithDescriptor:half iosurface:surf plane:0];
++        id<MTLTexture> tWhole = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
++        assert(tHalf != nil && tWhole != nil);
++        assert(nm_v2_host_test_texture_iosurface_root_token(tHalf, nullptr) == tok1);
++        assert(nm_v2_host_test_texture_iosurface_root_token(tWhole, nullptr) == tok1);
++    }
++    nm_v2_host_test_iosurface_idle_stats(dev, &hits4, &misses4, &idle4);
++    assert(misses4 == misses3);
++
+     // 2d. Caller releases IOSurface before texture dies -> dealloc MUST NOT retain dead surface in LRU!
+     @autoreleasepool {
+         IOSurfaceRef surf2 = IOSurfaceCreate((__bridge CFDictionaryRef)props);

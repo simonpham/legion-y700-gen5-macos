@@ -1,0 +1,61 @@
+[[position, invariant]] is kept
+
+With MTLCompileOptions.preserveInvariance two vertex shaders that calculate their position in the same steps must give the same bits; engines draw the depths first and
+then the colors only where the depth is EQUAL. The word was not read. The steps are exact already with that option, but a constant folded into another still depended on
+what else the shader does: (x * 0.31 + 0.07) + x * 0.73 became x * 1.04 + 0.07 in the shader that had no other use for the first step.
+
+The position leaves through an invariant variable, and Mesa's nir_propagate_invariant marks every step towards it. Without the option nothing changes: Apple's driver
+ignores the word then, too.
+
+Tests: tools/shaderfarm/test.sh, part 5; tools/samedepth on the tablet: 2134706 holes in 4506828 pixels before, 0 now, as with Apple's driver.
+
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -319,6 +319,7 @@
+     uint32_t rt_index_global_val_id = UINT32_MAX;
+     uint32_t rt_color_idx_global_val_id = UINT32_MAX;
+     uint32_t fc_pred_global_val_id = UINT32_MAX;
++    bool invariant = false;      // [[position, invariant]]: the same steps give the same bits in every shader
+     std::string stage_io_tag;
+     std::string type_name;
+     std::string arg_name;
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -374,6 +374,8 @@
+         ++i;
+         if (key == "air.position") {
+             out.kind = AirOutputKind::Position;
++        } else if (key == "air.invariant") {
++            out.invariant = true;
+         } else if (key == "air.vertex_output") {
+             out.kind = AirOutputKind::VertexOutput;
+             std::string tag;
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -6910,6 +6910,16 @@
+                                                                                       : static_cast<int>(next_vout++);
+                 if (om.kind == AirOutputKind::Position) {
+                     idx.io_semantics.location = VARYING_SLOT_POS;
++                    // [[position, invariant]]: a game draws the depths first and then colors only what is equally deep, with another
++                    // shader. The position leaves through an invariant variable; the pipeline keeps every step towards it exact.
++                    // Only with MTLCompileOptions.preserveInvariance (such a module is not marked fast): without it Metal ignores the word.
++                    if (om.invariant && !cur_mod_->fast_math_enabled) {
++                        nir_variable *same = nir_local_variable_create(b_.impl, glsl_vector_type(GLSL_TYPE_FLOAT, v->num_components),
++                                                                       "invariant_position");
++                        same->data.invariant = true;
++                        nir_store_var(&b_, same, v, nir_component_mask(v->num_components));
++                        v = nir_load_var(&b_, same);
++                    }
+                 } else if (om.kind == AirOutputKind::PointSize) {
+                     idx.io_semantics.location = VARYING_SLOT_PSIZ;
+                 } else if (om.kind == AirOutputKind::Layer) {
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -501,6 +501,7 @@
+     promote_readonly_ssbo_can_reorder(nir);
+     mark_readonly_global_loads(nir);
+     nir_lower_global_vars_to_local(nir);
++    nir_propagate_invariant(nir, false);   // before the first pass that may rearrange floating point: [[position, invariant]]
+     nir_opt_deref(nir);
+     // A constant table arrives as one store for each word, and nir_opt_copy_prop_vars compares every pair of them: large ones go into the shader's constant data first.
+     nir_opt_large_constants(nir, glsl_get_vec4_size_align_bytes, 2048 * 4);

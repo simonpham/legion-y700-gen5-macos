@@ -769,7 +769,7 @@ bool pcieSleep(uint32_t keep)
         wr32(gConfig.va, 4, rd32(gConfig.va, 4) & 0xfffbu);
         IOSleep(5);                                             // requests on their way
         clearBits(gParf, kParfPmCtrl, 1u << 5);                 // the port agrees to L1, where a function in D3hot takes the link, as in Linux: from there it goes to L2
-        if (const uint32_t power = findCapability(gConfig.va, 0x01)) setBits(gConfig, power + 4, 3u);       // D3hot, as Linux before the link goes
+        if (const uint32_t power = keep & ChipInD0 ? 0 : findCapability(gConfig.va, 0x01)) setBits(gConfig, power + 4, 3u);       // D3hot, as Linux before the link goes
     }
     wr32(gDbi.va, 4, rd32(gDbi.va, 4) & 0xfffbu);
     IOSleep(10);                                                // PCI PM: so long nothing may be asked of a function that changed to D3hot
@@ -779,9 +779,11 @@ bool pcieSleep(uint32_t keep)
     Board board;
     LinkOff<Board> down(board);
     (void)down.run(up, keep);
-    WLOG("PCIe 0 for a sleep: link %s, L2 %s (state %#x, %u ms), clocks %s%s%s%s", up ? "up" : "down", down.restedFirst ? "reached" : "NOT reached", down.state, down.polls,
+    WLOG("PCIe 0 for a sleep: link %s, L2 %s (state %#x, %#x before, port %#x, %u ms), chip in %s, clocks %s%s%s%s%s", up ? "up" : "down", down.restedFirst ? "reached" : "NOT reached",
+         down.state, down.before, down.port, down.polls, keep & ChipInD0 ? "D0" : "D3hot",
          down.votesGone ? "given back" : "STILL voted for",
-         keep & KeepPath ? ", way to the memory kept" : "", keep & KeepMemoryClocks ? ", its clocks kept" : "", keep & KeepChip ? ", chip left on" : "");
+         keep & KeepPath ? ", way to the memory kept" : "", keep & KeepMemoryClocks ? ", its clocks kept" : "", keep & KeepChip ? ", chip left on" : "",
+         keep & DomainsToo ? down.domainsGone ? ", power domains off" : ", power domains STILL on" : "");
     return true;
 }
 

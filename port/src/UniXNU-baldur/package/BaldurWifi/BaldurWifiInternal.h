@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/kernel_types.h>
+#include "../BaldurQcom/PlainIo.h"
 #include "../BaldurQcom/Trail.h"
 
 #define WLOG(format, ...) IOLog("BALDUR Wifi: " format "\n", ##__VA_ARGS__)
@@ -83,15 +84,14 @@ bool mapRegion(uint64_t physical, uint64_t bytes, Region &region, IOOptionBits c
 inline uint32_t rd32(uintptr_t base, uint32_t at)
 {
     baldur_register *const mark = baldur_register_in("wifi", base + at);
-    const uint32_t value = *reinterpret_cast<volatile uint32_t *>(base + at);
+    const uint32_t value = baldur_io::load32(base + at);
     baldur_register_out(mark, base + at);
     return value;
 }
 inline void wr32(uintptr_t base, uint32_t at, uint32_t value)
 {
     baldur_register *const mark = baldur_register_in("wifi", base + at);
-    *reinterpret_cast<volatile uint32_t *>(base + at) = value;
-    __asm__ volatile("dsb sy" ::: "memory");
+    baldur_io::store32(base + at, value);
     baldur_register_out(mark, base + at);
 }
 

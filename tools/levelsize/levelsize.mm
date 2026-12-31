@@ -1,0 +1,44 @@
+// tools/levelsize: does the chip find every texel of every level where the driver put it? Many sizes, formats and kinds of texture.
+// Filled by the processor (shared) or by copies (private); the shader reads each texel, through the texture and through views that start at a smaller level,
+// and compares it with what its place must hold.
+//   clang++ -std=c++20 -O1 -fobjc-arc -framework Foundation -framework Metal levelsize.mm -o levelsize;  levelsize [MOST SIZES PER KIND [all]]   (all: name every wrong size)
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+static uint32_t mix(uint32_t x, uint32_t y, uint32_t z, uint32_t l) { uint32_t h = x * 0x9e3779b1u ^ y * 0x85ebca77u ^ z * 0xc2b2ae3du ^ l * 0x27d4eb2fu; h ^= h >> 15; h *= 0x2c1b3c6du; h ^= h >> 13; return h; }
+int main(int argc, char **argv) { @autoreleasepool {
+    const int most = argc > 1 ? atoi(argv[1]) : 1000; const bool all_places = argc > 2; id<MTLDevice> d = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> q = [d newCommandQueue]; NSError *e = nil;
+    // a: width, height, depth of the level, level, bits of a channel, channels, block side, the level the view starts at
+    NSString *head = @"#include <metal_stdlib>\nusing namespace metal;\nstruct A { uint w, h, d, l, bits, n, block, base; };\n"
+        "uint mix4(uint x, uint y, uint z, uint l) { uint h = x * 0x9e3779b1u ^ y * 0x85ebca77u ^ z * 0xc2b2ae3du ^ l * 0x27d4eb2fu; h ^= h >> 15; h *= 0x2c1b3c6du; h ^= h >> 13; return h; }\n"
+        "void judge(uint4 c, uint3 g, constant A &a, device atomic_uint *o) { bool ok = true; for (uint i = 0; i < a.n; ++i) { const uint v = mix4(g.x / a.block, g.y / a.block, g.z * 4 + i, a.l); ok = ok && c[i] == (a.bits == 32 ? v : v & ((1u << a.bits) - 1)); } if (!ok) { atomic_fetch_add_explicit(o, 1u, memory_order_relaxed); atomic_fetch_min_explicit(o + 1, g.z << 24 | g.y << 12 | g.x, memory_order_relaxed); } }\n"
+        "#define REST constant A &a [[buffer(0)]], device atomic_uint *o [[buffer(1)]], uint3 g [[thread_position_in_grid]]\n"
+        "kernel void k0(texture2d<uint> t [[texture(0)]], REST) { judge(t.read(g.xy, a.l - a.base), g, a, o); }\nkernel void k1(texture2d_array<uint> t [[texture(0)]], REST) { judge(t.read(g.xy, g.z, a.l - a.base), g, a, o); }\nkernel void k2(texture3d<uint> t [[texture(0)]], REST) { judge(t.read(g, a.l - a.base), g, a, o); }\nkernel void k3(texturecube<uint> t [[texture(0)]], REST) { judge(t.read(g.xy, g.z, a.l - a.base), g, a, o); }\n"
+        "kernel void b0(texture2d<float> t [[texture(0)]], REST) { judge(uint4(round(t.read(g.xy, a.l - a.base) * 255)), g, a, o); }\nkernel void b1(texture2d_array<float> t [[texture(0)]], REST) { judge(uint4(round(t.read(g.xy, g.z, a.l - a.base) * 255)), g, a, o); }\n";
+    id<MTLLibrary> l = [d newLibraryWithSource:head options:nil error:&e]; if (!l) { printf("%s\n", e.localizedDescription.UTF8String); return 1; }
+    struct F { const char *name; MTLPixelFormat f; int bytes, bits, n, block; } formats[] = {{"R8", MTLPixelFormatR8Uint, 1, 8, 1, 1}, {"RG8", MTLPixelFormatRG8Uint, 2, 8, 2, 1}, {"R16", MTLPixelFormatR16Uint, 2, 16, 1, 1}, {"RGBA8", MTLPixelFormatRGBA8Uint, 4, 8, 4, 1}, {"R32", MTLPixelFormatR32Uint, 4, 32, 1, 1}, {"RGBA16", MTLPixelFormatRGBA16Uint, 8, 16, 4, 1}, {"RG32", MTLPixelFormatRG32Uint, 8, 32, 2, 1}, {"RGBA32", MTLPixelFormatRGBA32Uint, 16, 32, 4, 1}, {"BC4", MTLPixelFormatBC4_RUnorm, 8, 8, 1, 4}, {"BC5", MTLPixelFormatBC5_RGUnorm, 16, 8, 2, 4}};
+    struct K { const char *name; int kind; MTLTextureType t; } kinds[] = {{"2d", 0, MTLTextureType2D}, {"array", 1, MTLTextureType2DArray}, {"3d", 2, MTLTextureType3D}, {"cube", 3, MTLTextureTypeCube}};
+    long all = 0, bad = 0;
+    for (const F &f : formats) for (const K &k : kinds) { if (f.block > 1 && k.kind > 1) continue; long tried = 0, wrong = 0; NSMutableString *say = [NSMutableString string]; std::vector<int> sizes;
+        // Sizes where halving in texels and halving in bytes part, some usual ones, some at random.
+        for (int w : {3, 17, 37, 50, 64, 75, 100, 129, 136, 200, 255, 272, 300, 392, 500, 528, 640, 720, 1000, 1056, 1080, 1366}) if (k.kind != 2 || w <= 300) sizes.push_back(w); srandom(7); for (int i = 0; i < 12; ++i) sizes.push_back(2 + random() % (k.kind == 2 ? 200 : 900)); if ((int)sizes.size() > most) sizes.resize(most);
+        const int usual = (int)sizes.size(); if (k.kind != 3 && most > 40) for (int w : {1, 3, 5, 18, 34, 66, 130}) sizes.push_back(w);   // and high, narrow ones
+        const int large = (int)sizes.size(); if (k.kind == 2 && most > 40) for (int w : {150, 256, 300, 330, 400}) sizes.push_back(w);   // 3d with slices of many pages
+        for (int at = 0; at < (int)sizes.size(); ++at) for (int store = 0; store < 2; ++store) @autoreleasepool { const int W = sizes[at], H = k.kind == 3 ? W : at >= large ? 300 : at >= usual ? (k.kind == 2 ? 180 : 900) : std::max(1, std::min(W * 5 / 8 + 3, k.kind == 2 ? 24 : 160)), D = at >= large ? 4 : k.kind == 2 ? std::min(W, 9) : k.kind == 1 ? 3 : k.kind == 3 ? 6 : 1; if (k.kind == 3 && W > 300) continue; int L = 1; while ((std::max(W, H) >> L) && L < 11) ++L;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor new]; td.textureType = k.t; td.pixelFormat = f.f; td.width = W; td.height = H; if (k.kind == 2) td.depth = D; if (k.kind == 1) td.arrayLength = D; td.mipmapLevelCount = L; td.usage = MTLTextureUsageShaderRead; td.storageMode = store ? MTLStorageModePrivate : MTLStorageModeShared; id<MTLTexture> t = [d newTextureWithDescriptor:td]; ++tried; if (!t) { ++wrong; [say appendFormat:@" %d(no texture)", W]; continue; }
+            id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> b = store ? [cb blitCommandEncoder] : nil; const int slices = k.kind == 2 ? 1 : D;
+            for (int m = 0; m < L; ++m) { const int w = std::max(1, W >> m), h = std::max(1, H >> m), z = k.kind == 2 ? std::max(1, D >> m) : 1, bw = (w + f.block - 1) / f.block, bh = (h + f.block - 1) / f.block;
+                for (int s = 0; s < slices; ++s) { id<MTLBuffer> u = [d newBufferWithLength:(size_t)bw * bh * z * f.bytes options:0]; uint8_t *p = (uint8_t *)u.contents;
+                    for (int c = 0; c < z; ++c) for (int y = 0; y < bh; ++y) for (int x = 0; x < bw; ++x) for (int i = 0; i < f.n; ++i) { const uint32_t v = mix(x, y, (k.kind == 2 ? c : s) * 4 + i, m); if (f.block > 1) { memset(p, 0, 8); p[0] = p[1] = v; p += 8; } else { memcpy(p, &v, f.bits / 8); p += f.bits / 8; } }
+                    const MTLSize size = MTLSizeMake(w, h, z); if (store) [b copyFromBuffer:u sourceOffset:0 sourceBytesPerRow:bw * f.bytes sourceBytesPerImage:bw * bh * f.bytes sourceSize:size toTexture:t destinationSlice:s destinationLevel:m destinationOrigin:MTLOriginMake(0, 0, 0)]; else [t replaceRegion:MTLRegionMake3D(0, 0, 0, w, h, z) mipmapLevel:m slice:s withBytes:u.contents bytesPerRow:bw * f.bytes bytesPerImage:bw * bh * f.bytes]; } }
+            [b endEncoding]; id<MTLBuffer> o = [d newBufferWithLength:16 * L options:0]; for (int m = 0; m < 2 * L; ++m) ((uint32_t *)o.contents)[2 * m + 1] = ~0u;
+            id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder]; [c setComputePipelineState:[d newComputePipelineStateWithFunction:[l newFunctionWithName:[NSString stringWithFormat:@"%c%d", f.block > 1 ? 'b' : 'k', k.kind]] error:&e]]; 
+            for (int base : {0, 1, 2, 3, 5}) { if (base >= L) break; id<MTLTexture> v = base ? [t newTextureViewWithPixelFormat:f.f textureType:k.t levels:NSMakeRange(base, L - base) slices:NSMakeRange(0, slices)] : t; if (!v) { [say appendFormat:@" %dx%d(no view of level %d)", W, H, base]; break; } [c setTexture:v atIndex:0];
+            for (int m = base; m < L; ++m) { const uint32_t w = std::max(1, W >> m), h = std::max(1, H >> m), z = k.kind == 2 ? std::max(1, D >> m) : D, a[8] = {w, h, z, (uint32_t)m, (uint32_t)f.bits, (uint32_t)f.n, (uint32_t)f.block, (uint32_t)base}; [c setBytes:a length:32 atIndex:0]; [c setBuffer:o offset:8 * (base ? L + m : m) atIndex:1]; [c dispatchThreads:MTLSizeMake(w, h, z) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)]; } }
+            [c endEncoding]; [cb commit]; [cb waitUntilCompleted]; const uint32_t *r = (const uint32_t *)o.contents; NSMutableString *levels = [NSMutableString string]; for (int m = 0; m < 2 * L; ++m) if (r[2 * m]) [levels appendFormat:@"%s%s%d", levels.length ? "," : "", m < L ? "" : "v", m % L]; if (levels.length) { ++wrong; if (say.length < 330 || all_places) [say appendFormat:@" %dx%d%s:%@", W, H, store ? "p" : "s", levels]; } }
+        all += tried; bad += wrong; if (wrong) printf("%-6s %-5s %3ld of %3ld wrong (size, shared or private: levels, v in a view):%s\n", f.name, k.name, wrong, tried, say.UTF8String); }
+    printf("%s: %ld of %ld textures wrong\n", d.name.UTF8String, bad, all); return bad != 0;
+} }

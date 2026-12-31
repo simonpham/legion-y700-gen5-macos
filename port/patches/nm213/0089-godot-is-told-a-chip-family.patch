@@ -1,0 +1,111 @@
+Godot 4 is told one of Apple's chip families
+
+Godot 4 on arm64 counts the families down from Apple9 and never ends when none of them is there (drivers/metal/metal_device_properties.cpp): every game made with it stood
+still at its start. Told Apple1 it says that it needs Apple4.
+
+What it takes from Apple7 are single abilities that this driver has. It uses no tile shaders. So its own code is told Apple7; the system's frameworks in the same program,
+MetalFX for one, get the honest answer, and so does every other program: Apple's families promise tile shaders, which are not there.
+NATIVE_METAL_APPLE_FAMILY=N changes the number, 0 gives the honest answer.
+
+With it 31 official 3D demos of Godot 4.8 run. Test: test_godot_is_told_an_apple_family (this program again, with Godot's class).
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12,7 +12,9 @@
+ #include <mach/mach_vm.h>
+ #include <mach/thread_policy.h>
+ #include <malloc/malloc.h>
++#include <crt_externs.h>
+ #include <dlfcn.h>
++#include <ptrauth.h>
+ #include <notify.h>
+ #include <errno.h>
+ #include <execinfo.h>
+@@ -36812,7 +36814,24 @@
+ }
+ - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
+ - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
++// Programs that know Apple's own chips only. Godot 4 on arm64 counts down from Apple9 and never ends when no Apple family is there; told Apple1 it says that it needs
++// Apple4. What it takes from Apple7 are single abilities that this driver has: layered and multisampled layered drawing, cube arrays, quad and SIMD permute and reduction,
++// border colors, 32 bit atomics on textures. It has no tile shaders. (From Apple8 with Mac2 it takes 64 bit atomics on textures, which are not there.) So its own code is
++// told Apple7. The system's frameworks in the same program, MetalFX for one, get the honest answer. NATIVE_METAL_APPLE_FAMILY=N: any other number, 0 for none.
++static long nm_v2_apple_families_told(const void *caller) {
++    static const long told = [] {
++        const char *e = getenv("NATIVE_METAL_APPLE_FAMILY");
++        return e && e[0] != '\0' ? atol(e) : objc_getClass("GodotApplication") != Nil ? 7L : 0L;
++    }();
++    Dl_info from{};
++    return told > 0 && dladdr(caller, &from) != 0 && from.dli_fbase == (const void *)_NSGetMachExecuteHeader() ? told : 0L;
++}
++
+ - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily {
++    if (gpuFamily >= MTLGPUFamilyApple1 && gpuFamily < MTLGPUFamilyApple1 + 100 &&
++        gpuFamily - MTLGPUFamilyApple1 < nm_v2_apple_families_told(ptrauth_strip(__builtin_return_address(0), ptrauth_key_return_address))) {
++        return YES;
++    }
+     switch (gpuFamily) {
+         case MTLGPUFamilyCommon1:
+         case MTLGPUFamilyCommon2:
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -7612,6 +7612,38 @@
+ // In the compositor a commit that writes a shared surface waits until the buffer is submitted. It must not when that takes something its own thread may
+ // still have to do: fill a place reserved with enqueue, signal an event. The driver knows the compositor by its file's name, read before main: a copy of
+ // this program under that name runs only this part ("--compositor").
++static void as_godot(id<MTLDevice> dev) {
++    const auto honest = [dev](MTLGPUFamily f) {   // asked by a system library (CoreFoundation calls the method for NSInvocation), not by the program
++        NSInvocation *i = [NSInvocation invocationWithMethodSignature:[(NSObject *)dev methodSignatureForSelector:@selector(supportsFamily:)]];
++        i.selector = @selector(supportsFamily:);
++        [i setArgument:&f atIndex:2];
++        [i invokeWithTarget:dev];
++        BOOL yes = NO;
++        [i getReturnValue:&yes];
++        return yes;
++    };
++    for (long n = 1; n <= 9; ++n) {
++        const auto f = (MTLGPUFamily)(MTLGPUFamilyApple1 + n - 1);
++        if ([dev supportsFamily:f] != (n <= 7) || honest(f)) {
++            fprintf(stderr, "FAIL: Godot asks for Apple%ld: %d, a system library in it: %d\n", n, [dev supportsFamily:f], honest(f));
++            std::abort();
++        }
++    }
++    assert([dev supportsFamily:MTLGPUFamilyMac2] && honest(MTLGPUFamilyMac2));
++}
++// Godot 4 is told Apple7, by the class every program made with it has; its own code only. This program run with "--godot" has that class.
++static void test_godot_is_told_an_apple_family(void) {
++    char path[4096];
++    uint32_t len = sizeof(path);
++    assert(_NSGetExecutablePath(path, &len) == 0);
++    char *const argv[] = {path, const_cast<char *>("--godot"), nullptr};
++    pid_t pid = 0;
++    int st = -1;
++    assert(posix_spawn(&pid, path, nullptr, nullptr, argv, *_NSGetEnviron()) == 0);
++    assert(waitpid(pid, &st, 0) == pid);
++    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
++    printf("PASS: Godot's own code is told Apple7, the system's libraries in it are not\n");
++}
+ static void test_compositor_commit_never_waits_for_others(void) {
+     char path[4096], folder[] = "/tmp/nmv2-compositor.XXXXXX";
+     uint32_t len = sizeof(path);
+@@ -7690,6 +7722,8 @@
+     const bool asCompositor = argc > 1 && strcmp(argv[1], "--compositor") == 0;
+     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
+     setvbuf(stdout, nullptr, _IOLBF, 0);
++    const bool asGodot = argc > 1 && strcmp(argv[1], "--godot") == 0;
++    if (asGodot) objc_registerClassPair(objc_allocateClassPair([NSObject class], "GodotApplication", 0));
+     setenv("NM_V2_QUEUE_LIMIT", "1", 0);
+     @autoreleasepool {
+         id<MTLDevice> dev = nm_v2_create_host_test_device();
+@@ -7698,7 +7732,12 @@
+             as_the_compositor(dev);
+             return 0;
+         }
++        if (asGodot) {
++            as_godot(dev);
++            return 0;
++        }
+         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
++        NMV2_RUN_TEST(test_godot_is_told_an_apple_family);
+         test_compositor_commit_never_waits_for_others();
+         NMV2_RUN_TEST(test_base_limits_table, dev);
+         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);

@@ -16,6 +16,13 @@ clang++ -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -DNM_ICELAN
 bash "$here/tools/nm-tests/drawing.sh" "$tree" || code=1
 # How a program's branches are laid out, on random graphs.
 clang++ -std=c++20 -O2 -Wall -Wextra -fsanitize=address,undefined -I "$air/src" "$air/tests/test_structured_cfg.cpp" -o "$out/structured_cfg" && "$out/structured_cfg" || code=1
+# Old stores and line numbers in shaders.
+bash "$here/tools/nm-tests/air-records/run.sh" "$tree" || code=1
 # The rules that live in a file of their own (nm_*.h).
 for t in "$tree"/objc/NativeAdrenoMetalV2/tests/nm_*_test.cpp; do clang++ -std=c++20 -O2 -Wall -Wextra "$t" -o "$out/rule" && "$out/rule" || { echo "failed: $(basename "$t")"; code=1; }; done
-cd "$tree" && python3 -I tools/run_objc_tests.py || code=1; echo "exit $code"; exit $code
+# The driver itself, as the stand-in's own chip (an Adreno 740) and as the tablet's (840): some tests run on one of them only. The first run also tests
+# the compiler's old order (nm-par=0), the second one what a program gets without any switch.
+cd "$tree" || exit 1
+NM_V2_MOCK_DEVICE=a840 python3 -I tools/run_objc_tests.py > "$out/a840.txt" 2>&1 & as840=$!
+NATIVE_METAL_PAR_COMPILE=0 python3 -I tools/run_objc_tests.py || code=1
+wait $as840 || code=1; echo "== as the Adreno 840"; tail -40 "$out/a840.txt"; echo "exit $code"; exit $code

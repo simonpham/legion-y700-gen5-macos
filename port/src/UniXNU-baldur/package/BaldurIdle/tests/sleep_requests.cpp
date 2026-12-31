@@ -6,6 +6,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "SleepLists.h"
 #include "SleepRequests.h"
 #define CHECK(x) do { if (!(x)) { std::printf("line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 using namespace baldur_requests;
@@ -103,6 +104,31 @@ int main()
     CHECK(gChip == Chip::HeldUp);
     send(1, {0x30000}, {0}, true), (void)look();
     CHECK(gChip == Chip::MayGoDown);
+
+    // The memory driver's own slot, the "fast path": it is written again without being returned to idle, and its sender says when it was free again. For weeks
+    // nothing that went through it was remembered, so a sleep that takes everything back left the memory's request standing (31 December).
+    send(7, {0x50000, 0x50004}, {0x61000400, 0x61000400}, false);
+    CHECK(has(look(), "buses ours, NOT acknowledged: MC0=61000400 SH0=61000400 MM1=60000001"));
+    qcom_rpmh_answered(7);
+    CHECK(has(look(), "buses ours: MC0=61000400 SH0=61000400 CN0=40000000") && gChip == Chip::HeldUp);
+    {
+        using namespace baldur_lists;
+        QcomRpmhAsked asked[QCOM_RPMH_ASKED];
+        Found found[kGoing] = {};
+        for (unsigned g = 0; g < kGoing; ++g)
+            found[g].address = !std::strcmp(kMayGo[g].name, "MC0") ? 0x50000 : !std::strcmp(kMayGo[g].name, "SH0") ? 0x50004 : 0;
+        Lists l;
+        compose(asked, qcom_rpmh_asked(asked, QCOM_RPMH_ASKED), found, baldur_lists::kLast, l);
+        unsigned both = 0;
+        for (unsigned n = 0; n < l.count; ++n)
+            both += (l.asleep[n].address == 0x50000 || l.asleep[n].address == 0x50004) && l.asleep[n].value == kCommit && l.waking[n].value == 0x61000400;
+        CHECK(both == 2 && l.taken == 2);
+    }
+    send(7, {0x50000, 0x50004}, {0x40000000, 0x40000000}, true), (void)look();
+    CHECK(gChip == Chip::MayGoDown);
+    QcomRpmhWrite none[18];
+    const uint32_t address = 0x50000, value = 0;
+    CHECK(!qcom_rpmh_active_request(&kLayout, QCOM_RPMH_SLOTS, &address, &value, 1, none, 18) && !qcom_rpmh_finish(&kLayout, QCOM_RPMH_SLOTS, none, 18));
 
     // the slots for the sleeping and the waking state
     word(3, 0, 0x50000, 0x40000000), word(3, 2, 0x50004, 0), gRsc.w[(kSlotsAt + 3 * kLayout.tcs_stride + kLayout.cmd_enable) / 4] = 5;

@@ -1,0 +1,79 @@
+Vertex shaders are compiled once
+
+Mesa's ir3_shader_get_variant() compiles two versions of every vertex shader: the full one and one for the binning pass, which only places the triangles. This
+driver uses the second only with the boot word nm-binvs-strip=1 (NM_AIR_FLAG_BINNING_PASS) and threw it away otherwise. A shader option for Mesa
+(patches/0012) leaves it out unless it is asked for.
+
+Measured on the tablet with the 68 vertex shaders of SceneKit and CoreMaterial3D, three runs each: 150 to 162 ms before, 112 to 121 ms now, 26 % less. The machine
+code of the full version is the same for all 741 vertex shaders in macOS's 190 libraries. Seen by juniorWee (patches/mesa/0023, 6ffc104).
+
+Test: tools/shaderfarm/test.sh, part 4.
+
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1244,6 +1244,13 @@
+         sh_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
+     }
+ 
++    // W7 G28: NM_AIR_FLAG_BINNING_PASS returns ir3's binning-pass variant of a VS (Mesa ir3_shader_get_variant
++    // binning_pass=true: v->binning, compiled with lower_binning, inputs and consts shared with the full VS).
++    // Every variant below (spill retry, LICM / wave candidates, safe-delay rebuild) asks for the same kind, and
++    // without the flag ir3 does not compile it: a quarter of a vertex shader's compile time (patches/0012).
++    const bool want_binning = (entry.stage == AirStage::Vertex && opts.binning_pass);
++    sh_opts.no_binning_variant = !want_binning;
++
+     static const bool s_single_on_spill = []() {
+         const char *e = std::getenv("NM_AIR_CS_SINGLE_ON_SPILL");
+         return !e || !e[0] || e[0] != '0';
+@@ -1278,10 +1285,6 @@
+     // Turnip tu_shader.cc: a stage that ir3_trim_constlen() trims is rebuilt with key.safe_constlen, which caps
+     // UBO push and preamble const space at max_const_safe (ir3_max_const / ir3_const_state_get_free_space).
+     key.safe_constlen = opts.safe_constlen ? 1u : 0u;
+-    // W7 G28: NM_AIR_FLAG_BINNING_PASS returns ir3's binning-pass variant of a VS (Mesa ir3_shader_get_variant
+-    // binning_pass=true: v->binning, compiled with lower_binning, inputs and consts shared with the full VS).
+-    // Every variant below (spill retry, LICM / wave candidates, safe-delay rebuild) asks for the same kind.
+-    const bool want_binning = (entry.stage == AirStage::Vertex && opts.binning_pass);
+     struct ir3_shader_variant *v =
+         ir3_shader_get_variant(shader, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
+     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
+--- /dev/null
++++ b/patches/0012-ir3-shader-option-no-binning-variant.patch
+@@ -0,0 +1,38 @@
++From: Simon Pham <8846657+simonpham@users.noreply.github.com>
++Subject: [PATCH] ir3: a shader option for vertex shaders without a binning variant
++
++ir3 compiles a second variant of every vertex shader for the binning pass.
++NativeMetal draws both passes with the full one unless the caller asks
++(NM_AIR_FLAG_BINNING_PASS), so the second was thrown away. Same purpose as
++juniorWee/y700-gen5-macos patches/mesa/0023 (6ffc104), which has it as an
++option of the whole compiler; per shader, it can still be asked for.
++
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++
++--- a/src/freedreno/ir3/ir3_shader.c
+++++ b/src/freedreno/ir3/ir3_shader.c
++@@ -644,6 +644,8 @@
++ static bool
++ needs_binning_variant(struct ir3_shader_variant *v)
++ {
+++   if (v->shader_options.no_binning_variant)
+++      return false;
++    if ((v->type == MESA_SHADER_VERTEX) && ir3_has_binning_vs(&v->key))
++       return true;
++    return false;
++--- a/src/freedreno/ir3/ir3_shader.h
+++++ b/src/freedreno/ir3/ir3_shader.h
++@@ -620,6 +620,12 @@
++     * anywhere (e.g., as the target of alias.rt).
++     */
++    bool fragdata_dynamic_remap;
+++
+++   /* The driver will not ask for the binning pass variant of this vertex
+++    * shader: do not compile it. ir3_shader_get_variant() must then not be
+++    * called with binning_pass.
+++    */
+++   bool no_binning_variant;
++ };
++ 
++ struct ir3_shader_output {

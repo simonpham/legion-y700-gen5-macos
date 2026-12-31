@@ -1,0 +1,176 @@
+Pointers that become numbers and pointers again
+
+A shader may turn the pointer of a buffer into a number, calculate with it and turn it back. For a bound buffer the number was only the offset in the buffer, so
+the pointer made of it pointed to address 0 and a bit, and every read gave 0 without a word. MPSImageDilate and MPSImageErode reach their weights that way: both
+gave the plain maximum and minimum. A pointer to threadgroup memory was refused in a constant expression, and otherwise became an address as well.
+
+The number is now the address, from the table of buffer addresses that compute shaders already had for comparing pointers; drawing writes that table too, for a
+shader that asks for it (slot 31 in its list of slots). In threadgroup memory, which has no address, the number is the place in the group's memory. The null test of
+a storage buffer in a drawing shader stays with the buffer's size, which costs nothing for each draw.
+
+tools/pointertest: 60 of 69 ways wrong before, none after. tools/mpstest: dilate and erode as on an M1 Pro to the last bit. Test: the part "pointers as numbers" of
+tools/shaderfarm/test.sh, which fails for all four kinds without this. In 603 libraries of macOS only these two kernels do it with a bound buffer.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1491,9 +1491,14 @@
+         return base;
+     }
+ 
++    // The driver writes the addresses of the bound buffers into a table (slot 31) for a shader that asks for it.
++    bool has_buffer_va_table() const {
++        return opts_.bindless && (entry_.stage == AirStage::Compute || entry_.stage == AirStage::Vertex || entry_.stage == AirStage::Fragment);
++    }
++
+     bool can_materialize_buffer_va(const PointerRef &p) const {
+         if (p.kind == PtrKind::GlobalAddr) return true;
+-        if (entry_.stage == AirStage::Compute &&
++        if (has_buffer_va_table() &&
+             (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
+              p.kind == PtrKind::ArgumentBuffer) &&
+             p.metal_index < 31u) {
+@@ -1506,11 +1511,10 @@
+         if (p.kind == PtrKind::GlobalAddr) {
+             return effective_global_va(p);
+         }
+-        if (entry_.stage == AirStage::Compute &&
++        if (has_buffer_va_table() &&
+             (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
+              p.kind == PtrKind::ArgumentBuffer) &&
+             p.metal_index < 31u) {
+-            if (!opts_.bindless) return nullptr;
+             uses_buffer_va_table_ = true;
+             meta_.uses_bindless = true;
+             nir_def *tbl = make_bindless_handle(stage_desc_set(), 31u);
+@@ -1536,6 +1540,23 @@
+         return nullptr;
+     }
+ 
++    // What a shader gets that turns a pointer into a number: the address, so that the number can become a pointer again (Metal Performance Shaders reaches
++    // the second array of a buffer that way). In threadgroup memory it is the place in the group's memory.
++    nir_def *pointer_as_number(const PointerRef &p) {
++        if (p.kind == PtrKind::Selected && p.sel_cond && p.sel_true && p.sel_false) {
++            PointerRef yes = *p.sel_true, no = *p.sel_false;
++            if (!yes.byte_offset) yes.byte_offset = p.byte_offset;
++            if (!no.byte_offset) no.byte_offset = p.byte_offset;
++            nir_def *a = pointer_as_number(yes);
++            nir_def *b = pointer_as_number(no);
++            return nir_bcsel(&b_, p.sel_cond, a, b);
++        }
++        if (nir_def *va = materialize_buffer_va(p)) return va;
++        nir_def *off = p.byte_offset ? p.byte_offset : nir_imm_int(&b_, 0);
++        if (p.kind == PtrKind::ThreadgroupBuffer) off = threadgroup_offset(p, off);
++        return off->bit_size == 64 ? off : nir_u2u64(&b_, off);
++    }
++
+     // T1 R2 (UniXNU/NativeMetal dc1a084, BSD-2-Clause-Patent, method; written fresh): a Tier-2 slot read from memory is a
+     // 64-bit value the shader did not validate. With NATIVE_METAL_BINDLESS_SAFE=1 it is used only when its high word is zero
+     // and the low word is below the heap size (the heap's slot 0 is the legal empty descriptor); anything else reads slot 0.
+@@ -2638,7 +2659,7 @@
+                 return zv;
+             }
+             AirVal src = get_val(fn, empty_map_, c.elems[0]);
+-            if (src.is_ptr) {
++            if (src.is_ptr && c.opcode != 9u) {   // 9: a pointer turned into a number
+                 src.type_id = c.type_id;
+                 if (c.type_id < cur_mod_->types.size() && cur_mod_->types[c.type_id].kind == TypeKind::Pointer) {
+                     src.ptr.pointee_tid = cur_mod_->types[c.type_id].elem_type;
+@@ -4069,9 +4090,7 @@
+             uint32_t dnc = 1, dbs = 64;
+             bool dfp = false;
+             if (!get_vec_info(dst_tid, dnc, dbs, dfp)) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "PtrToInt unsupported dst type");
+-            nir_def *va = (src.ptr.kind == PtrKind::GlobalAddr)
+-                              ? effective_global_va(src.ptr)
+-                              : (src.ptr.byte_offset ? nir_u2u64(&b_, src.ptr.byte_offset) : nir_imm_int64(&b_, 0));
++            nir_def *va = pointer_as_number(src.ptr);
+             out.ssa = (dbs == 64) ? va : nir_u2uN(&b_, va, dbs);
+             return true;
+         }
+@@ -4079,9 +4098,15 @@
+             dst_tid < cur_mod_->types.size() && cur_mod_->types[dst_tid].kind == TypeKind::Pointer) { // IntToPtr
+             out.is_ptr = true;
+             out.ptr = PointerRef{};
++            out.ptr.pointee_tid = cur_mod_->types[dst_tid].elem_type;
++            if (cur_mod_->types[dst_tid].addr_space == 3u) {   // threadgroup memory has no address: the number is the place in the group's memory
++                out.ptr.kind = PtrKind::ThreadgroupBuffer;
++                out.ptr.address_space = 3u;
++                out.ptr.byte_offset = as_u32(src.ssa);
++                return true;
++            }
+             out.ptr.kind = PtrKind::GlobalAddr;
+             out.ptr.global_va = (src.ssa->bit_size == 64) ? src.ssa : nir_u2u64(&b_, src.ssa);
+-            out.ptr.pointee_tid = cur_mod_->types[dst_tid].elem_type;
+             out.ptr.byte_offset = nir_imm_int(&b_, 0);
+             out.ptr.is_constant_space = (cur_mod_->types[dst_tid].addr_space == 2u);
+             return true;
+@@ -7248,13 +7273,10 @@
+                             case PtrKind::DeviceBuffer:
+                             case PtrKind::ConstantBuffer:
+                             case PtrKind::ArgumentBuffer: {
+-                                if (nir_def *va = materialize_buffer_va(p)) {
+-                                    return nir_ieq_imm(&b_, va, 0);
+-                                }
+-                                // A drawing stage has no table of buffer addresses. The front end leaves the descriptor
+-                                // of an unbound storage buffer all zero (Turnip's null descriptor) and gives a bound
++                                // For drawing, without the cost of the table of addresses for every draw: the front end leaves the
++                                // descriptor of an unbound storage buffer all zero (Turnip's null descriptor) and gives a bound
+                                 // one at least one element, so its size is 0 exactly when nothing is bound. A uniform
+-                                // buffer has no such query; a null test of one stays refused.
++                                // buffer has no such query.
+                                 if (p.kind == PtrKind::DeviceBuffer && entry_.stage != AirStage::Compute &&
+                                     opts_.bindless && !nm_air_vfx_off()) {
+                                     struct _nir_get_ssbo_size_indices sidx{};
+@@ -7262,6 +7284,9 @@
+                                         &b_, 32, make_bindless_handle(stage_desc_set(), p.desc_slot), sidx);
+                                     return nir_ieq_imm(&b_, size, 0);
+                                 }
++                                if (nir_def *va = materialize_buffer_va(p)) {
++                                    return nir_ieq_imm(&b_, va, 0);
++                                }
+                                 return nullptr;
+                             }
+                             case PtrKind::LocalAlloca:
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -33903,6 +33903,9 @@
+             };
+             _scratchPhysAcc.clear();
+ 
++            // A shader that turns a buffer's pointer into a number asks for the table of the buffers' addresses, as in a compute pass.
++            const BOOL wantsBufferVaTable = hasReflSlotMask && reflSlotMask && (reflSlotMask[0] & (1ULL << NM_A740_SLOT_BUF_VA_TABLE)) != 0ULL;
++            uint64_t slotVAs[32] = {};
+             uint32_t bm = activeBufMask;
+             while (bm != 0u) {
+                 const uint32_t slot = (uint32_t)__builtin_ctz(bm);
+@@ -34015,6 +34018,7 @@
+                         return NO;
+                     }
+                     markWritten(NM_A740_SLOT_BUFFER_BASE + slot);
++                    slotVAs[slot] = va;
+                     if (hasChosenRes) {
+                         if (chosenBuf && chosenBuf->_physRange.byteExtent != 0ULL) {
+                             nm_v2_append_buffer_subrange_access(_scratchPhysAcc, chosenBuf, chosenOff, sz, (slotIsWrite != 0u));
+@@ -34024,7 +34028,23 @@
+                         }
+                         pushRef(chosenResVal, slotIsWrite);
+                     }
++                }
++            }
++            if (wantsBufferVaTable) {
++                struct {
++                    uint64_t slotVAs[32];
++                    uint32_t dynTgBases[32];   // compute only
++                } vaTable = {};
++                memcpy(vaTable.slotVAs, slotVAs, sizeof(slotVAs));
++                NMV2TransientBO *vaBo = nm_v2_alloc_pooled_staging_bo(_cmdBuf->_device, &vaTable, sizeof(vaTable), sizeof(vaTable), YES);
++                if (!vaBo || vaBo->_res.token_id == 0 || vaBo->_res.gpu_va == 0ULL ||
++                    nm_v2_pack_ubo_descriptor(vaBo->_res.gpu_va, sizeof(vaTable), slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
++                    [self _recordError:NM_V2_ERR_BACKEND message:@"graphics buffer VA table failed"];
++                    return NO;
+                 }
++                nm_v2_cb_retain_fast(_cmdBuf, vaBo);
++                markWritten(NM_A740_SLOT_BUF_VA_TABLE);
++                pushRef(vaBo->_res, 0u);
+             }
+             auto processTexSlot = [&](uint32_t t) -> BOOL {
+                 __unsafe_unretained NMV2Texture *tex =

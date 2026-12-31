@@ -5,8 +5,13 @@
 // clocks, 94 at the highest (measured 30 December 2026). No count of idle time can tell that from a film, which comes 60 times a second at any clock.
 // So: while pictures come more slowly than the panel could show them, the highest clock is tried for half a second. More pictures: down again step by step
 // for as long as they stay as many. Not more: back, and the next try waits twice as long.
+// It is for a cool tablet. While the heat holds the clocks down (HeatLimit.h, which alone knows from when to when) it asks for nothing: a floor below the
+// limit still works against it, for as long as pictures come late (45 % for an open App Store, the battery over 44 C, 30 December 2026). Afterwards it
+// waits a little, and twice as long if it was its own clocks that made the processors hot again.
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
+#include "HeatLimit.h"
 
 namespace baldur_load {
 
@@ -23,7 +28,9 @@ public:
         uint32_t hz;                                            // the most the panel shows
         uint32_t work;                                          // per mille of one core: all cores' together
         bool allowed;                                           // lit, no Low Power Mode, and the rule is on
+        Heat::By heat = Heat::By::Nobody;                       // whose heat holds the clocks down
     };
+    enum class Back : uint8_t {No, Battery, Processors, Cooling};       // whether it stands back, and why; Cooling: the heat is over, not yet the wait
     static constexpr uint32_t kSettle = 200, kWindow = 500, kLongest = 1500, kEnough = 8;    // ms, ms, ms, pictures
     static constexpr uint32_t kGone = 250, kForgotten = 5000;                                // ms without a picture: over; a new beginning
     static constexpr uint32_t kFirst = 1000, kSeldom = 64000;                                // ms until the next try: doubled from the one to the other
@@ -31,15 +38,19 @@ public:
     static constexpr uint32_t kLowerFirst = 8000;                                            // ms until a step lower is tried, doubled up to kSeldom
     static constexpr uint32_t kGain = 106, kKept = 96, kReached = 93, kFell = 85;            // percent
     static constexpr uint32_t kWork = 150;                                                   // less than this, and a clock can change nothing
+    static constexpr uint32_t kCooled = 4000;                                                // ms without heat until it goes on, doubled up to kSeldom
 
     uint32_t step() const { return step_; }
     uint32_t rate() const { return held_; }                     // thousandths of a picture a second
     uint32_t tries() const { return tries_; }
     uint32_t helped() const { return helped_; }
+    Back back() const { return back_; }
 
     uint32_t next(const Seen &s)
     {
-        if (!s.allowed) return stop(s, 0), pause_ = kFirst, step_;
+        back_ = heat(s);
+        if (back_ != Back::No) held_ = 0;                       // no rate: nothing is counted meanwhile
+        if (!s.allowed || back_ != Back::No) return stop(s, 0), pause_ = kFirst, step_;
         if (s.pictures != last_) last_ = s.pictures, lastAt_ = s.now;
         else if (s.now - lastAt_ > kGone) return stop(s, phase_ == Phase::Rest ? kept_ : settled()), step_;
         else if (phase_ == Phase::Rest) return step_;
@@ -67,11 +78,24 @@ private:
     uint32_t held_ = 0, compare_ = 0, best_ = 0;                // the rate at the step held; the one a try or a lower step is measured against; the best since
     uint32_t last_ = 0, from_ = 0, pause_ = kFirst, lowerPause_ = kLowerFirst, tries_ = 0, helped_ = 0;
     uint64_t lastAt_ = 0, stopped_ = 0, settled_ = 0, openedAt_ = 0, fromShown_ = 0, tryAt_ = 0, lowerAt_ = 0, triedAt_ = 0;
+    Back back_ = Back::No;
+    uint32_t cooling_ = kCooled;                                // how long it waits after the heat,
+    uint64_t coolAt_ = 0;                                       // and until when
 
     static bool atLeast(uint32_t rate, uint32_t of, uint32_t percent) { return uint64_t(rate) * 100 >= uint64_t(of) * percent; }
     static uint32_t twice(uint32_t ms) { return ms * 2 < kSeldom ? ms * 2 : kSeldom; }
     uint32_t settled() const { return phase_ == Phase::Try ? before_ : phase_ == Phase::Lower ? step_ + 1 : step_; }
 
+    Back heat(const Seen &s)
+    {
+        if (s.heat == Heat::By::Nobody) return s.now < coolAt_ ? Back::Cooling : Back::No;
+        if (back_ == Back::No) {
+            if (s.now >= coolAt_ + kSeldom) cooling_ = kCooled;
+            else if (step_) cooling_ = twice(cooling_);
+        }
+        coolAt_ = s.now + cooling_;
+        return s.heat == Heat::By::Battery ? Back::Battery : Back::Processors;
+    }
     void stop(const Seen &s, uint32_t keep)
     {
         if (phase_ != Phase::Rest) stopped_ = s.now;
@@ -122,5 +146,23 @@ private:
         return step_;
     }
 };
+
+// debug.baldur_cpu_pictures. PRINT: snprintf. LEFT: percent of the clocks that a warm battery leaves.
+struct Chased { uint32_t step, rate, tries, helped, left; Chase::Back back; };
+template <typename Print> int tell(const Chased &c, char *text, size_t room, Print print)
+{
+    const char *why = "";
+    switch (c.back) {
+    case Chase::Back::No: break;
+    case Chase::Back::Battery: why = "; it stands back: the battery is too warm and leaves"; break;
+    case Chase::Back::Processors: why = "; it stands back: the processors are too hot"; break;
+    case Chase::Back::Cooling: why = "; it stands back: it was too hot a moment ago"; break;
+    }
+    const uint32_t step = c.step <= kChaseTop ? c.step : 0;
+    int n = print(text, room, "step %u of %u (%u %% of the clocks at least), %u.%u pictures a second, tried %u times, helped %u times%s", step, kChaseTop,
+                  kChase[step].percent, c.rate / 1000, c.rate / 100 % 10, c.tries, c.helped, why);
+    if (c.back == Chase::Back::Battery && n > 0 && size_t(n) < room) n += print(text + n, room - size_t(n), " %u %% of the clocks", c.left);
+    return n;
+}
 
 }  // namespace baldur_load

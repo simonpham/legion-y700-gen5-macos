@@ -479,8 +479,6 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '    IOReturn getColorRemapMode(uint32_t *mode) override {if(!mode){native_legacy_mode_observed(5,0,0,kIOReturnBadArgument);return kIOReturnBadArgument;}*mode=colorRemapMode;native_legacy_mode_observed(5,*mode,0,kIOReturnSuccess);return kIOReturnSuccess;}\n'),
         ('    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;}\n',
          '    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {IOReturn r=legacyHwColorEnabled()?kIOReturnSuccess:kIOReturnUnsupported;native_legacy_mode_observed(6,0,0,r);return r;}\n'),
-        ('    bool finfoSupportIOSharedQueue() override {return false;}\n',
-         '    bool finfoSupportIOSharedQueue() {return false;}\n'),
     )
     for before, after in patches:
         if text.count(before) != 1:

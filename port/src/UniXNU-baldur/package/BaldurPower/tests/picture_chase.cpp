@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host test: c++ -std=c++17 -Wall -Wextra -fsanitize=address,undefined -I.. picture_chase.cpp -o /tmp/picture_chase && /tmp/picture_chase
+// Host test: c++ -std=c++20 -Wall -Wextra -fsanitize=address,undefined -I.. picture_chase.cpp -o /tmp/picture_chase && /tmp/picture_chase
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <string>
 #include "../PictureChase.h"
 using namespace baldur_load;
 #define CHECK(x) do { if (!(x)) { std::printf("line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
@@ -18,6 +20,7 @@ struct World {
     double ms[kChaseTop + 1] = {};                              // spent at each step
     uint32_t busy = 600, panel = 120;
     bool allowed = true, still = false;
+    Heat::By heat = Heat::By::Nobody;
 
     double clock() const { const uint32_t p = kChase[chase.step()].percent; return (p < 30 ? 30 : p) / 100.0; }     // 30: LoadPolicy's floor
     double length()
@@ -35,12 +38,31 @@ struct World {
             while (!still && picture + length() <= t) picture += length(), ++count, shown = uint64_t(picture * 1000);
             if (still) picture = t;
             ms[chase.step()] += 20;
-            chase.next({uint64_t(t) + 100000, count, shown, panel, busy, allowed});
+            chase.next({uint64_t(t) + 100000, count, shown, panel, busy, allowed, heat});
         }
     }
     double share(uint32_t step) const { double all = 0; for (double m : ms) all += m; return ms[step] / all; }
     void forget() { for (double &m : ms) m = 0; }
     double rate(double seconds) { const uint32_t c = count; run(seconds); return (count - c) / seconds; }
+};
+
+// The big cores under the chase's clock and the heat's limit, a quarter of a second at a time: they want HOT degrees at the top clock, 45 at none.
+struct Oven {
+    double hot, t = 60;
+    Heat heat{};
+    uint32_t level = 26, backs = 0;
+    void run(World &w, double seconds)
+    {
+        for (double s = 0; s < seconds; s += 0.25) {
+            const double limit = level / 26.0, clock = w.clock() < limit ? w.clock() : limit;
+            t += (45 + (hot - 45) * clock * clock - t) * 0.2;
+            level = heat.next(1, level, int(t * 10), {26, 26, false, false});
+            const bool before = w.heat != Heat::By::Nobody;
+            w.heat = heat.holds();
+            if (w.heat != Heat::By::Nobody && !before) ++backs;
+            w.run(0.25);
+        }
+    }
 };
 
 int main()
@@ -168,6 +190,84 @@ int main()
         w.run(8);
         CHECK(w.chase.step() >= 4);
     }
+    {   // a warm battery holds the clocks: down with the next look, nothing tried while it lasts, and back by itself within some seconds when it is over
+        World w{4, 7, 120};
+        Heat heat;
+        const auto battery = [&](int t) { heat.battery(t), w.heat = heat.holds(); };
+        battery(400), w.run(10), battery(444);
+        w.forget(), w.run(60);
+        CHECK(w.chase.step() >= 4 && w.share(0) == 0 && w.chase.back() == Chase::Back::No);     // 44.4 C on the way up: all its help
+        battery(445), w.run(0.02);
+        CHECK(w.chase.step() == 0 && w.chase.back() == Chase::Back::Battery && w.chase.rate() == 0);
+        w.forget();
+        const uint32_t tries = w.chase.tries();
+        w.run(60), battery(460), w.run(200), battery(440), w.run(60), battery(435), w.run(200);
+        CHECK(w.share(0) == 1 && w.chase.tries() == tries && w.chase.back() == Chase::Back::Battery);
+        battery(434), w.run(1);
+        CHECK(w.chase.step() == 0 && w.chase.back() == Chase::Back::Cooling);
+        w.run(7);
+        CHECK(w.chase.step() >= 4 && w.chase.back() == Chase::Back::No && w.rate(60) > 80);
+    }
+    {   // an animation nobody waits for, 40 a second in a warm tablet (the App Store, 30 December 2026): not one look above the usual clocks
+        World w{3, 10, 120};
+        Heat heat;
+        heat.battery(460), heat.battery(443), w.heat = heat.holds();
+        w.run(600);
+        CHECK(w.share(0) == 1 && w.chase.tries() == 0);
+    }
+    {   // a thermometer that trembles by half a degree around each border, for ten minutes: one change at most
+        for (const int border : {410, 420, 435, 445}) {
+            World w{4, 7, 120};
+            Heat heat;
+            uint32_t changes = 0;
+            for (int n = 0; n < 300; ++n) {
+                heat.battery(border + (n * 7 % 11) - 5);
+                changes += (heat.holds() != Heat::By::Nobody) != (w.heat != Heat::By::Nobody);
+                w.heat = heat.holds();
+                w.run(2);
+            }
+            CHECK(changes <= 1 && (border > 420 || (!changes && w.chase.step() >= 4)));
+        }
+    }
+    {   // processors that have to give a level or two at the top clock: that is the 93 C being kept, and the game keeps its help
+        World w{4, 7, 120};
+        Oven o{99};
+        o.run(w, 600);
+        CHECK(!o.backs && w.chase.step() >= 4 && o.level < 26 && o.level > 20 && w.rate(10) > 78);
+    }
+    {   // the chase's own clock makes them so hot that much has to go: it stands back, and it does not begin again every few seconds
+        World w{4, 7, 120};
+        Oven o{150};
+        o.run(w, 600);
+        CHECK(o.backs >= 3 && o.backs <= 14 && w.share(0) > 0.8);
+        o.hot = 80;                                             // and with the reason gone it helps again, for good
+        o.run(w, 70);
+        const uint32_t backs = o.backs;
+        w.forget(), o.run(w, 120);
+        CHECK(o.backs == backs && w.chase.step() >= 4 && w.share(0) == 0);
+        o.hot = 150, o.run(w, 4);                               // that was a while ago: the next wait is a short one
+        o.hot = 80, o.run(w, 12);
+        CHECK(o.backs == backs + 1 && w.chase.step() >= 4);
+    }
+    {   // a start: all cores are full for a minute, in bursts, and hot. That is not the chase's doing, so it does not wait long afterwards
+        World w{4, 7, 120};
+        w.still = true;
+        for (int n = 0; n < 8; ++n) w.heat = Heat::By::Processors, w.run(2), w.heat = Heat::By::Nobody, w.run(n & 1 ? 1 : 6);
+        w.still = false;
+        w.run(5);
+        CHECK(w.chase.step() >= 4);
+    }
+    {   // what it says
+        char text[256];
+        const auto says = [&](Chased c) { const int n = tell(c, text, sizeof text, std::snprintf); CHECK(n > 0 && n < 200 && size_t(n) == std::strlen(text)); return std::string(text); };
+        CHECK(says({3, 90123, 7, 2, 100, Chase::Back::No}) == "step 3 of 5 (72 % of the clocks at least), 90.1 pictures a second, tried 7 times, helped 2 times");
+        CHECK(says({0, 0, 7, 2, 78, Chase::Back::Battery}) == "step 0 of 5 (0 % of the clocks at least), 0.0 pictures a second, tried 7 times, helped 2 times; it stands back: "
+                                                              "the battery is too warm and leaves 78 % of the clocks");
+        CHECK(says({0, 0, 7, 2, 100, Chase::Back::Processors}).ends_with("; it stands back: the processors are too hot"));
+        CHECK(says({0, 0, 7, 2, 100, Chase::Back::Cooling}).ends_with("; it stands back: it was too hot a moment ago"));
+        CHECK(says({99, 0, 7, 2, 100, Chase::Back::No}).starts_with("step 0 of 5"));
+        CHECK(tell({0, 0, 7, 2, 55, Chase::Back::Battery}, text, 20, std::snprintf) > 0 && std::strlen(text) == 19);
+    }
     {   // the counters run over, times are equal, a clock stands still: no step out of range and no division by nothing
         Chase c;
         uint32_t seed = 7;
@@ -178,7 +278,7 @@ int main()
             const uint32_t r = seed >> 16;
             now += r % 90;
             if (r & 3) pictures += r % 3, shown += r % 5 ? r % 30000 : 0;
-            CHECK(c.next({now, pictures, shown, r % 7 ? 120u : 0u, r % 1000, r % 500 != 0}) <= kChaseTop);
+            CHECK(c.next({now, pictures, shown, r % 7 ? 120u : 0u, r % 1000, r % 500 != 0, Heat::By(r % 400 > 2 ? 0 : r % 3)}) <= kChaseTop);
         }
     }
     std::puts("picture_chase: ok");

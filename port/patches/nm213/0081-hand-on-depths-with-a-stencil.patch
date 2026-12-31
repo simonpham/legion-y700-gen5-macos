@@ -1,0 +1,216 @@
+Hand on the depths of a pass that has a stencil
+
+A pass with several samples can hand its depths on into a texture with one sample (MTLStoreActionMultisampleResolve, StoreAndMultisampleResolve). With a
+combined Depth32Float+Stencil8 texture the whole job was refused (Emit(UnsupportedFeature)) and nothing of it was drawn. Two places knew only Depth16Unorm and
+Depth32Float: the plan (batch_builder.rs) and the copy at the end of a pass in main memory (emit_sysmem_ds_msaa_resolve). The way with tiles knew it already.
+
+The depth plane comes first in a combined texture and lies like a Depth32Float texture, so it is copied as one. The target's stencil is not touched. Depth24+
+Stencil8 has both in one word and stays refused, and so does a resolve of the stencil itself.
+
+Off with the rest of the depth resolve: NM_A840_DSRESOLVE=0.
+
+Tests: depth_msaa_resolve_freezes_with_trailing_target_on_gen8_only and test_dsresolve with both formats. tools/depthtest on the tablet: 200 of 200 scenes are
+drawn, 12 were refused before; those have the same colours and depths with tiles and in main memory, which copy in different ways.
+
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2163,11 +2163,18 @@
+ // tu_clear_blit.cc:6041, i.e. sample 0). Formats: Depth16Unorm / Depth32Float (depth plane)
+ // and Stencil8 (separate stencil plane) only; A2D ifmt per Mesa format_to_ifmt
+ // (Z16/Z32 -> R2D_FLOAT32, S8 -> R2D_INT8). Gen8-gated by the caller (NM_A840_DSRESOLVE).
++// Of a combined Depth32Float+Stencil8 texture the depth plane is resolved: it comes first and lies like a Depth32Float texture.
++static NmRenderPassAttachmentDesc ds_resolve_plane(NmRenderPassAttachmentDesc att, bool is_stencil) {
++    if (!is_stencil && att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) att.pixel_format = NM_FMT_DEPTH32_FLOAT;
++    return att;
++}
+ NmEmitStatus emit_sysmem_ds_msaa_resolve(IbWriter &writer,
+-                                         const NmRenderPassAttachmentDesc &src_msaa,
+-                                         const NmRenderPassAttachmentDesc &dst_1x,
++                                         const NmRenderPassAttachmentDesc &src_att,
++                                         const NmRenderPassAttachmentDesc &dst_att,
+                                          uint32_t render_w, uint32_t render_h,
+                                          uint32_t sample_count, bool is_stencil) {
++    const NmRenderPassAttachmentDesc src_msaa = ds_resolve_plane(src_att, is_stencil);
++    const NmRenderPassAttachmentDesc dst_1x = ds_resolve_plane(dst_att, is_stencil);
+     if ((sample_count != 2u && sample_count != 4u &&
+          !(sample_count == 8u && nm::kPm4Gen8 && a840_msaa8_env_on())) ||
+         render_w == 0 || render_h == 0 ||
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -2474,15 +2474,16 @@
+ // carries samples=4x and samples_average=0 (sample 0, Mesa tu_clear_blit.cc:6041) and whose
+ // DST base is the 1x resolve texture. A7XX and NM_A840_DSRESOLVE=0 reject the batch.
+ // Modes: dsres-on (no switch in env), dsres-off (NM_A840_DSRESOLVE=0).
+-void test_dsresolve(bool ds_on) {
++// FMT: Depth32Float, or Depth32Float+Stencil8, of which the depth plane goes over, as a Depth32Float texture.
++void test_dsresolve(bool ds_on, uint16_t fmt) {
+     constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
+     constexpr uint64_t kDsDstVa = 0x0000000116000000ULL;
+     NmA740Tiled63Layout dl{}, dlr{};
+-    CHECK(nm_a740_compute_tiled63_layout(256, 256, NM_FMT_DEPTH32_FLOAT, 4, 1, &dl) == NM_EMIT_OK, "dsres layout4x");
+-    CHECK(nm_a740_compute_tiled63_layout(256, 256, NM_FMT_DEPTH32_FLOAT, 1, 1, &dlr) == NM_EMIT_OK, "dsres layout1x");
++    CHECK(nm_a740_compute_tiled63_layout(256, 256, fmt, 4, 1, &dl) == NM_EMIT_OK, "dsres layout4x");
++    CHECK(nm_a740_compute_tiled63_layout(256, 256, fmt, 1, 1, &dlr) == NM_EMIT_OK, "dsres layout1x");
+     std::vector<NmResourceDescriptor> ress = {
+-        make_res(4, NM_RES_TEXTURE_2D, kDepthVa, dl.total_bo_bytes, NM_FMT_DEPTH32_FLOAT, 256, 256, dl.pixel_pitch),
+-        make_res(6, NM_RES_TEXTURE_2D, kDsDstVa, dlr.total_bo_bytes, NM_FMT_DEPTH32_FLOAT, 256, 256, dlr.pixel_pitch),
++        make_res(4, NM_RES_TEXTURE_2D, kDepthVa, dl.total_bo_bytes, fmt, 256, 256, dl.pixel_pitch),
++        make_res(6, NM_RES_TEXTURE_2D, kDsDstVa, dlr.total_bo_bytes, fmt, 256, 256, dlr.pixel_pitch),
+     };
+     ress[0].layout = NM_LAYOUT_TILED_6_3;
+     ress[1].layout = NM_LAYOUT_TILED_6_3;
+@@ -2499,7 +2500,7 @@
+     rp.depth_stencil.height = 256;
+     rp.depth_stencil.stride_bytes = dl.pixel_pitch;
+     rp.depth_stencil.array_pitch_bytes = dl.layer_size;
+-    rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
++    rp.depth_stencil.pixel_format = fmt;
+     rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+     rp.depth_stencil.load_action = NM_LOAD_ACTION_LOAD;
+     rp.depth_stencil.store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
+@@ -2511,7 +2512,7 @@
+     dst.height = 256;
+     dst.stride_bytes = dlr.pixel_pitch;
+     dst.array_pitch_bytes = dlr.layer_size;
+-    dst.pixel_format = NM_FMT_DEPTH32_FLOAT;
++    dst.pixel_format = fmt;
+     dst.layout = NM_LAYOUT_TILED_6_3;
+     dst.store_action = NM_STORE_ACTION_STORE;
+     std::vector<uint8_t> payload;
+@@ -2566,9 +2567,10 @@
+         const auto regs = reg_writes(words);
+         bool src_ok = false;
+         for (const auto &r : regs) {
+-            if (r.first == 0xb2c0u && (r.second & 0xC000u) == (2u << 14) && (r.second & 0x40000u) == 0u) src_ok = true;
++            if (r.first == 0xb2c0u && (r.second & 0xC000u) == (2u << 14) && (r.second & 0x40000u) == 0u &&
++                (r.second & 0xffu) == static_cast<uint32_t>(FMT6_32_FLOAT)) src_ok = true;
+         }
+-        CHECK(src_ok, "dsres A840: no SRC_TEXTURE_INFO with samples=4x && !samples_average");
++        CHECK(src_ok, "dsres A840: no SRC_TEXTURE_INFO with samples=4x && !samples_average && 32 bit floats");
+         bool dst_ok = false;
+         for (const auto &r : regs) {
+             if (r.first == 0x8c18u && r.second == static_cast<uint32_t>(kDsDstVa)) dst_ok = true;
+@@ -5622,7 +5624,7 @@
+     const bool dsres_on = std::strcmp(argv[1], "dsres-on") == 0;
+     const bool dsres_off = std::strcmp(argv[1], "dsres-off") == 0;
+     if (dsres_on || dsres_off) {
+-        test_dsresolve(dsres_on);
++        for (uint16_t fmt : {NM_FMT_DEPTH32_FLOAT, NM_FMT_DEPTH32_FLOAT_STENCIL8}) test_dsresolve(dsres_on, fmt);
+         if (g_fail) {
+             std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
+             return 1;
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -4507,14 +4507,15 @@
+                             att_relocs.push((ridx, rdesc.gpu_addr.va));
+ 
+                             // iceland NM-B7 (row 14): depth-plane MSAA resolve target.
+-                            // v1 formats: Depth16Unorm / Depth32Float only (combined
+-                            // D32S8/D24S8 plane resolves stay honestly unsupported).
++                            // Depth16Unorm, Depth32Float and the depth plane of a tiled
++                            // Depth32Float+Stencil8. Depth24+Stencil8 is packed: unsupported.
+                             if let Some(res_tok) = ds.resolve_texture {
+                                 if samples <= 1 || res_tok == ds.texture {
+                                     return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                                 }
+                                 if rdesc.pixel_format != PixelFormat::Depth16Unorm as u16
+                                     && rdesc.pixel_format != PixelFormat::Depth32Float as u16
++                                    && rdesc.pixel_format != PixelFormat::Depth32FloatStencil8 as u16
+                                 {
+                                     return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                                 }
+@@ -10250,10 +10251,11 @@
+         // iceland NM-B7 (row 14): sysmem 4x Depth32Float + resolve target freezes with
+         // HAS_DS_RESOLVE_TARGET on the depth desc and a write lease on the target;
+         // the same pass on a non-A8XX chip_id is rejected at freeze.
+-        let build = |chip_id: u32| {
++        // Depth32Float+Stencil8 as well: its depth plane goes over, the stencil has its own actions.
++        let build = |chip_id: u32, fmt: PixelFormat| {
+             let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+             let mut cache = CacheOwnershipTracker::default();
+-            let ds_tiled = compute_tiled63_layout(64, 64, PixelFormat::Depth32Float as u16, 4, 1)
++            let ds_tiled = compute_tiled63_layout(64, 64, fmt as u16, 4, 1)
+                 .expect("tiled63 4x layout");
+             let ds_tok = reg
+                 .register_resource(
+@@ -10261,7 +10263,7 @@
+                         30,
+                         ADRENO740_VA_START + 0x50_0000,
+                         ds_tiled.total_bo_bytes,
+-                        PixelFormat::Depth32Float,
++                        fmt,
+                         ImageLayout::Tiled6_3,
+                         64,
+                         64,
+@@ -10271,7 +10273,7 @@
+                     None,
+                 )
+                 .unwrap();
+-            let res_tiled = compute_tiled63_layout(64, 64, PixelFormat::Depth32Float as u16, 1, 1)
++            let res_tiled = compute_tiled63_layout(64, 64, fmt as u16, 1, 1)
+                 .expect("tiled63 1x layout");
+             let res_tok = reg
+                 .register_resource(
+@@ -10279,7 +10281,7 @@
+                         31,
+                         ADRENO740_VA_START + 0x60_0000,
+                         res_tiled.total_bo_bytes,
+-                        PixelFormat::Depth32Float,
++                        fmt,
+                         ImageLayout::Tiled6_3,
+                         64,
+                         64,
+@@ -10317,28 +10319,31 @@
+             plan.freeze_to_batch(&reg, &mut cache, 1)
+                 .map(|frozen| (frozen, res_tok))
+         };
+-        let (frozen, res_tok) = build(0x4405_0a31).expect("gen8 DS resolve freezes");
+-        let pl = extract_begin_pass_payload(&frozen.batch_bytes);
+-        assert_eq!(pl.depth_stencil.store_action, StoreAction::MultisampleResolve as u16);
+-        assert_ne!(
+-            pl.depth_stencil.flags & attachment_flags::HAS_DS_RESOLVE_TARGET,
+-            0,
+-            "depth desc must flag the trailing resolve target"
+-        );
+-        assert!(frozen
+-            .leases
+-            .iter()
+-            .any(|(tok, mask)| tok == res_tok && (mask & ACCESS_WRITE) != 0));
+-        // Trailing resolve desc carries the 1x target VA right after the begin payload.
+-        let res_va = ADRENO740_VA_START + 0x60_0000;
+-        assert!(
+-            frozen
+-                .batch_bytes
+-                .windows(8)
+-                .any(|w| u64::from_le_bytes(w.try_into().unwrap()) == res_va),
+-            "resolve target VA must appear in the frozen batch"
+-        );
+-        assert!(build(0).is_err(), "non-gen8 DS resolve must be rejected");
++        for fmt in [PixelFormat::Depth32Float, PixelFormat::Depth32FloatStencil8] {
++            let (frozen, res_tok) = build(0x4405_0a31, fmt)
++                .unwrap_or_else(|e| panic!("{fmt:?}: gen8 DS resolve freezes: {e:?}"));
++            let pl = extract_begin_pass_payload(&frozen.batch_bytes);
++            assert_eq!(pl.depth_stencil.store_action, StoreAction::MultisampleResolve as u16);
++            assert_ne!(
++                pl.depth_stencil.flags & attachment_flags::HAS_DS_RESOLVE_TARGET,
++                0,
++                "depth desc must flag the trailing resolve target"
++            );
++            assert!(frozen
++                .leases
++                .iter()
++                .any(|(tok, mask)| tok == res_tok && (mask & ACCESS_WRITE) != 0));
++            // Trailing resolve desc carries the 1x target VA right after the begin payload.
++            let res_va = ADRENO740_VA_START + 0x60_0000;
++            assert!(
++                frozen
++                    .batch_bytes
++                    .windows(8)
++                    .any(|w| u64::from_le_bytes(w.try_into().unwrap()) == res_va),
++                "resolve target VA must appear in the frozen batch"
++            );
++            assert!(build(0, fmt).is_err(), "{fmt:?}: non-gen8 DS resolve must be rejected");
++        }
+     }
+ 
+     #[test]

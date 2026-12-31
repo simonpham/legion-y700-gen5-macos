@@ -86,5 +86,42 @@ int main()
     CHECK(!giveVotes(chip, votes) && !chip.written);
     chip.r[kGcc + 0x52000] = 0, chip.r[kGcc + 0x5214c] = 5;
     CHECK(giveVotes(chip, votes) == 0x21 && chip.written == 2 && chip.gcc(0x52000) == 0x00e9b17f && !chip.gcc(0x5214c));
+    // Votes that go for the sleep: only the named bits of the groups asked for, all of them back, and what the chip lost by itself is still told apart.
+    const uint32_t real[kVoteCount] = {0x00e9b17f, 0x5c3c027f, 0x00f50000, 0x87c20f00, 0x00000011, 0};      // the tablet's, log 118
+    const auto as = [&](const uint32_t (&w)[kVoteCount]) { for (unsigned n = 0; n < kVoteCount; ++n) if (chip.gcc(kVotes[n]) != w[n]) return false; return true; };
+    const auto set = [&](const uint32_t (&w)[kVoteCount]) { for (unsigned n = 0; n < kVoteCount; ++n) chip.r[kGcc + kVotes[n]] = w[n]; };
+    set(real), noteVotes(chip, votes), chip.written = 0;
+    CHECK(!takeVotes(chip, votes, 0) && !chip.written && as(real));
+    const uint32_t serial[kVoteCount] = {0x00e9b17f, 0x4000027f, 0x00f40000, 0x80000000, 0x11, 0}, all[kVoteCount] = {0x00a0217f, 0x40000200, 0x00f00000, 0, 0x01, 0};      // Android's own, in the dark
+    CHECK(takeVotes(chip, votes, 1) == 18 && chip.written == 3 && as(serial));
+    CHECK(!giveVotes(chip, votes) && as(real));
+    noteVotes(chip, votes);
+    CHECK(takeVotes(chip, votes, kAllGroups) == 33 && as(all) && !giveVotes(chip, votes) && as(real));
+    noteVotes(chip, votes), (void)takeVotes(chip, votes, 1), chip.r[kGcc + 0x52000] = 0, chip.r[kGcc + 0x52008] = 0;
+    CHECK(giveVotes(chip, votes) == 3 && as(real));
+    noteVotes(chip, votes);
+    CHECK(!giveVotes(chip, votes));                         // the sleep after: nothing is remembered as taken
+    Votes none = {};
+    CHECK(!takeVotes(chip, none, kAllGroups) && as(real));
+    // The graphics block switched off by ourselves: neither lost nor silent. Everybody else is compared all the same.
+    static Seen block[kCount];
+    note(chip, block);
+    for (unsigned n = 0; n < kCount; ++n) {
+        const bool graphics = kPlaces[n].needs == Needs::Graphics || kPlaces[n].needs == Needs::GraphicsDomain;
+        const uint32_t was = block[n].value[0];
+        block[n].read = true, block[n].value[0] = ~was;
+        CHECK(compare(chip, block, n, true).wasRead == !graphics && compare(chip, block, n).wasRead);
+        CHECK(!graphics || (!compare(chip, block, n, true).lost && !compare(chip, block, n, true).compared));
+        block[n].value[0] = was;
+    }
+    // Their clocks: waited for when they ran before, not when they stood already.
+    for (const Place &p : kPlaces) if (p.needs == Needs::Clocks) for (const uint32_t clock : p.clocks) chip.r[kGcc + clock] &= ~kStands;
+    static Seen ran[kCount];
+    note(chip, ran);
+    CHECK(clocksRun(chip, ran));
+    chip.r[kGcc + 0xa8630] |= kStands;
+    CHECK(!clocksRun(chip, ran));
+    note(chip, ran);
+    CHECK(clocksRun(chip, ran));
     std::printf("what the chip still knows: good\n");
 }

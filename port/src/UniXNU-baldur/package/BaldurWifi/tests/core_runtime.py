@@ -51,6 +51,31 @@ static void power_save_kept(struct net_device *dev) {
   nw_wifi_power(1); nw_mainline_run(); assert(!wdev->ps && !mac->powersave);
   puts("power save: off by default, by the worker, kept over a join and the radio's off and on");
 }
+/* 0028: what macOS is told of the connection comes from what mac80211 agreed with the network, and follows it. */
+static void link_kind_told(struct net_device *dev) {
+  static const struct { int width, mode; unsigned freq, says_width, says_standard; } cases[] = {
+    {NL80211_CHAN_WIDTH_20_NOHT, IEEE80211_CONN_MODE_LEGACY, 2437, 1, 3}, {NL80211_CHAN_WIDTH_20_NOHT, IEEE80211_CONN_MODE_LEGACY, 5180, 1, 1},
+    {NL80211_CHAN_WIDTH_40, IEEE80211_CONN_MODE_HT, 2437, 2, 4}, {NL80211_CHAN_WIDTH_80, IEEE80211_CONN_MODE_VHT, 5180, 3, 5},
+    {NL80211_CHAN_WIDTH_160, IEEE80211_CONN_MODE_HE, 5180, 4, 6}, {NL80211_CHAN_WIDTH_320, IEEE80211_CONN_MODE_EHT, 5975, 5, 7}};
+  void nw_wifi_link_kind(unsigned *, unsigned *); static struct ieee80211_channel channel; unsigned standard, width;
+  struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
+  const struct cfg80211_chan_def before = sdata->vif.bss_conf.chanreq.oper; const int mode = sdata->deflink.u.mgd.conn.mode;
+  const struct nw_wifi_status kept = status; const u8 other[ETH_ALEN] = {2, 9, 9, 9, 9, 9};
+  nw_wifi_link_kind(&standard, &width); assert(!standard && !width);
+  sdata->vif.bss_conf.chanreq.oper.chan = &channel;
+  for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+    status.state = NW_STA_UP; status.freq_mhz = cases[i].freq;
+    sdata->vif.bss_conf.chanreq.oper.width = cases[i].width; sdata->deflink.u.mgd.conn.mode = cases[i].mode;
+    nw_mainline_rate_update(other, 60);          /* another network's report changes nothing */
+    nw_wifi_link_kind(&standard, &width); assert(!i ? !standard && !width : standard == cases[i - 1].says_standard);
+    nw_mainline_rate_update(status.bssid, 60);
+    nw_wifi_link_kind(&standard, &width); assert(standard == cases[i].says_standard && width == cases[i].says_width);
+  }
+  lx_shared_spin_lock(&boundary_lock); clear_connection(NW_STA_IDLE); lx_shared_spin_unlock(&boundary_lock);
+  nw_wifi_link_kind(&standard, &width); assert(!standard && !width);
+  status = kept; sdata->vif.bss_conf.chanreq.oper = before; sdata->deflink.u.mgd.conn.mode = mode;
+  puts("the connection: width and standard as agreed with the network, nothing without one");
+}
 /* last_tx_frame is a unicast AirDrop packet the radio has just taken. */
 static void lost_packets_sent_again(void) {
   enum { SEQ = 24 + 8 + 2, BODY = 24 + 8 + 8 };
@@ -385,7 +410,7 @@ int main(void) {
 '''),
     ('  /* Test 8-slot bounded action TX queue cap while ROC is IDLE/held */\n',
      '  lost_packets_sent_again();\n  packets_in_one_frame();\n  /* Test 8-slot bounded action TX queue cap while ROC is IDLE/held */\n'),
-    ('  nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw);', '  silence_counts_while_listening(dev);\n  the_supplicant_is_left_alone();\n  announced_slots_are_kept();\n\n  channels_by_country();\n  slots_from_their_beginning();\n  a_connection_keeps_its_slots();\n  rest_while_held();\n  power_save_kept(dev);\n  nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw);')):
+    ('  nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw);', '  silence_counts_while_listening(dev);\n  the_supplicant_is_left_alone();\n  announced_slots_are_kept();\n\n  channels_by_country();\n  slots_from_their_beginning();\n  a_connection_keeps_its_slots();\n  rest_while_held();\n  power_save_kept(dev);\n  link_kind_told(dev);\n  nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw);')):
     if text.count(old) != 1:
         sys.exit(f'{test.name} is not the one this test knows: {old[:60]}')
     text = text.replace(old, new)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PanicRecord.h with a power cut after every step: as soon as the header names the text, its end is there; without a cut all of it is, each block once.
+// And in two parts, as BootLog.c writes it: the message first, then more is asked and may stand still for ever, then all of it.
 #include "../package/PanicRecord.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,24 @@ int main(void)
             CHECK(!memcmp(medium + First * PanicBlock, text, bytes) && !memcmp(medium, header, PanicBlock) && !unsynced);
             for (unsigned b = 0; b < First + Area; ++b) CHECK(times[b] == (!b || b - First < (bytes + PanicBlock - 1) / PanicBlock));
         }
+    }
+    static uint8_t later[PanicBlock];
+    memset(later, 0xcd, sizeof later);
+    const uint32_t grown[][2] = {{1, 300}, {4000, 5000}, {130000, 132000}, {534720, 590000}, {906308, 960000}, {900000, 900000}};
+    for (unsigned s = 0; s < sizeof grown / sizeof *grown; ++s) {
+        const uint32_t bytes = grown[s][0], end = bytes < 98304 ? bytes : 98304, all = grown[s][1];
+        for (int second = 0; second < 2; ++second)
+            for (cut = 0; cut < (second ? 40 : 1); ++cut) {
+                const int stop = cut;
+                memset(medium, 0, sizeof medium), steps = 0, cut = 1 << 30;
+                panic_record_first(&m, text, bytes, First, header);
+                CHECK(steps == 2 && !unsynced);
+                if (second) steps = 0, cut = stop, panic_record(&m, text, all, First, later);
+                cut = stop;
+                CHECK(medium[0] == 0xab || medium[0] == 0xcd);                                                        // whatever comes after it, it is named
+                CHECK(!memcmp(medium + First * PanicBlock + bytes - end, text + bytes - end, end));                   // and the message is there
+                if (medium[0] == 0xcd) CHECK(!memcmp(medium + First * PanicBlock + bytes, text + bytes, all - bytes));
+            }
     }
     const uint32_t bytes = 0;
     CHECK(!outside);

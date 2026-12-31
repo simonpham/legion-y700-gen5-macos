@@ -11,7 +11,8 @@ EDITS = (
      'extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);\n'
      '#include "BaldurGpuHang.inc"\n'
      'extern "C" {void baldur_gpu_use_note(int32_t pid,uint64_t us);void baldur_job_given(uint32_t fence,int32_t pid,uint32_t bytes,uint64_t now);\n'
-     'void baldur_job_took(uint32_t fence,int32_t pid,uint32_t bytes,uint64_t us,uint64_t all_us,uint64_t now,bool desktop);}\n'),
+     'void baldur_job_took(uint32_t fence,int32_t pid,uint32_t bytes,uint64_t us,uint64_t all_us,uint64_t now,bool desktop);\n'
+     'void baldur_job_times_note(uint32_t fence,int32_t pid,uint32_t status,uint64_t begin,uint64_t end,uint64_t given_us,uint64_t seen_us,uint64_t took_us);}\n'),
     # A hang that the GPU recovery cannot replay is thrown away, and the restart writes its fence word so that everything behind it still runs: the
     # process that submitted it would otherwise be told its work was done. wait() answers kIOReturnAborted for such a fence, which NativeMetal
     # turns into an error on that one command buffer (patches/nm213/0002-lost-fence.patch).
@@ -37,16 +38,18 @@ EDITS = (
      '            }\n'
      '            IOLog("BALDUR GpuHang: fence %u thrown away, and %u more of its queue\\n",hung,dropped);\n'
      '        }\n'),
-    # The board is told that the GPU is needed before a single word of the ring is written: that is what takes the GX vote back (IFPC) and what
-    # brings the GPU out of a slumber, with the caller's lock keeping every other ring user out. Null without baldur-gpupower.
+    # The board is told that the GPU is needed before a single word of the ring is written, and again when the job is in it: that is what takes the
+    # GX vote back (IFPC), what brings the GPU out of a slumber, with the caller's lock keeping every other ring user out, and what gives a GPU that
+    # rests on a dark panel its memory back (DarkRest.h).
     ('    if(!attached_ || poisoned_)return kIOReturnNotReady;\n'
      '    /* msm_ioctl_gem_submit refuses a VM a hang made unusable. */\n',
      '    if(!attached_ || poisoned_)return kIOReturnNotReady;\n'
-     '    if(native_adreno_board_wake)native_adreno_board_wake();\n'
+     '    const BaldurBoardJob board;\n'
      '    /* msm_ioctl_gem_submit refuses a VM a hang made unusable. */\n'),
-    # Whose time the GPU spent (GpuUse.h), and what the line in front of it holds (JobOrder.h).
+    # Whose time the GPU spent (GpuUse.h), when (JobTimes.h), and what the line in front of it holds (JobOrder.h).
     ('    const uint32_t n=native_adreno_job_time[0];\n    native_adreno_job_time[0]=n+1;\n',
      '    baldur_gpu_use_note(job.owner,us);\n'
+     '    baldur_job_times_note(job.fence,job.owner,stamped,start,end,job.submit_us,now,us);\n'
      '    baldur_job_took(job.fence,job.owner,job.ib_bytes,us,now>job.submit_us && job.submit_us?now-job.submit_us:us,now,job.is_ws);\n'
      '    const uint32_t n=native_adreno_job_time[0];\n    native_adreno_job_time[0]=n+1;\n'),
     ('    job->is_ws=is_ws;\n    job->write_count=0;\n',

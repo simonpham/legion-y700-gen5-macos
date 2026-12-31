@@ -1,0 +1,374 @@
+Small levels and 3D slices lie where the chip looks for them
+
+A linear texture's levels are found by the chip itself: it halves the row in texels and rounds up to 64 bytes. The layout (Mesa's fdl_pitch) halves it in bytes,
+which is the same only while the row is a multiple of enough texels. So the smaller levels of many textures whose width is not a power of two were read from the
+wrong place: RGBA8 528 wide from level 5, RGBA16F 392 wide from level 4, RGBA32F 100 wide from level 3. A picture was right close by and garbage in the distance.
+Level 0's row is now made long enough for all levels below it, at most by a few steps of 64 bytes (0.09 % of the memory for four bytes a texel on average).
+
+A 3D texture's slices are quartered from level to level, but never below the smallest slice in the description, which has four bits for pages of 4 KiB. The
+layout kept level 0's slice as it was and wanted smallest slices the field cannot say: 300 x 300 x 4 was wrong from level 1. Level 0's slice now gets as many
+pages as make the larger levels exact quarters. A view that starts at a smaller level worked out its slices from its own size instead of the whole texture's:
+whoever has the layout now says the last slice.
+
+Measured with tools/levelsize against an Apple M1 Pro, ten formats, widths up to 1000: 456 of 2232 2D, array and 3D textures wrong before, none after. The test
+"rows" works out from the description alone where the chip looks, for all widths up to 700 and views, and fails without each part.
+
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -1002,6 +1002,21 @@
+ 
+ extern "C" {
+ 
++// The row of level 0 for a linear texture with levels, from the shortest one that holds it. The chip works out a smaller level's row from that of level 0, and it
++// halves in texels: a row of 33 * 16 texels of four bytes has 16 texels on level 5, 64 bytes, where halving the bytes gives 66 and with that 128 (measured on an
++// Adreno 840 with sizes and formats of all kinds; tools/levelsize). Everything else here, and Mesa's fdl_pitch, halves the bytes. A row that is a little longer
++// gives the same both ways, on every level and also for a view that starts at any of them. Blocks of compressed formats are rounded up by the chip: no difference.
++uint32_t nm_a740_linear_pitch0_for_levels(uint32_t pitch0, uint32_t bytes_per_texel, uint32_t mip_levels) {
++    if (bytes_per_texel == 0u || bytes_per_texel > 64u || (pitch0 & 63u) != 0u) return pitch0;
++    const uint32_t texels = 64u / bytes_per_texel;   // in one step of the row
++    uint32_t steps = pitch0 / 64u;
++    for (uint32_t lvl = 1u; lvl < mip_levels && lvl < 26u; ++lvl) {
++        const uint32_t whole = 1u << lvl, rest = steps & (whole - 1u);
++        if (steps >= whole && rest != 0u && rest * texels < whole) steps += whole / texels - rest;
++    }
++    return steps * 64u;
++}
++
+ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t height0,
+                                                   uint16_t pixel_format, uint32_t mip_levels,
+                                                   uint32_t array_layers, uint32_t pitch0_override,
+@@ -1032,6 +1047,7 @@
+         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+     }
+     uint32_t pitch0 = static_cast<uint32_t>(min_pitch0_64);
++    if (pitch0_override == 0u && bw == 1u && bh == 1u) pitch0 = nm_a740_linear_pitch0_for_levels(pitch0, cpp, mip_levels);
+     if (pitch0_override != 0u) {
+         if ((pitch0_override & (kPitchAlign - 1u)) != 0u || pitch0_override < pitch0) {
+             return NM_EMIT_ERR_INVALID_ALIGNMENT;
+@@ -1083,44 +1099,40 @@
+         width0, height0, pixel_format, mip_levels, array_layers, 0u, out_layout);
+ }
+ 
+-// Mesa fd6_layout.c:291-324 (3D): the slice size of a level is that of level 0 divided by four per level, until the pitch no
+-// longer halves, the rows no longer fit or it would leave the 4 KiB grid; from there on it stays. The pitch is fdl_pitch as
+-// for every other texture: the hardware works it out from level 0's.
++// A 3d texture's slices. The chip takes a quarter of the slice before for every level, and never less than the smallest slice in the description, which has four
++// bits for up to 15 pages. So slices of more pages must be quarters to the byte: level 0's gets as many pages as that needs, and the smallest one is the largest
++// that any level below asks for. Mesa (fd6_layout.c) keeps level 0's as it is, and its smallest slice then does not fit into the four bits (measured on an
++// Adreno 840 with 300 x 300 x 4: wrong from level 1; tools/levelsize). The pitch is that of every other texture.
+ NmEmitStatus nm_a740_compute_linear_3d_mip_layout(uint32_t width0, uint32_t height0, uint32_t depth0,
+                                                   uint16_t pixel_format, uint32_t mip_levels,
+-                                                  uint32_t pitch0_override, uint64_t slice0_override,
+                                                   NmA740LinearMipLayout *out_layout) {
+     const uint32_t depth = std::max<uint32_t>(1u, depth0);
+     // Pitches, rows and argument checks are those of the 2D chain.
+-    const NmEmitStatus st = nm_a740_compute_linear_mip_layout_ex(
+-        width0, height0, pixel_format, mip_levels, 1u, pitch0_override, out_layout);
++    const NmEmitStatus st = nm_a740_compute_linear_mip_layout_ex(width0, height0, pixel_format, mip_levels, 1u, 0u, out_layout);
+     if (st != NM_EMIT_OK) return st;
+-    const uint64_t slice0 = slice0_override ? slice0_override
+-                                            : ((static_cast<uint64_t>(out_layout->level_size[0]) + 4095ULL) & ~4095ULL);
++    uint64_t need[NM_A740_MAX_MIP_LEVELS] = {};   // pages of one slice
++    for (uint32_t lvl = 0u; lvl < mip_levels; ++lvl) need[lvl] = (static_cast<uint64_t>(out_layout->level_size[lvl]) + 4095ULL) / 4096ULL;
++    const auto quarter = [](uint64_t pages, uint32_t lvl) { return (pages + (1ULL << (2u * lvl)) - 1ULL) >> (2u * lvl); };
++    uint64_t first = need[0];
++    for (uint32_t lvl = 1u; lvl < mip_levels; ++lvl) {
++        if (std::max(need[lvl], quarter(first, lvl)) <= NM_A740_MIN_SLICE_PAGES_MAX) continue;
++        first = quarter(std::max(first, need[lvl] << (2u * lvl)), lvl) << (2u * lvl);
++    }
++    uint64_t least = 1u;
++    for (uint32_t lvl = 1u; lvl < mip_levels; ++lvl) {
++        const uint64_t q = quarter(first, lvl);
++        if ((q << (2u * lvl)) != first || q < need[lvl]) least = std::max(least, std::max(q, need[lvl]));
++    }
+     uint64_t offset = 0u;
+-    uint64_t min_slice = 0u;
+-    for (uint32_t lvl = 0; lvl < mip_levels; ++lvl) {
+-        const uint64_t plane = out_layout->level_size[lvl];
+-        uint64_t slice = slice0;
+-        if (lvl > 0u && min_slice != 0u) {
+-            slice = min_slice;
+-        } else if (lvl > 0u) {
+-            slice = std::max<uint64_t>(1u, slice0 >> (2u * lvl));
+-            if (out_layout->level_pitch[lvl] != out_layout->level_pitch[lvl - 1u] / 2u || slice < plane) {
+-                min_slice = slice = plane;
+-            }
+-            if ((slice & 4095ULL) != 0ULL) {
+-                min_slice = slice = (slice + 4095ULL) & ~4095ULL;
+-            }
+-        }
+-        const uint64_t bytes = slice * std::max<uint32_t>(1u, depth >> lvl);
++    for (uint32_t lvl = 0u; lvl < mip_levels; ++lvl) {
++        const uint64_t bytes = std::max(quarter(first, lvl), least) * 4096ULL * std::max<uint32_t>(1u, depth >> lvl);
+         if (offset + bytes > UINT32_MAX) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+         out_layout->level_offset[lvl] = static_cast<uint32_t>(offset);
+         out_layout->level_size[lvl] = static_cast<uint32_t>(bytes);
+         offset += bytes;
+     }
+-    out_layout->layer_size_bytes = static_cast<uint32_t>(slice0);
+-    out_layout->total_bo_bytes = (offset + 4095ULL) & ~4095ULL;
++    out_layout->layer_size_bytes = static_cast<uint32_t>(first * 4096ULL);
++    out_layout->total_bo_bytes = offset;
+     return NM_EMIT_OK;
+ }
+ 
+@@ -1493,18 +1505,17 @@
+         A6XX_TEX_MEMOBJ_2_TYPE(hw_type);
+     out_dwords[3] = A6XX_TEX_MEMOBJ_3_ARRAY_PITCH(array_pitch);
+     if (params->tex_type == NM_A740_TEX_3D) {
+-        // Mesa fd6_view.cc:341-344 + fd6_layout.c:291-324: Adreno A6xx/A7xx TPL1 requires
+-        // TEX_MEMOBJ_3_MIN_LAYERSZ to match the last mip level's 4 KiB-aligned 3D slice stride.
+-        uint64_t last_slice_size = array_pitch;
+-        NmA740LinearMipLayout l3{};
+-        if (mips > 1u &&
++        // Mesa fd6_view.cc:341-344: the slice of the last level, below which the chip does not go. A view that starts at a smaller level cannot work it out from
++        // its own size: the slices were laid out from the whole texture's. So whoever has the layout says it.
++        uint64_t last_slice_size = params->last_slice_bytes ? params->last_slice_bytes : array_pitch;
++        NmA740LinearMipLayout l3{};
++        if (params->last_slice_bytes == 0u && mips > 1u &&
+             nm_a740_compute_linear_3d_mip_layout(params->width, params->height, params->depth_or_layers,
+-                                                 params->pixel_format, mips, params->stride_bytes, array_pitch,
+-                                                 &l3) == NM_EMIT_OK) {
++                                                 params->pixel_format, mips, &l3) == NM_EMIT_OK) {
+             last_slice_size = l3.level_size[mips - 1u] / std::max<uint32_t>(1u, params->depth_or_layers >> (mips - 1u));
+         }
+         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_MIN_LAYERSZ(
+-            static_cast<uint32_t>(std::min<uint64_t>(last_slice_size, 15ULL * 4096ULL)));
++            static_cast<uint32_t>(std::min<uint64_t>(last_slice_size, NM_A740_MIN_SLICE_PAGES_MAX * 4096ULL)));
+     }
+     if (is_ubwc) {
+         out_dwords[3] |= A6XX_TEX_MEMOBJ_3_FLAG;
+--- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+@@ -92,6 +92,7 @@
+ #define NM_A740_MAX_MIP_LEVELS UINT32_C(15)
+ 
+ /* Exact A740 linear mipmap + array-layer layout matching Mesa 85fda3b36405 fd6_layout.c & fdl_pitch. */
++#define NM_A740_MIN_SLICE_PAGES_MAX UINT64_C(15) /* the smallest 3D slice in a description: four bits of 4 KiB pages */
+ typedef struct NmA740LinearMipLayout {
+     uint32_t width0;
+     uint32_t height0;
+@@ -123,6 +124,7 @@
+     uint32_t chroma_midpoint_x;  /* 1 for YCbCr midpoint X */
+     uint32_t chroma_midpoint_y;  /* 1 for YCbCr midpoint Y */
+     uint32_t any_format_views;   /* 1: a tiled colour picture stored so that any format of its size can read it (NM_VIS_ANY_FORMAT_VIEWS) */
++    uint32_t last_slice_bytes;   /* 3D: one slice of the last level of the texture the memory was laid out for (0: this one) */
+ } NmA740TextureDescParams;
+ 
+ typedef struct NmA740SamplerDescParams {
+@@ -167,6 +169,9 @@
+                                                uint32_t array_layers,
+                                                NmA740LinearMipLayout *out_layout);
+ 
++/* The row of level 0, in bytes, from the shortest one (a multiple of 64), so that the chip finds every level where the layout puts it. */
++uint32_t nm_a740_linear_pitch0_for_levels(uint32_t pitch0, uint32_t bytes_per_texel, uint32_t mip_levels);
++
+ /* Same as nm_a740_compute_linear_mip_layout, honoring an explicit 64B-aligned mip-0 pitch0_override
+  * when non-zero (must be >= align_up(width0 * cpp, 64)). */
+ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t height0,
+@@ -177,7 +182,6 @@
+ /* The levels of a linear 3D texture. slice0_override: the size of one slice of level 0 (0 = computed), for a view. */
+ NmEmitStatus nm_a740_compute_linear_3d_mip_layout(uint32_t width0, uint32_t height0, uint32_t depth0,
+                                                   uint16_t pixel_format, uint32_t mip_levels,
+-                                                  uint32_t pitch0_override, uint64_t slice0_override,
+                                                   NmA740LinearMipLayout *out_layout);
+ 
+ /* Pack a 64B A740 texture/image/YCbCr descriptor (identity swizzle, min_lod=0). */
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -746,12 +746,32 @@
+             level_pitch: self.level_pitch,
+             level_slice_bytes: [self.layer_size_bytes; ADRENO740_MAX_MIP_LEVELS],
+             depth0: 0,
++        }
++    }
++}
++
++/// The row of level 0 for a linear texture with levels, from the shortest one that holds it: the chip halves rows in texels, the layout in bytes, and only some
++/// rows give the same both ways. The other half of `nm_a740_linear_pitch0_for_levels` (descriptors_a740.cpp), which says more.
++pub const fn linear_pitch0_for_levels(pitch0: u32, bytes_per_texel: u32, mip_levels: u32) -> u32 {
++    if bytes_per_texel == 0 || bytes_per_texel > 64 || (pitch0 & 63) != 0 {
++        return pitch0;
++    }
++    let texels = 64 / bytes_per_texel;
++    let mut steps = pitch0 / 64;
++    let mut lvl = 1;
++    while lvl < mip_levels && lvl < 26 {
++        let whole = 1u32 << lvl;
++        let rest = steps & (whole - 1);
++        if steps >= whole && rest != 0 && rest * texels < whole {
++            steps += whole / texels - rest;
+         }
++        lvl += 1;
+     }
++    steps * 64
+ }
+ 
+ /// Computes the exact Adreno 740 linear mipmap chain layout:
+-/// - `pitch0 = align_up(ceil(width0 / block_w) * bytes_per_block, 64)`
++/// - `pitch0 = align_up(ceil(width0 / block_w) * bytes_per_block, 64)`, longer where `linear_pitch0_for_levels` asks for it
+ /// - `level_pitch[L] = align_up(max(pitch0 >> L, 1), 64)` (matches hardware `fdl_pitch`)
+ /// - `nblocksy[L] = ceil(max(height0 >> L, 1) / block_h)`, last level aligned up to 4 block rows
+ /// - `layer_size_bytes` aligned up to 4096 bytes for `TEX_MEMOBJ_3_ARRAY_PITCH`.
+@@ -788,6 +808,8 @@
+             return None;
+         }
+         pitch0_override
++    } else if bw == 1 && bh == 1 {
++        linear_pitch0_for_levels(min_pitch0_64 as u32, cpp, mips)
+     } else {
+         min_pitch0_64 as u32
+     };
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -4223,6 +4223,38 @@
+ 
+     /// Numbers of Mesa's fd6_layout.c for the same images (chip 0x44050a31, 6 CCUs); the C++ mirror is checked against
+     /// the same table in a8xx_perf_rules_test (mode dsmips).
++    /// Every width and texel size: the row the chip takes for a level, halved in texels, is the one the layout gives it, also for a view that starts at any level.
++    #[test]
++    fn linear_rows_halve_as_the_chip_halves_them() {
++        use crate::layout::linear_pitch0_for_levels;
++        let mut longer = 0;
++        for cpp in [1u32, 2, 4, 8, 16] {
++            let per = 64 / cpp;
++            for steps in 1..=16384 / per {
++                for mips in [1, 2, 5, 32 - (steps * per).leading_zeros(), 15] {
++                    let row = linear_pitch0_for_levels(steps * 64, cpp, mips) / 64;
++                    assert!(row >= steps && row <= steps + steps / 4 + 1, "{cpp} {steps} {mips}: {row}");
++                    assert!(mips > 1 || row == steps);
++                    longer += u32::from(row != steps);
++                    for base in 0..mips {
++                        let first = row.div_ceil(1 << base);
++                        for l in 0..mips - base {
++                            let chip = ((first * per) >> l).div_ceil(per).max(1);
++                            assert_eq!(chip, row.div_ceil(1 << (base + l)), "{cpp} {steps} {mips}: {row}, level {l} from {base}");
++                        }
++                    }
++                }
++            }
++        }
++        assert!(longer > 1000);
++        // As measured: four bytes 528 wide went wrong from level 5 on, sixteen bytes 100 wide from level 3, and 1000 wide was right.
++        assert_eq!(linear_pitch0_for_levels(2112, 4, 10), 2176);
++        assert_eq!(linear_pitch0_for_levels(1600, 16, 7), 1664);
++        assert_eq!(linear_pitch0_for_levels(4032, 4, 10), 4032);
++        let l = compute_linear_mip_layout(528, 160, PixelFormat::Rgba8Unorm as u16, 10, 1).unwrap();
++        assert_eq!(l.level_pitch[..7], [2176, 1088, 576, 320, 192, 128, 64]);
++    }
++
+     #[test]
+     fn ds_mip_layout_matches_mesa_numbers() {
+         let l = |w, h, f: PixelFormat, m| crate::layout::compute_ds_mip_layout(w, h, f as u16, m);
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -17218,6 +17218,10 @@
+         (p.depth_or_layers > 1u) || (p.tex_type == NM_A740_TEX_3D) ||
+         (p.tex_type == NM_A740_TEX_CUBE) || (_layout != NM_LAYOUT_LINEAR);
+     p.array_pitch_bytes = needsExplicitArrayPitch ? _layerSizeBytes : 0u;
++    if (_desc.textureType == MTLTextureType3D && _hasMipLayout && _baseMipLevel < _mipLayout.mip_levels) {
++        const uint32_t last = _mipLayout.mip_levels - 1u;
++        p.last_slice_bytes = _mipLayout.level_size[last] / std::max<uint32_t>(1u, p.depth_or_layers >> (last - (uint32_t)_baseMipLevel));
++    }
+     p.chroma_midpoint_x = 1;
+     p.chroma_midpoint_y = 1;
+     // Pack into a local buffer: encoders on different threads can pack the same texture at once, and
+@@ -17566,7 +17570,7 @@
+     if (desc.width > UINT32_MAX || desc.height > UINT32_MAX || desc.depth > UINT32_MAX) return NO;
+     NmA740LinearMipLayout l{};
+     if (nm_a740_compute_linear_3d_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, (uint32_t)desc.depth, fmt,
+-                                             (uint32_t)mips, 0u, 0u, &l) != NM_EMIT_OK) {
++                                             (uint32_t)mips, &l) != NM_EMIT_OK) {
+         return NO;
+     }
+     NmV2LinearMipLayout ml{};
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -605,6 +605,62 @@
+ 
+ std::vector<std::pair<uint32_t, uint32_t>> reg_writes(const std::vector<uint32_t> &words);
+ 
++// Where the chip looks for a level, worked out as it does from the description alone, is where the layout puts it: rows halved in texels, slices of a 3D texture
++// quartered but never below the smallest one, also when the description is that of a view that starts at a smaller level.
++void test_levels_where_the_chip_looks() {
++    const struct { uint16_t format; uint32_t bytes; } kinds[] = {{NM_FMT_R8_UNORM, 1u}, {NM_FMT_RG8_UNORM, 2u}, {NM_FMT_RGBA8_UNORM, 4u}, {NM_FMT_RGBA16_FLOAT, 8u}, {NM_FMT_RGBA32_FLOAT, 16u}};
++    uint32_t looked = 0u, longer = 0u;
++    for (const auto &k : kinds)
++        for (uint32_t w = 1u; w <= 2048u; w += w < 700u ? 1u : 37u)
++            for (const uint32_t h : {1u, 24u, 180u, 300u, 1080u})
++                for (const uint32_t d : {0u, 1u, 9u, 64u}) {   // 0: a 2D texture
++                    if (d != 0u && (w > 700u && w % 5u != 0u)) continue;
++                    uint32_t levels = 1u;
++                    while ((std::max(std::max(w, h), d) >> levels) != 0u) ++levels;
++                    NmA740LinearMipLayout l{};
++                    const NmEmitStatus st = d ? nm_a740_compute_linear_3d_mip_layout(w, h, d, k.format, levels, &l)
++                                              : nm_a740_compute_linear_mip_layout(w, h, k.format, levels, 1u, &l);
++                    if (st != NM_EMIT_OK) { CHECK(d != 0u && static_cast<uint64_t>(w) * h * d * k.bytes > 0x40000000ULL, "rows: a layout"); continue; }
++                    const uint64_t least = ((static_cast<uint64_t>(w) * k.bytes + 63u) & ~63ULL);
++                    longer += l.level_pitch[0] != least;
++                    CHECK(l.level_pitch[0] >= least && l.level_pitch[0] <= least + least / 4u + 64u, "rows: hardly longer than needed");
++                    for (uint32_t base = 0u; base < levels; base += base < 2u ? 1u : 3u) {
++                        const uint32_t bw = std::max(1u, w >> base), bh = std::max(1u, h >> base), bd = std::max(1u, d >> base);
++                        NmA740TextureDescParams p{};
++                        p.gpu_va = kColorVa + l.level_offset[base];
++                        if ((p.gpu_va & 63u) != 0u) { CHECK(false, "rows: a level's address"); continue; }
++                        p.width = bw; p.height = bh; p.depth_or_layers = d ? bd : 1u; p.stride_bytes = l.level_pitch[base];
++                        p.mip_levels = levels - base; p.sample_count = 1u; p.pixel_format = k.format; p.layout = NM_LAYOUT_LINEAR;
++                        p.tex_type = d ? NM_A740_TEX_3D : NM_A740_TEX_2D;
++                        if (d) {
++                            p.array_pitch_bytes = l.level_size[base] / bd;
++                            p.last_slice_bytes = base ? l.level_size[levels - 1u] / std::max(1u, d >> (levels - 1u)) : 0u;
++                        }
++                        uint32_t w8[16];
++                        const NmEmitStatus ps = nm_a8xx_pack_texture_descriptor(&p, w8);
++                        if (ps != NM_EMIT_OK) { CHECK(l.level_size[0] > 0x4000000u, "rows: a description"); continue; }
++                        const uint64_t row = (w8[6] & A8XX_TEX_MEMOBJ_6_TEX_LINE_OFFSET__MASK) / 8u, texels = row / k.bytes;
++                        const uint64_t slice = static_cast<uint64_t>((w8[7] & A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET__MASK) >> A8XX_TEX_MEMOBJ_7_ARRAY_SLICE_OFFSET__SHIFT) << 12u;
++                        const uint64_t smallest = static_cast<uint64_t>((w8[7] & A8XX_TEX_MEMOBJ_7_MIN_ARRAY_SLIZE_OFFSET__MASK) >> A8XX_TEX_MEMOBJ_7_MIN_ARRAY_SLIZE_OFFSET__SHIFT) << 12u;
++                        uint64_t at = l.level_offset[base];
++                        for (uint32_t lvl = 0u; base + lvl < levels; ++lvl) {
++                            const uint64_t pitch = std::max<uint64_t>(64u, ((texels >> lvl) * k.bytes + 63u) & ~63ULL);
++                            const uint32_t rows = std::max(1u, bh >> lvl), slices = std::max(1u, bd >> lvl);
++                            const uint64_t size = d ? std::max(slice >> (2u * lvl), smallest) : pitch * rows;
++                            ++looked;
++                            if (at != l.level_offset[base + lvl] || pitch != l.level_pitch[base + lvl] || size < pitch * rows || (d && (size & 4095u) != 0u) || pitch < static_cast<uint64_t>(std::max(1u, bw >> lvl)) * k.bytes) {
++                                std::fprintf(stderr, "%u bytes %u x %u x %u, level %u from %u: the chip looks at %llu with rows of %llu, the layout has %u and %u\n", k.bytes, w, h, d, lvl, base,
++                                             static_cast<unsigned long long>(at), static_cast<unsigned long long>(pitch), l.level_offset[base + lvl], l.level_pitch[base + lvl]);
++                                CHECK(false, "rows: a level where the chip looks for it");
++                                if (g_fail > 12) return;
++                            }
++                            at += size * (d ? slices : 1u);
++                        }
++                    }
++                }
++    CHECK(looked > 100000u && longer > 1000u, "rows: enough looked at");
++}
++
+ // The encoder's word for the rasterizer (NM_RASTER_*) and a pipeline's sample mask, draw by draw as the chip gets them: which corner colours a flat primitive shares
+ // its register with the restart index, which only the draws write, and the width of lines shares one with the depth bias. Lines are one pixel per step without samples,
+ // and rectangles with them, also after a depth bias.
+@@ -5583,7 +5639,7 @@
+                                          "present-on", "present-off", "profext-on", "profext-off",
+                                          "passdraws-on", "passdraws-off", "ccukeep-on", "ccukeep-off",
+                                          "ccuguard-on", "ccuguard-off", "genclear-on", "genclear-off",
+-                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips", "raster", "copies", "bits", "views"};
++                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips", "raster", "rows", "copies", "bits", "views"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+@@ -5669,6 +5725,15 @@
+             return 1;
+         }
+         std::printf("PASS: views: a picture that may be read in any format is described so everywhere\n");
++        return 0;
++    }
++    if (std::strcmp(argv[1], "rows") == 0) {
++        test_levels_where_the_chip_looks();
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: rows: every level of a linear texture, and of its views, lies where the chip looks for it\n");
+         return 0;
+     }
+     if (std::strcmp(argv[1], "raster") == 0) {

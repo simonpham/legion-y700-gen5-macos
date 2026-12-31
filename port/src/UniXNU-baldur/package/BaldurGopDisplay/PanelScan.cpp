@@ -24,6 +24,7 @@
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <string.h>
+#include "../BaldurQcom/PlainIo.h"
 #include "PanelColor.h"
 #include "PanelModes.h"
 #include "PanelNight.h"
@@ -46,6 +47,7 @@ namespace {
 
 constexpr uint64_t kMdp = 0x9801000, kMdpBytes = 0x190000;          // device tree: mdp_phys 0x9800000, sde-off 0x1000
 constexpr uint64_t kDsi[2] = {0x9ac0000, 0x9ac3000}, kDsiPhy[2] = {0x9ac1000, 0x9ac4000}, kDispCc = 0x9ba2000, kSmmu = 0x15000000;
+constexpr uint64_t kTop = 0x9800000, kPort = 0x9b16000, kGcc = 0x100000, kGccDisplay = 0x27000;           // the display's first page, its port to the memory (vbif), its part of the chip's clocks
 constexpr uint32_t kEngine[2] = {0x18e000, 0x18f000};               // INTF 1 and 2
 constexpr uint32_t kEngines = 1u << 1 | 1u << 2;
 enum : uint32_t {
@@ -125,15 +127,14 @@ inline void barrier() { __asm__ volatile("dsb sy" ::: "memory"); }
 inline uint32_t get(volatile uint8_t *base, uint32_t at)
 {
     baldur_register *const mark = baldur_register_in("display", reinterpret_cast<uintptr_t>(base) + at);     // for the panic's log (Trail.h)
-    const uint32_t value = *reinterpret_cast<volatile uint32_t *>(base + at);
+    const uint32_t value = baldur_io::load32(reinterpret_cast<uintptr_t>(base) + at);
     baldur_register_out(mark, reinterpret_cast<uintptr_t>(base) + at);
     return value;
 }
 inline void put(volatile uint8_t *base, uint32_t at, uint32_t value)
 {
     baldur_register *const mark = baldur_register_in("display", reinterpret_cast<uintptr_t>(base) + at);
-    *reinterpret_cast<volatile uint32_t *>(base + at) = value;
-    barrier();
+    baldur_io::store32(reinterpret_cast<uintptr_t>(base) + at, value);
     baldur_register_out(mark, reinterpret_cast<uintptr_t>(base) + at);
 }
 inline uint32_t get(uint32_t at) { return get(gMdp, at); }
@@ -652,8 +653,8 @@ struct ResetLine {
     static constexpr uint32_t kBlock = 5u << 8 | (0x8800 + 0x100 * (10 - 1)) >> 8;
     baldur_pmic::OutputPin pin;
     volatile uint8_t *channel = nullptr;
-    uint32_t get(uint32_t at) const { return *reinterpret_cast<volatile uint32_t *>(channel + at); }
-    void put(uint32_t at, uint32_t value) const { *reinterpret_cast<volatile uint32_t *>(channel + at) = value; barrier(); }
+    uint32_t get(uint32_t at) const { return baldur_io::load32(reinterpret_cast<uintptr_t>(channel + at)); }
+    void put(uint32_t at, uint32_t value) const { baldur_io::store32(reinterpret_cast<uintptr_t>(channel + at), value); }
     static void microsecond() { IODelay(1); }
     bool find()                                                     // once, from the panel's thread
     {
@@ -676,7 +677,8 @@ struct ResetLine {
 uint32_t gAnew;                                                     // baldur-panel-start=1, debug.baldur_panel_start
 
 struct Hardware {                                                   // for PanelSleep.h
-    volatile uint8_t *clocks, *senders[2];
+    volatile uint8_t *clocks, *senders[2], *first, *port, *main;    // the last three: for the domain (PanelDomain.h)
+    uint32_t *kept;
     volatile uint32_t *word;                                        // behind the second picture, where the controller and the links read as well
     uint32_t mdp(uint32_t at) { return get(at); }
     void mdp(uint32_t at, uint32_t value) { put(at, value); }
@@ -686,6 +688,20 @@ struct Hardware {                                                   // for Panel
     void cc(uint32_t at, uint32_t value) { put(clocks, at, value); }
     uint32_t phy(uint32_t side, uint32_t at) { return get(senders[side], at); }
     void phy(uint32_t side, uint32_t at, uint32_t value) { put(senders[side], at, value); }
+    uint32_t top(uint32_t at) { return get(first, at); }
+    void top(uint32_t at, uint32_t value) { put(first, at, value); }
+    uint32_t bus(uint32_t at) { return get(port, at); }
+    void bus(uint32_t at, uint32_t value) { put(port, at, value); }
+    uint32_t gcc(uint32_t at) { return get(main, at - kGccDisplay); }
+    void gcc(uint32_t at, uint32_t value) { put(main, at - kGccDisplay, value); }
+    uint32_t *room(uint32_t words)                                  // by the panel's thread, always as many; mapped only when it is asked for
+    {
+        if (!first) first = map(kTop, 0x1000);
+        if (!port) port = map(kPort, 0x1000);
+        if (!main) main = map(kGcc + kGccDisplay, 0x1000);
+        if (!kept) kept = static_cast<uint32_t *>(IOMallocData(words * sizeof(uint32_t)));
+        return first && port && main ? kept : nullptr;
+    }
     bool supply(bool lit) { return gSupplies.ask(lit); }
     bool supplied() { return gSupplies.own() || gSupplies.ask(true); }
     bool path(bool lit) { return gSupplies.path(lit); }
@@ -718,6 +734,19 @@ PanelSleep<Hardware> gSleep(gHardware);
 uint32_t gTriesUp, gTriesDown, gNapsTold;
 constexpr uint32_t kQuickTries = 10;                                // to wake up: then only every other second, and one line in thirty
 
+// After the display's domain was off: what was gone, and what this driver does not know. Said again only when it is another answer.
+void powerStory()
+{
+    const Domain<Hardware> &p = gSleep.power();
+    static uint32_t before[4];
+    const uint32_t now[4] = {p.settings, p.lost, p.stubborn, p.others};
+    if (!memcmp(before, now, sizeof now)) return;
+    memcpy(before, now, sizeof now);
+    char text[160] = "";
+    for (uint32_t i = 0, n = 0; i < p.names && n < sizeof text; ++i) n += uint32_t(snprintf(text + n, sizeof text - n, " %u:%x", p.named[i] >> 28, p.named[i] & 0xfffffff));
+    IOLog("BALDUR Panel: the display's power was off: %u words compared, %u written again, %u do not take it, %u unknown ones differ:%s\n", now[0], now[1], now[2], now[3], text);
+}
+
 // By the thread below, every time it looks. true: the panel sleeps, and nothing else is to be done with it.
 bool nap()
 {
@@ -736,7 +765,9 @@ bool nap()
     }
     const bool up = !wanted;
     if (!up && baldur_touch_rest) baldur_touch_rest(true);          // it is told while pictures still come
+    const bool dark = gSleep.depth == kDomain;
     const bool done = up ? gSleep.up() : gSleep.down(wanted);
+    if (up && dark) powerStory();
     if (!up && !done) {
         {
             Locked lock;
@@ -762,7 +793,7 @@ void startSleep()
     uint32_t depth = 0;
     (void)PE_parse_boot_argn("baldur-panelsleep", &depth, sizeof depth);
     (void)PE_parse_boot_argn("baldur-panel-start", &gAnew, sizeof gAnew);
-    gHardware.clocks = map(kDispCc, 0x9000);
+    gHardware.clocks = map(kDispCc, 0xc000);
     for (uint32_t side = 0; side < 2; ++side) gHardware.senders[side] = map(kDsiPhy[side], 0x1000);
     if (!gFlips || !gCounting || !gHardware.clocks || !gHardware.senders[0] || !gHardware.senders[1] || gBytes > kSpareBytes - 4096) return;        // not recognized, or no room for the commands
     gHardware.word = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(gBuffer[1]) + kSpareBytes - 4096);

@@ -1,0 +1,158 @@
+Depth pictures with several levels in shared and managed memory
+
+newTextureWithDescriptor: gave nil for a depth or stencil texture with mip levels unless it was private ("tiled63_depth_mips_unsupported"). Apple's driver
+makes it in every kind of memory, and shared is what a program gets when it does not choose. A program that does not look at the result copies into nothing.
+
+- Only memoryless is refused now, of the storage modes.
+- replaceRegion: and getBytes: let the graphics chip copy for tiled textures, and took level 0 only. The blits know the levels of a depth texture, so the level
+  is handed on. What may be asked for is one rule for both (nm_v2_staged_region_ok), measured against the size of that level, not of the first.
+
+Off with the levels themselves: boot word nm-depth-mips=0 or NATIVE_METAL_DISABLE_DEPTH_MIPS=1.
+
+Tests: test_depth_stencil_mip_levels (as the Adreno 840; each level is written at its own place and read, regions past a level's edge are refused).
+tools/depthlevels on the tablet: 40 of 40 cases as on an M1 Pro, 24 of them had no texture before.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1295,7 +1295,7 @@
+ NM_V2_A840_FEATURE_ENV(dsresolve, "NM_A840_DSRESOLVE")
+ #undef NM_V2_A840_FEATURE_ENV
+ 
+-// Depth/stencil textures with mip levels on gen8: 1x, one 2D layer, Private, D32F_S8 / D32F / D16 / S8. Weather's sky asks
++// Depth/stencil textures with mip levels on gen8: 1x, one 2D layer, not memoryless, D32F_S8 / D32F / D16 / S8. Weather's sky asks
+ // for one (D32F_S8, 16 x 16, 4 levels) and ends when it gets nil. Method: FlintyLemming/snapdragon-hackintosh-x1 888547a
+ // (MIT): all depth levels, then all stencil levels, one view per level. The layout is Mesa's (fdl/fd6_layout.c, MIT), checked
+ // against Mesa's own code with its Adreno 840 description. Off, such a texture is refused as before (nil,
+@@ -11450,6 +11450,20 @@
+     return (NMV2Texture *)v;
+ }
+ 
++// What replaceRegion: and getBytes: may ask of a tiled or compressed texture, which the graphics chip copies for them: one region inside a level, slice 0. Levels
++// besides the first only where the blits know them, in depth textures.
++static BOOL nm_v2_staged_region_ok(NMV2Texture *t, MTLRegion r, NSUInteger level, NSUInteger slice) {
++    if (!t->_desc || t->_desc.storageMode == MTLStorageModePrivate || t->_desc.storageMode == MTLStorageModeMemoryless ||
++        t->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++        return NO;
++    }
++    const NSUInteger levels = t->_desc.mipmapLevelCount ? t->_desc.mipmapLevelCount : 1u;
++    if (slice != 0 || level >= levels || (level != 0 && t->_dsMipLevels == 0u)) return NO;
++    const NSUInteger w = MAX(t->_desc.width >> level, (NSUInteger)1), h = MAX(t->_desc.height >> level, (NSUInteger)1);
++    return r.origin.z == 0 && r.size.depth == 1 && r.size.width != 0 && r.size.height != 0 && r.origin.x <= w &&
++           r.size.width <= w - r.origin.x && r.origin.y <= h && r.size.height <= h - r.origin.y;
++}
++
+ @interface NMV2Heap : NMV2Object <MTLHeap> {
+ @public
+     NMV2Lock _lock;
+@@ -16276,13 +16290,7 @@
+         const BOOL isUbwc = (_layout == NM_LAYOUT_UBWC_4);
+         BOOL purged = NO;
+         NMV2_LOCK_RAW(_purgeLock) { purged = (_backingPurged || _res.token_id == 0); }
+-        if (purged || !_desc || _desc.storageMode == MTLStorageModePrivate ||
+-            _desc.storageMode == MTLStorageModeMemoryless || !pixelBytes ||
+-            level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1 ||
+-            region.size.width == 0 || region.size.height == 0 ||
+-            region.origin.x > _desc.width || region.size.width > _desc.width - region.origin.x ||
+-            region.origin.y > _desc.height || region.size.height > _desc.height - region.origin.y ||
+-            _nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++        if (purged || !pixelBytes || !nm_v2_staged_region_ok(self, region, level, slice)) {
+             if (pixelBytes && region.size.width > 0 && region.size.height > 0 && region.size.depth > 0) {
+                 nm_v2_oslog_err("replaceRegion: staged upload refused layout=%s level=%lu slice=%lu originZ=%lu depth=%lu storageMode=%ld purged=%d",
+                                 isUbwc ? "UBWC4" : "TILED_6_3", (unsigned long)level, (unsigned long)slice,
+@@ -16366,7 +16374,7 @@
+                   sourceSize:region.size
+                    toTexture:(id<MTLTexture>)self
+             destinationSlice:0
+-            destinationLevel:0
++            destinationLevel:level
+            destinationOrigin:region.origin
+                      options:MTLBlitOptionNone];
+         [blit endEncoding];
+@@ -16590,13 +16598,7 @@
+         }
+         BOOL purged = NO;
+         NMV2_LOCK_RAW(_purgeLock) { purged = (_backingPurged || _res.token_id == 0); }
+-        if (purged || !_desc || _desc.storageMode == MTLStorageModePrivate ||
+-            _desc.storageMode == MTLStorageModeMemoryless || !pixelBytes ||
+-            level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1 ||
+-            region.size.width == 0 || region.size.height == 0 ||
+-            region.origin.x > _desc.width || region.size.width > _desc.width - region.origin.x ||
+-            region.origin.y > _desc.height || region.size.height > _desc.height - region.origin.y ||
+-            _nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++        if (purged || !pixelBytes || !nm_v2_staged_region_ok(self, region, level, slice)) {
+             if (pixelBytes && region.size.width > 0 && region.size.height > 0 && region.size.depth > 0) {
+                 nm_v2_oslog_err("getBytes: staged readback refused layout=%s level=%lu slice=%lu originZ=%lu depth=%lu storageMode=%ld purged=%d",
+                                 isUbwc ? "UBWC4" : "TILED_6_3", (unsigned long)level, (unsigned long)slice,
+@@ -16659,7 +16661,7 @@
+         ((NMV2BlitCommandEncoder *)blit)->_bytesAsStored = YES;  // -getBytes: converts a wide-colour readback
+         [blit copyFromTexture:(id<MTLTexture>)self
+                   sourceSlice:0
+-                  sourceLevel:0
++                  sourceLevel:level
+                  sourceOrigin:region.origin
+                    sourceSize:region.size
+                      toBuffer:stage
+@@ -37574,7 +37576,7 @@
+         const BOOL dsMips =
+             mips > 1 && nm_v2_a840_depth_mips_enabled(st->_devInfo.chip_id) &&
+             desc.textureType == MTLTextureType2D && layers == 1 && reqSampleCount == 1 &&
+-            desc.storageMode == MTLStorageModePrivate &&
++            desc.storageMode != MTLStorageModeMemoryless &&
+             nm_a740_compute_ds_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt, (uint32_t)mips,
+                                           &dsMip) == NM_EMIT_OK;
+         if ((mips > 1 && !dsMips) || is3D) {
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -5144,11 +5144,41 @@
+         assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+     }
+ 
+-    // Still refused: layers, Shared memory, several samples, more levels than the size has.
++    // In shared and managed memory too, and there the processor writes and reads each level. The stand-in for the graphics chip copies nothing: a region that
++    // is taken comes back as the zeros of the memory in between, one that is refused leaves the bytes alone.
++    for (MTLPixelFormat f : {MTLPixelFormatDepth32Float, MTLPixelFormatDepth16Unorm}) for (MTLStorageMode m : {MTLStorageModeShared, MTLStorageModeManaged}) {
++        MTLTextureDescriptor *d2 = [td copy];
++        d2.pixelFormat = f;
++        d2.storageMode = m;
++        id<MTLTexture> x = [dev newTextureWithDescriptor:d2];
++        assert(x != nil && x.mipmapLevelCount == 4 && x.storageMode != MTLStorageModePrivate);
++        auto reads = [x](NSUInteger level, NSUInteger at, NSUInteger size) {
++            uint8_t bytes[1024];
++            memset(bytes, 0x33, sizeof(bytes));
++            [x getBytes:bytes bytesPerRow:64 fromRegion:MTLRegionMake2D(at, at, size, size) mipmapLevel:level];
++            return bytes[0] == 0u;
++        };
++        const uint8_t bytes[1024] = {};
++        auto writes = [&](NSUInteger level, uint64_t place) {
++            [x replaceRegion:MTLRegionMake2D(0, 0, 16u >> level, 16u >> level) mipmapLevel:level withBytes:bytes bytesPerRow:64];
++            std::vector<uint32_t> w(16384, 0u);
++            uint32_t n = 0u;
++            assert(nm_v2_host_test_emit_last_batch_pm4(dev, w.data(), (uint32_t)w.size(), &n) && n <= w.size());
++            for (uint32_t i = 0; i < n; ++i) if (w[i] == (uint32_t)place) return true;
++            return false;
++        };
++        for (NSUInteger l = 0; l < 4; ++l) {
++            assert(reads(l, 0, 16u >> l));
++            assert(writes(l, resOf(x).gpu_va + 0x1000u * l));
++        }
++        assert(!reads(4, 0, 1) && !reads(1, 0, 9) && !reads(1, 1, 8) && !reads(3, 0, 3));
++    }
++
++    // Still refused: layers, memoryless, several samples, more levels than the size has.
+     MTLTextureDescriptor *bad[4] = {[td copy], [td copy], [td copy], [td copy]};
+     bad[0].textureType = MTLTextureType2DArray;
+     bad[0].arrayLength = 2;
+-    bad[1].storageMode = MTLStorageModeShared;
++    bad[1].storageMode = MTLStorageModeMemoryless;
+     bad[2].textureType = MTLTextureType2DMultisample;
+     bad[2].sampleCount = 4;
+     bad[3].mipmapLevelCount = 6;
+@@ -5160,7 +5190,7 @@
+         id<MTLTexture> x = [dev newTextureWithDescriptor:d1];
+         assert(x != nil && resOf(view(x, f, 2, 1)).gpu_va == resOf(x).gpu_va + 0x2000);
+     }
+-    printf("PASS: depth/stencil textures with mip levels: views, passes and copies per level\n");
++    printf("PASS: depth/stencil textures with mip levels: views, passes, copies and the processor's own access per level\n");
+ }
+ 
+ // W2 (NMNATIVE R2 / A840CAP W2): encoder verbs with no implementation — count-buffer

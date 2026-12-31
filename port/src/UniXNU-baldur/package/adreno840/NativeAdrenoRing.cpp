@@ -56,6 +56,7 @@ enum : uint32_t {
     RingRegToMem = 0x3e,
     RingAlwaysOnCounter = 0x08e7,       /* A8XX CP_ALWAYS_ON_COUNTER */
     RingStampWords = 4,
+    RingStampDone = 0x16u | 3u << 20 | 1u << 27,   /* RB_DONE_TS that writes the always-on counter: Mesa's fd6_record_ts */
     RingStampOffset = 512,
     RingFenceWords = 7,
     RingFramedFenceWords = 31,
@@ -171,11 +172,13 @@ static size_t packet(uint32_t *words,size_t at,uint32_t opcode,const uint32_t *p
     for(uint32_t i=0;i<count;++i)words[at+1+i]=payload[i];
     return at+1+count;
 }
+/* The begin: when the command processor gets to the job. The end: when all its work is done, not when the processor has read past it, which for the last
+ * dispatch of a job is long before. */
 static size_t stamp(uint32_t *words,size_t at,uint64_t fence_iova,uint32_t seqno,bool end)
 {
     const uint64_t to=fence_iova+RingStampOffset+(uint64_t)(seqno&63)*16+(end?8:0);
-    const uint32_t payload[3]={RingAlwaysOnCounter|(2u<<18)|(1u<<30),(uint32_t)to,(uint32_t)(to>>32)};
-    return packet(words,at,RingRegToMem,payload,3);
+    const uint32_t payload[3]={end?RingStampDone:RingAlwaysOnCounter|(2u<<18)|(1u<<30),(uint32_t)to,(uint32_t)(to>>32)};
+    return packet(words,at,end?RingFenceOpcode:RingRegToMem,payload,3);
 }
 IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number)
 {

@@ -1,0 +1,776 @@
+Texels of cubes, and writes to smaller levels
+
+Three things a shader does by coordinates went wrong without a word. read() of a cube took the face for the level and gave zeros. write() to a cube always
+landed on its first face. And write() to any level but the first, of whatever texture, landed on level 0. RealityKit's and SceneKit's own shaders do all three.
+
+The chip's store has no level, and neither it nor a texel read takes a cube's face by number: only a direction finds a face in a cube. So these need a second
+description of the same memory, one that starts at the level, and for a cube one that shows the faces as the layers of an array (Turnip's storage descriptors do
+the latter). The translator asks for them (NM_AIR_BIND_TEXEL_LEVEL): a level the shader names gets one, a level it works out gets one for each, in slots of the
+stage's table that no texture of the shader has. A texture in an argument buffer has them behind its own in the heap, so the heap now hands out pieces of
+several slots; a level that the texture does not have goes to the empty slot 0. The descriptions are those of a view, made once for each texture and level.
+
+Measured with tools/cubetest (744 ways: compute and pixel shaders, bound and in argument buffers, named and calculated levels): 520 wrong before, none after, as
+on an Apple M1 Pro. Tests: test_texels_have_descriptions_of_their_own, and the part "texels" of tools/shaderfarm/test.sh. A shader without these calls asks for
+nothing new and keeps its key.
+
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -128,6 +128,7 @@
+     NM_AIR_BIND_FRAMEBUFFER_FETCH  = 7,
+     NM_AIR_BIND_ARGUMENT_BUFFER    = 8, /* Metal [[buffer(B)]] argument buffer (POD UBO at slot B; resource fields at 256+B*32+id) */
+     NM_AIR_BIND_VISIBLE_FN_TABLE   = 9, /* Metal visible_function_table at [[buffer(N)]] */
++    NM_AIR_BIND_TEXEL_LEVEL        = 10, /* desc_slot: a second description of [[texture(N)]], which starts at level type_size; of a cube as an array of its faces */
+ } NmAirBindingKind;
+ 
+ typedef enum NmAirAccessFlags {
+@@ -266,7 +267,7 @@
+     uint32_t address_space; /* LLVM addrspace (1=device, 2=constant, 3=threadgroup) */
+     uint32_t tex_dim;       /* 1=1D, 2=2D, 3=3D, 4=Cube, 5=Buffer, 6=2DMS */
+     uint32_t tex_array;     /* 1 if array texture */
+-    uint32_t type_size;     /* Element/struct byte size from AIR metadata */
++    uint32_t type_size;     /* Element/struct byte size from AIR metadata; NM_AIR_BIND_TEXEL_LEVEL: the level */
+     uint32_t buffer_size;   /* Known buffer byte size (0 if unbounded) */
+     char     name[64];
+ } NmAirBinding;
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -8,6 +8,8 @@
+ #include "compiler/nir/nir_builtin_builder.h"
+ #include "compiler/nir/nir_format_convert.h"
+ 
++#include <map>
++#include <tuple>
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
+@@ -732,6 +734,10 @@
+ 
+     std::map<std::pair<const AirModule *, uint32_t>, PointerRef> const_global_ptrs_;
+     std::map<std::pair<uint64_t, uint64_t>, uint32_t> inline_sampler_slot_by_raw_;
++    // Second descriptions of textures (make_texel_handle): the first slot by the texture's own slot, the level and how many levels in a row
++    static constexpr uint32_t kTextureSlotsEnd = 160u, kTexelLevels = 15u;
++    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, uint32_t> texel_slots_;
++    uint32_t next_texel_slot_ = 32u;
+     std::unordered_map<const nir_variable *, std::vector<uint32_t>> const_global_shadow_;
+     std::unordered_map<const nir_variable *, std::unordered_map<uint64_t, LocalPtrSlot>> local_alloca_ptrs_;
+     std::unordered_map<const nir_variable *, std::vector<uint64_t>> local_alloca_ptr_offsets_;
+@@ -1549,8 +1555,69 @@
+             return make_bindless_handle_dynamic(2u, tier2_slot_from_va(p, 65536u));
+         }
+         return make_bindless_handle(stage_desc_set(), p.desc_slot);
++    }
++
++    // The description for a texture's texels by coordinates, from LEVEL on. The chip's store has no level at all, and neither it nor a texel read takes the face
++    // of a cube by number. So a write to a smaller level needs a description that starts there, and a cube one that shows its faces as the layers of an array
++    // (as Turnip's storage descriptors do). They stand next to the texture's own: in the heap behind it (NMV2Texture _heapSlotCount), in a stage's table in
++    // slots that no texture of the shader has.
++    nir_def *make_texel_handle(const std::string &name, const PointerRef &p, bool cube, nir_def *level) {
++        uint64_t fixed_level = 0u;
++        const bool fixed = !level || eval_const_u64(level, fixed_level);
++        if (!cube && fixed && fixed_level == 0u) return make_tex_bindless_handle(p);
++        if (p.kind == PtrKind::GlobalAddr) {
++            nir_def *own = tier2_slot_from_va(p, 65536u);
++            nir_def *slot = cube ? nir_iadd_imm(&b_, own, 1) : own;
++            nir_def *there = nir_ine_imm(&b_, own, 0);
++            if (!fixed || fixed_level != 0u) {
++                slot = nir_iadd(&b_, slot, as_u32(level));
++                there = nir_iand(&b_, there, nir_ult(&b_, as_u32(level), tex_level_count(p, cube ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D)));
++            }
++            return make_bindless_handle_dynamic(2u, nir_bcsel(&b_, there, slot, nir_imm_int(&b_, 0)));
++        }
++        if (p.desc_slot < 32u || p.desc_slot >= kTextureSlotsEnd) return make_tex_bindless_handle(p);   // the old argument buffers (slots from 256): level 0 only
++        const uint32_t levels = fixed ? 1u : kTexelLevels;
++        const uint32_t first_level = fixed ? static_cast<uint32_t>(std::min<uint64_t>(fixed_level, kTexelLevels - 1u)) : 0u;
++        auto [it, fresh] = texel_slots_.try_emplace(std::make_tuple(p.desc_slot, first_level, levels), 0u);
++        if (fresh) {
++            for (const auto &b : meta_.bindings) {
++                if (b.kind == NM_AIR_BIND_TEXTURE && b.desc_slot < kTextureSlotsEnd) next_texel_slot_ = std::max(next_texel_slot_, b.desc_slot + 1u);
++            }
++            if (next_texel_slot_ + levels > kTextureSlotsEnd) {
++                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + ": no free texture slot for the description of a single level or of a cube's faces");
++                return make_tex_bindless_handle(p);
++            }
++            it->second = next_texel_slot_;
++            next_texel_slot_ += levels;
++            for (uint32_t i = 0u; i < levels; ++i) {
++                NmAirBinding b{};
++                b.kind = NM_AIR_BIND_TEXEL_LEVEL;
++                b.metal_index = p.metal_index;
++                b.desc_set = stage_desc_set();
++                b.desc_slot = it->second + i;
++                b.access = p.access;
++                b.address_space = 1u;
++                b.tex_dim = cube ? 2u : p.tex_dim;
++                b.tex_array = (cube || p.tex_array) ? 1u : 0u;
++                b.type_size = first_level + i;
++                meta_.bindings.push_back(b);
++            }
++        }
++        if (fixed) return make_bindless_handle(stage_desc_set(), it->second);
++        return make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, nir_umin_imm(&b_, as_u32(level), kTexelLevels - 1u), it->second));
+     }
+ 
++    nir_def *tex_level_count(const PointerRef &p, enum glsl_sampler_dim dim) {
++        nir_tex_instr *tex = nir_tex_instr_create(b_.shader, 1u);
++        tex->op = nir_texop_query_levels;
++        tex->sampler_dim = dim;
++        tex->dest_type = nir_type_uint32;
++        tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(p));
++        nir_def_init(&tex->instr, &tex->def, nir_tex_instr_dest_size(tex), 32);
++        nir_builder_instr_insert(&b_, &tex->instr);
++        return &tex->def;
++    }
++
+     // Whether the slot a texture argument names was left empty: such a slot is Turnip's null descriptor, all zeroes, whose width is 0. NAME is the
+     // intrinsic, for pointers that do not carry the texture's type.
+     nir_def *tex_slot_is_empty(const std::string &name, const PointerRef &p) {
+@@ -4682,7 +4749,7 @@
+                 store_src_type = static_cast<nir_alu_type>(nir_type_int | color->bit_size);
+             }
+             const enum glsl_sampler_dim store_dim =
+-                (opts_.single_sample && (is_ms_write || dim == GLSL_SAMPLER_DIM_MS))
++                ((opts_.single_sample && (is_ms_write || dim == GLSL_SAMPLER_DIM_MS)) || is_cube_write)
+                     ? GLSL_SAMPLER_DIM_2D
+                     : dim;
+             nir_def *eff_sample_idx =
+@@ -4690,17 +4757,18 @@
+                     ? nir_imm_int(&b_, 0)
+                     : sample_idx;
+             if (opts_.bindless) {
+-                nir_def *h = make_tex_bindless_handle(tex_ptr);
++                nir_def *h = make_texel_handle(name, tex_ptr, is_cube_write, is_ms_write ? nullptr : lod);
++                lod = nir_imm_int(&b_, 0);
+                 struct _nir_bindless_image_store_indices idx{};
+                 idx.image_dim = store_dim;
+-                idx.image_array = is_array;
++                idx.image_array = is_array || is_cube_write;
+                 idx.format = PIPE_FORMAT_NONE;
+                 idx.src_type = store_src_type;
+                 _nir_build_bindless_image_store(&b_, h, coord, eff_sample_idx, color, lod, idx);
+             } else {
+                 struct _nir_image_store_indices idx{};
+                 idx.image_dim = store_dim;
+-                idx.image_array = is_array;
++                idx.image_array = is_array || is_cube_write;
+                 idx.format = PIPE_FORMAT_NONE;
+                 idx.src_type = store_src_type;
+                 _nir_build_image_store(&b_, nir_imm_int(&b_, static_cast<int>(tex_ptr.metal_index)),
+@@ -4923,10 +4991,20 @@
+             }
+             const bool is_ms = (dim == GLSL_SAMPLER_DIM_MS) || contains(name, "2d_ms");
+             nir_def *coord = as_u32(args[ai++].ssa);
+-            const uint32_t spatial_c = is_array ? (ccomps - 1u) : ccomps;
++            // A cube's texel: (x, y), the face and in an array the cube, then the level. The faces lie one after the other like the layers of an array, and as one
++            // they are read: the chip finds a cube's texels by direction only.
++            const bool is_cube = (dim == GLSL_SAMPLER_DIM_CUBE);
++            const uint32_t read_c = is_cube ? 3u : ccomps;
++            const uint32_t spatial_c = is_cube ? 2u : is_array ? (ccomps - 1u) : ccomps;
+             nir_def *arr_idx = nullptr;
+-            if (is_array && ai < args.size() && args[ai].ssa && args[ai].ssa->num_components == 1) {
++            if (is_cube) {
++                if (ai + (is_array ? 1u : 0u) >= args.size() || !args[ai].ssa || (is_array && !args[ai + 1u].ssa)) {
++                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing the face");
++                }
+                 arr_idx = as_u32(args[ai++].ssa);
++                if (is_array) arr_idx = nir_iadd(&b_, arr_idx, nir_imul_imm(&b_, as_u32(args[ai++].ssa), 6));
++            } else if (is_array && ai < args.size() && args[ai].ssa && args[ai].ssa->num_components == 1) {
++                arr_idx = as_u32(args[ai++].ssa);
+             }
+             // Wire optional vector texel offset (e.g. <2 x i32> / <2 x i16>) directly onto spatial coord!
+             if (!is_ms && ai < args.size() && args[ai].ssa && args[ai].ssa->num_components > 1) {
+@@ -4935,21 +5013,21 @@
+                     coord = nir_iadd(&b_, resize_vec(coord, spatial_c), resize_vec(off_v, spatial_c));
+                 }
+             }
+-            if (is_array && arr_idx) {
++            if (arr_idx) {
+                 nir_def *lanes[4];
+                 for (uint32_t i = 0; i < spatial_c; ++i) {
+                     lanes[i] = nir_channel(&b_, coord, std::min<uint32_t>(i, static_cast<uint32_t>(coord->num_components - 1)));
+                 }
+                 lanes[spatial_c] = arr_idx;
+-                coord = nir_vec(&b_, lanes, ccomps);
++                coord = nir_vec(&b_, lanes, read_c);
+             }
+             nir_def *extra = (ai < args.size() && args[ai].ssa) ? as_u32(args[ai].ssa) : nir_imm_int(&b_, 0);
+ 
+             std::vector<nir_tex_src> srcs;
+             if (opts_.bindless) {
+-                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(rtex_ptr)));
++                srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_texel_handle(name, rtex_ptr, is_cube, nullptr)));
+             }
+-            srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, ccomps)));
++            srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_coord, resize_vec(coord, read_c)));
+             const bool lower_ms_to_1x = (is_ms && opts_.single_sample);
+             if (lower_ms_to_1x) {
+                 srcs.push_back(nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b_, 0)));
+@@ -4961,10 +5039,10 @@
+ 
+             nir_tex_instr *tex = nir_tex_instr_create(b_.shader, static_cast<unsigned>(srcs.size()));
+             tex->op = (is_ms && !lower_ms_to_1x) ? nir_texop_txf_ms : nir_texop_txf;
+-            tex->sampler_dim = lower_ms_to_1x ? GLSL_SAMPLER_DIM_2D : dim;
+-            tex->is_array = is_array;
++            tex->sampler_dim = (lower_ms_to_1x || is_cube) ? GLSL_SAMPLER_DIM_2D : dim;
++            tex->is_array = is_array || is_cube;
+             tex->is_shadow = false;
+-            tex->coord_components = static_cast<uint8_t>(ccomps);
++            tex->coord_components = static_cast<uint8_t>(read_c);
+             tex->dest_type = dest_alu;
+             if (!opts_.bindless) tex->texture_index = rtex_ptr.metal_index;
+             for (size_t i = 0; i < srcs.size(); ++i) tex->src[i] = srcs[i];
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3040,6 +3040,7 @@
+ // ============================================================================
+ // Device Backing State (retained via associated object on dynamic _MTLDevice)
+ // ============================================================================
++#define NM_V2_HEAP_SLOTS_MOST 17u   // of the heap for one texture: its own description, and one for each of up to 15 levels (_heapSlotCount)
+ @interface NMV2DeviceState : NSObject {
+ @public
+     NMV2Lock _lock;
+@@ -3212,11 +3213,12 @@
+     NmV2ResourceInfo _tier2SmpHeap;
+     uint32_t _tier2TexNextSlot;
+     uint32_t _tier2SmpNextSlot;
+-    std::vector<uint32_t> _tier2TexFreeSlots;
++    std::vector<uint32_t> _tier2TexFreeSlots[NM_V2_HEAP_SLOTS_MOST + 1u]; // first slots of free pieces, by their length
+     std::vector<uint32_t> _tier2SmpFreeSlots;
+     // Fence-quarantined freed Tier-2 descriptor slots: never zeroed or recycled while prior GPU
+     // submissions referencing their gpuResourceID may still be executing.
+-    std::deque<std::pair<uint64_t, uint32_t>> _tier2TexRetireQueue;
++    struct Tier2RetiredTex { uint64_t submitted; uint32_t slot, count; };
++    std::deque<Tier2RetiredTex> _tier2TexRetireQueue;
+     std::deque<std::pair<uint64_t, uint32_t>> _tier2SmpRetireQueue;
+     NMV2Lock _airCompilerLock; // NMV2_AIR_COMPILER_LOCK: held for whole cold compiles, never with `_lock`
+ #if NM_V2_HAS_AIR_COMPILER
+@@ -3230,8 +3232,8 @@
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port;
+ - (void)_dispatchCompletion:(dispatch_block_t)block;
+ - (NMV2TransientBO *)_ensurePvtMemBOForTotalBytes:(uint64_t)totalBytes perItem:(uint32_t)perItem perWave:(BOOL)perWave;
+-- (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords;
+-- (void)_freeTier2TexSlot:(uint32_t)slot;
++- (uint32_t)_allocTier2TexSlots:(uint32_t)count withDwords:(const uint32_t *)dwords;
++- (void)_freeTier2TexSlots:(uint32_t)slot count:(uint32_t)count;
+ - (uint32_t)_allocTier2SmpSlotWithDwords:(const uint32_t[16])dwords;
+ - (void)_freeTier2SmpSlot:(uint32_t)slot;
+ - (BOOL)_borderAllocSlotWithRGBA:(const float[4])rgba outSlot:(uint32_t *)outSlot;
+@@ -10142,26 +10144,30 @@
+     _tier2HeapsReady.store(true, std::memory_order_release);
+     return YES;
+ }
++// Nobody uses these slots of the heap any more: empty them and keep them for the next texture that needs as many or fewer.
++- (void)_emptyTier2TexSlotsLocked:(uint32_t)slot count:(uint32_t)count {
++    if (_tier2TexHeap.token_id == 0 || !_tier2TexHeap.cpu_ptr || slot == 0u || count == 0u || count > NM_V2_HEAP_SLOTS_MOST || slot + count > 65536u) return;
++    uint8_t *at = (uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL;
++    memset(at, 0, (size_t)count * 64u);
++    if (nm_v2_bindless_safe_on()) {
++        uint32_t nullTex[16];
++        nm_v2_t1_null_tex_desc(nullTex);
++        for (uint32_t i = 0u; i < count; ++i) memcpy(at + (size_t)i * 64u, nullTex, 64u);
++        nm_v2_t1::gBsSlotResets.fetch_add(count, std::memory_order_relaxed);
++        nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
++                                        _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
++    }
++    _tier2TexFreeSlots[count].push_back(slot);
++}
+ - (void)_drainRetiredTier2SlotsLocked {
+     if (!_dev) return;
+     if (_tier2TexRetireQueue.empty() && _tier2SmpRetireQueue.empty()) return;
+     uint64_t submitted = 0ULL, completed = 0ULL;
+     if (nm_v2_device_fence_state(_dev, &submitted, &completed) != NM_V2_OK) return;
+-    while (!_tier2TexRetireQueue.empty() && _tier2TexRetireQueue.front().first <= completed) {
+-        const uint32_t s = _tier2TexRetireQueue.front().second;
++    while (!_tier2TexRetireQueue.empty() && _tier2TexRetireQueue.front().submitted <= completed) {
++        const Tier2RetiredTex r = _tier2TexRetireQueue.front();
+         _tier2TexRetireQueue.pop_front();
+-        if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr && s > 0u && s < 65536u) {
+-            memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, 0, 64u);
+-            if (nm_v2_bindless_safe_on()) {
+-                uint32_t nullTex[16];
+-                nm_v2_t1_null_tex_desc(nullTex);
+-                memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
+-                nm_v2_t1::gBsSlotResets.fetch_add(1u, std::memory_order_relaxed);
+-                nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+-                                                _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+-            }
+-            _tier2TexFreeSlots.push_back(s);
+-        }
++        [self _emptyTier2TexSlotsLocked:r.slot count:r.count];
+     }
+     while (!_tier2SmpRetireQueue.empty() && _tier2SmpRetireQueue.front().first <= completed) {
+         const uint32_t s = _tier2SmpRetireQueue.front().second;
+@@ -10180,49 +10186,44 @@
+         }
+     }
+ }
+-- (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords {
++- (uint32_t)_allocTier2TexSlots:(uint32_t)count withDwords:(const uint32_t *)dwords {
+     static constexpr uint32_t kTier2MaxTexSlots = 65536u;
+-    if (!dwords) return 0u;
++    if (!dwords || count == 0u || count > NM_V2_HEAP_SLOTS_MOST) return 0u;
+     uint32_t slot = 0u;
+     NMV2_LOCK_RAW(_tier2HeapLock) {
+         if (![self _ensureTier2HeapsLocked]) return 0u;
+-        if (_tier2TexFreeSlots.empty() && !_tier2TexRetireQueue.empty()) {
++        if (_tier2TexFreeSlots[count].empty() && !_tier2TexRetireQueue.empty()) {
+             [self _drainRetiredTier2SlotsLocked];
+         }
+-        if (!_tier2TexFreeSlots.empty()) {
+-            slot = _tier2TexFreeSlots.back();
+-            _tier2TexFreeSlots.pop_back();
+-        } else if (_tier2TexNextSlot < kTier2MaxTexSlots) {
+-            slot = _tier2TexNextSlot++;
+-        } else {
+-            return 0u;
++        if (!_tier2TexFreeSlots[count].empty()) {
++            slot = _tier2TexFreeSlots[count].back();
++            _tier2TexFreeSlots[count].pop_back();
++        } else if (_tier2TexNextSlot + count <= kTier2MaxTexSlots) {
++            slot = _tier2TexNextSlot;
++            _tier2TexNextSlot += count;
++        } else {
++            for (uint32_t longer = count + 1u; longer <= NM_V2_HEAP_SLOTS_MOST && slot == 0u; ++longer) {
++                if (_tier2TexFreeSlots[longer].empty()) continue;
++                slot = _tier2TexFreeSlots[longer].back();
++                _tier2TexFreeSlots[longer].pop_back();
++                _tier2TexFreeSlots[longer - count].push_back(slot + count);
++            }
++            if (slot == 0u) return 0u;
+         }
+-        memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, dwords, 64u);
++        memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, dwords, (size_t)count * 64u);
+         nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                         _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+     }
+     return slot;
+ }
+-- (void)_freeTier2TexSlot:(uint32_t)slot {
++- (void)_freeTier2TexSlots:(uint32_t)slot count:(uint32_t)count {
+     if (slot == 0u || slot >= 65536u) return;
+     uint64_t submitted = 0ULL, completed = 0ULL;
+     const BOOL hasFence = (_dev && nm_v2_device_fence_state(_dev, &submitted, &completed) == NM_V2_OK);
+     NMV2_LOCK_RAW(_tier2HeapLock) {
+         if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr) {
+-            if (hasFence && submitted > completed) {
+-                _tier2TexRetireQueue.push_back({submitted, slot});
+-            } else {
+-                memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
+-                if (nm_v2_bindless_safe_on()) {
+-                    uint32_t nullTex[16];
+-                    nm_v2_t1_null_tex_desc(nullTex);
+-                    memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullTex, 64u);
+-                    nm_v2_t1::gBsSlotResets.fetch_add(1u, std::memory_order_relaxed);
+-                    nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+-                                                    _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+-                }
+-                _tier2TexFreeSlots.push_back(slot);
+-            }
++            if (hasFence && submitted > completed) _tier2TexRetireQueue.push_back({submitted, slot, count});
++            else [self _emptyTier2TexSlotsLocked:slot count:count];
+         }
+     }
+ }
+@@ -11326,9 +11327,15 @@
+     std::atomic<uint8_t> _cachedA740DescState;
+     uint32_t _tier2TexSlot;
+     pid_t _responsiblePid;
++    // The descriptions from _packTexelDescriptor:level:, one for each level, made when first asked for; which of them are there, and for which address. Under _purgeLock.
++    uint32_t *_texelDescriptors;
++    uint32_t _texelDescriptorsReady;
++    uint64_t _texelDescriptorsGpuVa;
+ }
+ @property(copy, nullable) NSString *label;
+ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
++- (BOOL)_packTexelDescriptor:(uint32_t[16])outDwords level:(uint32_t)level;
++- (uint32_t)_heapSlotCount;
+ @end
+ 
+ // baldur: memory from the pool for a texture whose pixels only the graphics chip can read or write: private, a picture to draw in, and with
+@@ -11460,6 +11467,28 @@
+ // ============================================================================
+ static constexpr uint32_t kNMV2MaxInlineSamplers = 16;
+ 
++// One of a function's slots for _packTexelDescriptor:level:. All of them are an NSData; nil for the many functions that have none.
++struct NMV2TexelSlot {
++    uint8_t texture, level;
++    uint16_t slot;
++};
++static inline BOOL nm_v2_same_texel_slots(__unsafe_unretained NSData *a, __unsafe_unretained NSData *b) {
++    return __builtin_expect(a == b, 1) || (a && b && [a isEqualToData:b]);
++}
++static inline void nm_v2_hash_texel_slots(CC_SHA256_CTX *ctx, __unsafe_unretained NSData *slots) {
++    if (slots) CC_SHA256_Update(ctx, slots.bytes, (CC_LONG)slots.length);   // only then: every other key stays as it was
++}
++// Fills them, last of a table: a slot may be one where the program has bound a texture that this function does not use.
++template <typename Texture, typename Slot>
++static void nm_v2_pack_texel_slots(__unsafe_unretained NSData *slots, Texture texture, Slot slot) {
++    const NMV2TexelSlot *s = (const NMV2TexelSlot *)slots.bytes;
++    for (size_t i = 0u; i < slots.length / sizeof(NMV2TexelSlot); ++i) {
++        __unsafe_unretained NMV2Texture *t = texture(s[i].texture);
++        uint32_t *out = slot(s[i].slot);
++        if (!t || ![t _packTexelDescriptor:out level:s[i].level]) memset(out, 0, 64u);
++    }
++}
++
+ struct NMV2InlineSamplerSlot {
+     uint32_t slot;          // 176..191
+     uint32_t dwords[16];    // Pre-packed A740 64B sampler descriptor
+@@ -11844,6 +11873,7 @@
+     uint32_t _maxReflectedBindlessSlot;
+     uint64_t _reflectedSlotMask[4];
+     BOOL _hasReflectedSlotMask;
++    NSData *_texelSlots;   // NMV2TexelSlot
+     BOOL _usesArgbufSlots;
+     BOOL _usesBufferVaTable;
+     uint32_t _pointerAccess;   // NmAirPointerAccess
+@@ -12018,6 +12048,7 @@
+     uint32_t _maxBindlessSlot;
+     uint64_t _reflectedSlotMask[4];
+     BOOL _hasReflectedSlotMask;
++    NSData *_texelSlots;   // NMV2TexelSlot
+     uint64_t _rwTexSlotMaskLo;
+     uint64_t _rwTexSlotMaskHi;
+     uint32_t _subgroupSize;
+@@ -12115,6 +12146,7 @@
+     uint64_t _vsReflectedSlotMask[4];
+     uint64_t _fsReflectedSlotMask[4];
+     BOOL _hasReflectedSlotMask;
++    NSData *_vsTexelSlots, *_fsTexelSlots;   // NMV2TexelSlot
+     BOOL _vsHasReflectedSlotMask;
+     BOOL _fsHasReflectedSlotMask;
+     BOOL _usesArgbufSlots;
+@@ -15612,16 +15644,21 @@
+     uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);
+     if (slot == 0u) {
+         NMV2DeviceState *st = nm_v2_state(_device);
+-        uint32_t dwords[16];
+-        if (st && [self _packA740Descriptor:dwords]) {
+-            const uint32_t newSlot = [st _allocTier2TexSlotWithDwords:dwords];
++        const uint32_t count = [self _heapSlotCount];
++        const uint32_t behind = (_desc.textureType == MTLTextureTypeCube || _desc.textureType == MTLTextureTypeCubeArray) ? 1u : 0u;
++        std::vector<uint32_t> dwords((size_t)count * 16u, 0u);
++        if (st && [self _packA740Descriptor:dwords.data()]) {
++            for (uint32_t i = 1u; i < count; ++i) {
++                if (![self _packTexelDescriptor:&dwords[(size_t)i * 16u] level:i - behind] && nm_v2_bindless_safe_on()) nm_v2_t1_null_tex_desc(&dwords[(size_t)i * 16u]);
++            }
++            const uint32_t newSlot = [st _allocTier2TexSlots:count withDwords:dwords.data()];
+             if (newSlot != 0u) {
+                 uint32_t expected = 0u;
+                 if (__atomic_compare_exchange_n(&_tier2TexSlot, &expected, newSlot, false,
+                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                     slot = newSlot;
+                 } else {
+-                    [st _freeTier2TexSlot:newSlot];
++                    [st _freeTier2TexSlots:newSlot count:count];
+                     slot = expected;
+                 }
+             }
+@@ -15749,7 +15786,7 @@
+     }
+     if (oldSlot != 0u) {
+         NMV2DeviceState *st = nm_v2_state(_device);
+-        if (st) [st _freeTier2TexSlot:oldSlot];
++        if (st) [st _freeTier2TexSlots:oldSlot count:[self _heapSlotCount]];
+     }
+     if (toDestroy.token_id != 0 && dev) {
+         nm_v2_resource_destroy(dev, toDestroy.token_id, toDestroy.token_generation,
+@@ -15794,7 +15831,7 @@
+         }
+         if (st) {
+             if (untrack) [st _untrackVolatileResource:self expectedGen:newGen];
+-            if (oldSlot != 0u) [st _freeTier2TexSlot:oldSlot];
++            if (oldSlot != 0u) [st _freeTier2TexSlots:oldSlot count:[self _heapSlotCount]];
+         }
+         if (toDestroy.token_id != 0) {
+             NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+@@ -17247,12 +17284,51 @@
+     memcpy(outDwords, localDesc, sizeof(localDesc));
+     return YES;
+ }
++// A second description of the same texels, for reads and writes by coordinates (air_to_nir make_texel_handle): from LEVEL on, because a store has no level of its
++// own, and a cube as an array of its faces, because only a direction finds a face in a cube. NO: there is no such level.
++- (BOOL)_packTexelDescriptor:(uint32_t[16])outDwords level:(uint32_t)level {
++    if (!outDwords || !_desc) return NO;
++    const BOOL cube = _desc.textureType == MTLTextureTypeCube || _desc.textureType == MTLTextureTypeCubeArray;
++    const NSUInteger levels = std::min<NSUInteger>(_desc.mipmapLevelCount ? _desc.mipmapLevelCount : 1u, 32u);
++    if (level >= levels) return NO;
++    if (!cube && level == 0u) return [self _packA740Descriptor:outDwords];
++    NMV2_LOCK_RAW(_purgeLock) {
++        if (_texelDescriptors && _texelDescriptorsGpuVa == _res.gpu_va && (_texelDescriptorsReady & (1u << level)) != 0u) {
++            memcpy(outDwords, _texelDescriptors + (size_t)level * 16u, 64u);
++            return YES;
++        }
++    }
++    NMV2Texture *view = (NMV2Texture *)[self newTextureViewWithPixelFormat:_desc.pixelFormat
++                                                               textureType:cube ? MTLTextureType2DArray : _desc.textureType
++                                                                    levels:NSMakeRange(level, levels - level)
++                                                                    slices:NSMakeRange(0, nm_v2_total_slices_for_desc(_desc))];
++    if (!view || ![view _packA740Descriptor:outDwords]) return NO;
++    NMV2_LOCK_RAW(_purgeLock) {
++        if (!_texelDescriptors) _texelDescriptors = (uint32_t *)calloc(levels, 64u);
++        if (_texelDescriptors) {
++            if (_texelDescriptorsGpuVa != _res.gpu_va) _texelDescriptorsReady = 0u;
++            _texelDescriptorsGpuVa = _res.gpu_va;
++            memcpy(_texelDescriptors + (size_t)level * 16u, outDwords, 64u);
++            _texelDescriptorsReady |= 1u << level;
++        }
++    }
++    return YES;
++}
++// How many slots of the heap belong to this texture, the ones for _packTexelDescriptor:level: behind its own: a cube's from level 0 on, others' from level 1 on.
++// Levels besides the first only where a shader may write.
++- (uint32_t)_heapSlotCount {
++    const BOOL cube = _desc.textureType == MTLTextureTypeCube || _desc.textureType == MTLTextureTypeCubeArray;
++    const BOOL written = _desc.usage == MTLTextureUsageUnknown || (_desc.usage & MTLTextureUsageShaderWrite) != 0;
++    const uint32_t levels = written && _desc.mipmapLevelCount > 1 ? (uint32_t)std::min<NSUInteger>(_desc.mipmapLevelCount, NM_V2_HEAP_SLOTS_MOST - 1u) : 1u;
++    return (cube ? 1u : 0u) + levels;
++}
+ - (void)dealloc {
+     if (_tier2TexSlot != 0u) {
+         NMV2DeviceState *st = nm_v2_state(_device);
+-        if (st) [st _freeTier2TexSlot:_tier2TexSlot];
++        if (st) [st _freeTier2TexSlots:_tier2TexSlot count:[self _heapSlotCount]];
+         _tier2TexSlot = 0u;
+     }
++    free(_texelDescriptors);
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (dev) {
+         if (!_parentTexture && _plane1Res.token_id != 0 && _plane1Res.token_id != _res.token_id) {
+@@ -20054,6 +20130,7 @@
+         fn->_maxReflectedBindlessSlot = 0u;
+         memset(fn->_reflectedSlotMask, 0, sizeof(fn->_reflectedSlotMask));
+         fn->_hasReflectedSlotMask = YES;
++        fn->_texelSlots = nil;
+         fn->_usesArgbufSlots = NO;
+         fn->_usesBufferVaTable = NO;
+         fn->_dynTgSlotCount = 0u;
+@@ -20080,6 +20157,12 @@
+             } else {
+                 noteReflectedSlot(b.desc_slot);
+             }
++            if (b.kind == NM_AIR_BIND_TEXEL_LEVEL && b.metal_index < kNMV2MaxTextureSlots && b.desc_slot < NM_A740_SLOT_SAMPLER_BASE) {
++                const NMV2TexelSlot texel = {(uint8_t)b.metal_index, (uint8_t)std::min(b.type_size, 255u), (uint16_t)b.desc_slot};
++                NSMutableData *all = fn->_texelSlots ? [fn->_texelSlots mutableCopy] : [NSMutableData data];
++                [all appendBytes:&texel length:sizeof(texel)];
++                fn->_texelSlots = all;
++            }
+             if (b.desc_slot == NM_A740_SLOT_BUF_VA_TABLE &&
+                 strcmp(b.name, "__nm_buf_va_table") == 0) {
+                 fn->_usesBufferVaTable = YES;
+@@ -21518,6 +21601,7 @@
+     fn->_maxReflectedBindlessSlot = src->_maxReflectedBindlessSlot;
+     memcpy(fn->_reflectedSlotMask, src->_reflectedSlotMask, sizeof(fn->_reflectedSlotMask));
+     fn->_hasReflectedSlotMask = src->_hasReflectedSlotMask;
++    fn->_texelSlots = src->_texelSlots;
+     fn->_usesArgbufSlots = src->_usesArgbufSlots;
+     fn->_usesBufferVaTable = src->_usesBufferVaTable;
+     fn->_pointerAccess = src->_pointerAccess;
+@@ -30908,6 +30992,7 @@
+         _lastCsBindlessPso->_rwBufSlotMask != pso->_rwBufSlotMask ||
+         _lastCsBindlessPso->_rwTexSlotMaskLo != pso->_rwTexSlotMaskLo ||
+         _lastCsBindlessPso->_rwTexSlotMaskHi != pso->_rwTexSlotMaskHi ||
++        !nm_v2_same_texel_slots(_lastCsBindlessPso->_texelSlots, pso->_texelSlots) ||
+         _lastCsBindlessPso->_inlineSamplerCount != pso->_inlineSamplerCount ||
+         (pso->_inlineSamplerCount > 0 &&
+          memcmp(_lastCsBindlessPso->_inlineSamplers, pso->_inlineSamplers,
+@@ -31912,6 +31997,7 @@
+             ptHi &= (ptHi - 1ULL);
+             if (!processCsTex(t)) return;
+         }
++        if (_pipeline->_texelSlots) nm_v2_pack_texel_slots(_pipeline->_texelSlots, [&](uint32_t t) { return _boundTextures[t]; }, slotPtr);
+ 
+         uint32_t sm = (uint32_t)_csSampMask;
+         while (sm != 0u) {
+@@ -32888,6 +32974,7 @@
+         _lastVsBindlessPso->_vsRwBufSlotMask != pso->_vsRwBufSlotMask ||
+         _lastVsBindlessPso->_vsRwTexSlotMaskLo != pso->_vsRwTexSlotMaskLo ||
+         _lastVsBindlessPso->_vsRwTexSlotMaskHi != pso->_vsRwTexSlotMaskHi ||
++        !nm_v2_same_texel_slots(_lastVsBindlessPso->_vsTexelSlots, pso->_vsTexelSlots) ||
+         _lastVsBindlessPso->_vsInlineSamplerCount != pso->_vsInlineSamplerCount ||
+         (pso->_vsInlineSamplerCount > 0 &&
+          memcmp(_lastVsBindlessPso->_vsInlineSamplers, pso->_vsInlineSamplers,
+@@ -32909,6 +32996,7 @@
+         _lastFsBindlessPso->_fsRwBufSlotMask != pso->_fsRwBufSlotMask ||
+         _lastFsBindlessPso->_fsRwTexSlotMaskLo != pso->_fsRwTexSlotMaskLo ||
+         _lastFsBindlessPso->_fsRwTexSlotMaskHi != pso->_fsRwTexSlotMaskHi ||
++        !nm_v2_same_texel_slots(_lastFsBindlessPso->_fsTexelSlots, pso->_fsTexelSlots) ||
+         _lastFsBindlessPso->_fsInlineSamplerCount != pso->_fsInlineSamplerCount ||
+         (pso->_fsInlineSamplerCount > 0 &&
+          memcmp(_lastFsBindlessPso->_fsInlineSamplers, pso->_fsInlineSamplers,
+@@ -33727,6 +33815,7 @@
+                                         __unsafe_unretained NMV2SamplerState *const *fallbackSamps,
+                                         const NMV2InlineSamplerSlot *inlineSamps,
+                                         uint32_t inlineSampCount,
++                                        __unsafe_unretained NSData *texelSlots,
+                                         uint32_t fbFetchMask) -> BOOL {
+             if (blCount >= 2u) return NO;
+             NMV2BindlessRefStorage &rs = blRefs[blCount];
+@@ -33996,6 +34085,11 @@
+                 const uint32_t t = 64u + (uint32_t)__builtin_ctzll(tmHi);
+                 tmHi &= (tmHi - 1ULL);
+                 if (!processTexSlot(t)) return NO;
++            }
++            if (texelSlots) {
++                nm_v2_pack_texel_slots(texelSlots, [&](uint32_t t) -> NMV2Texture * {
++                    return (texs && texs[t]) ? texs[t] : ((fallbackTexs && fallbackTexs[t]) ? fallbackTexs[t] : nil);
++                }, [&](uint32_t slot) { markWritten(slot); return slotPtr(slot); });
+             }
+             uint32_t sm = (uint32_t)activeSampMask;
+             while (sm != 0u) {
+@@ -34070,7 +34164,7 @@
+                                           nullptr, nullptr, nullptr, nullptr,
+                                           _slots->vertexTextures, nullptr,
+                                           _slots->vertexSamplers, nullptr,
+-                                          _pipeline->_vsInlineSamplers, _pipeline->_vsInlineSamplerCount,
++                                          _pipeline->_vsInlineSamplers, _pipeline->_vsInlineSamplerCount, _pipeline->_vsTexelSlots,
+                                           0u)) {
+                     return NO;
+                 }
+@@ -34087,7 +34181,7 @@
+                                           nullptr, nullptr, nullptr, nullptr,
+                                           _slots->fragmentTextures, nullptr,
+                                           _slots->fragmentSamplers, nullptr,
+-                                          _pipeline->_fsInlineSamplers, _pipeline->_fsInlineSamplerCount,
++                                          _pipeline->_fsInlineSamplers, _pipeline->_fsInlineSamplerCount, _pipeline->_fsTexelSlots,
+                                           _pipeline->_fsFbFetchMask)) {
+                     return NO;
+                 }
+@@ -34107,7 +34201,7 @@
+                                       _slots->vertexOffsets, _slots->vertexSizes,
+                                       _slots->fragmentTextures, _slots->vertexTextures,
+                                       _slots->fragmentSamplers, _slots->vertexSamplers,
+-                                      _pipeline->_inlineSamplers, _pipeline->_inlineSamplerCount,
++                                      _pipeline->_inlineSamplers, _pipeline->_inlineSamplerCount, _pipeline->_fsTexelSlots ?: _pipeline->_vsTexelSlots,
+                                       _pipeline->_fsFbFetchMask)) {
+                 return NO;
+             }
+@@ -41081,6 +41175,7 @@
+         if (isCnt > 0u) {
+             CC_SHA256_Update(&ctx, fn->_inlineSamplers, (CC_LONG)(isCnt * sizeof(NMV2InlineSamplerSlot)));
+         }
++        nm_v2_hash_texel_slots(&ctx, fn->_texelSlots);
+         const uint32_t immLen = (uint32_t)fn->_immWordsData.length;
+         CC_SHA256_Update(&ctx, &immLen, (CC_LONG)sizeof(immLen));
+         if (immLen > 0u && fn->_immWordsData.bytes) {
+@@ -41210,6 +41305,7 @@
+     pso->_maxBindlessSlot = fn->_maxReflectedBindlessSlot;
+     memcpy(pso->_reflectedSlotMask, fn->_reflectedSlotMask, sizeof(pso->_reflectedSlotMask));
+     pso->_hasReflectedSlotMask = fn->_hasReflectedSlotMask;
++    pso->_texelSlots = fn->_texelSlots;
+     pso->_usedBufSlotMask =
+         (fn->_hasBindingReflection && !fn->_usesArgbufSlots && !fn->_usesBufferVaTable)
+             ? fn->_usedBufSlotMask : 0xFFFFFFFFu;
+@@ -41756,6 +41852,8 @@
+         if (fsIsCnt > 0u) {
+             CC_SHA256_Update(&ctx, fsFn->_inlineSamplers, (CC_LONG)(fsIsCnt * sizeof(NMV2InlineSamplerSlot)));
+         }
++        nm_v2_hash_texel_slots(&ctx, vsFn->_texelSlots);
++        nm_v2_hash_texel_slots(&ctx, fsFn->_texelSlots);
+         CC_SHA256_Update(&ctx, &fsFn->_fsPrefetch, (CC_LONG)sizeof(fsFn->_fsPrefetch));
+         const uint32_t linkMetaWords[35] = {
+             vsFn->_vpcStride, vsFn->_posLoc, vsFn->_psizeLoc, vsFn->_numNonposVar,
+@@ -42313,6 +42411,8 @@
+     }
+     pso->_vsHasReflectedSlotMask = vsFn->_hasReflectedSlotMask;
+     pso->_fsHasReflectedSlotMask = fsFn->_hasReflectedSlotMask;
++    pso->_vsTexelSlots = vsFn->_texelSlots;
++    pso->_fsTexelSlots = fsFn->_texelSlots;
+     pso->_hasReflectedSlotMask = (vsFn->_hasReflectedSlotMask && fsFn->_hasReflectedSlotMask);
+     pso->_hasBindingReflection = (vsFn->_hasBindingReflection && fsFn->_hasBindingReflection);
+     pso->_vsHasBindingReflection = vsFn->_hasBindingReflection;
+@@ -43590,6 +43690,19 @@
+     return [(NMV2Texture *)tex _packA740Descriptor:outDwords];
+ }
+ 
++extern "C" BOOL nm_v2_host_test_texel_desc(id<MTLTexture> tex, uint32_t level, uint32_t outDwords[16]) {
++    return [(id)tex isKindOfClass:[NMV2Texture class]] && outDwords && [(NMV2Texture *)tex _packTexelDescriptor:outDwords level:level];
++}
++
++// What stands in a slot of the heap behind argument buffers.
++extern "C" BOOL nm_v2_host_test_heap_texture(id<MTLDevice> device, uint64_t slot, uint32_t outDwords[16]) {
++    NmV2ResourceInfo tex{}, smp{};
++    NMV2DeviceState *st = nm_v2_state(device);
++    if (!st || slot >= 65536u || !outDwords || ![st _getTier2HeapTokensTex:&tex smp:&smp] || !tex.cpu_ptr) return NO;
++    memcpy(outDwords, (const uint8_t *)tex.cpu_ptr + slot * 64u, 64u);
++    return YES;
++}
++
+ // baldur: draws with a table each, as many pieces of memory as they fill; how many of them the pool did not have.
+ extern "C" uint64_t nm_v2_host_test_table_pieces(id<MTLDevice> device, NSUInteger pieces) {
+     NMV2DeviceState *st = nm_v2_state(device);
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -221,6 +221,8 @@
+ extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf);
+ extern "C" const void *nm_v2_host_test_shared_desc_arena_ptr(id<MTLDevice> device);
+ extern "C" uint64_t nm_v2_host_test_table_pieces(id<MTLDevice> device, NSUInteger pieces);
++extern "C" BOOL nm_v2_host_test_texel_desc(id<MTLTexture> tex, uint32_t level, uint32_t outDwords[16]);
++extern "C" BOOL nm_v2_host_test_heap_texture(id<MTLDevice> device, uint64_t slot, uint32_t outDwords[16]);
+ extern "C" int32_t nm_v2_host_test_poll_device_status(id<MTLDevice> device, NmV2DeviceStatus *outStatus);
+ extern "C" int32_t nm_v2_host_test_set_kernel_status(id<MTLDevice> device, uint64_t faults, uint64_t suspends);
+ extern "C" int32_t nm_v2_host_test_lose_next_submit(id<MTLDevice> device);
+@@ -6354,6 +6356,56 @@
+     fprintf(stdout, "PASS: mipmaps of a cube or 3D texture, or of a view, land in their own levels\n");
+ }
+ 
++// A store has no level and finds no face, so a texture has more descriptions than its own: each like that of a view from that level on, a cube's as an array.
++// The heap behind argument buffers has them after the texture's own, where the shader looks for them, and they go back in one piece.
++static void test_texels_have_descriptions_of_their_own(id<MTLDevice> dev) {
++    struct Case { MTLTextureType type; NSUInteger slices, depth; MTLTextureUsage usage; uint32_t behind; } cases[] = {
++        {MTLTextureTypeCube, 6, 1, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, 4}, {MTLTextureTypeCubeArray, 12, 1, MTLTextureUsageShaderRead, 1},
++        {MTLTextureType2D, 1, 1, MTLTextureUsageShaderWrite, 3},                               {MTLTextureType2DArray, 5, 1, MTLTextureUsageUnknown, 3},
++        {MTLTextureType3D, 1, 9, MTLTextureUsageShaderWrite, 3},                               {MTLTextureType2D, 1, 1, MTLTextureUsageShaderRead, 0}};
++    for (const Case &c : cases) {
++        MTLTextureDescriptor *d = [MTLTextureDescriptor new];
++        d.textureType = c.type;
++        d.pixelFormat = MTLPixelFormatRGBA16Float;
++        d.width = d.height = 100;
++        d.depth = c.depth;
++        d.mipmapLevelCount = 4;
++        const BOOL cube = c.type == MTLTextureTypeCube || c.type == MTLTextureTypeCubeArray;
++        d.arrayLength = cube ? c.slices / 6 : c.slices;
++        d.usage = c.usage;
++        d.storageMode = MTLStorageModePrivate;
++        uint64_t slot = 0u;
++        @autoreleasepool {
++            id<MTLTexture> t = [dev newTextureWithDescriptor:d];
++            assert(t != nil);
++            slot = t.gpuResourceID._impl;
++            uint32_t own[16], there[16], want[16];
++            assert(slot != 0u && slot < 65536u && nm_v2_host_test_texture_pack_a740_desc(t, own));
++            assert(nm_v2_host_test_heap_texture(dev, slot, there) && memcmp(own, there, 64) == 0);
++            for (uint32_t twice = 0; twice < 2u; ++twice) {
++                for (uint32_t level = 0; level < 4u; ++level) {
++                    id<MTLTexture> v = [t newTextureViewWithPixelFormat:d.pixelFormat textureType:cube ? MTLTextureType2DArray : c.type
++                                                                 levels:NSMakeRange(level, 4u - level) slices:NSMakeRange(0, c.slices)];
++                    assert(v != nil && nm_v2_host_test_texture_pack_a740_desc(v, want));
++                    assert(nm_v2_host_test_texel_desc(t, level, there) && memcmp(want, there, 64) == 0);
++                    assert((memcmp(own, there, 64) == 0) == (level == 0u && !cube));
++                    const uint32_t behind = level + (cube ? 1u : 0u);
++                    if (behind == 0u || behind > c.behind) continue;
++                    assert(nm_v2_host_test_heap_texture(dev, slot + behind, there) && memcmp(want, there, 64) == 0);
++                }
++            }
++            assert(!nm_v2_host_test_texel_desc(t, 4u, there));
++        }
++        @autoreleasepool {
++            // The same piece again for the next one like it, whole.
++            id<MTLTexture> next = [dev newTextureWithDescriptor:d], other = [dev newTextureWithDescriptor:d];
++            const uint64_t a = next.gpuResourceID._impl, b = other.gpuResourceID._impl;
++            assert(a == slot && (b > a + c.behind || b + c.behind < a));
++        }
++    }
++    fprintf(stdout, "PASS: a level alone and a cube's faces have descriptions of their own, behind the texture's in the heap\n");
++}
++
+ // A copy between slices and levels of two linear textures is GPU work of the command buffer it is in: done by the CPU it
+ // would split the command buffer and have the submission wait for all GPU work before it.
+ static void test_linear_level_copies_stay_on_the_gpu(id<MTLDevice> dev) {
+@@ -7802,6 +7854,7 @@
+         NMV2_RUN_TEST(test_linear_level_copies_stay_on_the_gpu, dev);
+         NMV2_RUN_TEST(test_copies_past_an_edge, dev);
+     NMV2_RUN_TEST(test_mipmaps_of_a_view_land_in_its_texture, dev);
++    NMV2_RUN_TEST(test_texels_have_descriptions_of_their_own, dev);
+         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
+         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
+         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);

@@ -46,7 +46,7 @@ This repo puts **macOS** on it.
 
 ## 🚦 What works, what doesn't
 
-Last update: 30 December 2026.
+Last update: 1 January 2027.
 
 ✅ works, by hand or in a test on the tablet
 🟡 works with a catch, or not fully checked yet
@@ -64,7 +64,7 @@ Last update: 30 December 2026.
 | ✅ | Date, time, About This Mac | |
 | ✅ | Activity Monitor with graphics load, temperatures | Graphics, both groups of cores, battery |
 | 🟡 | Memory | macOS gets 12.98 GiB of the 16 |
-| 🟡 | Apple Account | Works for the port's first author, not checked on mine |
+| 🟡 | Apple Account | Signed in on mine, and the App Store installs programs. Apple Arcade games end themselves at the start |
 | ❌ | macOS updates | NEVER install one. An image fits exactly one macOS build |
 
 ### Screen and graphics
@@ -76,7 +76,7 @@ Last update: 30 December 2026.
 | ✅ | Refresh rate | 60, 90, 120 and 165 Hz, all four used by hand |
 | ✅ | Metal on the Adreno 840 | Safari, Chrome, [Lumide](https://lumide.dev). WebGL: 96 of 96 drawing tests right. Antialiasing works, 630 of 630 cases |
 | ✅ | OpenGL | The graphics chip draws it. All 18 drawing tests are right |
-| 🟡 | Games | A 3D game made with Flutter runs at 90 to 95 frames per second in full quality, SuperTuxKart (OpenGL) at 87. Steam and the big engines are next |
+| 🟡 | Games | A 3D game made with Flutter runs at 90 to 95 frames per second in full quality, SuperTuxKart (OpenGL) at 87. 29 of 30 of Godot 4's own demos look as on a Mac. Steam and the other big engines are next |
 | ✅ | Recovery from a graphics hang | The desktop and all programs stay |
 | 🟡 | Special graphics programs | Mesh shaders, tessellation and indirect command buffers are missing |
 | 🟡 | HDR films | They play. Whether the colours are right is not judged yet |

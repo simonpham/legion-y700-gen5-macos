@@ -8,6 +8,7 @@
 //
 // A failure is logged, the radio is switched off and the thread ends or sleeps for good: nothing here stops macOS on purpose.
 #include "BaldurWifiInternal.h"
+#include "LinkOff.h"
 #include "AwdlTrace.h"
 #include "BaldurWcnPower.h"
 #include "../BaldurPlatform/Away.h"
@@ -644,7 +645,7 @@ int sleepKeepSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *requ
 {
     uint32_t wanted;
     int changed;
-    const int error = baldur_switch::number(oid, request, __atomic_load_n(&gSleepKeep, __ATOMIC_ACQUIRE), 0, 7, &wanted, &changed);
+    const int error = baldur_switch::number(oid, request, __atomic_load_n(&gSleepKeep, __ATOMIC_ACQUIRE), 0, baldur_link::AllKeeps, &wanted, &changed);
     if (!error && changed) __atomic_store_n(&gSleepKeep, wanted, __ATOMIC_RELEASE);
     return error;
 }
@@ -738,7 +739,7 @@ void housekeeping(uint64_t now)
             baldur_switch::publish(gSleepModeOid, "baldur_wifi_sleep", sleepModeSysctl, "in a sleep of the tablet the radio is 0 not told, 1 at rest and still joined, 2 off",
                                    baldur_switch::Who::Screen);
             if (uint32_t lab = 0; PE_parse_boot_argn("baldur-sleep-lab", &lab, sizeof lab) && lab == 1)
-                baldur_switch::publish(gSleepKeepOid, "baldur_wifi_keep", sleepKeepSysctl, "when the radio goes off: 1 its way to the memory stays, 2 the clocks of that way, 4 the chip",
+                baldur_switch::publish(gSleepKeepOid, "baldur_wifi_keep", sleepKeepSysctl, "when the radio goes off: 1 its way to the memory stays, 2 the clocks of that way, 4 the chip; 8 its power domains go too; 16 the chip in D0 instead of D3hot; 32 the link gets 100 ms to rest",
                                        baldur_switch::Who::Screen);
             baldur_switch::publish(gLoseOid, "baldur_wifi_lose", loseSysctl, "1: lose the supplicant's session, to test that Wi-Fi comes back",
                                    baldur_switch::Who::Screen);

@@ -1,10 +1,14 @@
 // mklib IN.metal OUT.metallib: the system's own Metal compiler (no toolchain needed), and the library's bytes as the driver gets them.
 // mklib WORDS.txt FOLDER/: many small shaders, separated by lines "//// NAME" (words.py): one library each, FOLDER/NAME.metallib; says which ones Apple's compiler refuses.
+// MKLIB_INVARIANT=1: with MTLCompileOptions.preserveInvariance, which makes [[position, invariant]] a promise.
+// MKLIB_MATH=0|1|2: safe, relaxed or fast math (without it: fast, as for programs that ask for nothing).
 #import <Metal/Metal.h>
 #import <objc/message.h>
 static NSData *bytes(id<MTLDevice> d, NSString *source, NSError **e)
 {
     MTLCompileOptions *o = [MTLCompileOptions new]; o.libraryType = MTLLibraryTypeExecutable;
+    o.preserveInvariance = getenv("MKLIB_INVARIANT") != NULL;
+    if (getenv("MKLIB_MATH")) o.mathMode = (MTLMathMode)atoi(getenv("MKLIB_MATH"));
     id<MTLLibrary> l = [d newLibraryWithSource:source options:o error:e];
     const SEL s = NSSelectorFromString(@"libraryDataContents");
     id r = [l respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(l, s) : nil;

@@ -37,6 +37,7 @@ extern const uint32_t baldur_touch_fw_len;
 }
 #include "BaldurTouchBoard.h"
 #include "../BaldurQcom/ClockVotes.h"
+#include "../BaldurQcom/PlainIo.h"
 #include "BaldurGpiSpi.h"
 #include "BaldurHidDevice.h"
 #include "TouchHid.h"
@@ -94,12 +95,8 @@ struct Touch {
 };
 Touch *gT = nullptr;
 
-uint32_t rd32(uintptr_t base, uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(base + off); }
-void wr32(uintptr_t base, uint32_t off, uint32_t v)
-{
-    *reinterpret_cast<volatile uint32_t *>(base + off) = v;
-    __asm__ volatile("dsb sy" ::: "memory");
-}
+uint32_t rd32(uintptr_t base, uint32_t off) { return baldur_io::load32(base + off); }
+void wr32(uintptr_t base, uint32_t off, uint32_t v) { baldur_io::store32(base + off, v); }
 bool mapRegion(Region &r, uint64_t pa, uint64_t bytes)
 {
     IODeviceMemory *m = IODeviceMemory::withRange(pa, bytes);

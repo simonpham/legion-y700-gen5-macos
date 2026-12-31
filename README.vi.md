@@ -48,7 +48,7 @@ Docs hiện chỉ có tiếng Anh.
 
 ## 🚦 Cái nào chạy, cái nào chưa
 
-Cập nhật: 30/12/2026.
+Cập nhật: 01/01/2027.
 
 ✅ chạy tốt, đã dùng thật hoặc đã test trên máy
 🟡 chạy được nhưng còn hạn chế, hoặc chưa test kỹ
@@ -66,7 +66,7 @@ Cập nhật: 30/12/2026.
 | ✅ | Ngày giờ, About This Mac | |
 | ✅ | Activity Monitor hiện tải GPU, nhiệt độ | GPU, hai cụm nhân CPU, pin |
 | 🟡 | RAM | macOS nhận 12,98 GiB trên 16 |
-| 🟡 | Apple Account (Apple ID) | Máy của tác giả bản port gốc đăng nhập được, máy mình chưa test |
+| 🟡 | Apple Account (Apple ID) | Máy mình đăng nhập được, App Store cài app bình thường. Game Apple Arcade thì mở lên là tự thoát |
 | ❌ | Update macOS | ĐỪNG update. Mỗi image chỉ dùng được với đúng một bản build macOS |
 
 ### Màn hình và đồ họa
@@ -78,7 +78,7 @@ Cập nhật: 30/12/2026.
 | ✅ | Tần số quét | 60, 90, 120 và 165 Hz, mình đã dùng cả bốn mức |
 | ✅ | Metal trên Adreno 840 | Safari, Chrome, [Lumide](https://lumide.dev). WebGL: qua 96/96 bài test. Khử răng cưa (MSAA) chạy đúng 630/630 trường hợp |
 | ✅ | OpenGL | Render bằng GPU, qua đủ 18 bài test |
-| 🟡 | Chơi game | Một game 3D viết bằng Flutter chạy 90-95 FPS ở chất lượng cao nhất, SuperTuxKart (OpenGL) chạy 87 FPS. Tiếp theo là Steam và các engine lớn |
+| 🟡 | Chơi game | Một game 3D viết bằng Flutter chạy 90-95 FPS ở chất lượng cao nhất, SuperTuxKart (OpenGL) chạy 87 FPS. 29/30 demo chính thức của Godot 4 lên hình giống trên Mac. Tiếp theo là Steam và các engine lớn khác |
 | ✅ | Tự phục hồi khi GPU bị treo | Desktop và app đang mở vẫn còn nguyên |
 | 🟡 | Tính năng đồ họa nâng cao | Chưa có mesh shader, tessellation và indirect command buffer |
 | 🟡 | Phim HDR | Xem được. Màu chuẩn chưa thì mình chưa đánh giá |

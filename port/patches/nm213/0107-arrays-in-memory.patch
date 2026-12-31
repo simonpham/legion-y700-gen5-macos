@@ -1,0 +1,132 @@
+Programs too large with their arrays as branches are compiled with the arrays in memory
+
+A local array indexed at run time becomes a branch for each of its elements (up to 128) at every access. Measured on an Adreno 840 that is
+4 to 170 times faster than the thread's own memory, so it stays the rule. But it multiplies: four accesses to 128 elements in a large
+program passed what the register allocator may take, and the program was refused, one of Apple's neural network kernels
+(MPSRNNLSTMRecursion) among them. Such a program is now compiled a second time with its arrays of more than 64 bytes in memory.
+
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -495,9 +495,9 @@
+ }
+ 
+ bool nm_shader_has_loop(nir_shader *nir);
+-bool optimize_frontend_nir(nir_shader *nir, bool unroll, std::string &budget_err);
++bool optimize_frontend_nir(nir_shader *nir, bool unroll, bool arrays_in_memory, std::string &budget_err);
+ 
+-bool run_frontend_nir_passes(nir_shader *&nir, std::string &budget_err) {
++bool run_frontend_nir_passes(nir_shader *&nir, bool arrays_in_memory, std::string &budget_err) {
+     promote_readonly_ssbo_can_reorder(nir);
+     mark_readonly_global_loads(nir);
+     nir_lower_global_vars_to_local(nir);
+@@ -528,19 +528,19 @@
+     // Unrolled loops can make a program too large for ir3, above all with arrays that are indexed at run time. It is
+     // slower with its loops, but it runs.
+     nir_shader *with_loops = nm_shader_has_loop(nir) ? nir_shader_clone(nullptr, nir) : nullptr;
+-    bool ok = optimize_frontend_nir(nir, true, budget_err);
++    bool ok = optimize_frontend_nir(nir, true, arrays_in_memory, budget_err);
+     if (!ok && with_loops) {
+         ralloc_free(nir);
+         nir = with_loops;
+         with_loops = nullptr;
+         budget_err.clear();
+-        ok = optimize_frontend_nir(nir, false, budget_err);
++        ok = optimize_frontend_nir(nir, false, arrays_in_memory, budget_err);
+     }
+     if (with_loops) ralloc_free(with_loops);
+     return ok;
+ }
+ 
+-bool optimize_frontend_nir(nir_shader *nir, bool unroll, std::string &budget_err) {
++bool optimize_frontend_nir(nir_shader *nir, bool unroll, bool arrays_in_memory, std::string &budget_err) {
+     nir_opt_peephole_select_options peephole_opts{};
+     peephole_opts.limit = 16;
+     peephole_opts.indirect_load_ok = true;
+@@ -602,7 +602,8 @@
+     // Lower any remaining runtime-indexed local arrays (up to 128 elements) to if-else trees so
+     // ir3_finalize_nir never lowers them to relative GPR (`r<a0.x + K>`) accesses.
+     if (!exec_list_is_empty(&nir_shader_get_entrypoint(nir)->locals)) {
+-        if (nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, 128)) {
++        const bool in_memory = arrays_in_memory && nir_lower_vars_to_scratch(nir, 64, glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
++        if (nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, 128) || in_memory) {
+             nir_opt_deref(nir);
+             nir_opt_copy_prop_vars(nir);
+             nir_opt_dead_write_vars(nir);
+@@ -1017,12 +1018,12 @@
+ } // namespace
+ #endif
+ 
+-LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+-                                        uint32_t chip_id,
+-                                        const AirModule &mod,
+-                                        const AirEntryPointMeta &entry,
+-                                        const LoweringOptions &opts,
+-                                        void *mesa_ir3_safe_compiler) {
++static LoweringResult compile_entry_once(void *mesa_ir3_compiler,
++                                         uint32_t chip_id,
++                                         const AirModule &mod,
++                                         const AirEntryPointMeta &entry,
++                                         const LoweringOptions &opts,
++                                         void *mesa_ir3_safe_compiler) {
+     LoweringResult res;
+ #ifndef NM_AIR_HAS_MESA
+     (void)mesa_ir3_compiler;
+@@ -1070,10 +1071,11 @@
+     nir_validate_shader(nir, "air-to-nir raw");
+ #endif
+     std::string budget_err;
+-    if (!run_frontend_nir_passes(nir, budget_err)) {
++    if (!run_frontend_nir_passes(nir, opts.arrays_in_memory, budget_err)) {
+         ralloc_free(nir);
+         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+         res.error_detail = std::move(budget_err);
++        res.too_large = true;
+         return res;
+     }
+     if (needs_place(kLargeOptimizedInstrs)) return res;
+@@ -1191,6 +1193,7 @@
+         ralloc_free(nir);
+         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+         res.error_detail = std::move(spill_budget_err);
++        res.too_large = true;
+         return res;
+     }
+ 
+@@ -1891,4 +1894,19 @@
+ #endif
+ }
+ 
++// A local array indexed at run time becomes branches, one for each element at every access. On an Adreno 840 that is 4 to 170 times faster than the thread's own
++// memory, but a large program with large arrays grows past what the compiler takes: only then it is compiled again, with its arrays of more than 64 bytes in memory.
++LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
++                                        uint32_t chip_id,
++                                        const AirModule &mod,
++                                        const AirEntryPointMeta &entry,
++                                        const LoweringOptions &opts,
++                                        void *mesa_ir3_safe_compiler) {
++    LoweringResult res = compile_entry_once(mesa_ir3_compiler, chip_id, mod, entry, opts, mesa_ir3_safe_compiler);
++    if (!res.too_large || opts.arrays_in_memory) return res;
++    LoweringOptions in_memory = opts;
++    in_memory.arrays_in_memory = true;
++    return compile_entry_once(mesa_ir3_compiler, chip_id, mod, entry, in_memory, mesa_ir3_safe_compiler);
++}
++
+ } // namespace nm::air
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -53,6 +53,7 @@
+     bool capture_disasm = false;
+     bool safe_constlen = false; // ir3_shader_key.safe_constlen (NM_AIR_FLAG_SAFE_CONSTLEN)
+     bool binning_pass = false;  // VS: ir3_shader_get_variant(..., binning_pass=true) (NM_AIR_FLAG_BINNING_PASS)
++    bool arrays_in_memory = false;  // local arrays of more than 64 bytes that are indexed at run time stay in memory instead of becoming branches
+     uint32_t raster_sample_count = 1u;
+     uint32_t local_size_override[3] = {0, 0, 0};
+     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
+@@ -127,6 +128,7 @@
+ struct LoweringResult {
+     NmAirStatus status = NM_AIR_OK;
+     bool no_place = false; // LoweringOptions::large_gate had no place: nothing was compiled and nothing is held
++    bool too_large = false; // more blocks and values than the register allocator can take
+     std::string error_detail;
+     std::string nir_text;
+     std::string disasm_text;

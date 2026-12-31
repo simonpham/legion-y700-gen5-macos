@@ -24,3 +24,12 @@ static inline void panic_record(const struct panic_medium *m, const uint8_t *tex
   } while (left);
   m->sync();
 }
+
+// Before anything else is asked that may stand still itself (registers of a chip that hangs, the stacks of cores that go on): only the newest piece and the
+// header. panic_record follows with all of it; until then this is what a restart leaves. TEXT may only grow in between, what is there must not move.
+static inline void panic_record_first(const struct panic_medium *m, const uint8_t *text, uint32_t bytes, uint32_t first, const void *header) {
+  const uint32_t all = (bytes + PanicBlock - 1) / PanicBlock, n = all < PanicPiece ? all : PanicPiece;
+  if (n) m->write(first + all - n, n, text + (uint64_t)(all - n) * PanicBlock);
+  m->write(0, 1, header);
+  m->sync();
+}

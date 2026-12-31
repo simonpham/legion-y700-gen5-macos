@@ -3419,6 +3419,14 @@ static uint32_t boot_log_stacks(char *out, uint32_t cap) {
   return n;
 }
 
+static const void *boot_log_panic_header(const struct boot_log_header *live, uint32_t bytes) {
+  static uint8_t block[LogBlock] __attribute__((aligned(LogBlock)));
+  _Static_assert((int)PanicBlock == (int)LogBlock, "one size of a block");
+  struct boot_log_header h = *live;
+  h.msg_bytes = bytes; h.msg_mode = 0; h.rounds++; h.state = 5;     // the linear form
+  memcpy(block, &h, sizeof h);
+  return block;
+}
 // Called by the panic screen (scripts/xnu-panic-screen.c) once the message is in boot_progress_panic_text, with interrupts masked and the
 // other CPUs still running: the message buffer with the panic text appended, then a header (state 5) that makes it visible, written
 // through NativeUfs's panic path. Only the first call writes; a panic before the writer opened its window writes nothing.
@@ -3429,8 +3437,17 @@ void boot_log_panic_flush(void) {
   if (done || !live || !boot_log_panic_buffer || !&native_ufs_log_panic || !native_ufs_log_panic()) return;
   done = 1;
   boot_log_panicked = 1;
+  const struct panic_medium medium = {native_ufs_log_write, native_ufs_log_sync};
   uint32_t n = copy_msgbuf(boot_log_panic_buffer);
   const uint32_t cap = LogMsgBlocks * LogBlock;
+  // The oldest lines make room for all that follows, once: what has been written must not move again.
+  enum {MessageRoom = 260 + 2048 + 16, DriversRoom = 40960, StacksRoom = 12288 /* every core twice, 28 addresses each */, HciRoom = 16384,
+        Room = MessageRoom + DriversRoom + StacksRoom + HciRoom};
+  if (n > cap - Room) {
+    const uint32_t drop = n - (cap - Room);
+    memmove(boot_log_panic_buffer, boot_log_panic_buffer + drop, n - drop);
+    n -= drop;
+  }
   // The writer's state at the panic, always, and a marker when the panic screen left no text (run68 ended in this flush with none):
   // the round in progress (0 = between rounds), how long it had run and the step it was in.
   {
@@ -3450,58 +3467,36 @@ void boot_log_panic_flush(void) {
                              &boot_progress_panic_text && boot_progress_panic_text[0] ? "" : "\n[panic] (the panic screen left no text)");
     if (len > 0) {
       const uint32_t l = (uint32_t)len < sizeof line ? (uint32_t)len : (uint32_t)sizeof line - 1;
-      if (n > cap - l - 2100) {const uint32_t drop = n - (cap - l - 2100); memmove(boot_log_panic_buffer, boot_log_panic_buffer + drop, n - drop); n -= drop;}
       memcpy(boot_log_panic_buffer + n, line, l);
       n += l;
     }
   }
   if (&boot_progress_panic_text && boot_progress_panic_text[0]) {
     uint32_t len = (uint32_t)strnlen(boot_progress_panic_text, 2048);
-    if (n > cap - len - 10) {   // a full buffer gives up its oldest lines to the panic text
-      const uint32_t drop = n - (cap - len - 10);
-      memmove(boot_log_panic_buffer, boot_log_panic_buffer + drop, n - drop);
-      n -= drop;
-    }
     memcpy(boot_log_panic_buffer + n, "\n[panic] ", 9);
     memcpy(boot_log_panic_buffer + n + 9, boot_progress_panic_text, len);
     n += 9 + len;
     boot_log_panic_buffer[n++] = '\n';
   }
+  // On 30 December 2026 the tablet stood still a second time as in log 134, and the record of the panic, if there was one, never came: it was written after
+  // all that follows here, and that reads registers and the stacks of cores which may be the reason.
+  panic_record_first(&medium, boot_log_panic_buffer, n, LogMsgFirst, boot_log_panic_header(live, n));
   // baldur: what the drivers did last and who called the code that failed. Behind the message, so that neither can cost it.
   if (&baldur_trail_text) {
-    enum {StacksRoom = 12288};                              // every core twice, 28 addresses each
-    const uint32_t reserve = 40960 + StacksRoom;
-    if (n > cap - reserve) {
-      const uint32_t drop = n - (cap - reserve);
-      memmove(boot_log_panic_buffer, boot_log_panic_buffer + drop, n - drop);
-      n -= drop;
-    }
     uint64_t hz = 0;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
-    n += (uint32_t)baldur_trail_text(boot_log_failed_at ? boot_log_failed_at : log_ticks(), hz ? hz : 19200000, (char *)boot_log_panic_buffer + n, reserve - StacksRoom - 2000);
+    n += (uint32_t)baldur_trail_text(boot_log_failed_at ? boot_log_failed_at : log_ticks(), hz ? hz : 19200000, (char *)boot_log_panic_buffer + n, DriversRoom - 2000);
     if (&armcpu_core_taken) n += (uint32_t)baldur_trail_cores(armcpu_core_taken, 8, boot_log_failed_at ? boot_log_failed_at : log_ticks(), hz ? hz : 19200000, (char *)boot_log_panic_buffer + n, 480);
     if (&baldur_trail_registers) n += (uint32_t)baldur_trail_registers(boot_log_failed_at ? boot_log_failed_at : log_ticks(), hz ? hz : 19200000, (char *)boot_log_panic_buffer + n, 520);
     if (&baldur_trail_firmware) n += (uint32_t)baldur_trail_firmware(boot_log_failed_at ? boot_log_failed_at : log_ticks(), hz ? hz : 19200000, (char *)boot_log_panic_buffer + n, 400);
     if (boot_log_failed_frame) n += (uint32_t)baldur_trail_callers(boot_log_failed_frame, boot_log_read_frame, (char *)boot_log_panic_buffer + n, 500);
     if (&baldur_trail_stack && &baldur_core_stacks) n += boot_log_stacks((char *)boot_log_panic_buffer + n, StacksRoom);
   }
-  struct boot_log_header h = *live;
   if (boot_log_hci_on && &sheng_bluetooth_hci_dump) {
-    const uint32_t reserve = 16384;
-    if (n > cap - reserve) {
-      const uint32_t drop = n - (cap - reserve);
-      memmove(boot_log_panic_buffer, boot_log_panic_buffer + drop, n - drop);
-      n -= drop;
-    }
     uint64_t cursor = UINT64_MAX;
     n += (uint32_t)sheng_bluetooth_hci_dump((char *)boot_log_panic_buffer + n, cap - n, &cursor);
   }
-  h.msg_bytes = n; h.msg_mode = 0; h.rounds++; h.state = 5;   // the linear form
-  _Static_assert((int)PanicBlock == (int)LogBlock, "one size of a block");
-  static uint8_t header[LogBlock] __attribute__((aligned(LogBlock)));
-  memcpy(header, &h, sizeof h);
-  const struct panic_medium medium = {native_ufs_log_write, native_ufs_log_sync};
-  panic_record(&medium, boot_log_panic_buffer, n, LogMsgFirst, header);
+  panic_record(&medium, boot_log_panic_buffer, n, LogMsgFirst, boot_log_panic_header(live, n));
 }
 
 // baldur: with baldur-lab=<s> (nobody is at the tablet) and baldur-hang=2 (a crash restarts it) a panic ends here, by the firmware call and nothing else.

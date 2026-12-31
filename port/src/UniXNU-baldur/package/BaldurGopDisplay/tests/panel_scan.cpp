@@ -181,8 +181,25 @@ static struct Controller {
     uint32_t link[2] = {424, 424}, torn = 0;                        // clocks of a line as each link has them, looks at which its engine sent others
     uint32_t first = ~0u, left = ~0u;                               // the lines before and after the moment a change was handed over, the fewest
 
+    bool off = false;                                               // the display's power, and how often it went
+    uint32_t offs = 0;
+    void power()                                                    // with it goes everything that was set; the port to the memory stops when it is told
+    {
+        reg(kPort, 0x20c) = reg(kPort, 0x208) & 1;
+        const uint32_t now = reg(kDispCc, 0x9000);
+        if ((now & 1) && !off) {
+            if (runs(0x8010) || runs(0x8044) || !(reg(kPort, 0x208) & 1)) ++wrong;
+            memset(gController, 0, kMdpBytes);
+            for (const uint64_t at : {kDsi[0], kDsi[1], kDsiPhy[0], kDsiPhy[1], kPort}) memset(region(at), 0, 0x1000);
+            ++offs;
+        }
+        off = now & 1;
+        if (turnsInto(kDispCc, 0x9000, now, (now & 0x7fffffff) | uint32_t(!off) << 31)) reg(kDispCc, 0x9004) = off ? 1u << 15 : 1u << 16;
+    }
+
     void clocks()                                                   // follow their switches; the controller's registers go and come with its own
     {
+        power();
         for (const uint32_t clock : kLinkClocks) follow(clock);
         for (const uint32_t clock : kOwnClocks) follow(clock);
         for (uint32_t side = 0; side < 2; ++side) {                 // the transmitters: their reference, and the clock generator in the first one
@@ -202,7 +219,9 @@ static struct Controller {
 
     void start()
     {
-        ml_io_map(kDispCc, 0x9000);
+        ml_io_map(kDispCc, 0xc000);
+        ml_io_map(kPort, 0x1000);
+        reg(kDispCc, 0x9000) = 1u << 31, reg(kDispCc, 0x9004) = 1u << 16;
         origin.start();
         for (const uint32_t clock : kLinkClocks) reg(kDispCc, clock) = 1;
         for (const uint32_t clock : kOwnClocks) reg(kDispCc, clock) = 1;
@@ -334,7 +353,7 @@ static void begin(const char *name)
     gCase = name;
     mapController();
     for (const uint64_t dsi : kDsi) ml_io_map(dsi, 0x1000);
-    ml_io_map(kDispCc, 0x9000);
+    ml_io_map(kDispCc, 0xc000);
     controller.start();
     baldur_scan_start(kBoot, kPitch, 3040, &service);
 }
@@ -750,6 +769,39 @@ static void sleeping()                                              // the panel
     }
 }
 
+static void powerless()                                             // the display's whole power off and on: pictures as before, although it forgot everything
+{
+    arguments["baldur-modes"] = 1, arguments["baldur-panelsleep"] = 5, arguments["baldur-night"] = 2;
+    begin("powerless");
+    uint32_t depth = kDomain;
+    CHECK(baldur_panel_depth(&depth, true) && gDepth == kDomain && !gHardware.kept);
+    for (uint32_t round = 0; round < 4; ++round) {
+        (void)baldur_panel_white(round & 1);
+        (void)baldur_panel_lit(false);
+        testSkew += 2100000000;
+        CHECK(within(1500, [] { return controller.off && gSleep.depth == kDomain; }) && controller.offs == round + (round == 3) + 1);
+        CHECK(!runs(0x8010) && origin.sleeps() && !mdp(kEngine[0] + kIntfOffset[kIntfPeriod]));
+        if (round == 2) {                                           // a monitor comes and goes meanwhile
+            baldur_controller_use(true);
+            CHECK(!controller.off && runs(0x8010) && !runs(0x8044) && !mdp(kEngine[0]) && mdp(kEngine[0] + kIntfOffset[kIntfPeriod]) && !(reg(kPort, 0x208) & 1));
+            baldur_controller_use(false);
+            CHECK(baldur_panel_depth(&depth, true) && within(500, [] { return controller.off && gSleep.depth == kDomain; }));
+        }
+        CHECK(baldur_scan_begin());
+        const uint32_t newest = baldur_scan_address(), shows = gShows;
+        baldur_scan_end(true);
+        CHECK(!baldur_panel_lit(true));
+        for (uint32_t n = 0; n < 1000 && gShows == shows; ++n) IOSleep(1);
+        CHECK(gShows == shows + 1 && !controller.off && !gSleep.depth && gSleep.power().lost && !gSleep.power().stubborn && !gSleep.power().others);
+        CHECK(within(700, [] { return near(controller.milliHertz(), 165000, 1); }) && mdp(kCtl + kCtlEngines) == kEngines);
+        CHECK(newest && mdp(kFetchers[0].at + kRec0 + kShowing) == newest && mdp(kFetchers[1].at + kRec0 + kShowing) == newest + 952 * 4);
+        if (gWhiteOk) CHECK((get(kDspp[0] + kPcc) & 1) == (round & 1));
+        IOSleep(600);
+        CHECK(!gElsewhere && !gShowsWrong && !gTouchWrong);
+    }
+    CHECK(!gSleep.failures && !controller.wrong && !origin.wrong && origin.full());
+}
+
 static void restless()                                              // it does not fall asleep, and a rate chosen while it does
 {
     arguments["baldur-modes"] = 1, arguments["baldur-panelsleep"] = 5;
@@ -811,7 +863,7 @@ static void restless()                                              // it does n
 int main(int count, char **)
 {
     verbose = count > 1;
-    void (*const all[])() = {single, choices, slowing, motionOnly, refused, slowStart, lower, elsewhere, asFound, unknown, crowd, sleeping, restless, movedByUs, movedByOthers, movedFaults};
+    void (*const all[])() = {single, choices, slowing, motionOnly, refused, slowStart, lower, elsewhere, asFound, unknown, crowd, sleeping, powerless, restless, movedByUs, movedByOthers, movedFaults};
     bool good = true;
     for (void (*one)() : all) {
         int result = 2;

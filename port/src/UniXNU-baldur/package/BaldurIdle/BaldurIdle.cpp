@@ -95,7 +95,7 @@ Times gTimes;
 uint64_t gHz;
 uint32_t gBoot, gTop, gAb;
 volatile uint32_t gGpu;
-bool gOsi;
+bool gOsi, gMayOsi;
 volatile uint32_t gLevel, gHolds, gWaiting[2];
 volatile uint64_t gTouched;
 volatile bool gPanelTold;           // baldur_idle_panel is called, the panel need not be looked at
@@ -583,10 +583,9 @@ bool startIdle()
         LOG("level 4 resets this tablet at random under Linux and saved nothing there: baldur-cpuidle-cluster=1 is needed too. Level 3 instead");
         gBoot = 3;
     }
-    uint32_t deep = 0;                   // BaldurSleep.cpp's: only a system sleep goes that far, these idles stay as they are
-    (void)PE_parse_boot_argn("baldur-sleep-deep", &deep, sizeof deep);
-    if (gBoot == 4 || deep) {            // before any core has used CPU_SUSPEND, as PSCI wants it
-        const int32_t answer = suspendable & 1 && !mode ? int32_t(smc(kPsciSuspendMode, 1)) : kNotSupported;
+    gMayOsi = suspendable & 1 && !mode;
+    if (gBoot == 4) {                    // before any core has used CPU_SUSPEND, as PSCI wants it
+        const int32_t answer = gMayOsi ? int32_t(smc(kPsciSuspendMode, 1)) : kNotSupported;
         gOsi = !answer;
         LOG("the OS coordinates the cluster's state: %d%s", answer, gOsi ? "" : ", so there is none");
         if (!gOsi && gBoot == 4) gBoot = 3;
@@ -653,7 +652,24 @@ bool baldur_idle_times(unsigned long long idle[8], unsigned long long *now, unsi
     return true;
 }
 unsigned baldur_idle_level(void) { return gLevel; }
-bool baldur_idle_system_coordinates(void) { return gOsi; }
+bool baldur_idle_may_coordinate(void) { return gMayOsi; }
+bool baldur_idle_coordinate(bool ours)
+{
+    if (ours == gOsi) return true;
+    if (!gMayOsi || (!ours && gBoot == 4)) return false;
+    struct : Others {
+        uint64_t now() const { return counter(); }
+        void pause() const { IOSleep(1); }
+    } board;
+    baldur_idle_hold(true);
+    const uint32_t in = stillIn(board, kCores, 100);
+    const int32_t answer = in ? kDenied : int32_t(smc(kPsciSuspendMode, ours));
+    if (!answer) gOsi = ours;
+    baldur_idle_hold(false);
+    if (in) LOG("the cores' coordination stays as it was: cores %#x do not come out of their wait", in);
+    else if (answer) LOG("the firmware does not %s: %d", ours ? "leave the cores' coordination to us" : "take the cores' coordination back", answer);
+    return !answer;
+}
 int baldur_idle_power(void) { return batteryPower(); }
 
 void baldur_idle_hold(bool on)

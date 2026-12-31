@@ -61,7 +61,7 @@ KEEP = {f"_nw_wifi_{n}" for n in (
     "where power tx_packet tx_packet_ex link_state tx_reasons rx_state ring_state buffer_stats_get buffer_pool_configure "
     "buffer_pool_trim irq_mode irq_pending wait_ms poll set_platform control_transport_set control_attach control_detach "
     "control_receive control_writable control_stats_get awdl_set_events awdl_configure awdl_tx awdl_status_get awdl_set_chanseq "
-    "awdl_sleep_quiesce awdl_tx_action awdl_set_service_tlvs awdl_resend awdl_keep_slots awdl_early awdl_search awdl_priority awdl_rate awdl_tries awdl_trace power_save rest_request rest_state").split()} | {"_nw_awdl_diag_rxcfg", "_nw_awdl_bridge_notify_country"}
+    "awdl_sleep_quiesce awdl_tx_action awdl_set_service_tlvs awdl_resend awdl_keep_slots awdl_early awdl_search awdl_priority awdl_rate awdl_tries awdl_trace power_save link_kind rest_request rest_state").split()} | {"_nw_awdl_diag_rxcfg", "_nw_awdl_bridge_notify_country"}
 
 
 def digest(path: Path) -> str:

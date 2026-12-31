@@ -41,6 +41,8 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include <stdarg.h>
+#include "../BaldurQcom/PlainIo.h"
+#include "DarkRest.h"
 #include "GpuClock.h"
 #include "GpuUse.h"
 
@@ -95,6 +97,7 @@ volatile uint64_t native_adreno_fence_phys = 0;
 #include "../BaldurPlatform/BaldurSwitch.h"
 #include "BaldurGpuPower.h"
 #include "GpuKept.h"
+#include "GpuProgress.h"
 #include "BaldurGpuRecover.h"
 
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *, NativeAdrenoSubmit *, NativeAdrenoRing *, const NativeAdrenoRingClock *,
@@ -102,7 +105,8 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *, NativeAdrenoSubmit *
 extern "C" IOService *native_adreno_published_service();
 extern "C" void native_adreno_set_restart(NativeAdrenoRestart restart, void *cookie);
 // baldur: NativeAdrenoSubmit calls this before it writes a single word of the ring (the build script's patch).
-extern "C" {extern void (*native_adreno_board_wake)(void);}
+extern "C" {extern void (*native_adreno_board_job)(bool comes);}
+extern "C" {extern void (*native_adreno_board_counts)(bgh_counts *out);}     // NativeAdrenoSubmit's hang rule asks
 extern "C" void baldur_gpu_free_start(void);                  // GpuFree.cpp
 extern "C" void baldur_surface_lock_start(void);              // BaldurSurfaceWrites.inc
 extern "C" void baldur_gpu_calls_start(void);                 // GpuCalls.cpp
@@ -160,9 +164,9 @@ unsigned mapWindows(Window *windows, unsigned count) {
 int mmio(Window *windows, unsigned count, unsigned base, unsigned window, uint32_t offset, uint32_t *out, const uint32_t *in) {
     if (window >= count || !windows[window].va || offset + 4 > windows[window].length || (offset & 3)) return -1;
     iceland_gpu_stage = (base + window + 1) << 24 | offset | (in ? 1u << 23 : 0);
-    volatile uint32_t *reg = reinterpret_cast<volatile uint32_t *>(windows[window].va + offset);
-    if (in) { *reg = *in; __asm__ volatile("dsb sy" ::: "memory"); }
-    else *out = *reg;
+    const uintptr_t reg = windows[window].va + offset;
+    if (in) baldur_io::store32(reg, *in);
+    else *out = baldur_io::load32(reg);
     return 0;
 }
 int rd(void *, unsigned window, uint32_t offset, uint32_t *out) { return mmio(gWindows, IG_WINDOWS, 0, window, offset, out, nullptr); }
@@ -621,11 +625,10 @@ void mode5(ig_result &r) {
     m.ran = 1;
     Window &smmu = gSmmu;
     if (!mapOne(smmu, kIOMapInhibitCache)) { m.ctx_status = kIOReturnNoMemory; return; }
-    volatile uint32_t *s2cr = reinterpret_cast<volatile uint32_t *>(smmu.va + IG_SMMU_S2CR(kGmuSlot));
-    m.s2cr_before = *s2cr;
+    const uintptr_t s2cr = smmu.va + IG_SMMU_S2CR(kGmuSlot);
+    m.s2cr_before = baldur_io::load32(s2cr);
     if (((m.s2cr_before >> 16) & 3) != 2 && !(p.smr[kGmuSlot] & (1u << 31))) {
-        *s2cr = 0x20000;
-        __asm__ volatile("dsb sy" ::: "memory");
+        baldur_io::store32(s2cr, 0x20000);
         m.s2cr_fixed = 1;
     }
     m.ctx_status = NativeAdrenoGmuContextBringup(reinterpret_cast<volatile uint8_t *>(smmu.va), kSmmuWindow, kGmuBank, kGmuAsid,
@@ -721,6 +724,32 @@ void mode6() {
     grd(nullptr, IGM_WIN_GPU, IG_RBBM_GBIF_HALT, &m.gbif_halt);
 }
 
+// The chip's counters (GpuProgress.h).
+struct CountsPort {
+    uint32_t rd(uint32_t reg) { uint32_t v = 0xdeadbeef; (void)grd(nullptr, IGM_WIN_GPU, reg * 4, &v); return v; }
+    void wr(uint32_t reg, uint32_t value) { (void)gwr(nullptr, IGM_WIN_GPU, reg * 4, value); }
+    void aperture(unsigned pipe) { wr(A840_CP_APERTURE_CNTL_HOST, A840_APERTURE_PIPE(pipe)); }
+    // The vote alone is not enough: in a slumber nobody can take it, and then the controller must not be asked either.
+    bool powered() {
+        uint32_t pwr = 0;
+        return __atomic_load_n(&gPowerHeld, __ATOMIC_ACQUIRE) && !grd(nullptr, IGM_WIN_GMU, IGM_GMU(IGM_PWR_CLK_STATUS), &pwr) && !(pwr & 3u);
+    }
+    void order() { barrier(nullptr); }
+    void us(unsigned n) { IODelay(n); }
+};
+static_assert(baldur_gpu_progress::kOn == A840_RBBM_PERFCTR_CNTL && baldur_gpu_progress::kOnSlices == A840_RBBM_SLICE_PERFCTR_CNTL &&
+              baldur_gpu_progress::kDraws == A840_PIPE_BR);
+bool gCountsChosen;
+// The hang thread, every 500 ms while a job is on the chip.
+void boardCounts(bgh_counts *out) {
+    GxAccess gx;
+    CountsPort port;
+    baldur_gpu_progress::read(port, gCountsChosen, *out);
+    // gpuIrq takes away the bit of whatever fatal thing it saw; a start of the core puts them all back. 0: no interrupt is wanted at all.
+    const uint32_t mask = gIrqMaskActive;
+    out->rang = mask && !(mask & A840_INT_HANG_DETECT);
+}
+
 void mode7() {
     Mode7 &m = gM7;
     if (gM6.step != 9 || (gM6.pwr_after & 3)) return;
@@ -740,8 +769,8 @@ void mode7() {
     gpuWr64(A840_UCHE_WRITE_THRU_BASE, kUcheTrapBase);
     gpuWr64(A840_UCHE_CCHE_TRAP_BASE, kUcheTrapBase);
     gpuWr64(A840_UCHE_CCHE_WRITE_THRU_BASE, kUcheTrapBase);
-    gpuWr(A840_RBBM_PERFCTR_CNTL, 1);
-    gpuWr(A840_RBBM_SLICE_PERFCTR_CNTL, 1);
+    CountsPort counts;
+    gCountsChosen = baldur_gpu_progress::choose(counts);     // and switches them all on
     gpuWr(A840_CP_PERFCTR_CP_SEL(0), 1);
     pipeWr(A840_PIPE_BV, A840_GRAS_NC_MODE_CNTL, A840_UBWC_GRAS_NC_MODE_CNTL);
     pipeWr(A840_PIPE_BR, A840_GRAS_NC_MODE_CNTL, A840_UBWC_GRAS_NC_MODE_CNTL);
@@ -825,11 +854,11 @@ volatile uint32_t *gGpuCpu[GpuBufferCount];
 void gpuCtxProgress(uint32_t step) { iceland_gpu_stage = 0x80000000u | step; }
 
 size_t bank0() {
-    const uint32_t id1 = *reinterpret_cast<volatile uint32_t *>(gSmmu.va + 0x24);
+    const uint32_t id1 = baldur_io::load32(gSmmu.va + 0x24);
     const size_t page = (id1 >> 31) ? 0x10000 : 0x1000, bank = page << (((id1 >> 28) & 7) + 1);
     return bank + 0x1000 <= kSmmuWindow ? bank : 0;
 }
-uint32_t smmuRd(size_t offset) { return gSmmu.va && offset ? *reinterpret_cast<volatile uint32_t *>(gSmmu.va + offset) : 0xdead; }
+uint32_t smmuRd(size_t offset) { return gSmmu.va && offset ? baldur_io::load32(gSmmu.va + offset) : 0xdead; }
 
 bool cpPrepare() {
     Mode8 &m = gM8;
@@ -837,13 +866,10 @@ bool cpPrepare() {
     m.ran = 1;
     m.step = 1;
     for (unsigned i = 0; i < 2; ++i) {
-        volatile uint32_t *smr = reinterpret_cast<volatile uint32_t *>(gSmmu.va + IG_SMMU_SMR(i));
-        volatile uint32_t *s2cr = reinterpret_cast<volatile uint32_t *>(gSmmu.va + IG_SMMU_S2CR(i));
-        m.s2cr_before[i] = *s2cr;
-        if (*smr & (1u << 31)) return false;
+        m.s2cr_before[i] = baldur_io::load32(gSmmu.va + IG_SMMU_S2CR(i));
+        if (baldur_io::load32(gSmmu.va + IG_SMMU_SMR(i)) & (1u << 31)) return false;
         if (((m.s2cr_before[i] >> 16) & 3) != 2) {
-            *s2cr = 0x20000;
-            __asm__ volatile("dsb sy" ::: "memory");
+            baldur_io::store32(gSmmu.va + IG_SMMU_S2CR(i), 0x20000);
             m.s2cr_fixed |= 1u << i;
         }
     }
@@ -857,15 +883,12 @@ bool cpPrepare() {
     PE_parse_boot_argn("iceland-gpu-actlr", &actlr, sizeof actlr);
     m.actlr_set = m.actlr;
     if (b && actlr) {
-        volatile uint32_t *cb = reinterpret_cast<volatile uint32_t *>(gSmmu.va + b);
-        cb[0x4 / 4] = actlr;
-        __asm__ volatile("dsb sy" ::: "memory");
-        cb[0x618 / 4] = 0;
-        __asm__ volatile("dsb sy" ::: "memory");
-        cb[0x7f0 / 4] = 0;
-        __asm__ volatile("dsb sy" ::: "memory");
-        for (unsigned t = 0; t < 1000 && (cb[0x7f4 / 4] & 1); ++t) IODelay(1);
-        m.actlr_set = cb[0x4 / 4];
+        const uintptr_t cb = gSmmu.va + b;
+        baldur_io::store32(cb + 0x4, actlr);
+        baldur_io::store32(cb + 0x618, 0);
+        baldur_io::store32(cb + 0x7f0, 0);
+        for (unsigned t = 0; t < 1000 && (baldur_io::load32(cb + 0x7f4) & 1); ++t) IODelay(1);
+        m.actlr_set = baldur_io::load32(cb + 0x4);
     }
     m.step = 3;
     m.buf_status = NativeAdrenoGpuContextBuffers(m.buf);
@@ -1243,17 +1266,22 @@ static void powerFillPwrup() {
         p[n++] = 0xb606u + i;
         p[n++] = gpuRd(0xb606u + i);
     }
+    const auto triplet = [&](unsigned pipe, uint32_t reg) {
+        if (n + 3 >= words) return;
+        p[n++] = pipe << 12;
+        p[n++] = reg;
+        p[n++] = pipeRd(pipe, reg);
+        ++ext;
+    };
     for (unsigned pipe = A840_PIPE_BR; pipe <= A840_PIPE_DDE_BV; ++pipe) {
         if (pipe == A840_PIPE_LPAC) continue;
-        aperture(pipe);
-        for (unsigned i = 0; i < sizeof kExtTripRegs / sizeof kExtTripRegs[0] && n + 3 < words; ++i) {
-            if (!(kExtTripPipes[i] & (1u << pipe))) continue;
-            p[n++] = pipe << 12;
-            p[n++] = kExtTripRegs[i];
-            p[n++] = gpuRd(kExtTripRegs[i]);
-            ++ext;
-        }
+        for (unsigned i = 0; i < sizeof kExtTripRegs / sizeof kExtTripRegs[0]; ++i)
+            if (kExtTripPipes[i] & (1u << pipe)) triplet(pipe, kExtTripRegs[i]);
     }
+    // What the hang rule's counters count, and their switches once more behind it: KGSL has them last (gen8_perfcounter_update).
+    for (const auto &counter : baldur_gpu_progress::kCounters) triplet(counter.pipe, counter.choose);
+    triplet(A840_PIPE_NONE, baldur_gpu_progress::kOn);
+    triplet(A840_PIPE_NONE, baldur_gpu_progress::kOnSlices);
     aperture(A840_PIPE_NONE);
     p[0] = 0; p[1] = 0; p[2] = 0;                                      // gpu_req, cpu_req, turn
     p[3] = ifpc | pwr << 8 | ext << 16;
@@ -1536,6 +1564,29 @@ static void powerTickOnce(uint64_t t, uint64_t ns, uint64_t busyNs, uint32_t lev
     }
 }
 
+// Vote, and tell the world.
+static bool gpuDcvsSet(uint32_t level, uint32_t bw) {
+    if (!gpuDcvsVoteRaw(level, bw)) return false;
+    gDcvsLevel = level;
+    __atomic_store_n(&gGpuLiveMHz, ihf_gpu_levels[level].khz / 1000u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuLivePerfLvl, level, __ATOMIC_RELEASE);
+    return true;
+}
+// baldur: the chip on a dark panel (DarkRest.h). Before 30 December 2026 it was parked there whatever it had to do, a game included.
+struct DarkPort {
+    IOLock *way;
+    uint32_t least, work;                   // the clock's rows
+    void lock() { IOLockLock(way); }
+    void unlock() { IOLockUnlock(way); }
+    bool busy() { return ringPending(gRing.lastSubmitted()); }
+    bool away() { return gpuDcvsSet(least, 0u) || gpuDcvsSet(least, 1u); }
+    bool back() { return gpuDcvsSet(work, gpuMemoryRow(work).most); }
+    void tell() { thread_wakeup(event_t(&gDcvsWait)); }
+};
+static DarkPort gDarkPort;
+static baldur_dark_rest::Rest gDarkRest;
+extern "C" uint32_t baldur_gpu_dark_woken(void) { return gDarkRest.woken(); }
+
 static void gpuDcvsThread(void *, wait_result_t) {
     baldur_gpu_clock_start();
     uint32_t topMax = gTableTop, arg = 0, minLevel = 1;
@@ -1591,35 +1642,32 @@ static void gpuDcvsThread(void *, wait_result_t) {
     uint32_t lastSubmitted = gRing.lastSubmitted();
     uint64_t lastSubmitT = 0;
     bool isIdleFloor = false;
+    uint64_t darkWorkT = 0, darkQuietTicks = 0;
+    unsigned parks = 0;
+    nanoseconds_to_absolutetime(250ull * NSEC_PER_MSEC, &darkQuietTicks);
+    DarkPort &darkPort = gDarkPort;
+    darkPort.least = minLevel;
+    darkPort.work = standbyLvl > minLevel ? standbyLvl : minLevel;
     __atomic_store_n(&gGpuDcvsReady, 1u, __ATOMIC_RELEASE);
     for (;;) {
-        if (__atomic_load_n(&gGpuSleepLocked, __ATOMIC_ACQUIRE) != 0u) {
-            // Safe system sleep park: drop GPU to L1 (160 MHz) and release GPU SH0/MC0/ACV DDR bandwidth
-            // vote (bw=0, fallback bw=1) while backlight is dark so LPDDR5X/NoC can enter low power.
-            uint32_t sleepBw = 0u;
-            bool ok = gpuDcvsVoteRaw(minLevel, 0u);
-            if (!ok) {
-                sleepBw = 1u;
-                ok = gpuDcvsVoteRaw(minLevel, 1u);
-            }
-            if (ok) {
-                cur = minLevel;
-                gDcvsLevel = cur;
-                __atomic_store_n(&gGpuLiveMHz, ihf_gpu_levels[cur].khz / 1000u, __ATOMIC_RELEASE);
-                __atomic_store_n(&gGpuLivePerfLvl, cur, __ATOMIC_RELEASE);
-            }
+        // baldur: a dark panel (iceland_gpu_sleep). Without work the chip rests here, with its lowest clock and no vote for memory (DarkRest.h); a job ends the
+        // rest and then runs by the rules of the loop below, those for the heat included, until there has been nothing to do for a while.
+        if (__atomic_load_n(&gGpuSleepLocked, __ATOMIC_ACQUIRE) != 0u && mach_absolute_time() - darkWorkT >= darkQuietTicks && gDarkRest.rest(darkPort)) {
+            cur = gDcvsLevel;
             __atomic_store_n(&gGpuLiveBusyPct, 0u, __ATOMIC_RELEASE);
-            IOLog("[iceland-gpu] sleep park L%u(%uMHz) bw=%u (ok=%u)\n",
-                  cur, ihf_gpu_levels[cur].khz / 1000u, sleepBw, ok ? 1u : 0u);
-            __atomic_store_n(&gGpuSleepParked, 1u, __ATOMIC_RELEASE);
+            if (parks++ < 20)
+                IOLog("[iceland-gpu] sleep park L%u(%uMHz) bw=%u\n", cur, ihf_gpu_levels[cur].khz / 1000u, __atomic_load_n(&gGpuLiveBwLvl, __ATOMIC_ACQUIRE));
             uint64_t parkBusy = gpuDcvsBusyTicks(), parkT = mach_absolute_time();
-            while (__atomic_load_n(&gGpuSleepLocked, __ATOMIC_ACQUIRE) != 0u) {
+            while (__atomic_load_n(&gGpuSleepLocked, __ATOMIC_ACQUIRE) != 0u && gDarkRest.rests()) {
+                __atomic_store_n(&gGpuSleepParked, 1u, __ATOMIC_RELEASE);     // each time: a sleep of the tablet asks anew
                 uint64_t sleepDl = 0;
                 clock_interval_to_deadline(200, NSEC_PER_MSEC, &sleepDl);
                 __atomic_store_n(&gDcvsIdleSleep, 1u, __ATOMIC_RELEASE);
                 (void)assert_wait_deadline(event_t(&gDcvsWait), THREAD_UNINT, sleepDl);
+                if (!gDarkRest.rests()) (void)clear_wait(current_thread(), THREAD_AWAKENED);     // a job came between the look and the wait
                 thread_block(THREAD_CONTINUE_NULL);
                 __atomic_store_n(&gDcvsIdleSleep, 0u, __ATOMIC_RELEASE);
+                if (darkPort.busy()) (void)gDarkRest.wake(darkPort);                              // its hand-in could not
                 // baldur: the panel is dark, which is the whole point of levels 2 and 4; the policy keeps ticking
                 // here, where the old code only slept.
                 if (__atomic_load_n(&gPowerOn, __ATOMIC_ACQUIRE)) {
@@ -1638,12 +1686,13 @@ static void gpuDcvsThread(void *, wait_result_t) {
                 }
             }
             __atomic_store_n(&gGpuSleepParked, 0u, __ATOMIC_RELEASE);
-            // Immediately restore snappy UI floor + BW9 on system wake before display lights up.
-            if (gpuDcvsVoteRaw(uiFloorLvl, 9u)) {
-                cur = uiFloorLvl;
-                gDcvsLevel = cur;
-                __atomic_store_n(&gGpuLiveMHz, ihf_gpu_levels[cur].khz / 1000u, __ATOMIC_RELEASE);
-                __atomic_store_n(&gGpuLivePerfLvl, cur, __ATOMIC_RELEASE);
+            while (!gDarkRest.wake(darkPort)) IOSleep(20);          // only one of us sends votes: no further before the rest is over
+            cur = gDcvsLevel;
+            darkWorkT = mach_absolute_time();
+            if (!__atomic_load_n(&gGpuSleepLocked, __ATOMIC_ACQUIRE)) {
+                darkWorkT = 0;
+                // Immediately restore snappy UI floor + BW9 on system wake before display lights up.
+                if (gpuDcvsSet(uiFloorLvl, 9u)) cur = uiFloorLvl;
             }
             lastBusy = gpuDcvsBusyTicks();
             lastT = mach_absolute_time();
@@ -1691,6 +1740,7 @@ static void gpuDcvsThread(void *, wait_result_t) {
         }
         const bool pending = ringPending(submitted);
         const bool active = (busyNs * 100ull >= ns * 2ull) || pending;
+        if (active) darkWorkT = t;
         const uint32_t busyPct = static_cast<uint32_t>((busyNs * 100ull) / ns);
         const uint32_t clampedBusy = busyPct > 100u ? 100u : busyPct;
         // Smooth GPU busy % with fast EWMA (alpha=1/4) so 1s UI polling doesn't flicker between 0% and 100%
@@ -1806,11 +1856,14 @@ static void gpuDcvsThread(void *, wait_result_t) {
     }
 }
 void powerHangTest(void *argument, wait_result_t);
-// What NativeAdrenoSubmit::submit calls before it writes the ring: take the GX vote back, and bring the GPU out
-// of a slumber if it is in one. Its caller holds the lock that keeps every other ring user out.
-void powerBoardWake() {
-    (void)powerHold(true);
-    powerRelease();
+// What NativeAdrenoSubmit::submit calls before it writes the ring (true): take the GX vote back, bring the GPU out of a slumber if it is in one, and give
+// it memory if it rests on a dark panel; and when it is through with the ring (false). Its caller holds the lock that keeps every other ring user out.
+void boardJob(bool comes) {
+    if (!comes) return gDarkRest.given();
+    const bool power = gM6.ifpc_armed;
+    if (power) (void)powerHold(true);
+    gDarkRest.comes(gDarkPort);             // the hold keeps the idle policy from talking to the controller at the same time
+    if (power) powerRelease();
 }
 IOReturn baldurGpuRestartHook(void *cookie, NativeAdrenoRing *ring, uint32_t completed);
 // debug.baldur_gpupower: another level than the boot argument's while macOS runs. Only after a start with baldur-gpupower=1 or more, because the GMU has
@@ -1858,7 +1911,6 @@ static void powerStart() {
     if (gM6.ifpc_armed) powerFillPwrup();
     __atomic_store_n(&gPowerHeld, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gPowerOn, policy.level, __ATOMIC_RELEASE);
-    native_adreno_board_wake = gM6.ifpc_armed ? powerBoardWake : nullptr;
     baldur_switch::publish(gPowerOid, "baldur_gpupower", powerSysctl, "The GPU's power while it has nothing to do: 1 always on, 2 off between pictures while the "
                            "panel is dark, 3 always so, 4 and its controller stopped in the dark", baldur_switch::Who::Screen);
     IOLog("BALDUR GpuPower: level %u (wake<=%uus busy>=%u%% quiet=%ums dark=%ums), pwrup list %u words "
@@ -1887,6 +1939,9 @@ static void gpuDcvsStart() {
     (void)PE_parse_boot_argn("iceland-gpu-dcvs", &on, sizeof on);
     if (on != 1) return;
     thread_t thread = nullptr;
+    gDarkPort.way = IOLockAlloc();
+    if (!gDarkPort.way) return;
+    native_adreno_board_job = boardJob;
     if (kernel_thread_start(gpuDcvsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
 
@@ -2012,13 +2067,13 @@ static int recoverGpuRd(void *, uint32_t dword, uint32_t *out) { return grd(null
 static int recoverGmuRd(void *, uint32_t dword, uint32_t *out) { return grd(nullptr, IGM_WIN_GMU, IGM_GMU(dword), out); }
 static int recoverSmmuRd(void *, uint32_t offset, uint32_t *out) {
     if (!gSmmu.va) return -1;
-    *out = *reinterpret_cast<volatile uint32_t *>(gSmmu.va + offset);
+    *out = baldur_io::load32(gSmmu.va + offset);
     return 0;
 }
 static int recoverSmmuCtxRd(void *, unsigned bank, uint32_t offset, uint32_t *out) {
     const size_t base = gSmmu.va ? bank0() : 0;
     if (!base) return -1;
-    *out = *reinterpret_cast<volatile uint32_t *>(gSmmu.va + base + bank * 0x1000 + offset);
+    *out = baldur_io::load32(gSmmu.va + base + bank * 0x1000 + offset);
     return 0;
 }
 static void recoverPipe(void *, unsigned pipe) { aperture(pipe); }
@@ -2441,6 +2496,7 @@ void run10(unsigned mode) {
     m.gfsr = gSmmu.va ? smmuRd(0x48) : 0xdead;
     if (mode == 11 && m.step >= 8) {
         powerStart();        // baldur: before the clock thread, which is where the idle policy ticks
+        native_adreno_board_counts = boardCounts;
         recoverStart();
         gpuDcvsStart();
     }
@@ -2779,6 +2835,7 @@ extern "C" bool iceland_gpu_rest(void) {
     }
     return false;
 }
+static uint32_t gWayWas;                                 // the clock of the block's way to the memory, in the main clock controller, as it was before; 0: not touched
 // On the last core, all others stopped and no interrupt.
 struct KeptPort {
     uint32_t cc(uint32_t at) {
@@ -2787,11 +2844,8 @@ struct KeptPort {
             return at == baldur_gpu_kept::kDomainState ? 0 : baldur_gpu_kept::kStands;
         return v;
     }
-    uint32_t rd(uint32_t at) { return *reinterpret_cast<volatile uint32_t *>(gSmmu.va + at); }
-    void wr(uint32_t at, uint32_t value) {
-        *reinterpret_cast<volatile uint32_t *>(gSmmu.va + at) = value;
-        __asm__ volatile("dsb sy" ::: "memory");
-    }
+    uint32_t rd(uint32_t at) { return baldur_io::load32(gSmmu.va + at); }
+    void wr(uint32_t at, uint32_t value) { baldur_io::store32(gSmmu.va + at, value); }
     void us(unsigned n) { IODelay(n); }
     uint64_t now() { return __builtin_arm_rsr64("CNTVCT_EL0"); }
     // GMUCX and CX_MISC AO_COUNTER: one clock, read here and set there (Linux KGSL's gen8_cx_timer_init).
@@ -2812,10 +2866,21 @@ struct KeptPort {
         const ig_io io = {nullptr, ::rd, ::wr, delayUs};
         static ig_result r;
         static ig_gmu_clocks clocks;
-        return ig_back_on(&io, &r, &clocks) != 0;
+        if (!ig_back_on(&io, &r, &clocks)) return false;
+        return !gWayWas || !::wr(nullptr, IG_WIN_GCC_GPU, IG_GCC_GPU_GEMNOC_GFX, gWayWas);
     }
 };
 static baldur_gpu_kept::Kept gKept;
+// The same core, once nothing keeps the chip's main supply up any more: the block's clocks, its PLL and its domain go before that supply does.
+extern "C" bool iceland_gpu_off(void) {
+    if (!gKept.known) return false;
+    const ig_io io = {nullptr, ::rd, ::wr, delayUs};
+    static ig_result r;
+    uint32_t way = 0;
+    gWayWas = !::rd(nullptr, IG_WIN_GCC_GPU, IG_GCC_GPU_GEMNOC_GFX, &way) && way & IG_CBCR_ENABLE ? way & ~IG_CBCR_CLK_OFF : 0;
+    if (gWayWas) (void)::wr(nullptr, IG_WIN_GCC_GPU, IG_GCC_GPU_GEMNOC_GFX, gWayWas & ~IG_CBCR_ENABLE);
+    return ig_switch_off(&io, &r) != 0;
+}
 extern "C" bool iceland_gpu_keep(const char **why) {
     KeptPort port;
     gKept.known = false;

@@ -1,0 +1,377 @@
+Vectors of 32, 64 and 128 numbers
+
+Metal's long vectors (metal_extended_vector) were refused, and with them every product with weights of 4 bits through MPSGraph
+(NDArrayVectorMatrixMultiplyI4KContiguous): MPS ends the program then. NIR has no vector of more than 16 numbers, so the reader makes an
+array of vectors of 16 of them; they lie in memory alike, on the borders the data layout names. Taking a number out, putting one in,
+shuffling and calculating go piece by piece; an index that is not known yet asks an array filled right behind the vector's last piece.
+64 numbers stay a SIMD group's matrix in a module that calls its functions. 5 to 7, 9 to 15 and other widths are refused as before.
+
+tools/longvec: 1080 results on an Adreno 840. What differs from an M1 Pro: roundings of bfloats and halves, and three things its own
+compiler gets wrong (64 bfloats, a vector inside a struct, vec<float, 64>(half64) stops it).
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -515,6 +515,7 @@
+ 
+         whole_products_.clear();
+         calls_matrices_.clear();
++        arrays_of_vectors_.clear();
+         long_vectors_.clear();
+         matrix_memory_.clear();
+         b_ = nir_builder_init_simple_shader(stage, ir3_get_compiler_options(compiler_),
+@@ -1665,6 +1666,63 @@
+             const AirValueRef *value = cur_mod_->lookup_value(&fn, v);
+             return value && is_long_vector(value->type_id);
+         });
++    }
++    // A vector of 32, 64 or 128 numbers: the reader made an array of vectors of 16 of it.
++    bool is_split_vector(uint32_t tid) const { return tid < cur_mod_->types.size() && cur_mod_->types[tid].long_lanes != 0; }
++    uint32_t number_type(uint32_t vector) const { return cur_mod_->types[is_split_vector(vector) ? cur_mod_->types[vector].elem_type : vector].elem_type; }
++    static nir_def *first_piece(const AirVal &v) { return !v.is_agg ? v.ssa : v.agg.empty() ? nullptr : v.agg[0].ssa; }
++    nir_def *number_of(const AirVal &v, uint32_t i) { return v.is_agg ? nir_channel(&b_, v.agg[i / 16].ssa, i % 16) : nir_channel(&b_, v.ssa, i); }
++    // Number `index` of a split vector, the index not known here. The numbers go into an array once, right behind the last of its pieces, because the loops that ask
++    // for one after the other come later.
++    std::map<std::vector<nir_def *>, nir_variable *> arrays_of_vectors_;
++    nir_def *number_at(const AirVal &v, nir_def *index) {
++        std::vector<nir_def *> pieces;
++        for (const AirVal &piece : v.agg) pieces.push_back(piece.ssa);
++        const uint32_t number = number_type(v.type_id);
++        const auto known = arrays_of_vectors_.find(pieces);
++        nir_variable *array = known == arrays_of_vectors_.end() ? create_temp_var(glsl_array_type(glsl_type_for(number), static_cast<unsigned>(16 * pieces.size()), 0), "numbers") : known->second;
++        const auto element = [&](nir_def *i) { return nir_build_deref_array(&b_, nir_build_deref_var(&b_, array), i); };
++        if (known == arrays_of_vectors_.end()) {
++            nir_block *home = nir_def_block(pieces[0]);
++            const bool together = std::all_of(pieces.begin(), pieces.end(), [&](nir_def *p) { return nir_def_block(p) == home; });
++            const nir_cursor here = b_.cursor;
++            nir_instr *last = nullptr;
++            if (together) {
++                nir_foreach_instr(instr, home) {
++                    if (std::any_of(pieces.begin(), pieces.end(), [&](nir_def *p) { return nir_def_instr(p) == instr; })) last = instr;
++                }
++                b_.cursor = last->type == nir_instr_type_phi ? nir_after_phis(home) : nir_after_instr(last);
++                arrays_of_vectors_[pieces] = array;
++            }
++            for (uint32_t i = 0; i < 16 * pieces.size(); ++i) nir_store_deref(&b_, element(nir_imm_int(&b_, static_cast<int>(i))), number_of(v, i), 1);
++            if (together && !(here.option == nir_cursor_after_instr && here.instr == last)) b_.cursor = here;   // behind `last` itself the array would come after its use
++        }
++        return nir_load_deref(&b_, element(index));
++    }
++    // An instruction that treats every number of a vector alike, done to a split one: piece after piece.
++    bool lower_piece_by_piece(const AirFunction &fn, const AirInst &inst, std::unordered_map<uint32_t, AirVal> &vals) {
++        const uint32_t own = 0xf0000000u, pieces = is_split_vector(inst.type_id) ? static_cast<uint32_t>(cur_mod_->types[inst.type_id].count) : 0;
++        std::vector<AirVal> from;
++        for (uint32_t v : inst.operands) from.push_back(get_val(fn, vals, v));
++        for (const AirVal &v : from) if (is_split_vector(v.type_id) && (!v.is_agg || v.agg.size() != pieces)) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "a long vector read as one of other numbers");
++        AirVal res;
++        res.type_id = inst.type_id;
++        res.is_agg = true;
++        for (uint32_t p = 0; p < pieces; ++p) {
++            AirInst part = inst;
++            part.value_id = own;
++            part.type_id = cur_mod_->types[inst.type_id].elem_type;
++            for (uint32_t i = 0; i < from.size(); ++i) {
++                if (!is_split_vector(from[i].type_id)) continue;
++                part.operands[i] = own + 1 + i;
++                vals[own + 1 + i] = from[i].agg[p];
++            }
++            if (!lower_non_term_inst(fn, part, vals)) return false;
++            res.agg.push_back(vals[own]);
++        }
++        for (uint32_t i = 0; i <= from.size(); ++i) vals.erase(own + i);
++        vals[inst.value_id] = std::move(res);
++        return true;
+     }
+     bool holds_matrix(uint32_t tid, int depth = 0) const {
+         if (tid >= cur_mod_->types.size() || depth > 8) return false;
+@@ -2863,6 +2921,18 @@
+             av.ssa = make_scalar_const_float(c.type_id, c.int_val);
+             return av;
+         }
++        if ((c.kind == ValueKind::ConstDataSeq || c.kind == ValueKind::ConstAggregate) && is_split_vector(c.type_id)) {
++            av.is_agg = true;
++            for (size_t i = 0; i < cur_mod_->types[c.type_id].count; ++i) {
++                AirConstant piece = c;
++                piece.type_id = cur_mod_->types[c.type_id].elem_type;
++                const auto sixteen = [&](auto &all) { all.erase(all.begin(), all.begin() + std::min(all.size(), 16 * i)); all.resize(std::min<size_t>(all.size(), 16)); };
++                sixteen(piece.data);
++                sixteen(piece.elems);
++                av.agg.push_back(materialize_constant(fn, piece));
++            }
++            return av;
++        }
+         if (c.kind == ValueKind::ConstDataSeq) {
+             const AirType &t = cur_mod_->types[c.type_id];
+             if (t.kind == TypeKind::Vector && t.count > 0 && lanes_of_vector(t) <= 16) {
+@@ -3235,16 +3305,16 @@
+             } else {
+                 if (cur_tid >= cur_mod_->types.size()) break;
+                 const AirType &ct = cur_mod_->types[cur_tid];
+-                if (ct.kind == TypeKind::Array) {
++                if (ct.kind == TypeKind::Vector || ct.long_lanes) {
++                    cur_tid = number_type(cur_tid);
++                    const uint32_t stride = cur_mod_->type_size_bytes(cur_tid);
++                    off = nir_iadd(&b_, off, nir_imul_imm(&b_, idx32, static_cast<int>(stride)));
++                } else if (ct.kind == TypeKind::Array) {
+                     const uint32_t esz = cur_mod_->type_size_bytes(ct.elem_type);
+                     const uint32_t eal = cur_mod_->type_align_bytes(ct.elem_type);
+                     const uint32_t stride = (eal > 1) ? ((esz + eal - 1u) & ~(eal - 1u)) : esz;
+                     off = nir_iadd(&b_, off, nir_imul_imm(&b_, idx32, static_cast<int>(stride)));
+                     cur_tid = ct.elem_type;
+-                } else if (ct.kind == TypeKind::Vector) {
+-                    const uint32_t stride = cur_mod_->type_size_bytes(ct.elem_type);
+-                    off = nir_iadd(&b_, off, nir_imul_imm(&b_, idx32, static_cast<int>(stride)));
+-                    cur_tid = ct.elem_type;
+                 } else if (ct.kind == TypeKind::Struct) {
+                     const AirConstant *ic = cur_mod_->lookup_constant(&fn, idx_val_ids[i]);
+                     const uint32_t fi = (ic && ic->kind == ValueKind::ConstInt)
+@@ -3591,7 +3661,7 @@
+                                                     : nir_imm_int(&b_, static_cast<int>(ei * stride));
+                 }
+                 AirVal ev;
+-                if (!lower_load(ep, at.elem_type, 1, ev)) return false;
++                if (!lower_load(ep, at.elem_type, at.long_lanes ? align : 1, ev)) return false;
+                 out.agg.push_back(std::move(ev));
+             }
+             return true;
+@@ -4060,7 +4130,7 @@
+                     ep.byte_offset = ep.byte_offset ? nir_iadd_imm(&b_, ep.byte_offset, static_cast<int>(ei * stride))
+                                                     : nir_imm_int(&b_, static_cast<int>(ei * stride));
+                 }
+-                if (!lower_store(ep, val.agg[ei], 1)) return false;
++                if (!lower_store(ep, val.agg[ei], at.long_lanes ? align : 1)) return false;
+             }
+             return true;
+         }
+@@ -7476,7 +7546,15 @@
+         b_.fp_math_ctrl = math_rules(inst);
+         AirVal res;
+         res.type_id = inst.type_id;
+-        if (uses_long_vector(fn, inst)) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "a vector of 5 to 7, 9 to 15 or more than 16 numbers");
++        if (uses_long_vector(fn, inst)) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "a vector of other than 1 to 4, 8, 16, 32, 64 or 128 numbers");
++        switch (inst.kind) {
++            case InstKind::BinOp: case InstKind::UnOp: case InstKind::Cast: case InstKind::Cmp: case InstKind::Select: {
++                const AirValueRef *first = inst.operands.empty() ? nullptr : cur_mod_->lookup_value(&fn, inst.operands[inst.kind == InstKind::Select ? 1 : 0]);
++                if (is_split_vector(inst.type_id) || (first && is_split_vector(first->type_id))) return lower_piece_by_piece(fn, inst, vals);
++                break;
++            }
++            default: break;
++        }
+ 
+         switch (inst.kind) {
+             case InstKind::Phi:
+@@ -7829,8 +7907,15 @@
+             case InstKind::ExtractElement: {
+                 AirVal vv = get_val(fn, vals, inst.operands[0]);
+                 AirVal iv = get_val(fn, vals, inst.operands[1]);
+-                if (!vv.ssa || !iv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractElement missing operands");
++                if (!first_piece(vv) || !iv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractElement missing operands");
+                 const AirConstant *ic = cur_mod_->lookup_constant(&fn, inst.operands[1]);
++                if (vv.is_agg) {
++                    const uint64_t lane = ic && ic->kind == ValueKind::ConstInt ? ic->int_val : 0;
++                    const bool known = ic && (ic->kind == ValueKind::ConstInt || ic->kind == ValueKind::ConstNull);
++                    res.ssa = !known ? number_at(vv, as_u32(iv.ssa)) : lane < 16 * vv.agg.size() ? number_of(vv, static_cast<uint32_t>(lane)) : nir_undef(&b_, 1, first_piece(vv)->bit_size);
++                    vals[inst.value_id] = std::move(res);
++                    return true;
++                }
+                 if (is_group_matrix(vv.type_id) && !is_own_number(fn, inst.operands[0], ic)) return fail_foreign_number();
+                 if (ic && ic->kind == ValueKind::ConstInt && ic->int_val < vv.ssa->num_components) {
+                     res.ssa = nir_channel(&b_, vv.ssa, static_cast<unsigned>(ic->int_val));
+@@ -7846,8 +7931,23 @@
+                 AirVal vv = get_val(fn, vals, inst.operands[0]);
+                 AirVal ev = get_val(fn, vals, inst.operands[1]);
+                 AirVal iv = get_val(fn, vals, inst.operands[2]);
+-                if (!vv.ssa || !ev.ssa || !iv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertElement missing operands");
++                if (!first_piece(vv) || !ev.ssa || !iv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertElement missing operands");
+                 const AirConstant *ic = cur_mod_->lookup_constant(&fn, inst.operands[2]);
++                if (vv.is_agg) {
++                    nir_def *lane = as_u32(iv.ssa);
++                    vv.type_id = inst.type_id;
++                    for (uint32_t p = 0; p < vv.agg.size(); ++p) {
++                        nir_def *&piece = vv.agg[p].ssa;
++                        if (ic && (ic->kind == ValueKind::ConstInt || ic->kind == ValueKind::ConstNull)) {
++                            const uint64_t at = ic->kind == ValueKind::ConstInt ? ic->int_val : 0;
++                            if (at / 16 == p) piece = nir_vector_insert_imm(&b_, piece, ev.ssa, static_cast<unsigned>(at % 16));
++                        } else {
++                            piece = nir_bcsel(&b_, nir_ieq_imm(&b_, nir_ushr_imm(&b_, lane, 4), p), nir_vector_insert(&b_, piece, ev.ssa, nir_iand_imm(&b_, lane, 15)), piece);
++                        }
++                    }
++                    vals[inst.value_id] = std::move(vv);
++                    return true;
++                }
+                 if (is_group_matrix(inst.type_id) && !is_own_number(fn, inst.operands[0], ic)) return fail_foreign_number();
+                 if (ic && (ic->kind == ValueKind::ConstInt || ic->kind == ValueKind::ConstNull)) {
+                     const uint32_t lane = (ic->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(ic->int_val) : 0u;
+@@ -7861,21 +7961,23 @@
+             case InstKind::ShuffleVector: {
+                 AirVal v1 = get_val(fn, vals, inst.operands[0]);
+                 AirVal v2 = get_val(fn, vals, inst.operands[1]);
+-                if (!v1.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ShuffleVector missing v1");
++                if (!first_piece(v1)) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ShuffleVector missing v1");
+                 const AirConstant *mc = cur_mod_->lookup_constant(&fn, inst.operands[2]);
+                 const bool from_matrix = is_group_matrix(v1.type_id), to_matrix = is_group_matrix(inst.type_id);
+-                const uint32_t n1 = from_matrix ? kMatrixNumbers : v1.ssa->num_components;
+-                const uint32_t bs = v1.ssa->bit_size;
++                const auto numbers = [](const AirVal &v) { return v.is_agg ? static_cast<uint32_t>(16 * v.agg.size()) : v.ssa ? static_cast<uint32_t>(v.ssa->num_components) : 0u; };
++                const uint32_t n1 = from_matrix ? kMatrixNumbers : numbers(v1), n2 = numbers(v2);
++                const uint32_t bs = first_piece(v1)->bit_size;
+                 uint32_t out_n = 1;
+                 if (inst.type_id < cur_mod_->types.size() && cur_mod_->types[inst.type_id].kind == TypeKind::Vector) {
+                     out_n = lanes_of_vector(cur_mod_->types[inst.type_id]);
+                 }
+-                nir_def *lanes[16];
++                if (is_split_vector(inst.type_id)) out_n = cur_mod_->types[inst.type_id].long_lanes;
++                nir_def *lanes[128];
+                 // Behind the first two numbers of a matrix nothing of a vector may be left that is not in them already.
+                 for (uint32_t i = kMatrixNumbersOfThread; to_matrix && !from_matrix && mc && mc->kind == ValueKind::ConstDataSeq && i < mc->data.size(); ++i) {
+                     if (static_cast<int32_t>(mc->data[i]) >= static_cast<int32_t>(kMatrixNumbersOfThread)) return fail_foreign_number();
+                 }
+-                for (uint32_t i = 0; i < out_n && i < 16; ++i) {
++                for (uint32_t i = 0; i < out_n; ++i) {
+                     int64_t idx = 0;
+                     bool is_undef = false;
+                     if (!mc || mc->kind == ValueKind::ConstNull) {
+@@ -7895,14 +7997,24 @@
+                     } else if (from_matrix && static_cast<uint32_t>(idx) % kMatrixNumbers >= kMatrixNumbersOfThread) {
+                         return fail_foreign_number();
+                     } else if (static_cast<uint32_t>(idx) < n1) {
+-                        lanes[i] = nir_channel(&b_, v1.ssa, static_cast<unsigned>(idx));
+-                    } else if (v2.ssa && static_cast<uint32_t>(idx) - n1 < v2.ssa->num_components) {
+-                        lanes[i] = nir_channel(&b_, v2.ssa, static_cast<unsigned>(idx) - n1);
++                        lanes[i] = number_of(v1, static_cast<uint32_t>(idx));
++                    } else if (static_cast<uint32_t>(idx) - n1 < n2) {
++                        lanes[i] = number_of(v2, static_cast<uint32_t>(idx) - n1);
+                     } else {
+                         lanes[i] = nir_undef(&b_, 1, bs);
+                     }
+                 }
+-                res.ssa = (out_n == 1) ? lanes[0] : nir_vec(&b_, lanes, out_n);
++                if (is_split_vector(inst.type_id)) {
++                    res.is_agg = true;
++                    for (uint32_t i = 0; i < out_n; i += 16) {
++                        AirVal piece;
++                        piece.type_id = cur_mod_->types[inst.type_id].elem_type;
++                        piece.ssa = nir_vec(&b_, lanes + i, 16);
++                        res.agg.push_back(std::move(piece));
++                    }
++                } else {
++                    res.ssa = (out_n == 1) ? lanes[0] : nir_vec(&b_, lanes, out_n);
++                }
+                 vals[inst.value_id] = std::move(res);
+                 return true;
+             }
+@@ -8712,6 +8824,7 @@
+ 
+         whole_products_.clear();
+         calls_matrices_.clear();
++        arrays_of_vectors_.clear();
+         long_vectors_.clear();
+         matrix_memory_.clear();
+         b_ = nir_builder_init_simple_shader(stage, ir3_get_compiler_options(compiler_),
+@@ -9265,15 +9378,15 @@
+                             if (ct.kind == TypeKind::Struct) {
+                                 step_bo += cur_mod_->struct_field_offset(ct_id, iv);
+                                 if (iv < ct.fields.size()) ct_id = ct.fields[iv];
++                            } else if (ct.kind == TypeKind::Vector || ct.long_lanes) {
++                                ct_id = number_type(ct_id);
++                                step_bo += iv * cur_mod_->type_size_bytes(ct_id);
+                             } else if (ct.kind == TypeKind::Array) {
+                                 const uint32_t esz = cur_mod_->type_size_bytes(ct.elem_type);
+                                 const uint32_t eal = cur_mod_->type_align_bytes(ct.elem_type);
+                                 const uint32_t str = (eal > 1u) ? ((esz + eal - 1u) & ~(eal - 1u)) : esz;
+                                 step_bo += iv * str;
+                                 ct_id = ct.elem_type;
+-                            } else if (ct.kind == TypeKind::Vector) {
+-                                step_bo += iv * cur_mod_->type_size_bytes(ct.elem_type);
+-                                ct_id = ct.elem_type;
+                             }
+                         }
+                     }
+@@ -9319,14 +9432,14 @@
+                             if (ct.kind == TypeKind::Struct) {
+                                 step_bo += cur_mod_->struct_field_offset(ct_id, iv);
+                                 if (iv < ct.fields.size()) ct_id = ct.fields[iv];
++                            } else if (ct.kind == TypeKind::Vector || ct.long_lanes) {
++                                ct_id = number_type(ct_id);
++                                step_bo += iv * cur_mod_->type_size_bytes(ct_id);
+                             } else if (ct.kind == TypeKind::Array) {
+                                 const uint32_t esz = cur_mod_->type_size_bytes(ct.elem_type);
+                                 const uint32_t eal = cur_mod_->type_align_bytes(ct.elem_type);
+                                 const uint32_t str = (eal > 1u) ? ((esz + eal - 1u) & ~(eal - 1u)) : esz;
+                                 step_bo += iv * str;
+-                                ct_id = ct.elem_type;
+-                            } else if (ct.kind == TypeKind::Vector) {
+-                                step_bo += iv * cur_mod_->type_size_bytes(ct.elem_type);
+                                 ct_id = ct.elem_type;
+                             }
+                         }
+--- a/cpp/air-to-nir/src/bitcode_reader.cpp
++++ b/cpp/air-to-nir/src/bitcode_reader.cpp
+@@ -2015,16 +2015,16 @@
+             break;
+         case TypeKind::Array:
+             res = compute_type_align_memo(types, t.elem_type, size_cache, align_cache, depth + 1u);
++            if (t.long_lanes) res = compute_type_size_memo(types, t.elem_type, size_cache, align_cache, depth + 1u) * static_cast<uint32_t>(t.count);
+             break;
+         case TypeKind::Vector: {
+-            // Metal/AIR datalayout: v16:16, v24:32, v32:32, v48:64, v64:64, v96:128, v128:128
++            // Metal/AIR datalayout: v16:16, v24:32, v32:32, v48:64, v64:64, v96:128, v128:128, v512:512, v1024:1024
+             const uint32_t raw = compute_type_size_memo(types, t.elem_type, size_cache, align_cache, depth + 1u) *
+                                  static_cast<uint32_t>(t.count);
+             if (raw <= 2) res = 2u;
+             else if (raw <= 4) res = 4u;
+             else if (raw <= 8) res = 8u;
+-            else if (raw <= 16) res = 16u;
+-            else res = 32u;
++            else for (res = 16u; res < raw;) res *= 2u;
+             break;
+         }
+         case TypeKind::Struct: {
+@@ -2241,7 +2241,30 @@
+             if (inst.value_id == 0 || it == handles.end() || it->second == UINT32_MAX) continue;
+             inst.type_id = it->second;
+             fn.local_values[inst.value_id - fn.local_value_base].type_id = it->second;
++        }
++    }
++}
++
++// NIR has no vectors of more than 16 numbers. Those of 32, 64 and 128 (metal_extended_vector, Apple's kernels for weights of 4 bits) become arrays of vectors of 16:
++// they lie in memory alike, and arrays are loaded, stored and carried through loops already. 64 numbers are a SIMD group's matrix where its functions are called.
++static void split_long_vectors(AirModule &mod) {
++    const bool matrices = std::any_of(mod.functions.begin(), mod.functions.end(), [](const AirFunction &f) { return f.is_declaration && f.name.rfind("air.simdgroup_matrix_8x8_", 0) == 0; });
++    const size_t count = mod.types.size();
++    for (size_t id = 0; id < count; ++id) {
++        const AirType whole = mod.types[id];
++        if (whole.kind != TypeKind::Vector || (whole.count != 32u && whole.count != 64u && whole.count != 128u) || (whole.count == 64u && matrices)) continue;
++        const auto is_piece = [&](const AirType &t) { return t.kind == TypeKind::Vector && t.count == 16u && t.elem_type == whole.elem_type; };
++        const size_t piece = static_cast<size_t>(std::find_if(mod.types.begin(), mod.types.end(), is_piece) - mod.types.begin());
++        if (piece == mod.types.size()) {
++            AirType t = whole;
++            t.count = 16u;
++            mod.types.push_back(std::move(t));
+         }
++        AirType &split = mod.types[id];
++        split.kind = TypeKind::Array;
++        split.long_lanes = static_cast<uint32_t>(whole.count);
++        split.count = whole.count / 16u;
++        split.elem_type = static_cast<uint32_t>(piece);
+     }
+ }
+ 
+@@ -2264,6 +2287,7 @@
+             out.types.push_back(std::move(t));
+         }
+     }
++    split_long_vectors(out);
+     out.precompute_type_layouts();
+     for (AirFunction &fn : out.functions) restore_copied_handles(out, fn);
+     return true;
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -31,6 +31,7 @@
+     uint32_t bit_width = 0;        // Integer width (1, 8, 16, 32, 64)
+     uint32_t elem_type = 0;        // Pointer pointee / Array elem / Vector elem / Func return
+     uint64_t count = 0;            // Array/Vector element count
++    uint32_t long_lanes = 0;       // of a vector of so many numbers the reader made this array of vectors of 16
+     uint32_t addr_space = 0;       // Pointer address space (0=func, 1=device, 2=const, 3=tg)
+     bool is_packed = false;        // Struct packed flag
+     bool is_vararg = false;        // Function vararg flag

@@ -56,8 +56,13 @@ one BaldurGopDisplay/panel_turn_ways "$cpp -I$panel/tests/stub $panel/tests/pane
 one BaldurGopDisplay/panel_scan "$cpp -O1 -Wno-bitwise-op-parentheses -Wno-missing-field-initializers -I$panel/tests/stub_scan -I$panel -Ipackage/BaldurQcom $panel/tests/panel_scan.cpp -x c++ package/BaldurQcom/QcomRpmh.c package/BaldurQcom/RpmhTurn.c package/BaldurQcom/PmicBus.c"
 one BaldurGopDisplay/panel_hold "$cpp -DBALDUR_HOLD_API -I$panel/tests/stub_hold $panel/tests/panel_hold.cpp"
 one BaldurGopDisplay/panel_hold_race "xcrun clang++ -std=c++20 -O2 -march=armv8.5-a -Wall -Wextra -DBALDUR_HOLD_API -I$panel/tests/stub_hold $panel/tests/panel_hold_race.cpp"
+one BaldurQcom/plain_io "xcrun clang++ -std=c++20 -O2 -arch arm64 -Wall -Wextra package/BaldurQcom/tests/plain_io.cpp"    # it reads its own code: no sanitizer in it
+if wanted BaldurQcom/plain_io_users; then from=$SECONDS; bash package/BaldurQcom/tests/plain_io_users.sh >"$out/log" 2>&1; result BaldurQcom/plain_io_users $? $((SECONDS - from)); fi
 one BaldurIdle/sleep_requests "$cpp -Ipackage/BaldurIdle -Ipackage/BaldurQcom package/BaldurIdle/tests/sleep_requests.cpp -x c++ package/BaldurQcom/QcomRpmh.c"
 one BaldurIdle/sleep_kept "$cpp package/BaldurIdle/tests/sleep_kept.cpp"
+one BaldurIdle/last_clocks "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/last_clocks.cpp"
+one BaldurIdle/wake_probe "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/wake_probe.cpp"
+one BaldurIdle/sleep_steps "$cpp -Ipackage/BaldurIdle -Ipackage/BaldurQcom package/BaldurIdle/tests/sleep_steps.cpp -x c++ package/BaldurQcom/QcomRpmh.c"
 one BaldurIdle/sleep_lists "$cpp -Ipackage/BaldurIdle -Ipackage/BaldurQcom package/BaldurIdle/tests/sleep_lists.cpp -x c++ package/BaldurQcom/QcomRpmh.c"
 one BaldurIdle/sleep_daily "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/sleep_daily.cpp"
 one BaldurIdle/sleep_weight "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/sleep_weight.cpp"
@@ -84,8 +89,9 @@ one BaldurPlatform/charge_heat "$cpp -Ipackage/BaldurPlatform package/BaldurPlat
 one BaldurPlatform/warmth "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/warmth.cpp"
 one BaldurPlatform/on_battery "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/on_battery.cpp"
 one BaldurPlatform/power_meter "$cpp package/BaldurPlatform/tests/power_meter.cpp"
+one BaldurPlatform/supply_voters "$cpp package/BaldurPlatform/tests/supply_voters.cpp"
 one BaldurPlatform/goodbye "$c -std=gnu11 -Ipackage/BaldurQcom package/BaldurPlatform/tests/goodbye.c package/BaldurQcom/QcomGlink.c"
-for t in load_policy picture_chase memory_policy bandwidth_counter llcc_slices more_pages; do one BaldurPower/$t "$cpp -Ipackage/BaldurPower package/BaldurPower/tests/$t.cpp"; done
+for t in heat_limit load_policy picture_chase memory_policy bandwidth_counter llcc_slices more_pages; do one BaldurPower/$t "$cpp -Ipackage/BaldurPower package/BaldurPower/tests/$t.cpp"; done
 # baldur-more-memory's ranges and owners: the header that the kernel patch makes
 sed -n '/^+++ b\/osfmk\/arm64\/baldur_more_memory.h/,/^--- /p' patches/xnu-12377/0135-baldur-more-memory.patch | sed -n 's/^+//p' | sed 1d >"$out/baldur_more_memory.h"
 one BaldurPower/more_memory "$c -I$out package/BaldurPower/tests/more_memory.c"
@@ -115,13 +121,16 @@ one adreno840/gmu_start "$cpp package/adreno840/tests/gmu_start.cpp -x c++ packa
 one adreno840/gpu_kept "$cpp package/adreno840/tests/gpu_kept.cpp"
 one adreno840/gpu_recover "$cpp package/adreno840/tests/gpu_recover.cpp"
 one adreno840/gpu_clock "$cpp package/adreno840/tests/gpu_clock.cpp"
+one adreno840/dark_rest "$cpp package/adreno840/tests/dark_rest.cpp"
 one adreno840/gpu_turn_packets "$cpp package/adreno840/tests/gpu_turn_packets.cpp"
 one adreno840/packed_picture "$cpp package/adreno840/tests/packed_picture.cpp"
 one adreno840/gpu_use "$cpp package/adreno840/tests/gpu_use.cpp"
 if wanted adreno840/gpu_programs; then
     from=$SECONDS; python3 -I package/adreno840/tests/gpu_programs.py >"$out/log" 2>&1; result adreno840/gpu_programs $? $((SECONDS - from))
 fi
+one adreno840/job_times "$cpp package/adreno840/tests/job_times.cpp"
 one adreno840/gpu_hang_rule "$cpp package/adreno840/tests/gpu_hang_rule.cpp"
+one adreno840/gpu_progress "$cpp package/adreno840/tests/gpu_progress.cpp"
 one adreno840/surface_writes "$cpp package/adreno840/tests/surface_writes.cpp"
 one adreno840/job_order "$cpp package/adreno840/tests/job_order.cpp"
 one adreno840/job_order_wait "$cpp package/adreno840/tests/job_order_wait.cpp"
@@ -143,7 +152,7 @@ one BaldurDesktop/try_switches "$c -I$desk/menu $desk/tests/try_switches.c"
 one BaldurDesktop/lid_rest "$c -I$desk/menu $desk/tests/lid_rest.c"
 one BaldurDesktop/idle_rest "$c -I$desk/menu $desk/tests/idle_rest.c"
 one BaldurMacos27Services/key_store_record "$cpp -Ipackage/BaldurMacos27Services/tests/stub package/BaldurMacos27Services/tests/key_store_record.cpp package/BaldurMacos27Services/AppleKeyStoreHooks.cpp"
-for t in tune_airdrop tune_jobs tune_sample tune_spotlight; do
+for t in tune_airdrop tune_jobs tune_receipts tune_sample tune_spotlight; do
     wanted BaldurDesktop/$t || continue
     from=$SECONDS; bash $desk/tests/$t.sh >"$out/log" 2>&1; result BaldurDesktop/$t $? $((SECONDS - from))
 done

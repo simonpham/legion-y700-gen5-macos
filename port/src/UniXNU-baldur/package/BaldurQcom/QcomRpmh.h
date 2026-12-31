@@ -26,6 +26,10 @@ enum {QcomRpmhOk = 0, QcomRpmhNoDb = -1, QcomRpmhMissing = -2, QcomRpmhCorrupt =
 /* Looks name (up to 8 characters) up in a copy of the command database; levels are the ARC's voltage levels (aux data) when it has
  * them. */
 int qcom_cmd_db_find(const uint8_t *db, size_t bytes, const char *name, QcomRpmhResource *out);
+/* The clock domain of every bus request (BCM), by its number, (address & 0xffff) / 4; QCOM_RPMH_NO_DOMAIN where there is none. The controller works out a
+ * domain anew when a request with the commit bit arrives, so of several for one domain only the last one carries it (Linux bcm-voter.c). */
+enum {QCOM_RPMH_BUSES = 32, QCOM_RPMH_NO_DOMAIN = 0xff};
+int qcom_cmd_db_bus_domains(const uint8_t *db, size_t bytes, uint8_t domains[QCOM_RPMH_BUSES]);
 /* The ARC level index for a request of at least level (the highest index when level is above all of them; 0 turns the vote off). */
 int qcom_rpmh_level_index(const QcomRpmhResource *r, uint32_t level, uint32_t *index);
 
@@ -38,15 +42,22 @@ typedef struct {
 
 /* The layout for a DRV whose id register reads drv_id (major version in bits 23:16). */
 QcomRscLayout qcom_rsc_layout(uint32_t drv_id);
+/* Three slots for the running state, two sleeping, two waking, and the "fast path" (BaldurPower/BaldurMemory.cpp). */
+enum {QCOM_RPMH_SLOTS = 8};
 /* The writes of an active request of count (<= 4) data commands in TCS tcs, in order, ending with the trigger. Returns the number of
  * writes, 0 on bad arguments. */
 unsigned qcom_rpmh_active_request(const QcomRscLayout *l, unsigned tcs, const uint32_t *addresses, const uint32_t *values, unsigned count,
                                   QcomRpmhWrite *writes, unsigned capacity);
+/* The same, but nobody's request afterwards: for one that is taken back, or given again, before anybody else asks (BaldurIdle/SleepSteps.h). */
+unsigned qcom_rpmh_passing_request(const QcomRscLayout *l, unsigned tcs, const uint32_t *addresses, const uint32_t *values, unsigned count,
+                                   QcomRpmhWrite *writes, unsigned capacity);
 /* The writes that return the TCS to idle after its done interrupt. */
 unsigned qcom_rpmh_finish(const QcomRscLayout *l, unsigned tcs, QcomRpmhWrite *writes, unsigned capacity);
+/* For a slot that is written again without being returned to idle: its sender has seen it free after its last request. */
+void qcom_rpmh_answered(unsigned tcs);
 
-/* The last request for each address that came through the two functions above. acknowledged: qcom_rpmh_finish followed; 0: nobody knows what the
- * controller made of it. Returns how many were written to out. */
+/* The last request for each address that came through qcom_rpmh_active_request, whatever the slot. acknowledged: its sender has seen it done (the two functions
+ * above); 0: nobody knows what the controller made of it. Returns how many were written to out. */
 typedef struct {uint32_t address, value, acknowledged;} QcomRpmhAsked;
 enum {QCOM_RPMH_ASKED = 96};
 unsigned qcom_rpmh_asked(QcomRpmhAsked *out, unsigned capacity);

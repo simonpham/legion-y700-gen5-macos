@@ -1,0 +1,1099 @@
+A copy that reaches past an edge is no error
+
+copyFromTexture:… ended the command buffer with "source or destination region out of bounds", and with it the program's whole picture (seen with
+two games from Apple Arcade as they start). Metal's documentation forbids such a region, but Apple's driver never refuses one. Measured with
+tools/copyedge on an M1 Pro, shared and private memory:
+
+- past the edge of the destination: left out. Past the edge of the source: its last column, row or plane again, also when the whole region lies outside.
+- compressed textures go in whole blocks: an origin inside a block means that block, and a level smaller than a block is one.
+- depth counts only between 3D textures (or one and a buffer), a height only where neither side is 1D; 0 copies nothing, but where it does not count it is 1.
+- a slice or level number is not looked at where the texture has only one. One that is not there gives no error, only whatever memory lies there; here
+  nothing is copied then, and the diagnostic log says so.
+- copyFromTexture:toTexture: with two sizes starts at the largest level they have in common (8 x 8 to 4 x 4: level 1 to level 0). Ours took level 0 for both.
+- a buffer's bytesPerRow does not matter for a single row.
+
+nm_copy_region.h turns what a program asks for into the copies to make, all of them inside both textures: the first from the source, then the edge is
+doubled inside the destination, so that even a large texture filled from one texel takes few. It is the only place that knows the edges; the copies between
+textures, from a buffer and to a buffer ask it once at their start, and the checks each of them had are gone. A copy to a buffer past the edge goes through a
+texture of the region's size.
+
+Still refused, though Apple's driver goes on: a buffer that is too short (it reads on in the page), and rows or images that lie closer together than they
+are long.
+
+Tests: nm_copy_region_test (random regions against the rule written down block by block), test_copies_past_an_edge (every way the driver stores and copies,
+the last batch played on the processor). The tests that needed a failing command buffer take a buffer that is too short now.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -59,6 +59,7 @@
+ #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
+ #include "../../cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h"
+ #include "../../cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h"
++#include "nm_copy_region.h"
+ #include "nm_ws_capture_skip.h"
+ #include "nm_shcache_files.h"
+ #include "nm_import_budget.h"
+@@ -28592,6 +28593,37 @@
+     _cmdBuf->_hasGpuCommands = YES;
+     _cmdBuf->_curBatchHasGpuBufferWrite = YES;
+ }
++// The slice and level a copy names. Apple's driver does not look at the number where a texture has only one of them. One that is not there gives no
++// error either, only whatever memory lies in that place; here nothing is copied then (NO).
++static BOOL nm_v2_copy_place(NMV2Texture *t, NSUInteger *slice, NSUInteger *level) {
++    const NSUInteger slices = nm_v2_total_slices_for_desc(t->_desc);
++    const NSUInteger levels = t->_desc.mipmapLevelCount ? t->_desc.mipmapLevelCount : 1;
++    if (slices == 1) *slice = 0;
++    if (levels == 1) *level = 0;
++    if (*slice < slices && *level < levels) return YES;
++    nm_v2_diag_logf("copy: slice %lu of %lu, level %lu of %lu: not there, nothing copied", (unsigned long)*slice, (unsigned long)slices,
++                    (unsigned long)*level, (unsigned long)levels);
++    return NO;
++}
++static NmCopySide nm_v2_copy_side(NMV2Texture *t, NSUInteger level, MTLOrigin origin) {
++    if (!t) return {};   // a buffer
++    const auto at = [level](NSUInteger v) { return (uint64_t)((v >> level) ? (v >> level) : 1); };
++    const MTLTextureType type = t->_desc.textureType;
++    const bool volume = type == MTLTextureType3D;
++    const bool line = type == MTLTextureType1D || type == MTLTextureType1DArray || type == MTLTextureTypeTextureBuffer;
++    return {{at(t->_desc.width), at(t->_desc.height), volume ? at(t->_desc.depth) : 1ULL}, {origin.x, origin.y, origin.z}, volume ? 3u : line ? 1u : 2u};
++}
++// What a copy moves, see nm_copy_region.h. nil stands for a buffer.
++static NmCopyRegion nm_v2_copy_region(NMV2Texture *from, NSUInteger fromLevel, MTLOrigin fromOrigin, MTLSize size, NMV2Texture *to, NSUInteger toLevel,
++                                      MTLOrigin toOrigin) {
++    NMV2Texture *t = from ? from : to;
++    const uint16_t fmt = t->_nmPixelFormat ? t->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)t->_desc.pixelFormat);
++    const uint64_t asked[3] = {size.width, size.height, size.depth};
++    return nm_copy_region(nm_v2_copy_side(from, fromLevel, fromOrigin), nm_v2_copy_side(to, toLevel, toOrigin), asked, nm_v2_block_width(fmt),
++                          nm_v2_block_height(fmt));
++}
++static MTLOrigin nm_v2_copy_origin(const uint64_t o[3]) { return MTLOriginMake((NSUInteger)o[0], (NSUInteger)o[1], (NSUInteger)o[2]); }
++static MTLSize nm_v2_copy_size(const uint64_t s[3]) { return MTLSizeMake((NSUInteger)s[0], (NSUInteger)s[1], (NSUInteger)s[2]); }
+ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBlitOption options, BOOL *outUnsupported) {
+     if (outUnsupported) *outUnsupported = NO;
+     if (![tex isKindOfClass:[NMV2Texture class]]) return tex;
+@@ -28708,7 +28740,15 @@
+     if (!sourceTexture || !destinationTexture) return;
+     const NSUInteger sLevels = sourceTexture.mipmapLevelCount ? sourceTexture.mipmapLevelCount : 1;
+     const NSUInteger dLevels = destinationTexture.mipmapLevelCount ? destinationTexture.mipmapLevelCount : 1;
+-    const NSUInteger levels = (sLevels < dLevels) ? sLevels : dLevels;
++    const uint64_t sSize[3] = {sourceTexture.width, sourceTexture.height, sourceTexture.depth};
++    const uint64_t dSize[3] = {destinationTexture.width, destinationTexture.height, destinationTexture.depth};
++    uint64_t sFirst = 0, dFirst = 0;
++    if (!nm_copy_common_level(sSize, sLevels, dSize, dLevels, &sFirst, &dFirst)) {
++        nm_v2_diag_logf("copyFromTexture:toTexture: %llux%llux%llu and %llux%llux%llu have no level in common, nothing copied", sSize[0], sSize[1], sSize[2],
++                        dSize[0], dSize[1], dSize[2]);
++        return;
++    }
++    const NSUInteger levels = std::min(sLevels - (NSUInteger)sFirst, dLevels - (NSUInteger)dFirst);
+     // D2-P0.5: Cube / CubeArray textures have 6 * arrayLength slices, not arrayLength!
+     const NSUInteger sFaces =
+         (sourceTexture.textureType == MTLTextureTypeCube || sourceTexture.textureType == MTLTextureTypeCubeArray) ? 6 : 1;
+@@ -28717,8 +28757,8 @@
+     const NSUInteger sSlices = (sourceTexture.arrayLength ? sourceTexture.arrayLength : 1) * sFaces;
+     const NSUInteger dSlices = (destinationTexture.arrayLength ? destinationTexture.arrayLength : 1) * dFaces;
+     const NSUInteger slices = (sSlices < dSlices) ? sSlices : dSlices;
+-    [self copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0
+-                toTexture:destinationTexture destinationSlice:0 destinationLevel:0
++    [self copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:(NSUInteger)sFirst
++                toTexture:destinationTexture destinationSlice:0 destinationLevel:(NSUInteger)dFirst
+                sliceCount:slices levelCount:levels];
+ }
+ - (void)endEncoding {}
+@@ -28920,6 +28960,7 @@
+     if (![t _resolveMipLevel:level slice:slice outOffset:outOff outPitch:outPitch outWidth:outW outHeight:outH]) return NO;
+     return (((uint64_t)*outPitch & 63ULL) == 0ULL) && (((t->_res.gpu_va + *outOff) & 63ULL) == 0ULL);
+ }
++// The region lies inside both (nm_copy_region.h). NO: this way can't make the copy, another one has to.
+ - (BOOL)_stagedCopyFromTexture:(NMV2Texture *)s
+                         sourceSlice:(NSUInteger)sourceSlice
+                         sourceLevel:(NSUInteger)sourceLevel
+@@ -28948,13 +28989,6 @@
+         !nm_v2_blit_level_geometry(d, destinationLevel, destinationSlice, YES, &dstOff, &dstPitch, &dw, &dh)) {
+         return NO;
+     }
+-    if (sourceOrigin.x > sw || sourceSize.width > sw - sourceOrigin.x ||
+-        sourceOrigin.y > sh || sourceSize.height > sh - sourceOrigin.y ||
+-        destinationOrigin.x > dw || sourceSize.width > dw - destinationOrigin.x ||
+-        destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y) {
+-        NMV2_LOCK(_cmdBuf) { _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds"); }
+-        return YES;
+-    }
+     if ((uint64_t)sourceSize.width > (UINT64_MAX - 63ULL) / (uint64_t)bpp) return NO;
+     const uint64_t rowBytes = (uint64_t)sourceSize.width * (uint64_t)bpp;
+     const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
+@@ -29014,12 +29048,14 @@
+       destinationOrigin:(MTLOrigin)destinationOrigin {
+     if (![sourceTexture isKindOfClass:[NMV2Texture class]] ||
+         ![destinationTexture isKindOfClass:[NMV2Texture class]] ||
+-        !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
+-        sourceSize.depth == 0) {
++        !_cmdBuf || !_cmdBuf->_batch) {
+         return;
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
++    if (!nm_v2_copy_place(s, &sourceSlice, &sourceLevel) || !nm_v2_copy_place(d, &destinationSlice, &destinationLevel)) return;
++    const NmCopyRegion region = nm_v2_copy_region(s, sourceLevel, sourceOrigin, sourceSize, d, destinationLevel, destinationOrigin);
++    if (region.nothing()) return;
+     nm_v2_settle_old_picture(s);
+     nm_v2_settle_old_picture(d);
+     if (d->_isImmutableGpuRo) {
+@@ -29057,6 +29093,25 @@
+         }
+         return;
+     }
++    region.steps([&](const NmCopyStep &step) {
++        [self _copyInsideFromTexture:(step.again ? d : s)
++                         sourceSlice:(step.again ? destinationSlice : sourceSlice)
++                         sourceLevel:(step.again ? destinationLevel : sourceLevel)
++                        sourceOrigin:nm_v2_copy_origin(step.from) sourceSize:nm_v2_copy_size(step.size)
++                           toTexture:d destinationSlice:destinationSlice destinationLevel:destinationLevel
++                   destinationOrigin:nm_v2_copy_origin(step.to)];
++    });
++}
++// One copy whose region lies inside the levels of both textures (NmCopyStep).
++- (void)_copyInsideFromTexture:(NMV2Texture *)s
++                   sourceSlice:(NSUInteger)sourceSlice
++                   sourceLevel:(NSUInteger)sourceLevel
++                  sourceOrigin:(MTLOrigin)sourceOrigin
++                    sourceSize:(MTLSize)sourceSize
++                     toTexture:(NMV2Texture *)d
++              destinationSlice:(NSUInteger)destinationSlice
++              destinationLevel:(NSUInteger)destinationLevel
++             destinationOrigin:(MTLOrigin)destinationOrigin {
+     const BOOL isFullLevel0Slice0 =
+         (sourceSlice == 0 && sourceLevel == 0 && destinationSlice == 0 && destinationLevel == 0 &&
+          sourceOrigin.x == 0 && sourceOrigin.y == 0 && sourceOrigin.z == 0 &&
+@@ -29194,15 +29249,6 @@
+             return;
+         }
+         const NSUInteger sw = s->_desc.width, sh = s->_desc.height;
+-        if (sourceOrigin.x > sw || sourceSize.width > sw - sourceOrigin.x ||
+-            sourceOrigin.y > sh || sourceSize.height > sh - sourceOrigin.y ||
+-            destinationOrigin.x > dw || sourceSize.width > dw - destinationOrigin.x ||
+-            destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y) {
+-            NMV2_LOCK(_cmdBuf) {
+-                _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture region out of bounds");
+-            }
+-            return;
+-        }
+         const uint16_t sFmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
+         const uint16_t dFmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
+         const uint32_t bpp = nm_v2_bytes_per_pixel(sFmt);
+@@ -29460,21 +29506,6 @@
+         }
+         return;
+     }
+-    const NSUInteger sd = (s->_desc && s->_desc.textureType == MTLTextureType3D)
+-        ? ((s->_desc.depth >> sourceLevel) ? (s->_desc.depth >> sourceLevel) : 1) : 1;
+-    const NSUInteger dd = (d->_desc && d->_desc.textureType == MTLTextureType3D)
+-        ? ((d->_desc.depth >> destinationLevel) ? (d->_desc.depth >> destinationLevel) : 1) : 1;
+-    if (sourceOrigin.x > sw || sourceSize.width > sw - sourceOrigin.x ||
+-        sourceOrigin.y > sh || sourceSize.height > sh - sourceOrigin.y ||
+-        sourceOrigin.z > sd || sourceSize.depth > sd - sourceOrigin.z ||
+-        destinationOrigin.x > dw || sourceSize.width > dw - destinationOrigin.x ||
+-        destinationOrigin.y > dh || sourceSize.height > dh - destinationOrigin.y ||
+-        destinationOrigin.z > dd || sourceSize.depth > dd - destinationOrigin.z) {
+-        NMV2_LOCK(_cmdBuf) {
+-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture source or destination region out of bounds");
+-        }
+-        return;
+-    }
+     const uint16_t sFmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
+     const uint16_t dFmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
+     const uint32_t bw = nm_v2_block_width(sFmt);
+@@ -29487,13 +29518,6 @@
+         }
+         return;
+     }
+-    if ((bw > 1u && ((sourceOrigin.x % bw) != 0u || (destinationOrigin.x % bw) != 0u)) ||
+-        (bh > 1u && ((sourceOrigin.y % bh) != 0u || (destinationOrigin.y % bh) != 0u))) {
+-        NMV2_LOCK(_cmdBuf) {
+-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture BC origin must be 4x4 aligned");
+-        }
+-        return;
+-    }
+     if (!s->_res.cpu_ptr || !d->_res.cpu_ptr) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"sub-rect linear copyFromTexture requires CPU-mapped textures");
+@@ -29674,8 +29698,7 @@
+                options:(MTLBlitOption)options {
+     if (![sourceBuffer isKindOfClass:[NMV2Buffer class]] ||
+         ![destinationTexture isKindOfClass:[NMV2Texture class]] ||
+-        !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
+-        sourceSize.depth == 0) {
++        !_cmdBuf || !_cmdBuf->_batch) {
+         if (options != MTLBlitOptionNone && _cmdBuf) {
+             NMV2_LOCK(_cmdBuf) {
+                 _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+@@ -29687,6 +29710,9 @@
+     NMV2Buffer *s = (NMV2Buffer *)sourceBuffer;
+     NMV2Texture *d = (NMV2Texture *)destinationTexture;
+     if (s->_res.token_id == 0 || d->_res.token_id == 0) return;
++    if (sourceSize.width == 0 || sourceSize.height == 0 || !nm_v2_copy_place(d, &destinationSlice, &destinationLevel)) return;
++    const NmCopyRegion region = nm_v2_copy_region(nil, 0, MTLOriginMake(0, 0, 0), sourceSize, d, destinationLevel, destinationOrigin);
++    if (region.nothing()) return;
+     if (d->_isImmutableGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+@@ -29720,8 +29746,7 @@
+         const BOOL wantDepth = (options == MTLBlitOptionDepthFromDepthStencil);
+         const BOOL wantStencil = (options == MTLBlitOptionStencilFromDepthStencil);
+         if ((wantDepth || wantStencil) &&
+-            d->_layout == NM_LAYOUT_TILED_6_3 &&
+-            destinationLevel == 0 && destinationOrigin.z == 0 && sourceSize.depth == 1) {
++            d->_layout == NM_LAYOUT_TILED_6_3 && destinationLevel == 0) {
+             const MTLPixelFormat viewMtlFmt = wantDepth
+                 ? MTLPixelFormatDepth32Float
+                 : (MTLPixelFormat)261 /* MTLPixelFormatX32_Stencil8 */;
+@@ -29786,12 +29811,12 @@
+         }
+         return;
+     }
+-    if ((bw > 1u && (destinationOrigin.x % bw) != 0u) || (bh > 1u && (destinationOrigin.y % bh) != 0u)) {
+-        NMV2_LOCK(_cmdBuf) {
+-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: BC destination origin must be 4x4 aligned");
+-        }
+-        return;
+-    }
++    // How the bytes lie in the buffer follows from the size the program names; what is copied from it, from the edges of the texture.
++    const uint64_t namedRow = nm_copy_blocks(sourceSize.width, bw) * (uint64_t)bpp;
++    uint64_t effBpr = sourceBytesPerRow ? (uint64_t)sourceBytesPerRow : namedRow;
++    const uint64_t effBpi = sourceBytesPerImage ? (uint64_t)sourceBytesPerImage : effBpr * nm_copy_blocks(sourceSize.height, bh);
++    destinationOrigin = nm_v2_copy_origin(region.first().to);
++    sourceSize = nm_v2_copy_size(region.first().size);
+     uint64_t mipOff = 0;
+     NSUInteger texPitch = 0, lw = 0, lh = 0;
+     if (d->_layout == NM_LAYOUT_UBWC_4 || d->_layout == NM_LAYOUT_TILED_6_3) {
+@@ -29824,23 +29849,12 @@
+         }
+         return;
+     }
+-    const NSUInteger ld = (d->_desc && d->_desc.textureType == MTLTextureType3D)
+-        ? ((d->_desc.depth >> destinationLevel) ? (d->_desc.depth >> destinationLevel) : 1)
+-        : 1;
+-    if (destinationOrigin.x > lw || sourceSize.width > lw - destinationOrigin.x ||
+-        destinationOrigin.y > lh || sourceSize.height > lh - destinationOrigin.y ||
+-        destinationOrigin.z > ld || sourceSize.depth > ld - destinationOrigin.z) {
+-        NMV2_LOCK(_cmdBuf) {
+-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: destination rect out of bounds");
+-        }
+-        return;
+-    }
+     const uint64_t copyBx = ((uint64_t)sourceSize.width + (uint64_t)bw - 1ULL) / (uint64_t)bw;
+     const uint64_t copyBy = ((uint64_t)sourceSize.height + (uint64_t)bh - 1ULL) / (uint64_t)bh;
+     const uint64_t dstBx = (uint64_t)(destinationOrigin.x / bw);
+     const uint64_t dstBy = (uint64_t)(destinationOrigin.y / bh);
+     const uint64_t rowBytes = copyBx * (uint64_t)bpp;
+-    const uint64_t effBpr = sourceBytesPerRow ? (uint64_t)sourceBytesPerRow : rowBytes;
++    if (copyBy == 1u && effBpr < rowBytes) effBpr = rowBytes;   // there is no next row
+     if (effBpr < rowBytes || effBpr > UINT32_MAX || sourceOffset > s->_length) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: invalid sourceBytesPerRow or offset");
+@@ -29850,9 +29864,6 @@
+     const uint64_t sliceSpan = (copyBy > 1)
+         ? ((copyBy - 1u) * effBpr + rowBytes)
+         : rowBytes;
+-    const uint64_t effBpi = sourceBytesPerImage
+-        ? (uint64_t)sourceBytesPerImage
+-        : (effBpr * copyBy);
+     if (sourceSize.depth > 1 && effBpi < sliceSpan) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromBuffer:toTexture: invalid sourceBytesPerImage");
+@@ -30186,8 +30197,7 @@
+                 options:(MTLBlitOption)options {
+     if (![sourceTexture isKindOfClass:[NMV2Texture class]] ||
+         ![destinationBuffer isKindOfClass:[NMV2Buffer class]] ||
+-        !_cmdBuf || !_cmdBuf->_batch || sourceSize.width == 0 || sourceSize.height == 0 ||
+-        sourceSize.depth == 0) {
++        !_cmdBuf || !_cmdBuf->_batch) {
+         if (options != MTLBlitOptionNone && _cmdBuf) {
+             NMV2_LOCK(_cmdBuf) {
+                 _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+@@ -30198,6 +30208,9 @@
+     }
+     NMV2Texture *s = (NMV2Texture *)sourceTexture;
+     NMV2Buffer *d = (NMV2Buffer *)destinationBuffer;
++    if (!nm_v2_copy_place(s, &sourceSlice, &sourceLevel)) return;
++    const NmCopyRegion region = nm_v2_copy_region(s, sourceLevel, sourceOrigin, sourceSize, nil, 0, MTLOriginMake(0, 0, 0));
++    if (region.nothing()) return;
+     if (d->_isGpuRo) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: cannot write GPU read-only destination buffer");
+@@ -30231,8 +30244,7 @@
+         const BOOL wantDepth = (options == MTLBlitOptionDepthFromDepthStencil);
+         const BOOL wantStencil = (options == MTLBlitOptionStencilFromDepthStencil);
+         if ((wantDepth || wantStencil) &&
+-            s->_layout == NM_LAYOUT_TILED_6_3 &&
+-            sourceLevel == 0 && sourceOrigin.z == 0 && sourceSize.depth == 1) {
++            s->_layout == NM_LAYOUT_TILED_6_3 && sourceLevel == 0) {
+             const MTLPixelFormat viewMtlFmt = wantDepth
+                 ? MTLPixelFormatDepth32Float
+                 : (MTLPixelFormat)261 /* MTLPixelFormatX32_Stencil8 */;
+@@ -30296,12 +30308,39 @@
+         }
+         return;
+     }
+-    if ((bw > 1u && (sourceOrigin.x % bw) != 0u) || (bh > 1u && (sourceOrigin.y % bh) != 0u)) {
+-        NMV2_LOCK(_cmdBuf) {
+-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: BC source origin must be 4x4 aligned");
++    // How the bytes lie in the buffer follows from the size the program names.
++    const uint64_t namedRow = nm_copy_blocks(sourceSize.width, bw) * (uint64_t)bpp;
++    uint64_t effBpr = destinationBytesPerRow ? (uint64_t)destinationBytesPerRow : namedRow;
++    const uint64_t effBpi = destinationBytesPerImage ? (uint64_t)destinationBytesPerImage : effBpr * nm_copy_blocks(sourceSize.height, bh);
++    if (region.repeats()) {
++        // The edge is repeated in a texture of the region's size, by the copy between textures, and that one goes to the buffer.
++        MTLTextureDescriptor *td = [s->_desc copy];
++        const bool volume = td.textureType == MTLTextureType3D;
++        td.textureType = volume ? MTLTextureType3D : MTLTextureType2D;
++        if (fmt == NM_FMT_STENCIL8) td.pixelFormat = MTLPixelFormatStencil8;   // also for a view of the stencil next to a depth
++        td.width = (NSUInteger)(region.axis[0].all * bw);
++        td.height = (NSUInteger)(region.axis[1].all * bh);
++        td.depth = (NSUInteger)region.axis[2].all;
++        td.arrayLength = 1;
++        td.mipmapLevelCount = 1;
++        td.swizzle = MTLTextureSwizzleChannelsDefault;
++        id<MTLTexture> whole = [_cmdBuf->_device newTextureWithDescriptor:td];
++        if (![whole isKindOfClass:[NMV2Texture class]]) {
++            NMV2_LOCK(_cmdBuf) {
++                _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND, @"copyFromTexture:toBuffer: no texture for a region past the edge");
++            }
++            return;
+         }
++        const MTLSize all = MTLSizeMake(td.width, td.height, td.depth);
++        [self copyFromTexture:s sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:all
++                    toTexture:whole destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++        [self copyFromTexture:whole sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:all
++                     toBuffer:destinationBuffer destinationOffset:destinationOffset
++       destinationBytesPerRow:(NSUInteger)effBpr destinationBytesPerImage:(NSUInteger)effBpi options:options];
+         return;
+     }
++    sourceOrigin = nm_v2_copy_origin(region.first().from);
++    sourceSize = nm_v2_copy_size(region.first().size);
+     uint64_t mipOff = 0;
+     NSUInteger texPitch = 0, lw = 0, lh = 0;
+     if (s->_layout == NM_LAYOUT_UBWC_4 || s->_layout == NM_LAYOUT_TILED_6_3) {
+@@ -30331,17 +30370,6 @@
+                            outPitch:&texPitch outWidth:&lw outHeight:&lh]) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: mip level or slice out of range");
+-        }
+-        return;
+-    }
+-    const NSUInteger ld = (s->_desc && s->_desc.textureType == MTLTextureType3D)
+-        ? ((s->_desc.depth >> sourceLevel) ? (s->_desc.depth >> sourceLevel) : 1)
+-        : 1;
+-    if (sourceOrigin.x > lw || sourceSize.width > lw - sourceOrigin.x ||
+-        sourceOrigin.y > lh || sourceSize.height > lh - sourceOrigin.y ||
+-        sourceOrigin.z > ld || sourceSize.depth > ld - sourceOrigin.z) {
+-        NMV2_LOCK(_cmdBuf) {
+-            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: source rect out of bounds");
+         }
+         return;
+     }
+@@ -30350,7 +30378,7 @@
+     const uint64_t srcBx = (uint64_t)(sourceOrigin.x / bw);
+     const uint64_t srcBy = (uint64_t)(sourceOrigin.y / bh);
+     const uint64_t rowBytes = copyBx * (uint64_t)bpp;
+-    const uint64_t effBpr = destinationBytesPerRow ? (uint64_t)destinationBytesPerRow : rowBytes;
++    if (copyBy == 1u && effBpr < rowBytes) effBpr = rowBytes;   // there is no next row
+     if (effBpr < rowBytes || effBpr > UINT32_MAX || destinationOffset > d->_length) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: invalid destinationBytesPerRow or offset");
+@@ -30360,9 +30388,6 @@
+     const uint64_t sliceSpan = (copyBy > 1)
+         ? ((copyBy - 1u) * effBpr + rowBytes)
+         : rowBytes;
+-    const uint64_t effBpi = destinationBytesPerImage
+-        ? (uint64_t)destinationBytesPerImage
+-        : (effBpr * copyBy);
+     if (sourceSize.depth > 1 && effBpi < sliceSpan) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"copyFromTexture:toBuffer: invalid destinationBytesPerImage");
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/nm_copy_region.h
+@@ -0,0 +1,115 @@
++// SPDX-License-Identifier: MIT
++// What a copy between textures and buffers moves when the region a program asks for reaches past an edge.
++//
++// Metal's documentation forbids such a region, but Apple's driver never refuses one, and programs that come from there count on it: a refusal ends the
++// command buffer, and with it the whole picture. Measured with tools/copyedge (macOS 27, M1 Pro, shared and private memory):
++//   - what lies past the edge of the destination is left out;
++//   - what lies past the edge of the source repeats its last column, row or plane, also when the whole region lies outside;
++//   - compressed textures are copied in whole blocks: an origin inside a block means that block, a size counts every block it touches, and a level smaller
++//     than a block is one;
++//   - depth counts only between 3D textures (or one and a buffer), and a height only where neither side is 1D: otherwise there is one, whatever the size
++//     says, and the z of a flat texture is not looked at;
++//   - a size of 0 copies nothing.
++#ifndef NM_COPY_REGION_H
++#define NM_COPY_REGION_H
++
++#include <algorithm>
++#include <cstdint>
++
++// One side of a copy: a level of a texture and where the region begins in it, in texels. A buffer has no edges.
++struct NmCopySide {
++    uint64_t size[3] = {UINT64_MAX, UINT64_MAX, UINT64_MAX};
++    uint64_t origin[3] = {0, 0, 0};
++    uint32_t dimensions = 3;
++};
++
++// One copy to make, inside the edges of both sides, in texels; origins are whole blocks. `again`: it reads what the steps before it wrote to the destination.
++struct NmCopyStep {
++    bool again;
++    uint64_t from[3], to[3], size[3];
++};
++
++struct NmCopyRegion {
++    // In blocks: `all` of them get something in the destination, `real` of these come from the source, the others repeat its edge.
++    struct Axis { uint64_t block, from, to, real, all, fromSize, toSize; } axis[3];
++
++    bool nothing() const { return axis[0].all == 0 || axis[1].all == 0 || axis[2].all == 0; }
++    // More than first() has to be done.
++    bool repeats() const { return axis[0].all > axis[0].real || axis[1].all > axis[1].real || axis[2].all > axis[2].real; }
++
++    // What comes from the source itself.
++    NmCopyStep first() const {
++        NmCopyStep s{};
++        for (int a = 0; a < 3; ++a) {
++            const Axis &x = axis[a];
++            s.from[a] = x.from * x.block;
++            s.to[a] = x.to * x.block;
++            s.size[a] = std::min({x.real * x.block, x.fromSize - s.from[a], x.toSize - s.to[a]});
++        }
++        return s;
++    }
++
++    // Calls copy(step) for every copy to make, in their order. The edge is repeated inside the destination: one column first, then the two there are, then
++    // four; then rows and planes in the same way. So even a texture filled from a single texel takes few steps.
++    template <typename Copy> void steps(Copy copy) const {
++        if (nothing()) return;
++        copy(first());
++        uint64_t have[3] = {axis[0].real, axis[1].real, axis[2].real};
++        for (int a = 0; a < 3; ++a) {
++            for (uint64_t same = 1; have[a] < axis[a].all;) {
++                const uint64_t more = std::min(same, axis[a].all - have[a]);
++                NmCopyStep s{};
++                s.again = true;
++                for (int b = 0; b < 3; ++b) {
++                    const Axis &x = axis[b];
++                    s.to[b] = (x.to + (b == a ? have[b] : 0)) * x.block;
++                    s.from[b] = b == a ? s.to[b] - more * x.block : s.to[b];
++                    s.size[b] = std::min((b == a ? more : have[b]) * x.block, x.toSize - s.to[b]);
++                }
++                copy(s);
++                have[a] += more;
++                same += more;
++            }
++        }
++    }
++};
++
++static inline uint64_t nm_copy_blocks(uint64_t texels, uint64_t block) { return texels / block + (texels % block != 0 ? 1 : 0); }
++
++static inline NmCopyRegion nm_copy_region(const NmCopySide &from, const NmCopySide &to, const uint64_t size[3], uint32_t blockWidth, uint32_t blockHeight) {
++    NmCopyRegion r{};
++    const uint64_t block[3] = {std::max(blockWidth, 1u), std::max(blockHeight, 1u), 1};
++    const uint32_t dimensions = std::min(from.dimensions, to.dimensions);
++    for (uint32_t a = 0; a < 3; ++a) {
++        NmCopyRegion::Axis &x = r.axis[a];
++        const uint64_t fromBlocks = nm_copy_blocks(from.size[a], block[a]), toBlocks = nm_copy_blocks(to.size[a], block[a]);
++        x.block = block[a];
++        x.fromSize = from.size[a];
++        x.toSize = to.size[a];
++        x.to = a == 2 && to.dimensions < 3 ? 0 : to.origin[a] / block[a];
++        x.all = x.to < toBlocks ? std::min(a < dimensions ? nm_copy_blocks(size[a], block[a]) : 1, toBlocks - x.to) : 0;
++        x.from = std::min(a == 2 && from.dimensions < 3 ? 0 : from.origin[a] / block[a], fromBlocks - 1);
++        x.real = std::min(x.all, fromBlocks - x.from);
++    }
++    return r;
++}
++
++// Copying "a texture to a texture" starts at the largest level that has the same size in both, and only one of them may begin later than at its first:
++// 8 x 8 to 4 x 4 copies level 1 to level 0. false: there is no such level (Metal ends the program then).
++static inline bool nm_copy_common_level(const uint64_t from[3], uint64_t fromLevels, const uint64_t to[3], uint64_t toLevels, uint64_t *fromLevel,
++                                        uint64_t *toLevel) {
++    const auto at = [](uint64_t v, uint64_t level) { return level < 64 ? std::max<uint64_t>(v >> level, 1) : 1; };
++    for (uint64_t skip = 0; skip < std::max(fromLevels, toLevels); ++skip) {
++        for (const bool later : {true, false}) {   // which side begins later
++            const uint64_t f = later ? skip : 0, t = later ? 0 : skip;
++            if (f >= fromLevels || t >= toLevels) continue;
++            if (at(from[0], f) != at(to[0], t) || at(from[1], f) != at(to[1], t) || at(from[2], f) != at(to[2], t)) continue;
++            *fromLevel = f;
++            *toLevel = t;
++            return true;
++        }
++    }
++    return false;
++}
++
++#endif
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/tests/nm_copy_region_test.cpp
+@@ -0,0 +1,113 @@
++// SPDX-License-Identifier: MIT
++// nm_copy_region.h against Apple's rule written down block by block: every block of the destination that lies in the region gets the block of the source
++// it stands over, or the last one before the edge. Small textures of every shape, regions that reach past every edge; then sizes as large as they come.
++#include "../nm_copy_region.h"
++#include <cstdio>
++#include <cstdlib>
++#include <random>
++#include <vector>
++
++static void fail(const char *what) { fprintf(stderr, "FAIL: %s\n", what); exit(1); }
++static uint64_t blocks(uint64_t v, uint64_t b) { return (v + b - 1) / b; }
++
++struct Picture {   // of blocks
++    uint64_t n[3];
++    std::vector<int> v;
++    Picture(const uint64_t size[3], const uint64_t block[3]) : n{blocks(size[0], block[0]), blocks(size[1], block[1]), size[2]}, v(n[0] * n[1] * n[2], -1) {}
++    int &at(uint64_t x, uint64_t y, uint64_t z) { if (x >= n[0] || y >= n[1] || z >= n[2]) fail("a step leaves its texture"); return v[(z * n[1] + y) * n[0] + x]; }
++};
++
++int main() {
++    std::mt19937 rng(20261230);
++    const auto upTo = [&](uint64_t n) { return (uint64_t)(rng() % (n + 1)); };
++    long copies = 0, repeated = 0, steps = 0;
++    for (int round = 0; round < 300000; ++round) {
++        const uint64_t block[3] = {(rng() & 1) ? 1ull : 4ull, (rng() & 1) ? 1ull : 5ull, 1};
++        NmCopySide side[2];
++        uint64_t asked[3] = {upTo(24), upTo(24), upTo(6)};
++        for (auto &s : side) {
++            s.dimensions = 1 + (uint32_t)upTo(2);
++            s.size[0] = 1 + upTo(15);
++            s.size[1] = s.dimensions > 1 ? 1 + upTo(15) : 1;
++            s.size[2] = s.dimensions > 2 ? 1 + upTo(4) : 1;
++            for (int a = 0; a < 3; ++a) s.origin[a] = upTo(3) ? upTo(a == 2 ? 3 : 14) : 0;
++        }
++        const NmCopySide &from = side[0], &to = side[1];
++        Picture src(from.size, block), dst(to.size, block);
++        for (size_t i = 0; i < src.v.size(); ++i) src.v[i] = (int)i;
++        Picture want = dst;
++        // What Apple's driver does.
++        const uint32_t both = std::min(from.dimensions, to.dimensions);
++        const uint64_t n[3] = {blocks(asked[0], block[0]), both > 1 ? blocks(asked[1], block[1]) : 1, both > 2 ? asked[2] : 1};
++        uint64_t f0[3], t0[3];
++        for (int a = 0; a < 3; ++a) { f0[a] = from.origin[a] / block[a]; t0[a] = to.origin[a] / block[a]; }
++        if (from.dimensions < 3) f0[2] = 0;
++        if (to.dimensions < 3) t0[2] = 0;
++        bool any = false, past = false;
++        for (uint64_t z = 0; z < n[2]; ++z) for (uint64_t y = 0; y < n[1]; ++y) for (uint64_t x = 0; x < n[0]; ++x) {
++            const uint64_t t[3] = {t0[0] + x, t0[1] + y, t0[2] + z}, f[3] = {f0[0] + x, f0[1] + y, f0[2] + z};
++            if (t[0] >= want.n[0] || t[1] >= want.n[1] || t[2] >= want.n[2]) continue;
++            any = true;
++            past = past || f[0] >= src.n[0] || f[1] >= src.n[1] || f[2] >= src.n[2];
++            want.at(t[0], t[1], t[2]) = src.at(std::min(f[0], src.n[0] - 1), std::min(f[1], src.n[1] - 1), std::min(f[2], src.n[2] - 1));
++        }
++        const NmCopyRegion r = nm_copy_region(from, to, asked, (uint32_t)block[0], (uint32_t)block[1]);
++        if (r.nothing() == any) fail("nothing()");
++        int count = 0;
++        r.steps([&](const NmCopyStep &s) {
++            if (s.again != (count++ > 0)) fail("only the first step reads the source");
++            const NmCopySide &in = s.again ? to : from;
++            for (int a = 0; a < 3; ++a) {
++                if (s.from[a] % block[a] || s.to[a] % block[a]) fail("an origin inside a block");
++                if (s.size[a] == 0 || s.from[a] + s.size[a] > in.size[a] || s.to[a] + s.size[a] > to.size[a]) fail("a step past an edge");
++            }
++            if (s.again && s.from[0] + s.size[0] > s.to[0] && s.from[1] + s.size[1] > s.to[1] && s.from[2] + s.size[2] > s.to[2]) fail("a step over itself");
++            Picture &p = s.again ? dst : src;
++            const Picture before = p;
++            Picture copy = before;
++            for (uint64_t z = 0; z < s.size[2]; ++z) for (uint64_t y = 0; y < blocks(s.size[1], block[1]); ++y) for (uint64_t x = 0; x < blocks(s.size[0], block[0]); ++x)
++                dst.at(s.to[0] / block[0] + x, s.to[1] / block[1] + y, s.to[2] + z) = copy.at(s.from[0] / block[0] + x, s.from[1] / block[1] + y, s.from[2] + z);
++        });
++        if (!any && count) fail("steps for nothing");
++        if (any && r.repeats() != (count > 1)) fail("repeats()");
++        if (dst.v != want.v) fail("the destination differs from Apple's");
++        copies += any; repeated += past; steps += count;
++    }
++
++    // As large as it gets: few steps, and no number runs over.
++    NmCopySide dot, big;
++    dot.size[0] = dot.size[1] = dot.size[2] = 1;
++    big.size[0] = big.size[1] = 16384;
++    big.size[2] = 2048;
++    dot.dimensions = big.dimensions = 3;
++    dot.origin[0] = UINT64_MAX;
++    const uint64_t all[3] = {UINT64_MAX, UINT64_MAX, UINT64_MAX};
++    int many = 0;
++    nm_copy_region(dot, big, all, 4, 4).steps([&](const NmCopyStep &) { ++many; });
++    if (many != 1 + 12 + 12 + 11) fail("steps from one texel to the largest texture");
++    big.origin[1] = UINT64_MAX;
++    if (!nm_copy_region(dot, big, all, 1, 1).nothing()) fail("an origin far outside the destination");
++    // A buffer has no edge, on either side.
++    big.origin[1] = 16000;
++    const uint64_t rows[3] = {100, 1000, 0};
++    if (!nm_copy_region({}, big, rows, 1, 1).nothing()) fail("depth 0 between a buffer and a 3D texture");
++    big.dimensions = 2;
++    big.size[2] = 1;
++    const NmCopyRegion up = nm_copy_region({}, big, rows, 1, 1), down = nm_copy_region(big, {}, rows, 1, 1);
++    if (up.repeats() || up.first().size[0] != 100 || up.first().size[1] != 384 || up.first().size[2] != 1) fail("buffer to texture");
++    if (!down.repeats() || down.axis[1].all != 1000 || down.axis[1].real != 384 || down.axis[0].all != 100) fail("texture to buffer");
++
++    // Whole textures: the pairs of tools/copyedge.
++    const struct { uint64_t from[3], fromLevels, to[3], toLevels; bool there; uint64_t f, t; } whole[] = {
++        {{8, 8, 1}, 4, {8, 8, 1}, 2, true, 0, 0}, {{8, 8, 1}, 4, {4, 4, 1}, 3, true, 1, 0}, {{4, 4, 1}, 3, {8, 8, 1}, 4, true, 0, 1},
++        {{10, 10, 1}, 4, {5, 5, 1}, 3, true, 1, 0}, {{8, 8, 1}, 4, {1, 1, 1}, 1, true, 3, 0}, {{4, 4, 4}, 3, {2, 2, 2}, 2, true, 1, 0},
++        {{8, 8, 1}, 1, {4, 4, 1}, 3, false, 0, 0}, {{8, 8, 1}, 4, {8, 4, 1}, 4, false, 0, 0}, {{4, 4, 4}, 3, {4, 4, 1}, 3, false, 0, 0},
++    };
++    for (const auto &w : whole) {
++        uint64_t f = 99, t = 99;
++        if (nm_copy_common_level(w.from, w.fromLevels, w.to, w.toLevels, &f, &t) != w.there) fail("a common level");
++        if (w.there && (f != w.f || t != w.t)) fail("which level is common");
++    }
++    printf("copy regions: %ld copies as Apple's driver makes them, %ld of them past the source's edge, %.2f steps each\n", copies, repeated, (double)steps / copies);
++    return 0;
++}
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -51,6 +51,7 @@
+ #include <atomic>
+ #include <map>
+ #include <memory>
++#include <random>
+ #include <string>
+ #include <vector>
+ 
+@@ -581,6 +582,13 @@
+     assert(![obj respondsToSelector:@selector(copySyntheticForbiddenObject)]);
+     assert(![obj respondsToSelector:@selector(syntheticForbiddenStructReturn)]);
+     printf("PASS: protocol-encoding fallback resolves scalar/void selectors only\n");
++}
++
++// What still fails a command buffer while it is encoded: rows to copy that the buffer does not have.
++static void encode_a_copy_that_fails(id<MTLBlitCommandEncoder> bl, id<MTLTexture> to) {
++    id<MTLBuffer> tooShort = [to.device newBufferWithLength:64 options:MTLResourceStorageModeShared];
++    [bl copyFromBuffer:tooShort sourceOffset:0 sourceBytesPerRow:128 sourceBytesPerImage:0 sourceSize:MTLSizeMake(32, 32, 1)
++             toTexture:to destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+ }
+ 
+ static id<MTLTexture> make_private_rgba8_64(id<MTLDevice> dev) {
+@@ -730,14 +738,10 @@
+ static void test_failed_command_buffer_signals_events(id<MTLDevice> dev) {
+     id<MTLCommandQueue> q = [dev newCommandQueue];
+     id<MTLTexture> a = make_private_rgba8_64(dev);
+-    id<MTLTexture> b = make_private_rgba8_64(dev);
+     id<MTLSharedEvent> ev = [dev newSharedEvent];
+     id<MTLCommandBuffer> cb = [q commandBuffer];
+     id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+-    // The region runs past the source, so the command buffer fails at encode time.
+-    [bl copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(48, 48, 0)
+-             sourceSize:MTLSizeMake(32, 32, 1) toTexture:b destinationSlice:0 destinationLevel:0
+-      destinationOrigin:MTLOriginMake(0, 0, 0)];
++    encode_a_copy_that_fails(bl, a);
+     [bl endEncoding];
+     [cb encodeSignalEvent:ev value:7];
+     [cb commit];
+@@ -776,11 +780,10 @@
+     // Every other way a buffer ends gives its place back too: thrown away, failed, with a handler, its queue gone first.
+     id<MTLCommandQueue> one = [dev newCommandQueueWithMaxCommandBufferCount:1];
+     assert(count_command_buffers(one, 100, 5, ^(id<MTLCommandBuffer>) {}) == 100);
+-    id<MTLTexture> a = make_private_rgba8_64(dev), b = make_private_rgba8_64(dev);
++    id<MTLTexture> a = make_private_rgba8_64(dev);
+     assert(count_command_buffers(one, 3, 5, ^(id<MTLCommandBuffer> cb) {
+-        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];     // past the source: fails at encode time (three: each takes some of the 96 log lines)
+-        [bl copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(48, 48, 0) sourceSize:MTLSizeMake(32, 32, 1)
+-                  toTexture:b destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];     // fails at encode time (three: each takes some of the 96 log lines)
++        encode_a_copy_that_fails(bl, a);
+         [bl endEncoding];
+         [cb commit];
+     }) == 3);
+@@ -2762,15 +2765,12 @@
+     const void *arenaBefore = nm_v2_host_test_shared_desc_arena_ptr(dev);
+     assert(arenaBefore != nullptr);
+ 
+-    // Now trigger a CPU-side pre-submit error (NM_V2_ERR_UNSUPPORTED, fenceRetired == YES).
++    // Now trigger a CPU-side pre-submit error (fenceRetired == YES).
+     id<MTLTexture> a = make_private_rgba8_64(dev);
+-    id<MTLTexture> b = make_private_rgba8_64(dev);
+     {
+         id<MTLCommandBuffer> badCb = [q commandBuffer];
+         id<MTLBlitCommandEncoder> bl = [badCb blitCommandEncoder];
+-        [bl copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(48, 48, 0)
+-                 sourceSize:MTLSizeMake(32, 32, 1) toTexture:b destinationSlice:0 destinationLevel:0
+-          destinationOrigin:MTLOriginMake(0, 0, 0)];
++        encode_a_copy_that_fails(bl, a);
+         [bl endEncoding];
+         [badCb commit];
+         [badCb waitUntilCompleted];
+@@ -5120,7 +5120,8 @@
+     big.renderTargetHeight = 16;
+     assert([[q commandBuffer] renderCommandEncoderWithDescriptor:big] == nil);
+ 
+-    // Copies of level 1 (8 x 8): buffer to texture and back per plane, texture to texture, and a level that does not exist.
++    // Copies of level 1 (8 x 8): buffer to texture and back per plane, texture to texture. A level that does not exist is no error either, as with
++    // Apple's driver: nothing is copied then (test_copies_past_an_edge).
+     id<MTLTexture> t2 = [dev newTextureWithDescriptor:td];
+     id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+     assert(t2 != nil && buf != nil);
+@@ -5140,7 +5141,7 @@
+         [bl endEncoding];
+         [cb commit];
+         [cb waitUntilCompleted];
+-        assert((cb.error == nil) == (level == 1));
++        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+     }
+ 
+     // Still refused: layers, Shared memory, several samples, more levels than the size has.
+@@ -6261,7 +6262,333 @@
+     assert(out.origin_x == 5u && out.origin_y == 7u && out.copy_width == 33u && out.copy_height == 20u);
+     printf("PASS: test_linear_level_copies_stay_on_the_gpu\n");
+ }
++
++// Copies whose region reaches past an edge, on textures of every kind the driver stores in its own way, against Apple's rule (nm_copy_region.h; measured with
++// tools/copyedge, which also runs on the tablet). The mock runs no commands, so the copies of the last batch are played here, on the textures' own memory: a
++// tiled one is taken for a linear one with the same pitch, for reading and writing alike. What the driver copies by the processor is real anyway.
++struct NmV2TestPlace { uint64_t va, size; uint8_t *bytes; };
++struct NmV2TestMemory {
++    std::vector<NmV2TestPlace> places;           // textures and buffers of the test
++    std::map<uint64_t, uint8_t> between;         // what the driver puts in between
++    void add(id resource) {
++        NmV2ResourceInfo r{};
++        get_ivar_bytes(resource, "_res", &r, sizeof(r));
++        assert(r.gpu_va != 0 && r.cpu_ptr != nullptr);
++        places.push_back({r.gpu_va, r.size_bytes, (uint8_t *)r.cpu_ptr});
++    }
++    uint8_t &at(uint64_t va) {
++        for (const NmV2TestPlace &p : places) if (va >= p.va && va - p.va < p.size) return p.bytes[va - p.va];
++        return between[va];
++    }
++    void copy(uint64_t from, uint64_t fromRow, uint64_t to, uint64_t toRow, uint64_t bytes, uint64_t rows) {
++        for (uint64_t y = 0; y < rows; ++y) for (uint64_t x = 0; x < bytes; ++x) at(to + y * toRow + x) = at(from + y * fromRow + x);
++    }
++    int play(id<MTLDevice> dev, id<MTLTexture> anyTexture) {
++        (void)dev;
++        NmV2Device *raw = nullptr;
++        get_ivar_bytes(object_getIvar(anyTexture, class_getInstanceVariable(object_getClass(anyTexture), "_backendBox")), "_dev", &raw, sizeof(raw));
++        std::vector<uint8_t> b(1u << 20);
++        size_t n = 0;
++        uint64_t gen = 0;
++        assert(nm_v2_host_test_copy_last_frozen_batch(raw, b.data(), b.size(), &n, &gen) == NM_V2_OK && n <= b.size());
++        const auto *h = reinterpret_cast<const NmCommandBatchHeader *>(b.data());
++        const auto *c = reinterpret_cast<const NmCommandRecord *>(b.data() + h->commands_offset);
++        int copies = 0;
++        between.clear();
++        std::vector<uint64_t> written;               // since the last barrier: a copy that reads one of these would be too early on the chip
++        for (uint32_t i = 0; i < h->command_count; ++i) {
++            const uint64_t *a = c[i].inline_args;
++            if (c[i].opcode == NM_CMD_BARRIER) written.clear();
++            const auto after = [&](uint64_t from, uint64_t to) {
++                assert(std::find(written.begin(), written.end(), from) == written.end());
++                written.push_back(to);
++            };
++            if (c[i].opcode == NM_CMD_BLIT_COPY_BUFFER) {
++                copy(a[0], 0, a[1], 0, a[2], 1);
++            } else if (c[i].opcode == NM_CMD_BLIT_COPY_TEXTURE) {
++                copy(a[0], a[3] & 0xffffffffu, a[1], a[3] >> 32, (a[2] & 0xffffffffu) * nm_v2_block_size_bytes((uint16_t)a[4]), a[2] >> 32);
++            } else if (c[i].opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE || c[i].opcode == NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER) {
++                NmBufferTextureCopyPayload p{};
++                memcpy(&p, b.data() + h->payload_offset + c[i].payload_offset, sizeof(p));
++                assert(p.origin_x + p.copy_width <= p.tex_width && p.origin_y + p.copy_height <= p.tex_height);
++                const uint32_t bw = nm_v2_block_width(p.pixel_format), bh = nm_v2_block_height(p.pixel_format), size = nm_v2_block_size_bytes(p.pixel_format);
++                const uint64_t tex = p.tex_va + (uint64_t)(p.origin_y / bh) * p.tex_bytes_per_row + (uint64_t)(p.origin_x / bw) * size;
++                const uint64_t row = (uint64_t)((p.copy_width + bw - 1) / bw) * size, rows = (p.copy_height + bh - 1) / bh;
++                if (c[i].opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE) {
++                    after(p.buf_va, p.tex_va);
++                    copy(p.buf_va, p.buf_bytes_per_row, tex, p.tex_bytes_per_row, row, rows);
++                } else {
++                    after(p.tex_va, p.buf_va);
++                    copy(tex, p.tex_bytes_per_row, p.buf_va, p.buf_bytes_per_row, row, rows);
++                }
++            } else {
++                continue;
++            }
++            ++copies;
++        }
++        return copies;
++    }
++};
++static void test_copies_past_an_edge(id<MTLDevice> dev) {
++    struct Kind { const char *name; MTLPixelFormat format; NSUInteger bw, bh, bytes; MTLTextureType type; NSUInteger w, h, d; bool levels; MTLStorageMode storage; };
++    const Kind kinds[] = {
++        {"rgba8", MTLPixelFormatRGBA8Unorm, 1, 1, 4, MTLTextureType2D, 17, 12, 1, true, MTLStorageModeShared},
++        {"rgba8 private", MTLPixelFormatRGBA8Unorm, 1, 1, 4, MTLTextureType2D, 64, 64, 1, false, MTLStorageModePrivate},
++        {"r8", MTLPixelFormatR8Unorm, 1, 1, 1, MTLTextureType2D, 13, 7, 1, true, MTLStorageModeShared},
++        {"rgba8 slices", MTLPixelFormatRGBA8Unorm, 1, 1, 4, MTLTextureType2DArray, 8, 8, 3, true, MTLStorageModeShared},
++        {"rgba8 line", MTLPixelFormatRGBA8Unorm, 1, 1, 4, MTLTextureType1D, 16, 1, 1, false, MTLStorageModeShared},
++        {"rgba8 3D", MTLPixelFormatRGBA8Unorm, 1, 1, 4, MTLTextureType3D, 6, 5, 4, true, MTLStorageModeShared},
++        {"depth32 private", MTLPixelFormatDepth32Float, 1, 1, 4, MTLTextureType2D, 64, 64, 1, false, MTLStorageModePrivate},
++        {"bc7", MTLPixelFormatBC7_RGBAUnorm, 4, 4, 16, MTLTextureType2D, 18, 10, 1, true, MTLStorageModeShared},
++        {"bc1 private", MTLPixelFormatBC1_RGBA, 4, 4, 8, MTLTextureType2D, 16, 16, 1, true, MTLStorageModePrivate},
++        {"astc 8x5", MTLPixelFormatASTC_8x5_LDR, 8, 5, 16, MTLTextureType2D, 20, 20, 1, true, MTLStorageModeShared},
++    };
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    id<MTLBuffer> last = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
++    std::mt19937 rng(176);
++    const auto upTo = [&](NSUInteger n) { return (NSUInteger)(rng() % (n + 1)); };
+ 
++    struct Picture {                      // a texture of the test with what has to be in it: a list of blocks per slice and level
++        const Kind *k = nullptr;
++        id<MTLTexture> t = nil;
++        NSUInteger levels = 1, slices = 1;
++        std::vector<std::vector<uint8_t>> v;
++        NSUInteger at(NSUInteger n, NSUInteger level) const { return std::max<NSUInteger>(n >> level, 1); }
++        NSUInteger wide(NSUInteger l) const { return (at(k->w, l) + k->bw - 1) / k->bw; }
++        NSUInteger high(NSUInteger l) const { return (at(k->h, l) + k->bh - 1) / k->bh; }
++        NSUInteger deep(NSUInteger l) const { return k->type == MTLTextureType3D ? at(k->d, l) : 1; }
++        std::vector<uint8_t> &place(NSUInteger slice, NSUInteger l) { return v[slice * levels + l]; }
++    };
++    NmV2TestMemory memory;
++    NSError *failed = nil;
++    // Encodes, runs and plays one copy. The fill at the end is a batch of its own when the processor made the copy: nothing left to play then.
++    const auto run = [&](id<MTLTexture> t, void (^encode)(id<MTLBlitCommandEncoder>)) {
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
++        encode(e);
++        [e fillBuffer:last range:NSMakeRange(0, 4) value:1];
++        [e endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        failed = cb.error;
++        return cb.status == MTLCommandBufferStatusCompleted ? memory.play(dev, t) : -1;
++    };
++    const NSUInteger pitch = 1024;
++    // Whole planes of a level, well inside: how the test fills its textures and looks at them.
++    const auto plane = [&](Picture &p, NSUInteger slice, NSUInteger l, NSUInteger z, uint8_t *bytes, bool up) {
++        const NSUInteger row = p.wide(l) * p.k->bytes;
++        id<MTLBuffer> b = [dev newBufferWithLength:pitch * p.high(l) options:MTLResourceStorageModeShared];
++        memory.add(b);
++        const MTLSize size = MTLSizeMake(p.at(p.k->w, l), p.at(p.k->h, l), 1);
++        if (up) for (NSUInteger y = 0; y < p.high(l); ++y) memcpy((uint8_t *)b.contents + y * pitch, bytes + y * row, row);
++        const int played = run(p.t, ^(id<MTLBlitCommandEncoder> e) {
++            if (up) [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:0 sourceSize:size toTexture:p.t
++                     destinationSlice:slice destinationLevel:l destinationOrigin:MTLOriginMake(0, 0, z)];
++            else [e copyFromTexture:p.t sourceSlice:slice sourceLevel:l sourceOrigin:MTLOriginMake(0, 0, z) sourceSize:size toBuffer:b
++                  destinationOffset:0 destinationBytesPerRow:pitch destinationBytesPerImage:0];
++        });
++        if (played != 1) fprintf(stderr, "%s: a whole plane %s: %d copies, %s\n", p.k->name, up ? "up" : "down", played, failed.localizedDescription.UTF8String);
++        assert(played == 1);
++        if (!up) for (NSUInteger y = 0; y < p.high(l); ++y) memcpy(bytes + y * row, (uint8_t *)b.contents + y * pitch, row);
++        memory.places.pop_back();
++    };
++    const auto make = [&](const Kind &k) {
++        Picture p;
++        p.k = &k;
++        MTLTextureDescriptor *td = [MTLTextureDescriptor new];
++        td.textureType = k.type;
++        td.pixelFormat = k.format;
++        td.width = k.w;
++        td.height = k.h;
++        td.depth = k.type == MTLTextureType3D ? k.d : 1;
++        td.arrayLength = p.slices = k.type == MTLTextureType3D ? 1 : k.d;
++        if (k.levels) for (NSUInteger m = std::max(k.w, k.h); m > 1; m >>= 1) ++p.levels;
++        td.mipmapLevelCount = p.levels;
++        td.storageMode = k.storage;
++        td.usage = MTLTextureUsageShaderRead | (k.format == MTLPixelFormatDepth32Float ? MTLTextureUsageRenderTarget : 0);
++        p.t = [dev newTextureWithDescriptor:td];
++        assert(p.t != nil);
++        memory.add(p.t);
++        for (NSUInteger s = 0; s < p.slices; ++s) for (NSUInteger l = 0; l < p.levels; ++l) {
++            std::vector<uint8_t> v(p.wide(l) * p.high(l) * p.deep(l) * k.bytes);
++            for (uint8_t &b : v) b = (uint8_t)rng();
++            for (NSUInteger z = 0; z < p.deep(l); ++z) plane(p, s, l, z, v.data() + z * p.wide(l) * p.high(l) * k.bytes, true);
++            p.v.push_back(v);
++        }
++        return p;
++    };
++    const auto check = [&](Picture &p, const char *what) {
++        for (NSUInteger s = 0; s < p.slices; ++s) for (NSUInteger l = 0; l < p.levels; ++l) {
++            const NSUInteger one = p.wide(l) * p.high(l) * p.k->bytes;
++            std::vector<uint8_t> now(one);
++            for (NSUInteger z = 0; z < p.deep(l); ++z) {
++                plane(p, s, l, z, now.data(), false);
++                if (memcmp(now.data(), p.place(s, l).data() + z * one, one) == 0) continue;
++                fprintf(stderr, "%s: %s slice %lu level %lu plane %lu differs\n", what, p.k->name, (unsigned long)s, (unsigned long)l, (unsigned long)z);
++                assert(!"a copy past an edge differs from Apple's");
++            }
++        }
++    };
++    // Apple's rule, block by block. `bytes` stands for the other side when it is a buffer.
++    const auto apple = [](Picture *from, NSUInteger fs, NSUInteger fl, MTLOrigin fo, MTLSize size, Picture *to, NSUInteger ts, NSUInteger tl, MTLOrigin to0,
++                          uint8_t *bytes, NSUInteger row, NSUInteger image) {
++        const Kind &k = from ? *from->k : *to->k;
++        const auto dimensions = [](Picture *p) { return !p || p->k->type == MTLTextureType3D ? 3 : p->k->type == MTLTextureType1D ? 1 : 2; };
++        const int both = std::min(dimensions(from), dimensions(to));
++        const NSUInteger nx = (size.width + k.bw - 1) / k.bw, ny = both > 1 ? (size.height + k.bh - 1) / k.bh : 1, nz = both > 2 ? size.depth : 1;
++        std::vector<uint8_t> source = from ? from->place(fs, fl) : std::vector<uint8_t>();   // a copy: the same texture may be both
++        for (NSUInteger z = 0; z < nz; ++z) for (NSUInteger y = 0; y < ny; ++y) for (NSUInteger x = 0; x < nx; ++x) {
++            const uint8_t *f = bytes + z * image + y * row + x * k.bytes;
++            if (from) {
++                const NSUInteger sx = std::min(fo.x / k.bw + x, from->wide(fl) - 1), sy = std::min(fo.y / k.bh + y, from->high(fl) - 1);
++                const NSUInteger sz = std::min((dimensions(from) > 2 ? fo.z : 0) + z, from->deep(fl) - 1);
++                f = source.data() + ((sz * from->high(fl) + sy) * from->wide(fl) + sx) * k.bytes;
++            }
++            if (!to) {
++                memcpy(bytes + z * image + y * row + x * k.bytes, f, k.bytes);
++                continue;
++            }
++            const NSUInteger tx = to0.x / k.bw + x, ty = to0.y / k.bh + y, tz = (dimensions(to) > 2 ? to0.z : 0) + z;
++            if (tx < to->wide(tl) && ty < to->high(tl) && tz < to->deep(tl))
++                memcpy(to->place(ts, tl).data() + ((tz * to->high(tl) + ty) * to->wide(tl) + tx) * k.bytes, f, k.bytes);
++        }
++    };
++
++    long made[3] = {}, onGpu = 0;
++    for (const Kind &sk : kinds) for (const Kind &dk : kinds) {
++        if (sk.format != dk.format || (sk.format == MTLPixelFormatASTC_8x5_LDR && !nmv2_mock_is_a840())) continue;
++        // Never on this chip, whatever the region: a private texture and a 3D one (tiled to linear planes).
++        if ((sk.type == MTLTextureType3D && dk.storage == MTLStorageModePrivate) || (dk.type == MTLTextureType3D && sk.storage == MTLStorageModePrivate)) continue;
++        @autoreleasepool {
++            memory.places.clear();
++            memory.add(last);
++            Picture s = make(sk), d = make(dk);
++            for (int round = 0; round < 24; ++round) {
++                const int kind = &sk == &dk ? round % 3 : 0;   // texture to texture, buffer to texture, texture to buffer
++                const NSUInteger ss = upTo(s.slices - 1), ds = upTo(d.slices - 1);
++                const NSUInteger sl = upTo(s.levels - 1), dl = upTo(3) ? upTo(d.levels - 1) : 0;
++                const auto origin = [&](Picture &p, NSUInteger l) {
++                    if (upTo(3) == 0) return MTLOriginMake(0, 0, 0);
++                    return MTLOriginMake(upTo(p.at(p.k->w, l) + 3), upTo(p.at(p.k->h, l) + (p.k->type == MTLTextureType1D ? 0 : 3)), upTo(p.deep(l)));
++                };
++                const MTLOrigin so = origin(s, sl), to = origin(d, dl);
++                const MTLSize size = MTLSizeMake(upTo(s.at(sk.w, sl) + 6), upTo(s.at(sk.h, sl) + 6), upTo(5));
++                char what[256];
++                snprintf(what, sizeof(what), "kind %d, %s slice %lu level %lu at %lu,%lu,%lu to %s slice %lu level %lu at %lu,%lu,%lu, size %lux%lux%lu", kind, sk.name,
++                         ss, sl, so.x, so.y, so.z, dk.name, ds, dl, to.x, to.y, to.z, size.width, size.height, size.depth);
++                int played = 0;
++                if (kind == 0) {
++                    played = run(s.t, ^(id<MTLBlitCommandEncoder> e) {
++                        [e copyFromTexture:s.t sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:size toTexture:d.t destinationSlice:ds
++                          destinationLevel:dl destinationOrigin:to];
++                    });
++                    apple(&s, ss, sl, so, size, &d, ds, dl, to, nullptr, 0, 0);
++                } else {
++                    // Linear textures also with a buffer no hardware takes, so that the processor's way is tried too; what it copies itself has to come from
++                    // real memory, so where the copy between two textures is the processor's (compressed, 3D), this one is as well.
++                    const bool odd = sk.storage == MTLStorageModeShared && (sk.bw > 1 || sk.type == MTLTextureType3D);
++                    const NSUInteger offset = odd ? 1 : 0, rows = (size.height + sk.bh - 1) / sk.bh, image = pitch * std::max<NSUInteger>(rows, 1);
++                    if (sk.storage == MTLStorageModePrivate && sk.bw > 1) continue;
++                    id<MTLBuffer> b = [dev newBufferWithLength:offset + image * 6 options:MTLResourceStorageModeShared];
++                    uint8_t *bytes = (uint8_t *)b.contents;
++                    for (NSUInteger i = 0; i < b.length; ++i) bytes[i] = (uint8_t)rng();
++                    memory.add(b);
++                    std::vector<uint8_t> want(bytes, bytes + b.length);
++                    if (kind == 1) {
++                        played = run(s.t, ^(id<MTLBlitCommandEncoder> e) {
++                            [e copyFromBuffer:b sourceOffset:offset sourceBytesPerRow:pitch sourceBytesPerImage:image sourceSize:size toTexture:d.t
++                             destinationSlice:ds destinationLevel:dl destinationOrigin:to];
++                        });
++                        if (size.height != 0) apple(nullptr, 0, 0, MTLOriginMake(0, 0, 0), size, &d, ds, dl, to, want.data() + offset, pitch, image);
++                    } else {
++                        played = run(s.t, ^(id<MTLBlitCommandEncoder> e) {
++                            [e copyFromTexture:s.t sourceSlice:ss sourceLevel:sl sourceOrigin:so sourceSize:size toBuffer:b destinationOffset:offset
++                        destinationBytesPerRow:pitch destinationBytesPerImage:image];
++                        });
++                        apple(&s, ss, sl, so, size, nullptr, 0, 0, MTLOriginMake(0, 0, 0), want.data() + offset, pitch, image);
++                    }
++                    if (played >= 0 && memcmp(want.data(), bytes, want.size()) != 0) {
++                        fprintf(stderr, "%s: the buffer differs\n", what);
++                        assert(!"a copy past an edge differs from Apple's");
++                    }
++                    memory.places.pop_back();
++                }
++                if (played < 0) fprintf(stderr, "%s: %s\n", what, failed.localizedDescription.UTF8String);
++                assert(played >= 0);
++                check(d, what);
++                ++made[kind];
++                onGpu += played > 0;
++            }
++            check(s, "the source");
++        }
++    }
++
++    // Slices and levels that are not there: no error, nothing copied. The number is not looked at where there is only one.
++    @autoreleasepool {
++        memory.places.clear();
++        memory.add(last);
++        Picture a = make(kinds[3]), f = make(kinds[4]), one = make(kinds[1]);
++        const MTLOrigin o = MTLOriginMake(0, 0, 0);
++        const MTLSize size = MTLSizeMake(4, 4, 1);
++        id<MTLBuffer> b = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
++        memory.add(b);
++        const auto nothing = [&](void (^encode)(id<MTLBlitCommandEncoder>)) {
++            const int played = run(a.t, encode);
++            if (played != 0) fprintf(stderr, "a slice or level that is not there: %d copies, %s\n", played, failed.localizedDescription.UTF8String);
++            assert(played == 0);
++        };
++        for (const auto &no : {std::make_pair((NSUInteger)3, (NSUInteger)0), std::make_pair((NSUInteger)0, (NSUInteger)4)}) {
++            const NSUInteger slice = no.first, level = no.second;
++            nothing(^(id<MTLBlitCommandEncoder> e) {
++                [e copyFromTexture:a.t sourceSlice:slice sourceLevel:level sourceOrigin:o sourceSize:size toTexture:a.t destinationSlice:0 destinationLevel:0 destinationOrigin:o];
++            });
++            nothing(^(id<MTLBlitCommandEncoder> e) {
++                [e copyFromTexture:a.t sourceSlice:0 sourceLevel:0 sourceOrigin:o sourceSize:size toTexture:a.t destinationSlice:slice destinationLevel:level destinationOrigin:o];
++            });
++            nothing(^(id<MTLBlitCommandEncoder> e) {
++                [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:256 sourceBytesPerImage:0 sourceSize:size toTexture:a.t destinationSlice:slice destinationLevel:level destinationOrigin:o];
++            });
++            nothing(^(id<MTLBlitCommandEncoder> e) {
++                [e copyFromTexture:a.t sourceSlice:slice sourceLevel:level sourceOrigin:o sourceSize:size toBuffer:b destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:0];
++            });
++        }
++        check(a, "a slice or level that is not there");
++        assert(run(f.t, ^(id<MTLBlitCommandEncoder> e) {
++            [e copyFromTexture:one.t sourceSlice:2 sourceLevel:1 sourceOrigin:MTLOriginMake(5, 6, 0) sourceSize:MTLSizeMake(4, 1, 1) toTexture:f.t destinationSlice:1 destinationLevel:3
++             destinationOrigin:MTLOriginMake(2, 0, 0)];
++        }) > 0);
++        apple(&one, 0, 0, MTLOriginMake(5, 6, 0), MTLSizeMake(4, 1, 1), &f, 0, 0, MTLOriginMake(2, 0, 0), nullptr, 0, 0);
++        check(f, "the only slice and level");
++
++        // One row has no next one: how far that would be does not matter.
++        for (size_t i = 0; i < 64; ++i) ((uint8_t *)b.contents)[i] = (uint8_t)(i * 5 + 1);
++        assert(run(f.t, ^(id<MTLBlitCommandEncoder> e) {
++            [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:8 sourceBytesPerImage:8 sourceSize:MTLSizeMake(4, 1, 1) toTexture:f.t destinationSlice:0 destinationLevel:0
++            destinationOrigin:o];
++        }) > 0);
++        memcpy(f.place(0, 0).data(), b.contents, 16);
++        check(f, "one row");
++
++        // Whole textures of two sizes: the largest level they have in common goes first.
++        Kind small = kinds[0];
++        small.w = kinds[0].w / 2;
++        small.h = kinds[0].h / 2;
++        Picture big = make(kinds[0]), half = make(small);
++        assert(run(big.t, ^(id<MTLBlitCommandEncoder> e) { [e copyFromTexture:big.t toTexture:half.t]; }) >= 0 && failed == nil);
++        for (NSUInteger l = 0; l < half.levels; ++l) half.place(0, l) = big.place(0, l + 1);
++        check(half, "17 x 12 to 8 x 6");
++        for (NSUInteger l = 0; l < half.levels; ++l) for (uint8_t &v : half.place(0, l)) v = (uint8_t)rng();
++        for (NSUInteger l = 0; l < half.levels; ++l) plane(half, 0, l, 0, half.place(0, l).data(), true);
++        assert(run(big.t, ^(id<MTLBlitCommandEncoder> e) { [e copyFromTexture:half.t toTexture:big.t]; }) >= 0 && failed == nil);
++        for (NSUInteger l = 0; l < half.levels; ++l) big.place(0, l + 1) = half.place(0, l);
++        check(big, "8 x 6 to 17 x 12");
++        run(big.t, ^(id<MTLBlitCommandEncoder> e) { [e copyFromTexture:one.t toTexture:f.t]; });
++        assert(failed == nil);
++        check(f, "no level in common");
++    }
++    printf("PASS: copies past an edge are Apple's: %ld between textures, %ld from and %ld to a buffer, %ld of them by the GPU\n", made[0], made[1], made[2], onGpu);
++}
++
+ static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLDevice> dev) {
+     @autoreleasepool {
+         // 1. Batched pure indexed draws (> 64 consecutive draws on same NoCopy Managed IB):
+@@ -7148,7 +7475,6 @@
+     id<MTLCommandQueue> q = [dev newCommandQueue];
+     id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+     id<MTLTexture> a = make_private_rgba8_64(dev);
+-    id<MTLTexture> b = make_private_rgba8_64(dev);
+     id<MTLSharedEvent> ev = [dev newSharedEvent];
+     [commit_one_fill(q, buf) waitUntilCompleted];
+     // Stands for the fence wait of the first command buffer: nothing committed after it completes before it does.
+@@ -7159,9 +7485,7 @@
+     id<MTLCommandBuffer> first = commit_one_fill(q, buf);
+     id<MTLCommandBuffer> failing = [q commandBuffer];
+     id<MTLBlitCommandEncoder> bl = [failing blitCommandEncoder];
+-    [bl copyFromTexture:a sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(48, 48, 0)
+-             sourceSize:MTLSizeMake(32, 32, 1) toTexture:b destinationSlice:0 destinationLevel:0
+-      destinationOrigin:MTLOriginMake(0, 0, 0)];
++    encode_a_copy_that_fails(bl, a);
+     [bl endEncoding];
+     [failing encodeSignalEvent:ev value:1];
+     [failing commit];
+@@ -7311,6 +7635,7 @@
+         NMV2_RUN_TEST(test_depth_stencil_array_copies_every_slice, dev);
+         NMV2_RUN_TEST(test_textures_for_views_in_other_formats, dev);
+         NMV2_RUN_TEST(test_linear_level_copies_stay_on_the_gpu, dev);
++        NMV2_RUN_TEST(test_copies_past_an_edge, dev);
+     NMV2_RUN_TEST(test_mipmaps_of_a_view_land_in_its_texture, dev);
+         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
+         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);

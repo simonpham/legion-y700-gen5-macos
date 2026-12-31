@@ -300,7 +300,7 @@ static inline enum bgp_action bgp_decide(struct bgp_state *st, const struct bgp_
     quiet_ms = (int)((in->now_us - st->quiet_since_us) / 1000ull);
     // Nothing wakes the GPU from here. Waking restarts the GMU and the core and programs the ring again, which
     // may not happen beside a thread that is writing the ring: it is done by bgp_wake, which the driver calls
-    // from the submission path (native_adreno_board_wake) and from the recovery, both under the lock that keeps
+    // from the submission path (native_adreno_board_job) and from the recovery, both under the lock that keeps
     // every other ring user out.
     if (st->phase == BGP_PHASE_DOWN) return BGP_ACT_NONE;
     if (st->holders) return st->held ? BGP_ACT_NONE : BGP_ACT_HOLD;

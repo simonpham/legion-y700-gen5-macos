@@ -11,11 +11,15 @@
 #undef main
 #include "NativeAdrenoSmmuMemory.h"
 #include "NativeAdrenoPool.h"
+#include "JobTimes.h"
 
 std::string gLog;                                         // what the driver wrote with IOLog (driver_fixture.py)
 void testLog(const char *format,...) {char line[400];va_list a;va_start(a,format);vsnprintf(line,sizeof line,format,a);va_end(a);gLog+=line;}
 std::map<int,std::pair<unsigned,uint64_t>> gUse;          // jobs and us by process, as the driver reports them to GpuUse.cpp
 extern "C" void baldur_gpu_use_note(int32_t pid,uint64_t us) {++gUse[pid].first;gUse[pid].second+=us;}
+static baldur_job_times::Table gTimes;
+extern "C" void baldur_job_times_note(uint32_t fence,int32_t pid,uint32_t status,uint64_t begin,uint64_t end,uint64_t given_us,uint64_t seen_us,uint64_t took_us)
+{if(status&2)gTimes.note(fence,pid,status==31,begin,end,given_us,seen_us,took_us);}      // JobTimes.cpp's
 static std::map<uint32_t,int32_t> gInLine;                  // JobOrder.h's view: the jobs given and not yet taken, by fence
 extern "C" void baldur_job_given(uint32_t fence,int32_t pid,uint32_t,uint64_t) {gInLine[fence]=pid;}
 extern "C" void baldur_job_took(uint32_t fence,int32_t pid,uint32_t,uint64_t us,uint64_t all_us,uint64_t,bool) {CHECK(gInLine.count(fence) && gInLine[fence]==pid && all_us>=us);gInLine.erase(fence);}

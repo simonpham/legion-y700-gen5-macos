@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // TB323FU (SM8850P): the system cache's slices. Android switches them on when it starts; under macOS nobody did, so all traffic goes to the memory.
 // Boot argument baldur-llcc: 0 or absent nothing at all, 1 only reads and logs them, 2 switches the processors' and the page tables' on, 3 the GPU's as
-// well (IcelandGpuPower.cpp then puts the slice's number on the GPU's traffic). They stay on until the next start. BaldurLlcc.h has the registers.
+// well (IcelandGpuPower.cpp then puts the slice's number on the GPU's traffic). 4 what Linux switches on at its start, without the GPU's. They stay on until the next start. BaldurLlcc.h has the registers.
 // baldur-llcc-island=1: the audio DSP's slice too, or alone. Needed before the chip's main supply may go off in a sleep (docs/baldur-sleep.md).
 // Writes have to happen before the audio DSP runs: afterwards they end in an SError (yzddmr6, SM8750). BaldurDrivers starts it 8 s after macOS at the
 // earliest; this here waits 2 s at most for the log and only reads when it is 5 s late. Whether Gunyah lets the writes through on this tablet is not
@@ -29,7 +29,7 @@ namespace {
 using namespace baldur_llcc;
 
 uint32_t gLevel, gGpuSlice;
-volatile bool gIslandOn;                                         // its slice is on, seen after the write
+volatile bool gIslandReady;                                      // its slice is set up, read back after the writes
 bool gIsland;                                                   // baldur-llcc-island: the sound processor's slice, whatever the level
 volatile bool gFinished;
 uint64_t gStart;
@@ -96,7 +96,13 @@ void switchOn(uint32_t banks)
         case Outcome::wasOn:
             LOG("slice %u is ON%s: status %08x, before %08x, after %u us", s.id, r.outcome == Outcome::wasOn ? " already" : "", r.after, r.before, r.polls);
             if (s.id == kGpuSlice) gGpuSlice = s.id;
-            if (s.level == kIsland) __atomic_store_n(&gIslandOn, true, __ATOMIC_RELEASE);
+            break;
+        case Outcome::setUp:
+            LOG("slice %u is set up for its owner, who switches it on: status %08x", s.id, r.before);
+            __atomic_store_n(&gIslandReady, true, __ATOMIC_RELEASE);
+            break;
+        case Outcome::inUse:
+            LOG("slice %u is on already, somebody uses it: left alone, status %08x", s.id, r.before);
             break;
         case Outcome::notTaken:
             LOG("slice %u: %#x holds %08x and not %08x: writes have no effect here, no more of them", s.id, r.at, r.got, r.want);
@@ -147,7 +153,7 @@ void baldur_llcc_start(void)
     if (gStart) return;
     (void)PE_parse_boot_argn("baldur-llcc", &level, sizeof level);
     (void)PE_parse_boot_argn("baldur-llcc-island", &island, sizeof island);
-    if (level > 3) LOG("there is no level %u: nothing done", level), level = 0;
+    if (level > 4) LOG("there is no level %u: nothing done", level), level = 0;
     if (!level && !island) return;
     gStart = mach_absolute_time();
     gLevel = level;
@@ -166,4 +172,4 @@ uint32_t baldur_llcc_gpu_slice(void)
     return __atomic_load_n(&gFinished, __ATOMIC_ACQUIRE) ? gGpuSlice : 0;
 }
 // For the sleep, any core: whether the main supply may go as far as the cache is concerned.
-bool baldur_llcc_island(void) { return __atomic_load_n(&gIslandOn, __ATOMIC_ACQUIRE); }
+bool baldur_llcc_island(void) { return __atomic_load_n(&gIslandReady, __ATOMIC_ACQUIRE); }

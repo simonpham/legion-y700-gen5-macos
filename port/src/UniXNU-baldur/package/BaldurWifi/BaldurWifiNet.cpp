@@ -33,6 +33,7 @@ extern "C" {
 #include <sys/systm.h>
 
 #include "nw_abi.h"
+#include "WifiLink.h"
 #include "WifiScan.h"
 #include "WifiScanResult.h"
 #include "WifiScanPolicy.h"
@@ -47,6 +48,7 @@ extern "C" void nw_wifi_awdl_search(int on);                                    
 extern "C" void nw_wifi_awdl_priority(int on);                                   // core/0014: any thread, at any time
 extern "C" void nw_wifi_awdl_rate(int mbps);                                     // core/0016: any thread, at any time
 extern "C" void nw_wifi_awdl_tries(int most);
+extern "C" void nw_wifi_link_kind(unsigned *standard, unsigned *width);            // core/0028: NW_PHY_*, NW_BW_*; any thread
 extern "C" void nw_wifi_power_save(int on);                                      // core/0004: queued for the worker
 extern "C" errno_t ifnet_set_link_quality(ifnet_t, int quality);                // KERNEL_PRIVATE in kpi_interface.h
 
@@ -701,12 +703,11 @@ int answerBytes(Request &rq, const void *source, uint32_t size)
 }
 
 // ---- channels and networks ----
-void fillChannel(sheng_wifi_channel &channel, uint32_t mhz)
+void fillChannel(sheng_wifi_channel &channel, uint32_t mhz, unsigned width = NW_BW_20)
 {
     channel.version = 1;
-    channel.channel = mhz >= 5955 ? (mhz - 5950) / 5 : mhz >= 4900 ? (mhz - 5000) / 5 : mhz == 2484 ? 14 :
-                      mhz >= 2412 && mhz <= 2472 ? (mhz - 2407) / 5 : 0;
-    channel.flags = (mhz >= 5925 ? 0x2000u : mhz >= 4900 ? SHENG_WIFI_CHANNEL_5GHZ : SHENG_WIFI_CHANNEL_2GHZ) | 0x2u;   // 20 MHz wide
+    channel.channel = sheng_wifi_channel_number(mhz);
+    channel.flags = sheng_wifi_channel_flags(mhz, static_cast<uint8_t>(width));
 }
 constexpr uint32_t kChannelActive = 0x80, kChannelRadar = 0x100;
 bool radarChannel(uint32_t mhz) { return (mhz >= 5260 && mhz <= 5320) || (mhz >= 5500 && mhz <= 5720); }
@@ -1143,11 +1144,14 @@ int getRequest(Request &rq, Answer &out)
             out.raw[9] &= static_cast<uint8_t>(~0x01);          // bit 72: its successor NAN, which nobody here speaks
         }
         return answerBytes(rq, out.raw, 23);
-    case kPhyMode:                                              // the core does not say more than the band: 11a or 11g
+    case kPhyMode: {
+        unsigned standard, width;
+        nw_wifi_link_kind(&standard, &width);
         w[0] = 1;
         w[1] = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x80 | 0x100 | 0x200;   // auto, a, b, g, n, ac, ax, be
-        w[2] = joined ? (status.freq_mhz >= 4900 ? 0x02 : 0x08) : 0;
+        w[2] = joined ? sheng_wifi_apple_phy_mode(static_cast<uint8_t>(standard), status.freq_mhz) : 0;
         return copyOut(rq, w, 12);
+    }
     case kSsid: return status.state < NW_STA_ASSOC || status.ssid_len > 32 ? ENOENT : answerBytes(rq, status.ssid, status.ssid_len);
     case kBssid: return status.state < NW_STA_ASSOC ? ENOENT : answerBytes(rq, status.bssid, sizeof status.bssid);
     case kChannel: {
@@ -1156,7 +1160,9 @@ int getRequest(Request &rq, Answer &out)
             uint32_t version;
             sheng_wifi_channel channel;
         } now = {1, {}};
-        fillChannel(now.channel, status.freq_mhz);
+        unsigned standard, width;
+        nw_wifi_link_kind(&standard, &width);
+        fillChannel(now.channel, status.freq_mhz, width);
         return copyOut(rq, &now, sizeof now);
     }
     case kRssi:

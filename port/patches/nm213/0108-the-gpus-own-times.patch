@@ -1,0 +1,352 @@
+GPUStartTime and GPUEndTime: when the GPU really worked
+
+They were the processor's times: the start the moment a command buffer had been handed over, the end the moment its end was heard of. With several under way a
+buffer's time had the wait for the others in it, and one whose hand-over took long seemed to take nothing: on the tablet 6 of 60 jobs of 48 ms said 0.04 to
+9 ms. Games lower their resolution by these numbers.
+
+The kernel has the GPU stamp every job (gpu-timeline=1) and knows both ends in the processor's time (package/adreno840/JobTimes.h, call 65). A command buffer
+remembers its first and its last job and asks when it is done. A kernel that does not know: as before, and after 16 times in a row nobody asks any more.
+
+Test: test_gpu_times_are_the_gpus_own.
+
+--- a/rust/backend-xnu-adreno/src/abi.rs
++++ b/rust/backend-xnu-adreno/src/abi.rs
+@@ -56,6 +56,8 @@
+     /// baldur: which IOSurfaces a submitted job writes, so that IOSurfaceLock waits for it. The kernel calls a driver of its own for this
+     /// (package/adreno840/BaldurSurfaceWrites.inc); any other answers with an error.
+     pub const SURFACE_WRITES: u32 = 64;
++    /// baldur: when jobs of ours began and ended on the GPU, in the processor's time (package/adreno840/JobTimes.h).
++    pub const JOB_TIMES: u32 = 65;
+ }
+ 
+ /// WB U8: `method::DISPLAY_HOLD` operations (the kernel's contract, inbox/inst18wb/U8-SELECTOR.md).
+@@ -460,6 +462,21 @@
+     }
+ }
+ 
++/// The input of `method::JOB_TIMES`: the first and the last job of one command buffer.
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct NativeAdrenoAbiJobs {
++    pub first: u64,
++    pub last: u64,
++}
++/// Its output, in nanoseconds of the processor's uptime.
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct NativeAdrenoAbiJobTimes {
++    pub begin_ns: u64,
++    pub end_ns: u64,
++}
++
+ /// WB U8: the output of `method::DISPLAY_HOLD` (8 bytes).
+ #[repr(C)]
+ #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+@@ -604,6 +621,8 @@
+     assert!(size_of::<NativeAdrenoAbiDisplayHold>() == 16);
+     assert!(size_of::<NativeAdrenoAbiSurfaceWrites>() == 64);
+     assert!(size_of::<NativeAdrenoAbiU64Reply>() == 8);
++    assert!(size_of::<NativeAdrenoAbiJobs>() == 16);
++    assert!(size_of::<NativeAdrenoAbiJobTimes>() == 16);
+     assert!(size_of::<NativeAdrenoAbiNote>() == 128);
+     assert!(size_of::<NgpWait>() == 8);
+     assert!(size_of::<NgpSwap>() == 48);
+@@ -652,6 +671,8 @@
+ unsafe impl AbiWirePod for NativeAdrenoAbiDisplayHold {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiU64Reply {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiSurfaceWrites {}
++unsafe impl AbiWirePod for NativeAdrenoAbiJobs {}
++unsafe impl AbiWirePod for NativeAdrenoAbiJobTimes {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiNote {}
+ unsafe impl AbiWirePod for NgpWait {}
+ unsafe impl AbiWirePod for NgpSwap {}
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -1810,6 +1810,14 @@
+         self.transport
+             .call_tunnel(method::DISPLAY_HOLD, as_bytes(&req), as_bytes_mut(&mut rep))?;
+         Ok(rep.value)
++    }
++
++    /// When the jobs from `first` to `last` began and ended on the GPU (`method::JOB_TIMES`), in nanoseconds of the processor's uptime.
++    pub fn job_times(&mut self, first: u64, last: u64) -> Result<(u64, u64), XnuAdrenoError> {
++        let mut rep = abi::NativeAdrenoAbiJobTimes::default();
++        self.transport
++            .call_tunnel(method::JOB_TIMES, as_bytes(&abi::NativeAdrenoAbiJobs { first, last }), as_bytes_mut(&mut rep))?;
++        Ok((rep.begin_ns, rep.end_ns))
+     }
+ 
+     /// The job of `fence` writes these surfaces, or only reads them (`method::SURFACE_WRITES`): from now on IOSurfaceLock waits for it; one for reading not
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -744,6 +744,9 @@
+     /// WB U8: tickets open now.
+     pub display_hold_open: usize,
+     /// Answer method 64 (IOSurfaceLock waits for the GPU) like our kernel; and like one that has no room for another surface.
++    /// `method::JOB_TIMES`: what the kernel answers, `None`: it does not know the call. And the last question.
++    pub job_times: Option<(u64, u64)>,
++    pub job_times_asked: (u64, u64),
+     pub surface_writes_offered: bool,
+     pub surface_writes_full: bool,
+     /// What it was told: the job, and a surface it writes; the same for one it only reads.
+@@ -811,6 +814,8 @@
+             dh_next: 1,
+             dh_sync: 0,
+             display_hold_open: 0,
++            job_times: None,
++            job_times_asked: (0, 0),
+             surface_writes_offered: false,
+             surface_writes_full: false,
+             surface_writes: Vec::new(),
+@@ -1456,6 +1461,17 @@
+                 }
+                 self.last_priority = Some((fg, bg));
+                 Ok(0)
++            }
++            method::JOB_TIMES => {
++                let Some((begin_ns, end_ns)) = self.job_times else {
++                    return Err(XnuAdrenoError::UnsupportedMethod(abi_method));
++                };
++                let mut req = crate::abi::NativeAdrenoAbiJobs::default();
++                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
++                self.job_times_asked = (req.first, req.last);
++                let rep = crate::abi::NativeAdrenoAbiJobTimes { begin_ns, end_ns };
++                output.copy_from_slice(as_bytes(&rep));
++                Ok(output.len())
+             }
+             method::SURFACE_WRITES => {
+                 const BAD_ARGUMENT: i32 = 0xe000_02c2_u32 as i32;
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -11669,7 +11669,65 @@
+         match wait_fence_retire(d, fence_value, timeout_ns) {
+             NM_V2_OK if d.fence_was_lost(fence_value) => NM_V2_ERR_HANG,
+             rc => rc,
++        }
++    })
++}
++
++/// When the finished jobs from `first` to `last`, one command buffer's, began and ended on the GPU: nanoseconds of the processor's uptime.
++/// Anything but `NM_V2_OK`: this kernel does not write it down, or not any more.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nm_v2_job_times(dev: *mut NmV2Device, first: u64, last: u64, out_begin_ns: *mut u64, out_end_ns: *mut u64) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || out_begin_ns.is_null() || out_end_ns.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        // Past the device's lock, like the wait: a submission of another thread may hold it for long.
++        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        let times = {
++            use backend_xnu_adreno::{abi, transport::iokit};
++            let jobs = abi::NativeAdrenoAbiJobs { first, last };
++            let mut rep = abi::NativeAdrenoAbiJobTimes::default();
++            d.wait_fence_handle
++                .and_then(|(connect, selector)| {
++                    iokit::call_tunnel_raw(connect, selector, abi::method::JOB_TIMES, abi::as_bytes(&jobs), abi::as_bytes_mut(&mut rep)).ok()
++                })
++                .filter(|len| *len == core::mem::size_of_val(&rep))
++                .map(|_| (rep.begin_ns, rep.end_ns))
++        };
++        #[cfg(not(all(target_os = "macos", not(test), not(feature = "host-mock"))))]
++        let times = d.inner.lock().ok().and_then(|mut g| g.backend.job_times(first, last).ok());
++        match times {
++            Some((begin_ns, end_ns)) if begin_ns != 0 && end_ns >= begin_ns => {
++                unsafe {
++                    *out_begin_ns = begin_ns;
++                    *out_end_ns = end_ns;
++                }
++                NM_V2_OK
++            }
++            _ => NM_V2_ERR_UNSUPPORTED,
++        }
++    })
++}
++
++/// Host mock only: what the kernel answers to `nm_v2_job_times` from now on (both 0: it does not know the question), and what it was asked last.
++#[cfg(any(test, feature = "host-mock"))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn nm_v2_host_mock_job_times(dev: *mut NmV2Device, begin_ns: u64, end_ns: u64, out_first: *mut u64, out_last: *mut u64) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || out_first.is_null() || out_last.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
+         }
++        let d = unsafe { &*dev };
++        let Ok(mut g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let t = g.backend.transport_mut();
++        t.job_times = (end_ns != 0).then_some((begin_ns, end_ns));
++        unsafe {
++            (*out_first, *out_last) = t.job_times_asked;
++        }
++        NM_V2_OK
+     })
+ }
+ 
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -198,6 +198,11 @@
+ int32_t nm_v2_host_mock_set_status(NmV2Device *dev, uint64_t faults, uint64_t suspends);
+ /* Host-mock builds only: a GPU recovery throws the next kernel submission away (its wait answers NM_V2_ERR_HANG). */
+ int32_t nm_v2_host_mock_lose_next_submit(NmV2Device *dev);
++/* When the finished jobs from first to last, one command buffer's, began and ended on the GPU: nanoseconds of the processor's uptime. Anything but NM_V2_OK:
++ * this kernel does not write it down, or not any more. */
++int32_t nm_v2_job_times(NmV2Device *dev, uint64_t first, uint64_t last, uint64_t *out_begin_ns, uint64_t *out_end_ns);
++/* Host-mock builds only: what the kernel answers to it from now on (both 0: it does not know the question), and what it was asked last. */
++int32_t nm_v2_host_mock_job_times(NmV2Device *dev, uint64_t begin_ns, uint64_t end_ns, uint64_t *out_first, uint64_t *out_last);
+ /* Host-mock builds only: does the kernel make IOSurfaceLock wait (0 no, 1 yes, 2 yes, but it has no room)? What it was told last, how often, and how often
+  * somebody waited for a job. reads: what it was told of jobs that only read a surface. */
+ int32_t nm_v2_host_mock_surface_writes(NmV2Device *dev, uint32_t offered, bool reads, uint64_t *out_fence, uint32_t *out_surface, uint32_t *out_told,
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3065,6 +3065,7 @@
+     std::shared_ptr<nm_v2_rt_sync::RealtimeExecutor> _rtCompletionExecutor;
+     BOOL _useRealtimeExecutors;
+     std::atomic<int8_t> _kernelGuardsSurfaces;  // nm_v2_kernel_guards_surfaces: 0 not asked yet, 1 yes, -1 no
++    std::atomic<uint32_t> _jobTimesMissed;      // how often in a row the kernel had no times for a command buffer: then nobody asks any more
+     dispatch_queue_t _presentQueue; // #510 F1: dedicated FIFO present queue decoupled from fence/lease retirement!
+     std::atomic<uint32_t> _pendingDeferredPresents; // v79: FIFO barrier between post-retire shadowed presents and scheduled-time direct presents
+     dispatch_queue_t _deferredReleaseQueue; // #510 P5-6: async drop queue for weak-loaded NMV2Buffer owners (never runs deallocator under locks/reservations!)
+@@ -12949,6 +12950,7 @@
+     BOOL _renderSlotTableInUse;
+     NMV2TransientBO *_oqScratchBo; // Lazily allocated 64 KiB scratch BO only when OQ is used in this CB
+     uint64_t _fenceValue;
++    uint64_t _firstJob, _lastJob;   // the kernel's numbers of this buffer's jobs: GPUStartTime is the first one's begin, GPUEndTime the last one's end
+     MTLCommandBufferStatus _status;
+     NSError *_error;
+     NSMutableDictionary *_userDictionary;
+@@ -25330,7 +25332,27 @@
+     (void)timeout;
+     NM_V2_NOTE_UNSUPPORTED("timeout ignored");
+     [self encodeWaitForEvent:event value:value];
++}
++// A job of this buffer is in the GPU's line. Only the submitting thread comes here, before anybody waits for the end.
++- (void)_noteJob:(uint64_t)fence {
++    if (_firstJob == 0) _firstJob = fence;
++    _lastJob = fence;
+ }
++// When the GPU really began and ended, in seconds of the uptime. The processor's own guess, the moment of the hand-over and the moment it heard of the end,
++// has the time in the line in it and can be nothing at all for a long job.
++- (BOOL)_timesOfTheGpu:(NMV2DeviceState *)st begin:(double *)begin end:(double *)end {
++    constexpr uint32_t kGiveUp = 16;
++    if (!st || !st->_dev || _firstJob == 0 || st->_jobTimesMissed.load(std::memory_order_relaxed) >= kGiveUp) return NO;
++    uint64_t from = 0, to = 0;
++    if (nm_v2_job_times(st->_dev, _firstJob, _lastJob, &from, &to) != NM_V2_OK) {
++        st->_jobTimesMissed.fetch_add(1u, std::memory_order_relaxed);
++        return NO;
++    }
++    st->_jobTimesMissed.store(0u, std::memory_order_relaxed);
++    *begin = (double)from / 1e9;
++    *end = (double)to / 1e9;
++    return YES;
++}
+ - (void)_completeWithWaitCode:(int32_t)wrc
+                  fenceRetired:(BOOL)fenceRetired
+                   deviceState:(NMV2DeviceState *)capturedState
+@@ -25386,10 +25408,13 @@
+     double fpGpuEnd = 0.0;
+     BOOL fpNotifyComplete = NO;
+     const double nowSec = nm_v2_uptime_sec();
++    double gpuBegan = 0.0, gpuEnded = 0.0;
++    const BOOL gpuTimed = fenceRetired && [self _timesOfTheGpu:shadowSt begin:&gpuBegan end:&gpuEnded];
+     NMV2_LOCK(self) {
+         if (_completing || _finished) return;
+         _completing = YES;
+-        _gpuEndTime = nowSec;
++        _gpuEndTime = gpuTimed ? gpuEnded : nowSec;
++        if (gpuTimed) _gpuStartTime = gpuBegan;
+         if (_gpuStartTime == 0.0) _gpuStartTime = nowSec;
+         if (_kernelEndTime == 0.0) _kernelEndTime = nowSec;
+         if (_kernelStartTime == 0.0) _kernelStartTime = nowSec;
+@@ -25850,6 +25875,7 @@
+                                                                   batch:seg->_batch
+                                                                outFence:&segFence
+                                                              outFaulted:&segPreFault];
++                    if (segFence != 0) [self _noteJob:segFence];
+                     if (segPreFault) {
+                         if (segLeaseId != 0ULL) [st _endInFlightDirectLease:segLeaseId fenceRetired:YES];
+                         if (segResHeld) [st _releaseShadowReservationsForEntries:mergedSegSyncs];
+@@ -26230,6 +26256,7 @@
+                 _error = nm_make_error(commitRc, @"nm_v2_batch_commit failed");
+             } else {
+                 _fenceValue = submittedFence;
++                if (submittedFence != 0) [self _noteJob:submittedFence];
+                 // An earlier segment may have failed on the completion executor by now.
+                 if (_status != MTLCommandBufferStatusError) _status = MTLCommandBufferStatusScheduled;
+             }
+@@ -43670,6 +43697,12 @@
+     NMV2DeviceState *st = nm_v2_state(device);
+     (void)nm_v2_host_mock_surface_writes(st->_dev, offered, false, outFence, outSurface, outTold, outWaits);
+     st->_kernelGuardsSurfaces.store(0);
++}
++// What the kernel says from now on about when a job began and ended (ns; both 0: it does not know the question), and which jobs it was asked about last.
++extern "C" void nm_v2_host_test_job_times(id<MTLDevice> device, uint64_t beginNs, uint64_t endNs, uint64_t *outFirst, uint64_t *outLast) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    (void)nm_v2_host_mock_job_times(st->_dev, beginNs, endNs, outFirst, outLast);
++    if (endNs != 0) st->_jobTimesMissed.store(0);
+ }
+ // The surface a job only read, told last, and how often one was told.
+ extern "C" uint32_t nm_v2_host_test_surface_reads(id<MTLDevice> device, uint32_t *outSurface) {
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -200,6 +200,7 @@
+ extern "C" void nm_v2_host_test_surface_writes(id<MTLDevice> device, uint32_t offered, uint64_t *outFence, uint32_t *outSurface,
+                                                uint32_t *outTold, uint64_t *outWaits);
+ extern "C" uint32_t nm_v2_host_test_surface_reads(id<MTLDevice> device, uint32_t *outSurface);
++extern "C" void nm_v2_host_test_job_times(id<MTLDevice> device, uint64_t beginNs, uint64_t endNs, uint64_t *outFirst, uint64_t *outLast);
+ extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
+                                                                              uint32_t *outMissing,
+                                                                              uint64_t *outHashXor);
+@@ -7611,6 +7612,43 @@
+     printf("PASS: a GPU restart fails only the command buffer whose work it threw away\n");
+ }
+ 
++// GPUStartTime and GPUEndTime are the GPU's own, which the kernel knows: from the first job's begin to the last one's end. Of a kernel that does not know,
++// the processor's guess stays, and after a while nobody asks it any more.
++static void test_gpu_times_are_the_gpus_own(id<MTLDevice> dev) {
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
++    uint64_t first = 0, last = 0;
++    nm_v2_host_test_job_times(dev, 5000000000ull, 5012500000ull, &first, &last);
++    id<MTLCommandBuffer> one = commit_one_fill(q, buf);
++    [one waitUntilCompleted];
++    assert(one.status == MTLCommandBufferStatusCompleted && one.GPUStartTime == 5.0 && one.GPUEndTime == 5.0125);
++    nm_v2_host_test_job_times(dev, 6000000000ull, 6000001000ull, &first, &last);
++    assert(first != 0 && last == first);
++    id<MTLSharedEvent> ev = [dev newSharedEvent];
++    ev.signaledValue = 1;
++    id<MTLCommandBuffer> two = [q commandBuffer];
++    for (uint8_t half = 0; half < 2; ++half) {
++        id<MTLBlitCommandEncoder> blit = [two blitCommandEncoder];
++        [blit fillBuffer:buf range:NSMakeRange(64u * half, 64) value:half];
++        [blit endEncoding];
++        if (half == 0) [two encodeWaitForEvent:ev value:1];   // it has happened, but two jobs it is
++    }
++    [two commit];
++    [two waitUntilCompleted];
++    assert(two.GPUStartTime == 6.0 && two.GPUEndTime == 6.000001);
++    uint64_t begin = 0, end = 0;
++    nm_v2_host_test_job_times(dev, 0, 0, &begin, &end);
++    assert(begin == first + 1u && end == begin + 1u);
++    for (unsigned n = 0; n < 20; ++n) {
++        id<MTLCommandBuffer> late = commit_one_fill(q, buf);
++        [late waitUntilCompleted];
++        assert(late.GPUStartTime > 6.1 && late.GPUEndTime >= late.GPUStartTime);
++    }
++    nm_v2_host_test_job_times(dev, 0, 0, &first, &last);
++    assert(first == begin && last == end);
++    printf("PASS: GPUStartTime and GPUEndTime are the GPU's own\n");
++}
++
+ // The work a GPU recovery threw away is one segment of a command buffer that a mid-buffer event wait split: the event
+ // that segment signals is still signalled (somebody may wait for it), and the command buffer reports the failure.
+ static void test_lost_segment_signals_its_event_and_fails(id<MTLDevice> dev) {
+@@ -7893,6 +7931,7 @@
+         NMV2_RUN_TEST(test_occlusion_query_validation_dedup_batching_and_lazy_scratch, dev);
+         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
+         NMV2_RUN_TEST(test_gpu_restart_fails_only_its_command_buffer, dev);
++        NMV2_RUN_TEST(test_gpu_times_are_the_gpus_own, dev);
+         NMV2_RUN_TEST(test_lost_segment_signals_its_event_and_fails, dev);
+         NMV2_RUN_TEST(test_failed_command_buffer_completes_in_order, dev);
+         NMV2_RUN_TEST(test_r16_device_status_poll_restart_and_fault, dev);

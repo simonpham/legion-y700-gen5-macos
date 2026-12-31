@@ -1,0 +1,63 @@
+Wi-Fi: how the station is connected, for macOS
+
+The channel's width and the newest standard both sides speak, from what mac80211 agreed with the network. macOS was always told 20 MHz and 11a or 11g.
+The module reports both itself from its commit 24e29df on, from the last frame's rate; this patch goes when we follow it.
+
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -3,6 +3,7 @@
+ #include "lx_pci.h"
+ #include <net/mac80211.h>
+ #include "cfg80211/core.h"
++#include "mac80211/ieee80211_i.h"
+ #include "nw_mainline.h"
+ #include "nw_cfg80211_control.h"
+ #include "nw_events.h"
+@@ -219,7 +220,27 @@
+   nw_wifi_hw_ready(wiphy_to_ieee80211_hw(dev->ieee80211_ptr->wiphy));
+   nw_wifi_stats.stage = 4;
+ }
++/* How the station is connected: the width of the network's channel (1 to 5: 20, 40, 80, 160, 320 MHz; the module's later NW_BW_*) and the newest standard both sides
++ * speak (1 to 7: 11a, b, g, n, ac, ax, be; its NW_PHY_*). Not taken from the last frame: a lone one may be old and narrow. On the wireless worker, under boundary_lock. */
++static struct { unsigned char standard, width; } link_kind;
++static void link_kind_read(struct net_device *dev) {
++  static const unsigned char widths[] = {[NL80211_CHAN_WIDTH_20_NOHT] = 1, [NL80211_CHAN_WIDTH_20] = 1, [NL80211_CHAN_WIDTH_40] = 2, [NL80211_CHAN_WIDTH_80] = 3,
++                                         [NL80211_CHAN_WIDTH_80P80] = 4, [NL80211_CHAN_WIDTH_160] = 4, [NL80211_CHAN_WIDTH_320] = 5};
++  static const unsigned char standards[] = {[IEEE80211_CONN_MODE_HT] = 4, [IEEE80211_CONN_MODE_VHT] = 5, [IEEE80211_CONN_MODE_HE] = 6, [IEEE80211_CONN_MODE_EHT] = 7,
++                                            [IEEE80211_CONN_MODE_UHR] = 7};
++  if (!dev || !dev->ieee80211_ptr || status.state != NW_STA_UP) return;
++  struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
++  const struct cfg80211_chan_def *used = &sdata->vif.bss_conf.chanreq.oper;
++  const unsigned mode = sdata->deflink.u.mgd.conn.mode;
++  link_kind.width = used->chan && used->width < ARRAY_SIZE(widths) ? widths[used->width] : 0;
++  link_kind.standard = mode < ARRAY_SIZE(standards) ? standards[mode] : 0;
++  if (!link_kind.standard) link_kind.standard = status.freq_mhz >= 4900 ? 1 : 3;
++}
++void nw_wifi_link_kind(unsigned *standard, unsigned *width) {   /* any thread; 0: not connected */
++  lx_shared_spin_lock(&boundary_lock); *standard = link_kind.standard; *width = link_kind.width; lx_shared_spin_unlock(&boundary_lock);
++}
+ static void clear_connection(unsigned state) {
++  memset(&link_kind, 0, sizeof(link_kind));
+   status.tx_rate_100kbps = 0;
+   status.state = state; memset(status.bssid, 0, sizeof(status.bssid));
+   status.ssid_len = 0; memset(status.ssid, 0, sizeof(status.ssid)); status.freq_mhz = 0; status.signal_dbm = 0;
+@@ -279,6 +300,7 @@
+     if (result && status.state != NW_STA_UP) {
+       join_waiting = false;
+       status.state = NW_STA_UP; status.result = NW_RES_OK;
++      link_kind_read(dev);
+       sync_p2p_coex_locked();
+       lx_shared_spin_unlock(&boundary_lock); if (nw_events.connect_done) nw_events.connect_done(NW_RES_OK); return;
+     }
+@@ -480,7 +502,10 @@
+ void nw_wifi_status_get(struct nw_wifi_status *out) { lx_shared_spin_lock(&boundary_lock); *out = status; lx_shared_spin_unlock(&boundary_lock); }
+ void nw_mainline_rate_update(const u8 *bssid, unsigned rate) {
+   lx_shared_spin_lock(&boundary_lock);
+-  if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) status.tx_rate_100kbps = rate;
++  if (status.state == NW_STA_UP && ether_addr_equal(status.bssid, bssid)) {
++    status.tx_rate_100kbps = rate;
++    link_kind_read(nw_cfg80211_primary());   /* the network may have changed its width */
++  }
+   lx_shared_spin_unlock(&boundary_lock);
+ }
+ void nw_mainline_signal_update(const u8 *bssid, int signal) {

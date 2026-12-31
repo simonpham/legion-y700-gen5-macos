@@ -4,7 +4,7 @@
 //
 // Down: display off, sleep in (both links, low power, between two pictures), both timing engines stopped at the end of a picture, the links' hosts
 // paused and reset; then, as deep as asked for, the clocks of the links, the controller's own, the links' transmitters (PanelSenders.h),
-// and the generators and supplies behind all of it (PanelSource.h). Up: the same backwards. The glass keeps its supplies, and its registers survive, so the picture
+// the generators and supplies behind all of it (PanelSource.h), and the display's whole power domain (PanelDomain.h). Up: the same backwards. The glass keeps its supplies, and its registers survive, so the picture
 // comes back with "sleep out" alone. The touch controller, which is a part of it, does not: with anew() the glass starts from its reset (PanelStart.h).
 //
 // Registers: Linux drivers/gpu/drm/msm (registers/display/dsi.xml, + 4 as every 6G host has them; dsi_host.c; dpu_hw_intf.c), dispcc-kaanapali.c. Order: the
@@ -12,11 +12,12 @@
 //
 // No register is touched here but through Io, so that tests/panel_sleep.cpp can take the place of the hardware:
 //   uint32_t mdp(at), void mdp(at, value); uint32_t dsi(side, at), void dsi(side, at, value); uint32_t cc(at), void cc(at, value); void us(n), ms(n)
-//   uint32_t phy(side, at), void phy(side, at, value): the transmitters      bool supply(lit), bool supplied(): PanelSource.h
+//   uint32_t phy(side, at), void phy(side, at, value): the transmitters      bool supply(lit), bool supplied(): PanelSource.h      top, bus, gcc, room: PanelDomain.h
 //   uint32_t command(bytes, length): puts them where the links can read them and returns that address      void restart(): newest picture and settings, before the engines run
 //   bool anew(): the glass shall start from its reset      bool line(high): its reset line
 #pragma once
 #include <stdint.h>
+#include "PanelDomain.h"
 #include "PanelSenders.h"
 #include "PanelSource.h"
 #include "PanelStart.h"
@@ -24,15 +25,16 @@
 namespace baldur_panel {
 
 enum : uint32_t {                                                   // how deep
-    kAwake = 0, kGlass = 1, kLinks = 2, kController = 3, kSenders = 4, kSupplies = 5, kPath = 6, kDeepest = kPath
+    kAwake = 0, kGlass = 1, kLinks = 2, kController = 3, kSenders = 4, kSupplies = 5, kPath = 6, kDomain = 7, kDeepest = kDomain
 };
 
 template <class Io> class PanelSleep {
 public:
-    explicit PanelSleep(Io &with) : io(with), senders(with), source(with) {}
+    explicit PanelSleep(Io &with) : io(with), senders(with), source(with), domain(with) {}
     uint32_t depth = kAwake;                                        // as it is now
     const char *failed = nullptr;                                   // the last step that did not work out, and how often any did not
     uint32_t failures = 0, sleeps = 0;
+    const Domain<Io> &power() const { return domain; }              // what the last way up found, for the log
 
     // As the boot loader left it and we use it: both links send video, both engines run, their clocks run. Remembered, because Up goes back to exactly this.
     bool recognize()
@@ -68,11 +70,17 @@ public:
     bool deeper(uint32_t wanted)
     {
         if (!depth || !wanted) return true;
+        if (wanted >= kDomain && !domain.left) {                    // only a controller that runs can say what it is set to
+            if (domain.refused >= kRefusals) wanted = kPath;
+            else if (depth >= kController && !deeper(kGlass)) return false;
+            else if (!domain.leave()) (void)fail(domain.failed), wanted = kPath;
+        }
         if (wanted < kPath && narrow) {                             // before anything reads pictures; asked of the same controller as the supplies
             if (!io.path(true)) return fail("the way to the memory");
             narrow = false;
         }
         if (wanted < kSupplies && !source.up()) return fail(source.failed);
+        if (wanted < kDomain && !domain.on()) return fail(domain.failed);
         const bool sending = wanted >= kSenders || senders.on();    // before the links' clocks, which come from them
         if (!sending) (void)fail(senders.failed);
         bool still = true;
@@ -80,11 +88,17 @@ public:
             if (kClock[i].depth <= wanted && kClock[i].depth > depth && !clock(i, false)) still = fail(kClock[i].name);
         for (uint32_t i = kClockCount; i-- > 0;)
             if (kClock[i].depth > wanted && kClock[i].depth <= depth && (sending || kClock[i].depth != kLinks) && !clock(i, true)) (void)fail(kClock[i].name);
+        if (wanted < kController) domain.controller();
         if (wanted >= kSenders && still && !senders.off()) (void)fail(senders.failed);
         if (wanted >= kSupplies && still && !source.down()) (void)fail(source.failed);
         if (wanted >= kPath && source.isDown && !narrow) {
             narrow = true;                                          // also without an answer: then nobody knows, and the way up asks in any case
             if (!io.path(false)) (void)fail("the way to the memory");
+        }
+        if (wanted >= kDomain) {
+            const bool alone = still && senders.isOff && source.isDown;
+            if (alone && !domain.off()) (void)fail(domain.failed);
+            if (!domain.isOff) wanted = kPath;
         }
         depth = sending || wanted > kLinks ? wanted : uint32_t(kLinks);
         return sending;
@@ -96,6 +110,7 @@ public:
         if (!depth) return true;
         const bool anew = senders.isOff;
         if (!deeper(kGlass)) return false;
+        domain.hosts();
         if (anew) senders.align(), reset();
         for (uint32_t side = 0; side < 2; ++side) {
             io.dsi(side, kClocks, found[side].clocks);
@@ -130,6 +145,7 @@ private:
     static constexpr uint32_t kLowPower = 1u << 26, kFromMemory = 1u << 28, kBroadcast = 1u << 31;                      // kFetch
     static constexpr uint32_t kSent = 1, kPictureSent = 1u << 16, kMasks = 0x02220202;                                  // kEvents: the masks stay, a 1 clears an event
     static constexpr uint32_t kDisplayOff = 0x28, kDisplayOn = 0x29, kSleepIn = 0x10, kSleepOut = 0x11;                 // MIPI DCS
+    static constexpr uint32_t kRefusals = 3;                                                                            // of the domain, then it stays on
     static constexpr uint32_t kSettle = 120;                                                                            // ms, the standard's longest between the two
     // Off in this order, on backwards. voted: other hardware may keep it running, so that it does not have to stop.
     static constexpr Clock kClock[] = {
@@ -142,6 +158,7 @@ private:
     Io &io;
     Senders<Io> senders;
     Source<Io> source;
+    Domain<Io> domain;
     bool narrow = false;                                            // the way from the display to the memory is asked for as in the dark
     Link found[2] = {};
     uint32_t running = 0;

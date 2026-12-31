@@ -8,7 +8,7 @@ What I'm working on, in order. What works today is in the [README](README.md#-wh
 
 ## Next
 
-- 😴 **Real sleep.** macOS itself goes to sleep, as on every Mac, for 15 minutes at a time. It still takes 0.6 W. Next: the Wi-Fi radio off meanwhile, then the chip's main supply.
+- 😴 **Real sleep.** macOS itself goes to sleep, as on every Mac, for 15 minutes at a time. It still takes 0.6 W. In test images the Wi-Fi radio, the storage and the graphics chip rest meanwhile too. Next: the chip's main supply. With it off the tablet has not woken up yet.
 - 🔋 **Less power with the screen on.** Every wake-up of a core now has a name. The biggest ones go first.
 - 🎬 Films at a lower graphics clock
 - 🖥️ The second monitor: no copy of each picture, 60 Hz and more, sound, smooth dragging

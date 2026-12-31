@@ -1,0 +1,48 @@
+baldur: sine and cosine as accurate as on Apple's GPUs, also for large angles
+
+Mesa patch 0013: the angle's whole turns are taken off in two steps. Against exact values, over 4096 angles (tools/functest): the largest error was 2.5e-7
+near 0, 1.9e-5 at 200, 3e-3 at 50000; now 1e-7 to 1.7e-7 up to 16000 and 6e-7 at 50000 (an M1 Pro: 1e-7 everywhere). Programs feed a sine with a time that
+grows, and make noise with fract(sin(x) * 43758.5): that noise needs the last digits. One instruction more per sine.
+
+--- /dev/null
++++ b/patches/0013-ir3-take-whole-turns-off-a-sine-s-angle-in-two-steps.patch
+@@ -0,0 +1,39 @@
++From: Simon Pham <8846657+simonpham@users.noreply.github.com>
++Subject: [PATCH] ir3: take whole turns off a sine's angle in two steps
++
++The angle was scaled to turns, reduced with fract and scaled back, each with a
++single 24 bit constant. The error was 2.5e-7 for the smallest angles (sin(1e-7)
++was 0), 2e-5 at 200, 3e-3 at 50000, and from 2^29 on the result was always 0.
++
++Now turns = rint(x / 2 pi), and x - turns * 2 pi with 2 pi in two parts, the
++first one short enough that its product is exact for up to 2^16 turns. One
++instruction more per sine.
++
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++
++--- a/src/freedreno/ir3/ir3_nir_trig.py
+++++ b/src/freedreno/ir3/ir3_nir_trig.py
++@@ -6,10 +6,20 @@
++ import argparse
++ import sys
++ 
+++# The chip's sin and cos want an angle between -pi and pi. The whole turns are taken
+++# off in two steps: 6.28125 has 8 significant bits, so its product with up to 2^16
+++# turns is exact, the rest of 2 pi follows. In one step, and with the angle scaled
+++# to turns and back, the error was 2.5e-7 for the smallest angle, 2e-5 at 200 and
+++# 3e-3 at 50000.
+++def reduced(x):
+++   turns = ('fround_even', ('!fmul', 0.15915494, x))
+++   return ('!fmad', turns, -0.0019353072, ('!fmad', turns, -6.28125, x))
+++
+++
++ trig_workarounds = [
++    # !fmad as reassociation could make this not precise enough.
++-   (('fsin', 'x@32'), ('fsin', ('!fmad', 6.2831853, ('ffract', ('!fmad', 0.15915494, 'x', 0.5)), -3.14159265))),
++-   (('fcos', 'x@32'), ('fcos', ('!fmad', 6.2831853, ('ffract', ('!fmad', 0.15915494, 'x', 0.5)), -3.14159265))),
+++   (('fsin', 'x@32'), ('fsin', reduced('x'))),
+++   (('fcos', 'x@32'), ('fcos', reduced('x'))),
++ ]
++ 
++ 

@@ -81,7 +81,7 @@ constexpr Board kCameras[kBaldurCameraCount] = {
      4080, 3072, 3184, 3006, 1, 2, 0x0202, 0x0204, 12, 32, 2048, 0x0c, 90},
 };
 
-// Quarter turns clockwise that make a picture upright when the panel's picture is turned by `panel` degrees (baldur_panel_turn: 90 means the
+// Quarter turns clockwise that make a picture upright when the desktop's top lies on the edge `panel` (baldur_panel_shown: 90 means the
 // panel's left edge is up, the tablet is turned clockwise). The front camera looks the other way, so the turn counts the other way for it.
 constexpr uint32_t uprightTurn(uint32_t camera, uint32_t panel)
 {

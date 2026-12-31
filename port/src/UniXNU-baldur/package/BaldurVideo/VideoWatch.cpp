@@ -9,6 +9,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
+#include "PlainIo.h"
 #include "Trail.h"
 #include "VideoHw.h"
 #include "VideoSmmu.h"
@@ -106,7 +107,8 @@ void look(unsigned me, uint64_t waited)
             if (!pa || (!gVa[g][i] && !(gVa[g][i] = window(pa)))) continue;
             uint32_t v;
             baldur_register *const mark = baldur_register_in("watch", pa);
-            __asm__ volatile("ldr %w0, [%1]\n dsb sy" : "=r"(v) : "r"(gVa[g][i]) : "memory");
+            v = baldur_io::load32(gVa[g][i]);
+            __asm__ volatile("dsb sy" ::: "memory");
             baldur_register_out(mark, pa);
             baldur_trail(l.name, v, 0);
             if (n + 40 < sizeof lines[me]) n += size_t(snprintf(line + n, sizeof lines[me] - n, "%s%s %x", n ? ", " : "", l.name + 6, v));

@@ -32,6 +32,7 @@ static uint32_t simWrite(uint8_t *out, uint32_t capacity, uint32_t port, uint32_
 #include "../BaldurAudioReach.h"
 #define baldur_audio_ar_write simWrite
 #include "../hal/SpeakerEffect.h"
+#include "BaldurGopDisplay/PanelHold.h"
 #include "../BaldurAudio.cpp"
 
 // The accelerometer on the same link has its own test (BaldurSensors/tests).
@@ -40,8 +41,8 @@ extern "C" void baldur_sensors_link(QcomGlink *, void (*)(void)) {}
 extern "C" void baldur_sensors_service(uint32_t) {}
 extern "C" uint32_t baldur_sensors_pace(uint32_t ms) {return ms;}
 extern "C" int cpu_number(void) {return 0;}   // Trail.c: which core waits for a register
-static uint32_t gTurned = 90;
-extern "C" uint32_t baldur_panel_turn(void) {return gTurned;}
+static uint32_t gTurned = 90, gDesktop = 0;     // what the driver turns by, and macOS
+extern "C" uint32_t baldur_panel_shown(void) {return baldur_hold::shown(gTurned, gDesktop);}
 #undef baldur_audio_ar_write
 
 extern "C" {
@@ -56,7 +57,7 @@ SimTask *const kernel_task = nullptr;
 // What the DSP's start asked for (BaldurAudioPas.cpp), and the switch for it.
 static struct {bool held = true; int asked = 0; sysctl_oid *oid = nullptr;} started;
 sysctl_oid_list sysctl__debug_children;
-void sysctl_register_oid(sysctl_oid *oid) {started.oid = oid;}
+void sysctl_register_oid(sysctl_oid *oid) {if (!strcmp(oid->oid_name, "baldur_audio_votes")) started.oid = oid;}
 int sysctl_io_number(sysctl_req *request, long long now, size_t, void *value, int *changed)
 {
     request->out = now;
@@ -216,7 +217,9 @@ struct Dsp {
             if (mic) {
                 macroClock = false;
                 if (!sim_codec_reset() || !sim_codec_clean()) wrong("the macros' clock goes before the codec is off");
-            } else if (!names(WAR_CLK_PRI_MI2S_IBIT)) --votes;
+            } else if (names(WAR_CLK_PRI_MI2S_IBIT)) clockVote = false;
+            else if (votes) --votes;
+            else wrong("given back what was never given");
             answer(token, port, WAR_OP_PRM_RELEASE_DONE, {0, 0});
             return;
         case WAR_OP_GRAPH_OPEN:
@@ -739,7 +742,7 @@ uint64_t compare(uint64_t *silent)
     for (Period &p : dsp.sent) {
         if (p.run != run) {run = p.run; memset(filter, 0, sizeof filter);}
         for (unsigned i = 0; i < 960; ++i) {
-            const uint64_t t = 2 * p.number * 480 + (gTurned == 270 ? i ^ 1 : i);
+            const uint64_t t = 2 * p.number * 480 + (baldur_panel_shown() == 270 ? i ^ 1 : i);
             const int16_t in = t < server.mixed.size() ? server.mixed[t] : 0;
             p.s[i] = p.warm ? 0 : baldur_speaker(&filter[i & 1], in, BALDUR_TUNED && gEffect == 1);
             if (t < server.mixed.size()) server.mixed[t] = 0;
@@ -951,6 +954,24 @@ static void votes(int to)
     if (started.oid->oid_handler(started.oid, nullptr, 0, &r)) wrong("the switch refuses");
 }
 
+// macOS sleeps for a second. all: nothing may be left at the DSP by then.
+static unsigned gRested;
+static void rest(bool all)
+{
+    static bool everything;
+    everything = all;
+    other.start([] {
+        const uint64_t since = gTicks;
+        (void)gPower(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0);
+        if (gTicks - since > 900 * kMs) wrong("going to sleep takes too long");
+        const bool held = dsp.votes || dsp.clockVote || dsp.macroClock || dsp.opened[0] || dsp.opened[1] || dsp.opened[2] || dsp.opened[3];
+        if (everything && held) wrong("the DSP holds something for us while macOS sleeps");
+        gRested += !held;
+        IOSleep(1000);
+        (void)gPower(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0);
+    });
+}
+
 struct Scenario {const char *name; const char *what; uint64_t seconds; std::function<void()> prepare; std::function<const char *(const Result &)> expect;};
 #define EXPECT(condition) if (!(condition)) return "expected: " #condition
 static const std::vector<Scenario> scenarios = {
@@ -1002,6 +1023,9 @@ static const std::vector<Scenario> scenarios = {
         gArguments = {{"baldur-audio", 2}, {"baldur-audio-effect", 2}}; gTurned = 270; at(42000, [] {server.start();});
     }, [](const Result &r) -> const char * {
         EXPECT(r.compared > 2 * 48000 * 10 && (a->page->state & ShengAudioOutputShaped) && !a->stalls && !a->broken && !server.lost && server.effect.least < 1); return nullptr;}},
+    {"round", "through portrait to the other way round: macOS has turned the desktop over, the driver nothing", 40, [] {
+        gArguments = {{"baldur-audio", 2}}; gDesktop = 180; at(42000, [] {server.start();});
+    }, [](const Result &r) -> const char * {EXPECT(r.compared > 2 * 48000 * 10 && !a->stalls && !server.lost); return nullptr;}},
     {"dry", "level 3: the stream without amplifiers", 25, [] {
         gArguments = {{"baldur-audio", 3}}; at(42000, [] {server.start();});
     }, [](const Result &r) -> const char * {EXPECT(r.compared && !watch.opened && sim_chip_reset(0) && sim_chip_reset(1) && a->running); return nullptr;}},
@@ -1101,6 +1125,35 @@ static const std::vector<Scenario> scenarios = {
             if (n < 8) at(45000 + 12000 * n, [] {server.stop();});
         }
     }, [](const Result &) -> const char * {EXPECT(!a->broken && !a->stalls && !a->dry && sim_chip_audible(0) && sim_chip_audible(1)); return nullptr;}},
+    {"rests", "macOS sleeps with sound and microphones in use, at any moment: the DSP holds nothing for us meanwhile, both work afterwards", 170, [] {
+        gArguments = {{"baldur-audio", 2}, {"baldur-mic", 2}, {"baldur-audio-rest", 1}}; recorder.troubled = true;
+        for (uint64_t n = 0; n < 9; ++n) {
+            at(45000 + 12000 * n, [] {server.start(); recorder.start();});
+            at(45020 + 12040 * n, [] {rest(true);});
+            if (n < 8) at(50000 + 12000 * n, [] {server.stop(); recorder.stop();});
+        }
+    }, [](const Result &r) -> const char * {
+        EXPECT(gRested == 9 && !a->broken && !a->stalls && !a->dry && r.compared && sim_chip_audible(0) && sim_chip_audible(1) && dsp.votes == 2 && dsp.clockVote);
+        EXPECT(!sim_mic().faults && sim_mic().up && recorder.blocks > 1000); return nullptr;}},
+    {"probed", "macOS sleeps while the microphones are being tried at the start: their clocks stay until that is over", 60, [] {
+        gArguments = {{"baldur-audio", 2}, {"baldur-mic", 2}, {"baldur-mic-test", 5}, {"baldur-audio-rest", 1}};
+        watch.testing = true; at(50000, [] {watch.testing = false;}); at(42500, [] {rest(false);}); at(52000, [] {rest(true);});
+        at(60000, [] {server.start(); recorder.start();});
+    }, [](const Result &r) -> const char * {
+        EXPECT(gRested == 1 && r.compared && !a->stalls && sim_mic().ready && sim_mic().runs == 2 && sim_mic().up && !recorder.gaps); return nullptr;}},
+    {"nomics", "without microphones the DSP rests, too; with the switch at 0 it keeps everything", 60, [] {
+        gArguments = {{"baldur-audio", 2}, {"baldur-mic", 0}, {"baldur-audio-rest", 1}};
+        at(45000, [] {rest(true);}); at(50000, [] {server.start();});
+    }, [](const Result &r) -> const char * {EXPECT(gRested == 1 && r.compared && !a->stalls && sim_chip_audible(0)); return nullptr;}},
+    {"kept", "with the switch at 0 the DSP keeps graphs and clocks through a sleep", 60, [] {
+        gArguments = {{"baldur-audio", 2}, {"baldur-mic", 2}}; at(45000, [] {rest(false);}); at(50000, [] {server.start();});
+    }, [](const Result &r) -> const char * {EXPECT(!gRested && r.compared && !a->stalls); return nullptr;}},
+    {"barred", "after a sleep the DSP refuses the clocks: the microphones stay off instead of touching a block without a clock; after the next sleep they are back", 90, [] {
+        gArguments = {{"baldur-audio", 2}, {"baldur-mic", 2}, {"baldur-audio-rest", 1}};
+        at(45000, [] {rest(true);}); at(45700, [] {dsp.refuse = WAR_OP_PRM_REQUEST;}); at(47000, [] {dsp.refuse = 0; recorder.troubled = true; recorder.start();});
+        at(55000, [] {if (sim_mic().up || sim_mic().runs) wrong("the microphones start without clocks"); recorder.stop();});
+        at(60000, [] {rest(true);}); at(70000, [] {recorder.troubled = false; recorder.start();});
+    }, [](const Result &) -> const char * {EXPECT(gRested == 2 && sim_mic().up && sim_mic().runs == 1 && dsp.votes == 2); return nullptr;}},
     {"drift", "the DSP's clock is 0.05 % slow for five minutes", 330, [] {
         gArguments = {{"baldur-audio", 2}}; dsp.slower = 1.0005; at(42000, [] {server.start();});
     }, [](const Result &) -> const char * {EXPECT(native_audio_sync[0] >= 3 && !a->stalls && watch.opened == 2 && sim_chip_audible(0)); return nullptr;}},
@@ -1524,7 +1577,7 @@ int main(int argc, char **argv)
             s.prepare();
             const Result r = simulate(s.seconds);
             const char *missing = s.expect(r);
-            if (!missing && server.erased && strcmp(s.name, "again") && strcmp(s.name, "races") && strcmp(s.name, "dozes")) missing = "samples were thrown away at the end of a run";
+            if (!missing && server.erased && strcmp(s.name, "again") && strcmp(s.name, "races") && strcmp(s.name, "dozes") && strcmp(s.name, "rests")) missing = "samples were thrown away at the end of a run";
             if (missing) printf("    FAILED: %s\n", missing);
             if (recorder.recordings)
                 printf("    recorded: %u blocks compared, %u gaps, %u jumps; what is heard is %.1f to %.1f ms behind its time, off by %.4f of 0.25; first sound after %.0f ms\n",

@@ -16,6 +16,10 @@ namespace baldur_depth {
 
 struct Rest { uint32_t times; uint64_t ms; };
 
+// A sleep in which the block was asked to go down and never did. Only the chip's own count tells: the hypervisor says "granted" then too, the cores stand still, and the
+// tablet wakes up as if all were well. On 31 December 2026 such a sleep (granted 3 times, down 0 times) looked like a way back that had been found.
+inline bool stayedUp(bool counted, const Rest &before, const Rest &after) { return counted && after.times == before.times; }
+
 constexpr uint16_t kBlockItem = 631;
 constexpr uint64_t kTicksPerMs = 19200;
 

@@ -1,0 +1,676 @@
+baldur: copies take the bits, and whole-number formats are known everywhere
+
+Every picture format written, read, copied, cleared, blended and averaged on the tablet and on an Apple M1 Pro (tools/formattest) showed:
+- RGB9E5Float, the format games keep the light of skies and rooms in: any copy between a buffer and a texture stopped the graphics chip, and after three stops
+  the kernel accepts no more work from the program. The 2D engine got the format itself as its target, with 32-bit floats between. Now copies take it as whole
+  numbers (R32), as Mesa does, and where it really has to calculate (smaller levels, averages) it uses halves between, as Mesa does, too.
+- RGB10A2Uint: every copy, clear, picture and average came out as zeros. Three places had their own list of the formats with whole numbers, and it was missing
+  in all three. Now there is one list, pm4_a740/whole_formats.hpp.
+- Averages out of the tiles went through 8 bits for RGB10A2Uint, RGB9E5, the wide-colour formats and the signed 16-bit ones, because the list of formats
+  between did not know them.
+- Signed 16-bit formats are copied as unsigned ones, like the 8-bit ones before: -32768 and -32767 mean the same number, so a copy could change the bits.
+
+One rule, copy_as(), says as what a format is copied; it replaces three partial ones.
+
+Test: tools/nm-tests/drawing.sh, mode "bits" (A740 and A840); tools/formattest on the tablet.
+
+--- /dev/null
++++ b/cpp/pm4-a740/include/pm4_a740/whole_formats.hpp
+@@ -0,0 +1,48 @@
++// Which pixel formats hold whole numbers. The 2D engine, the tiles and the blending all have to be told, and one list for
++// all of them cannot have a gap in one place only: RGB10A2Uint was missing in two of three, and every copy of it came out 0.
++#pragma once
++
++#include <cstdint>
++
++#include "pm4_a740_cabi.h"
++
++namespace nm::fmt {
++
++constexpr bool is_uint(uint16_t fmt) {
++    switch (fmt) {
++        case NM_FMT_R8_UINT:
++        case NM_FMT_R16_UINT:
++        case NM_FMT_RG8_UINT:
++        case NM_FMT_R32_UINT:
++        case NM_FMT_RG16_UINT:
++        case NM_FMT_RGBA8_UINT:
++        case NM_FMT_RGB10A2_UINT:
++        case NM_FMT_RG32_UINT:
++        case NM_FMT_RGBA16_UINT:
++        case NM_FMT_RGBA32_UINT:
++            return true;
++        default:
++            return false;
++    }
++}
++
++constexpr bool is_sint(uint16_t fmt) {
++    switch (fmt) {
++        case NM_FMT_R8_SINT:
++        case NM_FMT_R16_SINT:
++        case NM_FMT_RG8_SINT:
++        case NM_FMT_R32_SINT:
++        case NM_FMT_RG16_SINT:
++        case NM_FMT_RGBA8_SINT:
++        case NM_FMT_RG32_SINT:
++        case NM_FMT_RGBA16_SINT:
++        case NM_FMT_RGBA32_SINT:
++            return true;
++        default:
++            return false;
++    }
++}
++
++constexpr bool is_int(uint16_t fmt) { return is_uint(fmt) || is_sint(fmt); }
++
++}  // namespace nm::fmt
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -4,6 +4,7 @@
+ #include "pm4_a740/ib_writer.hpp"
+ #include "pm4_a740/pm4_a740_cabi.h"
+ #include "pm4_a740/ubwc_a740.h"
++#include "pm4_a740/whole_formats.hpp"
+ #if NM_PM4_GEN8
+ #include "pm4_a8xx/descriptors_a8xx.h"  // A8XX instance only: A8XX_TEX_MEMOBJ descriptors (M3b)
+ #include "pm4_a8xx/pm4_a8xx_cabi.h"     // A8XX instance only: NmPm4A840FbFetchDrainStats (iceland FBF 0038)
+@@ -849,7 +850,7 @@
+             ifmt_out = R2D_FLOAT16;
+             return FMT6_11_11_10_FLOAT;
+         case NM_FMT_RGB9E5_FLOAT:
+-            ifmt_out = R2D_FLOAT32;
++            ifmt_out = R2D_FLOAT16; // Mesa format_to_ifmt (tu_clear_blit.cc); with FLOAT32 the chip stops
+             return FMT6_9_9_9_E5_FLOAT;
+         case NM_FMT_RG32_UINT:
+             ifmt_out = R2D_INT32;
+@@ -974,18 +975,30 @@
+     return NM_FMT_RGBA32_UINT; // ASTC blocks are 16 bytes
+ }
+ 
+-// Format for a byte-exact blit copy. 4:2:2 textures (MTLPixelFormatGBGR422 / BGRG422) have no A2D render format
+-// and are always linear, like Turnip's 4:2:2 images (tu_image.cc tiling_possible), so their 2 bytes per pixel are
+-// copied as R8G8; every other format copies with its own format.
++// The format a copy takes a pixel for: the bits have to arrive, not the colour. Mesa's copy_format (tu_clear_blit.cc):
++// - SNORM as UNORM: -128 and -127 are both -1.0, and the 2D engine writes -127 for both (the same with 16 bits).
++// - RGB9E5 as a 32 bit number: one colour can be written in several ways, and the 2D engine would choose its own.
++// - 4:2:2 textures (MTLPixelFormatGBGR422 / BGRG422) have no A2D render format and are always linear, like Turnip's
++//   (tu_image.cc tiling_possible), so their 2 bytes per pixel are copied as RG8.
++// Every other format copies as itself.
++uint16_t copy_as(uint16_t fmt) {
++    switch (fmt) {
++        case NM_FMT_R8_SNORM:       return NM_FMT_R8_UNORM;
++        case NM_FMT_RG8_SNORM:      return NM_FMT_RG8_UNORM;
++        case NM_FMT_RGBA8_SNORM:    return NM_FMT_RGBA8_UNORM;
++        case NM_FMT_R16_SNORM:      return NM_FMT_R16_UNORM;
++        case NM_FMT_RG16_SNORM:     return NM_FMT_RG16_UNORM;
++        case NM_FMT_RGBA16_SNORM:   return NM_FMT_RGBA16_UNORM;
++        case NM_FMT_RGB9E5_FLOAT:   return NM_FMT_R32_UINT;
++        case NM_FMT_GBGR422:
++        case NM_FMT_BGRG422:        return NM_FMT_RG8_UNORM;
++        default:                    return fmt;
++    }
++}
++
+ enum a6xx_format map_copy_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
+                                        enum adreno_2d_ifmt &ifmt_out, bool &srgb_out) {
+-    if (fmt == NM_FMT_GBGR422 || fmt == NM_FMT_BGRG422) {
+-        swap_out = WZYX;
+-        ifmt_out = R2D_UNORM8;
+-        srgb_out = false;
+-        return FMT6_8_8_UNORM;
+-    }
+-    return map_pixel_format(fmt, swap_out, ifmt_out, srgb_out);
++    return map_pixel_format(copy_as(fmt), swap_out, ifmt_out, srgb_out);
+ }
+ 
+ uint32_t pixel_format_bpp(uint16_t fmt) {
+@@ -1053,31 +1066,9 @@
+ }
+ 
+ enum adreno_2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
+-    switch (fmt) {
+-        case NM_FMT_R8_UINT:
+-        case NM_FMT_STENCIL8:
+-        case NM_FMT_R16_UINT:
+-        case NM_FMT_RG8_UINT:
+-        case NM_FMT_R32_UINT:
+-        case NM_FMT_RG16_UINT:
+-        case NM_FMT_RGBA8_UINT:
+-        case NM_FMT_RG32_UINT:
+-        case NM_FMT_RGBA16_UINT:
+-        case NM_FMT_RGBA32_UINT:
+-            return OUTPUT_IFMT_2D_UINT;
+-        case NM_FMT_R8_SINT:
+-        case NM_FMT_R16_SINT:
+-        case NM_FMT_RG8_SINT:
+-        case NM_FMT_R32_SINT:
+-        case NM_FMT_RG16_SINT:
+-        case NM_FMT_RGBA8_SINT:
+-        case NM_FMT_RG32_SINT:
+-        case NM_FMT_RGBA16_SINT:
+-        case NM_FMT_RGBA32_SINT:
+-            return OUTPUT_IFMT_2D_SINT;
+-        default:
+-            return OUTPUT_IFMT_2D_FLOAT;
+-    }
++    if (fmt == NM_FMT_STENCIL8 || nm::fmt::is_uint(fmt)) return OUTPUT_IFMT_2D_UINT;
++    if (nm::fmt::is_sint(fmt)) return OUTPUT_IFMT_2D_SINT;
++    return OUTPUT_IFMT_2D_FLOAT;
+ }
+ 
+ // Mesa 85fda3b36405 tu_clear_blit.cc:798 (#240.4): half_precision is strictly fp16 / rg11b10f
+@@ -1085,17 +1076,6 @@
+ bool map_a2d_is_half_precision(uint16_t fmt) {
+     return fmt == NM_FMT_R16_FLOAT || fmt == NM_FMT_RG16_FLOAT ||
+            fmt == NM_FMT_RGBA16_FLOAT || fmt == NM_FMT_RG11B10_FLOAT;
+-}
+-
+-// Mesa 85fda3b36405 tu_clear_blit.cc:2289-2294 (#240.4): raw A2D copies must reinterpret SNORM8
+-// as UNORM8 so hardware does not clamp 0x80 (-128) -> 0x81 (-127).
+-enum a6xx_format map_a2d_raw_copy_fmt(enum a6xx_format hw_fmt) {
+-    switch (hw_fmt) {
+-        case FMT6_8_SNORM:         return FMT6_8_UNORM;
+-        case FMT6_8_8_SNORM:       return FMT6_8_8_UNORM;
+-        case FMT6_8_8_8_8_SNORM:   return FMT6_8_8_8_8_UNORM;
+-        default:                   return hw_fmt;
+-    }
+ }
+ 
+ enum a6xx_format map_a2d_src_fmt(uint16_t nm_fmt, enum a6xx_tile_mode tile, enum a6xx_format hw_fmt,
+@@ -7544,7 +7524,6 @@
+                 const uint64_t tex_pixel_va = tex_ubwc ? (cp.tex_va + tex_ubwc_layout.pixel_offset) : cp.tex_va;
+                 // Bit-preserving raw transfer: never apply sRGB EOTF/OETF or SNORM 0x80->0x81 clamping (#240.4)!
+                 const enum adreno_2d_ifmt raw_ifmt = (fmt_ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : fmt_ifmt;
+-                const enum a6xx_format copy_hw_fmt = map_a2d_raw_copy_fmt(hw_fmt);
+                 const bool tex_any_views = tex_tile != TILE6_LINEAR && (cp.flags & NM_COPY_FLAG_ANY_FORMAT_VIEWS) != 0u;
+                 const enum a3xx_color_swap tex_eff_swap = (tex_tile != TILE6_LINEAR && !tex_any_views) ? WZYX : fmt_swap;
+ 
+@@ -7579,11 +7558,11 @@
+                 st = writer.emit_reg32(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
+                 if (st != NM_EMIT_OK) return st;
+                 st = writer.emit_reg32(A6XX_RB_A2D_BLT_CNTL(
+-                    .rotate = ROTATE_0, .color_format = copy_hw_fmt, .scissor = true, .mask = 0xFu,
++                    .rotate = ROTATE_0, .color_format = hw_fmt, .scissor = true, .mask = 0xFu,
+                     .ifmt = raw_ifmt, .raster_mode = TYPE_TILED));
+                 if (st != NM_EMIT_OK) return st;
+                 st = writer.emit_reg32(GRAS_A2D_BLT_CNTL(
+-                    NM_PM4_CHIP, .rotate = ROTATE_0, .color_format = copy_hw_fmt, .scissor = true, .mask = 0xFu,
++                    NM_PM4_CHIP, .rotate = ROTATE_0, .color_format = hw_fmt, .scissor = true, .mask = 0xFu,
+                     .ifmt = raw_ifmt, .raster_mode = TYPE_TILED));
+                 if (st != NM_EMIT_OK) return st;
+                 st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(NM_PM4_CHIP, .type = A6XX_TEX_2D, .start_offset_texels = 0));
+@@ -7591,15 +7570,15 @@
+                 st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
+                     NM_PM4_CHIP,
+                     .half_precision = map_a2d_is_half_precision(cp.pixel_format),
+-                    .ifmt_type = map_a2d_output_ifmt_type(cp.pixel_format),
+-                    .color_format = map_a2d_sp_fmt(copy_hw_fmt),
++                    .ifmt_type = map_a2d_output_ifmt_type(copy_as(cp.pixel_format)),
++                    .color_format = map_a2d_sp_fmt(hw_fmt),
+                     .srgb = false,
+                     .mask = 0xFu));
+                 if (st != NM_EMIT_OK) return st;
+ 
+                 enum a3xx_color_swap tpl_src_swap = src_swap;
+                 const enum a6xx_format tpl_src_fmt =
+-                    map_a2d_src_fmt(cp.pixel_format, src_tile, copy_hw_fmt, tpl_src_swap);
++                    map_a2d_src_fmt(cp.pixel_format, src_tile, hw_fmt, tpl_src_swap);
+                 const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
+                     NM_PM4_CHIP,
+                     .color_format = tpl_src_fmt,
+@@ -7634,7 +7613,7 @@
+                 if (st != NM_EMIT_OK) return st;
+ 
+                 const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+-                    .color_format = copy_hw_fmt,
++                    .color_format = hw_fmt,
+                     .tile_mode = dst_tile,
+                     .color_swap = dst_swap,
+                     .flags = dst_ubwc,
+@@ -7720,16 +7699,11 @@
+                 enum a3xx_color_swap src_swap{}, dst_swap{};
+                 enum adreno_2d_ifmt src_ifmt{}, dst_ifmt{};
+                 bool src_srgb = false, dst_srgb = false;
+-                const auto raw_src_fmt = map_copy_pixel_format(src_fmt, src_swap, src_ifmt, src_srgb);
+-                const auto raw_dst_fmt = map_copy_pixel_format(dst_fmt, dst_swap, dst_ifmt, dst_srgb);
+-                if (raw_src_fmt == FMT6_NONE || raw_dst_fmt == FMT6_NONE) {
++                const auto hw_src_fmt = map_copy_pixel_format(src_fmt, src_swap, src_ifmt, src_srgb);
++                const auto hw_dst_fmt = map_copy_pixel_format(dst_fmt, dst_swap, dst_ifmt, dst_srgb);
++                if (hw_src_fmt == FMT6_NONE || hw_dst_fmt == FMT6_NONE) {
+                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                 }
+-                // Mesa tu_clear_blit.cc:2289-2294 (#240.4): reinterpret same-format raw SNORM8
+-                // texture copies as UNORM8 so hardware does not clamp 0x80 -> 0x81.
+-                const bool raw_snorm_copy = (raw_src_fmt == raw_dst_fmt);
+-                const auto hw_src_fmt = raw_snorm_copy ? map_a2d_raw_copy_fmt(raw_src_fmt) : raw_src_fmt;
+-                const auto hw_dst_fmt = raw_snorm_copy ? map_a2d_raw_copy_fmt(raw_dst_fmt) : raw_dst_fmt;
+                 bool src_ubwc = false, dst_ubwc = false;
+                 const auto src_tile = map_tile_mode(src_layout, src_ubwc);
+                 const auto dst_tile = map_tile_mode(dst_layout, dst_ubwc);
+@@ -7805,7 +7779,7 @@
+                 const auto sp_out = SP_A2D_OUTPUT_INFO(
+                     NM_PM4_CHIP,
+                     .half_precision = map_a2d_is_half_precision(dst_fmt),
+-                    .ifmt_type = map_a2d_output_ifmt_type(dst_fmt),
++                    .ifmt_type = map_a2d_output_ifmt_type(copy_as(dst_fmt)),
+                     .color_format = map_a2d_sp_fmt(hw_dst_fmt),
+                     .srgb = dst_srgb,
+                     .mask = 0xFu,
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -7,6 +7,7 @@
+ #include "pm4_a740/gmem_a740.h"
+ #include "pm4_a740/ib_writer.hpp"
+ #include "pm4_a740/ubwc_a740.h"
++#include "pm4_a740/whole_formats.hpp"
+ 
+ #include <algorithm>
+ #include <bit>
+@@ -83,48 +84,9 @@
+         case NM_FMT_DEPTH32_FLOAT_STENCIL8: return 4u; // depth plane = 4B (separate stencil = 1B)
+         case NM_FMT_DEPTH24_STENCIL8:       return 4u; // packed Z24+S8 plane, no separate stencil plane
+         default:                            return 0u;
+-    }
+-}
+-
+-bool is_gmem_pure_uint_format(uint16_t fmt) {
+-    switch (fmt) {
+-        case NM_FMT_R8_UINT:
+-        case NM_FMT_R16_UINT:
+-        case NM_FMT_RG8_UINT:
+-        case NM_FMT_R32_UINT:
+-        case NM_FMT_RG16_UINT:
+-        case NM_FMT_RGBA8_UINT:
+-        case NM_FMT_RGB10A2_UINT:
+-        case NM_FMT_RG32_UINT:
+-        case NM_FMT_RGBA16_UINT:
+-        case NM_FMT_RGBA32_UINT:
+-            return true;
+-        default:
+-            return false;
+-    }
+-}
+-
+-bool is_gmem_pure_sint_format(uint16_t fmt) {
+-    switch (fmt) {
+-        case NM_FMT_R8_SINT:
+-        case NM_FMT_R16_SINT:
+-        case NM_FMT_RG8_SINT:
+-        case NM_FMT_R32_SINT:
+-        case NM_FMT_RG16_SINT:
+-        case NM_FMT_RGBA8_SINT:
+-        case NM_FMT_RG32_SINT:
+-        case NM_FMT_RGBA16_SINT:
+-        case NM_FMT_RGBA32_SINT:
+-            return true;
+-        default:
+-            return false;
+     }
+ }
+ 
+-bool is_gmem_pure_int_format(uint16_t fmt) {
+-    return is_gmem_pure_uint_format(fmt) || is_gmem_pure_sint_format(fmt);
+-}
+-
+ enum a6xx_format map_gmem_color_format(uint16_t fmt, enum a3xx_color_swap &swap, bool &srgb) {
+     swap = WZYX;
+     srgb = false;
+@@ -1028,7 +990,7 @@
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_reg32(A6XX_RB_RESOLVE_CNTL_0(.yuv_plane_id = 0));
+     if (st != NM_EMIT_OK) return st;
+-    const bool is_pure_int = !is_ds && is_gmem_pure_int_format(att.pixel_format);
++    const bool is_pure_int = !is_ds && nm::fmt::is_int(att.pixel_format);
+     st = writer.emit_reg32(A6XX_RB_RESOLVE_OPERATION(
+         .type = op_type,
+         // Mesa tu_clear_blit.cc:2416-2420 (#240.2): integer & depth/stencil resolves pick sample 0.
+@@ -1095,6 +1057,7 @@
+         case NM_FMT_RG16_SINT:
+         case NM_FMT_RGBA16_UINT:
+         case NM_FMT_RGBA16_SINT:
++        case NM_FMT_RGB10A2_UINT:
+             return R2D_INT16;
+         case NM_FMT_R32_UINT:
+         case NM_FMT_R32_SINT:
+@@ -1108,11 +1071,17 @@
+         case NM_FMT_RGBA16_FLOAT:
+         case NM_FMT_RGB10A2_UNORM:
+         case NM_FMT_BGR10A2_UNORM:
++        case NM_FMT_BGR10_XR_UNORM:
++        case NM_FMT_BGR10_XR_SRGB:
+         case NM_FMT_RG11B10_FLOAT:
++        case NM_FMT_RGB9E5_FLOAT:
+             return R2D_FLOAT16;
+         case NM_FMT_R16_UNORM:
+         case NM_FMT_RG16_UNORM:
+         case NM_FMT_RGBA16_UNORM:
++        case NM_FMT_R16_SNORM:
++        case NM_FMT_RG16_SNORM:
++        case NM_FMT_RGBA16_SNORM:
+         case NM_FMT_R32_FLOAT:
+         case NM_FMT_RG32_FLOAT:
+         case NM_FMT_RGBA32_FLOAT:
+@@ -1123,31 +1092,7 @@
+ }
+ 
+ enum adreno_2d_output_ifmt_type map_gmem_a2d_output_ifmt_type(uint16_t fmt) {
+-    switch (fmt) {
+-        case NM_FMT_R8_UINT:
+-        case NM_FMT_R16_UINT:
+-        case NM_FMT_RG8_UINT:
+-        case NM_FMT_R32_UINT:
+-        case NM_FMT_RG16_UINT:
+-        case NM_FMT_RGBA8_UINT:
+-        case NM_FMT_RGB10A2_UINT:
+-        case NM_FMT_RG32_UINT:
+-        case NM_FMT_RGBA16_UINT:
+-        case NM_FMT_RGBA32_UINT:
+-            return OUTPUT_IFMT_2D_UINT;
+-        case NM_FMT_R8_SINT:
+-        case NM_FMT_R16_SINT:
+-        case NM_FMT_RG8_SINT:
+-        case NM_FMT_R32_SINT:
+-        case NM_FMT_RG16_SINT:
+-        case NM_FMT_RGBA8_SINT:
+-        case NM_FMT_RG32_SINT:
+-        case NM_FMT_RGBA16_SINT:
+-        case NM_FMT_RGBA32_SINT:
+-            return OUTPUT_IFMT_2D_SINT;
+-        default:
+-            return OUTPUT_IFMT_2D_FLOAT;
+-    }
++    return nm::fmt::is_uint(fmt) ? OUTPUT_IFMT_2D_UINT : nm::fmt::is_sint(fmt) ? OUTPUT_IFMT_2D_SINT : OUTPUT_IFMT_2D_FLOAT;
+ }
+ 
+ // Match Mesa 85fda3b36405 tu_clear_blit.cc:5983-6081 (`store_cp_blit`):
+@@ -1283,7 +1228,7 @@
+     if (st != NM_EMIT_OK) return st;
+ 
+     // 4. MSAA GMEM source (TILE6_2 @ NM_ADRENO740_GMEM_BASE + gmem_offset, pitch = bin_w * gmem_cpp).
+-    const bool is_pure_int = is_gmem_pure_int_format(dst_1x.pixel_format);
++    const bool is_pure_int = nm::fmt::is_int(dst_1x.pixel_format);
+     const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
+         NM_PM4_CHIP,
+         .color_format = src_hw_fmt,
+@@ -1931,8 +1876,8 @@
+             const auto sp_mrt = A6XX_SP_PS_MRT_REG(
+                 i,
+                 .color_format = hw_fmt,
+-                .color_sint = is_gmem_pure_sint_format(att.pixel_format),
+-                .color_uint = is_gmem_pure_uint_format(att.pixel_format),
++                .color_sint = nm::fmt::is_sint(att.pixel_format),
++                .color_uint = nm::fmt::is_uint(att.pixel_format),
+             );
+             const auto cflag_addr = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i, {.qword = is_ubwc ? att.va : 0u});
+             const auto cflag_pitch = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -7,6 +7,7 @@
+ #include "pm4_a740/fail_site.hpp"
+ #include "pm4_a740/ib_writer.hpp"
+ #include "pm4_a740/ubwc_a740.h"
++#include "pm4_a740/whole_formats.hpp"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -225,47 +226,9 @@
+     return fmt == NM_FMT_R8_SNORM || fmt == NM_FMT_RG8_SNORM || fmt == NM_FMT_RGBA8_SNORM;
+ }
+ 
+-bool is_pure_uint_format(uint16_t fmt) {
+-    switch (fmt) {
+-        case NM_FMT_R8_UINT:
+-        case NM_FMT_R16_UINT:
+-        case NM_FMT_RG8_UINT:
+-        case NM_FMT_R32_UINT:
+-        case NM_FMT_RG16_UINT:
+-        case NM_FMT_RGBA8_UINT:
+-        case NM_FMT_RG32_UINT:
+-        case NM_FMT_RGBA16_UINT:
+-        case NM_FMT_RGBA32_UINT:
+-            return true;
+-        default:
+-            return false;
+-    }
+-}
+-
+-bool is_pure_sint_format(uint16_t fmt) {
+-    switch (fmt) {
+-        case NM_FMT_R8_SINT:
+-        case NM_FMT_R16_SINT:
+-        case NM_FMT_RG8_SINT:
+-        case NM_FMT_R32_SINT:
+-        case NM_FMT_RG16_SINT:
+-        case NM_FMT_RGBA8_SINT:
+-        case NM_FMT_RG32_SINT:
+-        case NM_FMT_RGBA16_SINT:
+-        case NM_FMT_RGBA32_SINT:
+-            return true;
+-        default:
+-            return false;
+-    }
+-}
+-
+-bool is_pure_int_format(uint16_t fmt) {
+-    return is_pure_uint_format(fmt) || is_pure_sint_format(fmt);
+-}
+-
+ enum adreno_2d_output_ifmt_type a2d_output_ifmt_type(uint16_t fmt) {
+-    if (is_pure_uint_format(fmt)) return OUTPUT_IFMT_2D_UINT;
+-    if (is_pure_sint_format(fmt)) return OUTPUT_IFMT_2D_SINT;
++    if (nm::fmt::is_uint(fmt)) return OUTPUT_IFMT_2D_UINT;
++    if (nm::fmt::is_sint(fmt)) return OUTPUT_IFMT_2D_SINT;
+     return OUTPUT_IFMT_2D_FLOAT;
+ }
+ 
+@@ -466,7 +429,7 @@
+             ifmt_out = R2D_FLOAT16;
+             return FMT6_11_11_10_FLOAT;
+         case NM_FMT_RGB9E5_FLOAT:
+-            ifmt_out = R2D_FLOAT32;
++            ifmt_out = R2D_FLOAT16; // as in emitter.cpp
+             return FMT6_9_9_9_E5_FLOAT;
+         case NM_FMT_RG32_UINT:
+             ifmt_out = R2D_INT32;
+@@ -2066,7 +2029,7 @@
+         .mask = 0xFu));
+     if (st != NM_EMIT_OK) return st;
+ 
+-    const bool is_pure_int = is_pure_int_format(src_msaa.pixel_format);
++    const bool is_pure_int = nm::fmt::is_int(src_msaa.pixel_format);
+     const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
+         NM_PM4_CHIP,
+         .color_format = a2d_src_fmt(hw_fmt),
+@@ -3218,8 +3181,8 @@
+             const auto sp_mrt = A6XX_SP_PS_MRT_REG(
+                 i,
+                 .color_format = mrt_active[i] ? mrt_hw_fmt[i] : FMT6_NONE,
+-                .color_sint = mrt_active[i] && is_pure_sint_format(mrts[i].pixel_format),
+-                .color_uint = mrt_active[i] && is_pure_uint_format(mrts[i].pixel_format),
++                .color_sint = mrt_active[i] && nm::fmt::is_sint(mrts[i].pixel_format),
++                .color_uint = mrt_active[i] && nm::fmt::is_uint(mrts[i].pixel_format),
+             );
+             vpc_crb[vpc_crb_n++] = {sp_mrt.reg, static_cast<uint32_t>(sp_mrt.value)};
+         }
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -5478,6 +5478,90 @@
+         unsigned copies = 0; for (const Op &o : decode_pkt7(w)) copies += o.opcode == CP_BLIT;
+         CHECK((copies != 0u) == any, "views: %u copies by the 2D engine at the end of a pass with four samples", copies);
+         if (any) dst_is("resolved", w, true);
++    }
++}
++
++// A copy takes the bits, whatever the format's numbers mean: the 2D engine gets a colour format, a format between and an output type that keep them. RGB9E5 as its own
++// target with 32-bit floats between stops the chip, and whole numbers that are not announced as such are written as zeros. Averages of samples need a format between that is
++// at least as fine as the picture.
++void test_copies_take_the_bits() {
++    constexpr uint32_t W = 64, H = 64;
++    constexpr uint64_t kTex = 0x0000000110000000ULL, kTex2 = 0x0000000112000000ULL, kBuf = 0x0000000120000000ULL;
++    struct Rule { const char *name; uint16_t fmt; uint32_t bpp; enum a6xx_format colour; enum adreno_2d_ifmt between; enum adreno_2d_output_ifmt_type type; };
++    const auto is = [](const char *what, uint32_t chip, const std::vector<uint32_t> &words, const Rule &r) {
++        const uint32_t out_reg = chip == NM_ADRENO740_CHIP_ID ? __SP_A2D_OUTPUT_INFO<A7XX>({}).reg : __SP_A2D_OUTPUT_INFO<A8XX>({}).reg;
++        uint32_t dst = 0, blt = 0, out = 0;
++        for (const auto &w : reg_writes(words)) { if (w.first == REG_A6XX_RB_A2D_DEST_BUFFER_INFO) dst = w.second; if (w.first == REG_A6XX_RB_A2D_BLT_CNTL) blt = w.second; if (w.first == out_reg) out = w.second; }
++        const uint32_t colour = (dst & A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__MASK) >> A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT__SHIFT;
++        const uint32_t between = (blt & A6XX_RB_A2D_BLT_CNTL_IFMT__MASK) >> A6XX_RB_A2D_BLT_CNTL_IFMT__SHIFT;
++        const uint32_t type_mask = static_cast<uint32_t>(__SP_A2D_OUTPUT_INFO<A7XX>({.ifmt_type = static_cast<enum adreno_2d_output_ifmt_type>(3)}).value);
++        const uint32_t type = static_cast<uint32_t>(__SP_A2D_OUTPUT_INFO<A7XX>({.ifmt_type = r.type}).value);
++        CHECK(colour == uint32_t(r.colour), "bits: %s, %s: colour format 0x%x, not 0x%x", r.name, what, colour, r.colour);
++        CHECK(between == uint32_t(r.between), "bits: %s, %s: format between %u, not %u", r.name, what, between, r.between);
++        CHECK((out & type_mask) == type, "bits: %s, %s: output 0x%x, its type should be 0x%x", r.name, what, out, type);
++    };
++    const Rule copies[] = {
++        {"RGB9E5", NM_FMT_RGB9E5_FLOAT, 4, FMT6_32_UINT, R2D_INT32, OUTPUT_IFMT_2D_UINT},
++        {"RGB10A2 whole", NM_FMT_RGB10A2_UINT, 4, FMT6_10_10_10_2_UINT, R2D_INT16, OUTPUT_IFMT_2D_UINT},
++        {"R16 signed", NM_FMT_R16_SNORM, 2, FMT6_16_UNORM, R2D_FLOAT32, OUTPUT_IFMT_2D_FLOAT},
++        {"RGBA16 signed", NM_FMT_RGBA16_SNORM, 8, FMT6_16_16_16_16_UNORM, R2D_FLOAT32, OUTPUT_IFMT_2D_FLOAT},
++        {"RGBA8 whole", NM_FMT_RGBA8_UINT, 4, FMT6_8_8_8_8_UINT, R2D_INT8, OUTPUT_IFMT_2D_UINT},
++        {"RGBA16 whole, signed", NM_FMT_RGBA16_SINT, 8, FMT6_16_16_16_16_SINT, R2D_INT16, OUTPUT_IFMT_2D_SINT},
++        {"R32 whole", NM_FMT_R32_UINT, 4, FMT6_32_UINT, R2D_INT32, OUTPUT_IFMT_2D_UINT},
++    };
++    const Rule averages[] = {
++        {"RGB10A2 whole", NM_FMT_RGB10A2_UINT, 4, FMT6_10_10_10_2_UINT, R2D_INT16, OUTPUT_IFMT_2D_UINT},
++        {"RGB9E5", NM_FMT_RGB9E5_FLOAT, 4, FMT6_9_9_9_E5_FLOAT, R2D_FLOAT16, OUTPUT_IFMT_2D_FLOAT},
++        {"RGBA16 signed", NM_FMT_RGBA16_SNORM, 8, FMT6_16_16_16_16_SNORM, R2D_FLOAT32, OUTPUT_IFMT_2D_FLOAT},
++        {"RGBA16 half", NM_FMT_RGBA16_FLOAT, 8, FMT6_16_16_16_16_FLOAT, R2D_FLOAT16, OUTPUT_IFMT_2D_FLOAT},
++        {"RGBA8", NM_FMT_RGBA8_UNORM, 4, FMT6_8_8_8_8_UNORM, R2D_UNORM8, OUTPUT_IFMT_2D_FLOAT},
++    };
++    for (const uint32_t chip : {uint32_t(NM_ADRENO740_CHIP_ID), uint32_t(NM_ADRENO840_CHIP_ID)}) {
++        const bool gen8 = chip != NM_ADRENO740_CHIP_ID;
++        const auto run = [&](const char *name, const std::vector<uint8_t> &batch) {
++            std::vector<uint32_t> words;
++            const NmEmitStatus st = emit(chip, gen8, batch, &words);
++            CHECK(st == NM_EMIT_OK, "bits: %s: rc=%d [%s]", name, (int)st, gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
++            return words;
++        };
++        for (const Rule &r : copies) {
++            const uint32_t row = W * r.bpp;
++            const std::vector<NmResourceDescriptor> ress = {make_res(1, NM_RES_TEXTURE_2D, kTex, uint64_t(row) * H, r.fmt, W, H, row),
++                make_res(2, NM_RES_TEXTURE_2D, kTex2, uint64_t(row) * H, r.fmt, W, H, row), make_res(3, NM_RES_BUFFER, kBuf, uint64_t(row) * H)};
++            NmBufferTextureCopyPayload p{};
++            p.buf_va = kBuf; p.tex_va = kTex; p.tex_size_bytes = uint64_t(row) * H; p.buf_bytes_per_row = row; p.tex_bytes_per_row = row; p.tex_width = W; p.tex_height = H;
++            p.copy_width = W; p.copy_height = H; p.pixel_format = r.fmt; p.tex_layout = NM_LAYOUT_LINEAR;
++            std::vector<uint8_t> payload(sizeof p); std::memcpy(payload.data(), &p, sizeof p);
++            for (const bool up : {false, true}) {
++                NmCommandRecord c{}; c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT; c.resource_count = 3; c.payload_bytes = sizeof p;
++                c.opcode = up ? NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE : NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER;
++                is(up ? "buffer to texture" : "texture to buffer", chip, run(r.name, build_batch({c}, ress, {}, payload)), r);
++            }
++            NmCommandRecord c{}; c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT; c.opcode = NM_CMD_BLIT_COPY_TEXTURE; c.resource_count = 2;
++            c.inline_args[0] = kTex; c.inline_args[1] = kTex2; c.inline_args[2] = W | uint64_t(H) << 32; c.inline_args[3] = row | uint64_t(row) << 32;
++            c.inline_args[4] = r.fmt | uint64_t(r.fmt) << 16 | uint64_t(NM_LAYOUT_LINEAR) << 32 | uint64_t(NM_LAYOUT_LINEAR) << 48;
++            is("texture to texture", chip, run(r.name, build_batch({c}, ress, {}, {})), r);
++        }
++        for (const Rule &r : averages) for (const uint32_t mode : {uint32_t(NM_RENDER_MODE_GMEM), uint32_t(NM_RENDER_MODE_SYSMEM)}) {
++            NmRenderPassBeginPayload rp{}; auto &c = rp.colors[0];
++            rp.color_count = 1; rp.sample_count = 4; rp.render_mode = mode; rp.render_width = W; rp.render_height = H;
++            c.va = kTex; c.size_bytes = uint64_t(W) * H * r.bpp * 4u; c.width = W; c.height = H; c.stride_bytes = W * r.bpp * 4u; c.pixel_format = r.fmt; c.layout = NM_LAYOUT_LINEAR;
++            c.load_action = mode == NM_RENDER_MODE_GMEM ? NM_LOAD_ACTION_CLEAR : NM_LOAD_ACTION_DONT_CARE; c.store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE; c.sample_count = 4;
++            c.flags = NM_ATT_FLAG_HAS_RESOLVE_TARGET;
++            NmRenderPassAttachmentDesc one{};
++            one.va = kTex2; one.size_bytes = uint64_t(W) * H * r.bpp; one.width = W; one.height = H; one.stride_bytes = W * r.bpp; one.pixel_format = r.fmt; one.layout = NM_LAYOUT_LINEAR; one.sample_count = 1;
++            std::vector<uint8_t> payload(sizeof rp + sizeof one); std::memcpy(payload.data(), &rp, sizeof rp); std::memcpy(payload.data() + sizeof rp, &one, sizeof one);
++            const std::vector<NmResourceDescriptor> ress = {make_res(1, NM_RES_TEXTURE_2D, kTex, c.size_bytes, r.fmt, W, H, c.stride_bytes),
++                make_res(2, NM_RES_TEXTURE_2D, kTex2, one.size_bytes, r.fmt, W, H, one.stride_bytes)};
++            NmCommandRecord b{}; b.opcode = NM_CMD_BEGIN_PASS; b.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS; b.pass_id = 1; b.resource_count = 2;
++            b.payload_bytes = static_cast<uint32_t>(payload.size()); b.inline_args[0] = 1; b.inline_args[1] = 1;
++            NmCommandRecord e{}; e.opcode = NM_CMD_END_PASS; e.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT; e.pass_id = 1; e.inline_args[0] = 1;
++            const std::vector<uint32_t> words = run(r.name, build_batch({b, e}, ress, {}, payload));
++            unsigned blits = 0; for (const Op &o : decode_pkt7(words)) blits += o.opcode == CP_BLIT;
++            if (blits) is(mode == NM_RENDER_MODE_GMEM ? "averaged out of the tiles" : "averaged in memory", chip, words, r);
++            // Without the 2D engine the tiles' own store does it, in the target's format; it has no format between.
++            else CHECK(mode == NM_RENDER_MODE_GMEM, "bits: %s: nothing averages in memory", r.name);
++        }
+     }
+ }
+ 
+@@ -5493,7 +5577,7 @@
+                                          "present-on", "present-off", "profext-on", "profext-off",
+                                          "passdraws-on", "passdraws-off", "ccukeep-on", "ccukeep-off",
+                                          "ccuguard-on", "ccuguard-off", "genclear-on", "genclear-off",
+-                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips", "raster", "copies", "views"};
++                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips", "raster", "copies", "bits", "views"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+@@ -5564,6 +5648,12 @@
+             return 1;
+         }
+         std::printf("PASS: copies: what the command processor copies has left the caches before, and is forgotten by them after\n");
++        return 0;
++    }
++    if (std::strcmp(argv[1], "bits") == 0) {
++        test_copies_take_the_bits();
++        if (g_fail) { std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail); return 1; }
++        std::printf("PASS: copies take the bits: RGB9E5 as whole numbers, whole formats announced as such, signed ones as unsigned; averages lose nothing between\n");
+         return 0;
+     }
+     if (std::strcmp(argv[1], "views") == 0) {
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -59,6 +59,7 @@
+ #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
+ #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
+ #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
++#include "../../cpp/pm4-a740/include/pm4_a740/whole_formats.hpp"
+ #include "../../cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h"
+ #include "../../cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h"
+ #include "nm_copy_region.h"
+@@ -911,40 +912,6 @@
+     return fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT;
+ }
+ 
+-static inline BOOL nm_v2_is_uint_format(uint16_t fmt) {
+-    switch (fmt) {
+-        case NM_FMT_R8_UINT:
+-        case NM_FMT_R16_UINT:
+-        case NM_FMT_R32_UINT:
+-        case NM_FMT_RG8_UINT:
+-        case NM_FMT_RG16_UINT:
+-        case NM_FMT_RG32_UINT:
+-        case NM_FMT_RGBA8_UINT:
+-        case NM_FMT_RGBA16_UINT:
+-        case NM_FMT_RGBA32_UINT:
+-            return YES;
+-        default:
+-            return NO;
+-    }
+-}
+-
+-static inline BOOL nm_v2_is_sint_format(uint16_t fmt) {
+-    switch (fmt) {
+-        case NM_FMT_R8_SINT:
+-        case NM_FMT_R16_SINT:
+-        case NM_FMT_R32_SINT:
+-        case NM_FMT_RG8_SINT:
+-        case NM_FMT_RG16_SINT:
+-        case NM_FMT_RG32_SINT:
+-        case NM_FMT_RGBA8_SINT:
+-        case NM_FMT_RGBA16_SINT:
+-        case NM_FMT_RGBA32_SINT:
+-            return YES;
+-        default:
+-            return NO;
+-    }
+-}
+-
+ // MTLSamplerMinMagFilter and AIR sampler states: 0 nearest, 1 linear, 2 bicubic (Catmull-Rom).
+ static inline uint32_t nm_v2_map_filter(uint32_t filter) {
+     return filter == 2u ? NM_A740_FILTER_CUBIC : filter ? NM_A740_FILTER_LINEAR : NM_A740_FILTER_NEAREST;
+@@ -957,12 +924,12 @@
+ }
+ 
+ static inline uint32_t nm_v2_pack_clear_channel(uint16_t fmt, double v) {
+-    if (nm_v2_is_uint_format(fmt)) {
++    if (nm::fmt::is_uint(fmt)) {
+         if (v <= 0.0) return 0u;
+         if (v >= 4294967295.0) return 0xFFFFFFFFu;
+         return (uint32_t)v;
+     }
+-    if (nm_v2_is_sint_format(fmt)) {
++    if (nm::fmt::is_sint(fmt)) {
+         if (v <= -2147483648.0) return (uint32_t)INT32_MIN;
+         if (v >= 2147483647.0) return (uint32_t)INT32_MAX;
+         return (uint32_t)(int32_t)v;

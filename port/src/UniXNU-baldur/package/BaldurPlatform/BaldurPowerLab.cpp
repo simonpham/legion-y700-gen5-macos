@@ -14,6 +14,8 @@
 //   touch COMMAND VALUE         a setting for the touch controller's firmware (nvt_tell), hexadecimal: 7b 0|1 looks for pens, 76 0|1 reports faster, 11 0 sleeps
 //   pmic PLACE REG [COUNT]      a power chip's registers, read only. PLACE: its address << 8 | peripheral, all hexadecimal
 //   meter on|off|read           the power chips' own meter (PowerMeter.h): the power of each regulator since it was last read
+//   who cx|memory               which processor asks for the main supply, or for the memory, and how much (SupplyVoters.h)
+//   watch cx|chip|off|read      the always-on processor writes that down itself every second, in a sleep too; the log gets it after each sleep
 #include <IOKit/IOLib.h>
 #include <libkern/libkern.h>
 #include <string.h>
@@ -22,6 +24,8 @@
 #include "BaldurWcnPower.h"
 #include "PmicBus.h"
 #include "PowerMeter.h"
+#include "QcomAop.h"
+#include "SupplyVoters.h"
 
 extern "C" int native_ufs_ah8_control(int set, int value);
 extern "C" size_t baldur_idle_wakes(char *out, size_t size);          // BaldurIdle.cpp
@@ -145,6 +149,47 @@ void meter(const char *what)
     readAt = ms;
 }
 
+// A line for the always-on processor, and 0x400 bytes that it wrote. nullptr: taken.
+const char *tellAop(const char *text)
+{
+    static BaldurPlatformWindow ram, bell;
+    if ((!ram.va && !ram.open(QCOM_AOP_RAM_PA, QCOM_AOP_RAM_BYTES)) || (!bell.va && !bell.open(QCOM_AOP_BELL_PA, QCOM_AOP_BELL_BYTES))) return "its mailbox cannot be mapped";
+    const QcomAopWay way = {reinterpret_cast<volatile uint32_t *>(ram.va), reinterpret_cast<volatile uint32_t *>(bell.va), [] { IOSleep(1); }};
+    return qcom_aop_tell(&way, text) == QcomAopTaken ? nullptr : "it did not take the question";
+}
+uint32_t gVoterWords[baldur_voters::kWords];
+bool aopWords(uint64_t from)
+{
+    BaldurPlatformWindow window;
+    if (!window.open(from, sizeof gVoterWords)) return false;
+    for (unsigned n = 0; n < baldur_voters::kWords; ++n) gVoterWords[n] = window.rd(4 * n);
+    window.close();
+    return true;
+}
+bool gWatches;
+
+void who(bool memory)
+{
+    using namespace baldur_voters;
+    if (const char *const wrong = tellAop(memory ? kAskMemory : kAskCx)) return say("%s\n", wrong);
+    Text out(gAnswer, kAnswer);
+    if (!aopWords(kStats) || !(memory ? whoMemory(gVoterWords, out) : whoCx(gVoterWords, out))) say("no answer where it should be");
+    say("\n");
+}
+void watch(const char *what)
+{
+    using namespace baldur_voters;
+    const bool cx = !strncmp(what, "cx", 2), chip = !strncmp(what, "chip", 4);
+    if (cx || chip || !strncmp(what, "off", 3)) {
+        const char *const wrong = tellAop(cx ? kWatchCx : chip ? kWatchChip : kWatchOff);
+        gWatches = !wrong && (cx || chip);
+        return say("%s\n", wrong ? wrong : gWatches ? "it watches" : "it stops watching");
+    }
+    Text out(gAnswer, kAnswer);
+    if (!aopWords(kRecord) || !record(gVoterWords, out)) say("it has written nothing down");
+    say("\n");
+}
+
 void run(const char *line)
 {
     char name[16] = "";
@@ -190,6 +235,10 @@ void run(const char *line)
         say("\n");
     } else if (sscanf(line, "touch %x %x", &value, &more) == 2 && value <= 0xff && more <= 0xff) {
         say("%d\n", baldur_touch_tell ? baldur_touch_tell(uint8_t(value), uint8_t(more)) : -1);
+    } else if (!strncmp(line, "who ", 4)) {
+        who(line[4] == 'm');
+    } else if (!strncmp(line, "watch ", 6)) {
+        watch(line + 6);
     } else if (!strncmp(line, "meter ", 6)) {
         meter(line + 6);
     } else {
@@ -222,6 +271,14 @@ extern "C" void baldur_power_lab_sleep(bool over)
     static MeterLook before, after;
     static uint64_t from;
     if (!gLock) return;
+    if (over && gWatches) {
+        char held[320];
+        baldur_voters::Text out(held, sizeof held);
+        IOLockLock(gLock);
+        const bool there = aopWords(baldur_voters::kRecord) && baldur_voters::record(gVoterWords, out);
+        IOLockUnlock(gLock);
+        IOLog("BALDUR PowerLab: the sleep as the always-on processor saw it: %s\n", there ? held : "nothing written down");
+    }
     PowerChips chips;
     const int setting = chips.open() ? chips.channel(0x0a0, false) : -1, sums = setting < 0 ? -1 : chips.channel(0x0a2, true);
     const char *const wrong = sums < 0 ? "there is no meter" : (over ? after : before).read(chips, setting, sums);

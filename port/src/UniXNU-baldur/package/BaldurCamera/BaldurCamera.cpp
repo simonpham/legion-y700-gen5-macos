@@ -24,7 +24,7 @@
 namespace {constexpr SensorTables kSensorTables[kBaldurCameraCount] = {};}
 #endif
 
-extern "C" uint32_t baldur_panel_turn(void) __attribute__((weak_import));
+extern "C" uint32_t baldur_panel_shown(void) __attribute__((weak_import));
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void baldur_camera_service_init(void) __asm__("__GLOBAL__sub_I_BaldurCameraService.cpp");
 
@@ -97,7 +97,7 @@ Options options()
     o.mains = gMains;
     o.wideBus = argument("baldur-camera-bus", 0) != 0;
     o.focus = argument("baldur-camera-focus", 1) != 0;
-    o.panel = &baldur_panel_turn ? baldur_panel_turn() : 90;
+    o.panel = &baldur_panel_shown ? baldur_panel_shown() : 90;
     o.turn = argument("baldur-camera-turn", 4);
     return o;
 }

@@ -318,6 +318,7 @@ def main():
         a840_dir / 'GpuCalls.cpp',
         a840_dir / 'GpuClock.cpp',
         a840_dir / 'GpuUse.cpp',
+        a840_dir / 'JobTimes.cpp',
         a840_dir / 'GpuFree.cpp',
     ]
     # A connection the driver refuses stayed attached to the accelerator for ever: a restart then waited 30 s for it (m3-log19).
@@ -405,6 +406,8 @@ def main():
                      # The surfaces a job writes, so that IOSurfaceLock waits for it (SurfaceWrites.h).
                      ('    if(method>=NativeAdrenoHandoffBase && method<=NativeAdrenoHandoffLast)\n',
                       '    if(method==BaldurMethodSurfaceWrites)return surfacesWritten(input,input_size,output_size);\n'
+                      # When its jobs began and ended on the GPU (JobTimes.h).
+                      '    if(method==BaldurMethodJobTimes)return baldur_job_times_ask(proc_selfpid(),input,input_size,output,output_size);\n'
                       '    if(method>=NativeAdrenoHandoffBase && method<=NativeAdrenoHandoffLast)\n'),
                      ('        status=dispatchWithScanoutWait(connection->live_,connection->core_,method,',
                       '        if(is_submit)orderTakeTurn(connection->live_,proc_selfpid(),connection->kernel_ || isRenderServer(connection->name_,sizeof connection->name_),lockWait);\n'

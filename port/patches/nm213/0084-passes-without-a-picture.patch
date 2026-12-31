@@ -1,0 +1,128 @@
+Passes without a picture
+
+Metal lets a pass draw into no picture at all: the pixel programs write to buffers or textures, and renderTargetWidth, renderTargetHeight and
+defaultRasterSampleCount say how large it is. This driver refused such a pass, and the whole command buffer with it. Godot 4 sorts its lights and decals into
+cells that way ("cluster render"), so 11 of 31 official 3D demos of Godot 4.8 stayed black.
+
+There is nothing to keep in the tile memory, so the pass is drawn directly.
+
+Tests: test_pass_without_a_picture (both chips); tools/nopicture on the tablet, 17 cases with the same counts as Apple's driver on an M1 Pro.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -28162,10 +28162,16 @@
+                            ((NM_STORE_ACTION_DONT_CARE & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT);
+     }
+ 
+-    if ((activeColorCount == 0 && rp.has_depth_stencil == 0) || derivedWidth == 0 || derivedHeight == 0) {
++    // A pass may draw into no picture at all: its pixel programs write to buffers or textures, and the program gives the size and the
++    // number of samples itself (Godot sorts its lights into cells that way). There is nothing to keep in tiles, so it is drawn directly.
++    if (activeColorCount == 0 && rp.has_depth_stencil == 0) {
++        rp.render_mode = NM_RENDER_MODE_SYSMEM;
++        passSampleCount = (uint32_t)nm_v2_effective_sample_count(desc.defaultRasterSampleCount, nm_v2_device_chip_id(_device));
++    }
++    if (derivedWidth == 0 || derivedHeight == 0) {
+         NMV2_LOCK(self) {
+             _error = nm_make_error(NM_V2_ERR_INVALID_ARG,
+-                                   @"render pass requires at least one color or depth attachment with non-zero size");
++                                   @"render pass requires an attachment with non-zero size, or renderTargetWidth and renderTargetHeight");
+         }
+         return nil;
+     }
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -2135,7 +2135,74 @@
+     printf("PASS: asynchronous creation with nm-par: arguments are read at the call, %d handlers wait for requests of their own\n",
+            kHandlers);
+ }
++
+ 
++// A pass may draw into no picture at all: its pixel programs write to buffers, and the program gives the size and the number of samples (Godot 4 sorts its
++// lights into cells that way). The draw must reach the chip with that window and that many samples. Without a size there is no pass.
++static void test_pass_without_a_picture(id<MTLDevice> dev) {
++    const char *single = getenv("NATIVE_METAL_SINGLE_SAMPLE");
++    const std::string before = single ? single : "";
++    setenv("NATIVE_METAL_SINGLE_SAMPLE", "0", 1);   // several samples on the 840 too, as with the boot word nm-msaa=1
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    for (NSUInteger samples : {(NSUInteger)0, (NSUInteger)1, (NSUInteger)4}) {
++        MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
++        d.vertexFunction = make_synthetic_ir3_function(dev, @"no_picture_vs", MTLFunctionTypeVertex);
++        d.fragmentFunction = make_synthetic_ir3_function(dev, @"no_picture_fs", MTLFunctionTypeFragment);
++        d.rasterSampleCount = samples ? samples : 1;
++        NSError *err = nil;
++        id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&err];
++        assert(p != nil);
++        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++        rp.renderTargetWidth = 48;
++        rp.renderTargetHeight = 20;
++        rp.defaultRasterSampleCount = samples;
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
++        if (!e) {
++            fprintf(stderr, "FAIL: no encoder for a pass without a picture, %lu samples: %s\n", (unsigned long)samples,
++                    cb.error.localizedDescription.UTF8String ?: "no error");
++            std::abort();
++        }
++        [e setRenderPipelineState:p];
++        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++        [e endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
++            fprintf(stderr, "FAIL: a pass without a picture ends with %s\n", cb.error.localizedDescription.UTF8String ?: "no error");
++            std::abort();
++        }
++        std::vector<uint32_t> w(16384, 0u);
++        uint32_t n = 0u, draws = 0u, corner = 0u, raster = ~0u;
++        assert(nm_v2_host_test_emit_last_batch_pm4(dev, w.data(), (uint32_t)w.size(), &n) && n <= w.size());
++        const bool a8 = nmv2_mock_is_a840();
++        const uint32_t cornerReg = a8 ? 0x8236u : 0x80f1u, rasterReg = a8 ? 0x8232u : 0x80a2u;   // GRAS_SC_WINDOW_SCISSOR_BR, GRAS_SC_RAS_MSAA_CNTL
++        for (uint32_t i = 0; i < n;) {
++            const bool regs = (w[i] >> 28) == 4u;
++            const uint32_t cnt = regs ? (w[i] & 0x7Fu) : (w[i] & 0x7FFFu), reg = (w[i] >> 8) & 0x3FFFFu;
++            for (uint32_t k = 0; regs && k < cnt; ++k) {
++                if (reg + k == cornerReg) corner = w[i + 1u + k];
++                if (reg + k == rasterReg) raster = w[i + 1u + k] & 3u;
++            }
++            const uint32_t op = (w[i] >> 16) & 0x7Fu;
++            for (uint32_t k = 0; (w[i] >> 28) == 7u && op == 0x5cu && k + 1u < cnt; k += 2u)   // CP_CONTEXT_REG_BUNCH: register, value
++                if (w[i + 1u + k] == rasterReg) raster = w[i + 2u + k] & 3u;
++            if ((w[i] >> 28) == 7u && (op == 0x38u || op == 0x22u)) {   // CP_DRAW_INDX_OFFSET, CP_DRAW_AUTO
++                ++draws;
++                if (corner != (47u | 19u << 16) || raster != (samples == 4 ? 2u : 0u)) {
++                    fprintf(stderr, "FAIL: a pass of 48 x 20 without a picture, %lu samples: the draw's window ends at 0x%x, samples 0x%x\n",
++                            (unsigned long)samples, corner, raster);
++                    std::abort();
++                }
++            }
++            i += 1u + cnt;
++        }
++        assert(draws == 1u);
++    }
++    assert([[q commandBuffer] renderCommandEncoderWithDescriptor:[MTLRenderPassDescriptor renderPassDescriptor]] == nil);
++    if (single) setenv("NATIVE_METAL_SINGLE_SAMPLE", before.c_str(), 1); else unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
++    printf("PASS: a pass without a picture draws, with the size and samples it was given\n");
++}
+ 
+ // A device whose submit, completion and handler work runs on real-time executor threads, as in WindowServer.
+ static id<MTLDevice> realtime_executor_device(void) {
+@@ -7629,6 +7696,7 @@
+         NMV2_RUN_TEST(test_bytes_no_copy_unaligned_and_odd_length, dev);
+         NMV2_RUN_TEST(test_tiled_subrect_texture_copy, dev);
+         NMV2_RUN_TEST(test_failed_command_buffer_signals_events, dev);
++        NMV2_RUN_TEST(test_pass_without_a_picture, dev);
+         NMV2_RUN_TEST(test_queue_gives_out_no_more_than_its_count, dev);
+         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
+         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -5661,7 +5661,8 @@
+                 clear_value: a.clear_value,
+             };
+         }
+-        if active_colors == 0 && d.has_depth_stencil == 0 {
++        // A pass without any attachment has nothing to load, clear or keep in tiles: it is drawn directly.
++        if active_colors == 0 && d.has_depth_stencil == 0 && render_mode != RenderMode::Sysmem {
+             return NM_V2_ERR_INVALID_ARG;
+         }
+         let depth_stencil_attachment = if d.has_depth_stencil != 0 {

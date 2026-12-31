@@ -74,8 +74,9 @@ does it, taken from the port author's 074ea44 (juniorWee/y700-gen5-macos).
 | 1 | the slices are read and logged |
 | 2 | the processors' slice (5120 KiB), the page tables' (768) and the write cache (512) are on |
 | 3 | the GPU's (5632) and its page tables' (512) too, and the GPU's traffic carries the slice's number, again after every rest of the GPU |
+| 4 | what Linux switches on at its start on this chip: the three of 2, and 17 (CPUSSMPAM, 2048 KiB), 26 (MDM_PNG_FIXED, 256), 30 (LCPDARE, 128), 32 (CPUSS_OPP, no room of its own). Not the GPU's: Linux's driver gives those back whenever the GPU rests. For the sleep without the main supply |
 
-`baldur-llcc-island=1`, alone or with any level: the audio DSP's slice (ISLAND1, number 12, 7936 KiB), with the values of Linux's `kaanapali_data`. Needed before the
+`baldur-llcc-island=1`, alone or with any level: the audio DSP's slice (ISLAND1, number 12, 7936 KiB), with the values of Linux's `kaanapali_data`. Only set up, as Linux and the vendor do: the audio DSP switches it on itself. (Until 31 December we switched it on, too; with the GPU's two and the other four on there was no room and it stayed off.) Needed before the
 chip's main supply may go off in a sleep (`docs/baldur-sleep.md`). Off, not run yet.
 
 **Off here until this tablet has run it.** The author ran 2 and 3 on 28 December, 880 s each, on the same model: the hypervisor let every write through,

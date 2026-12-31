@@ -13,6 +13,7 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include "../BaldurQcom/PlainIo.h"
 #include "BtHw.h"
 #include "GeniUart.h"
 extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
@@ -124,16 +125,8 @@ struct BtUartIrq {
   uint64_t irqCount = 0;
   BtWakeGate wake;
 
-  static uint32_t mmioRd(uintptr_t a)
-  {
-    uint32_t v;
-    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
-    return v;
-  }
-  static void mmioWr(uintptr_t a, uint32_t v)
-  {
-    __asm__ volatile("str %w0, [%1]\n dsb sy" : : "r"(v), "r"(a) : "memory");
-  }
+  static uint32_t mmioRd(uintptr_t a) { return baldur_io::load32(a); }
+  static void mmioWr(uintptr_t a, uint32_t v) { baldur_io::store32(a, v); }
 
   bool init(IOLock *wl, void *we)
   {

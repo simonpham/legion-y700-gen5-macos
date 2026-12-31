@@ -79,12 +79,13 @@ template <typename Chip> void note(const Chip &chip, Seen (&seen)[kCount])
         for (unsigned i = 0; seen[n].read && i < p.count; ++i) seen[n].value[i] = setting(p, chip.rd(n, p.list[i]));
     }
 }
-template <typename Chip> Found compare(const Chip &chip, const Seen (&seen)[kCount], unsigned n)
+// OURSELVES: the graphics block was switched off on purpose (ig_switch_off); what it knows then says nothing, and its own way back compares it (GpuKept.h).
+template <typename Chip> Found compare(const Chip &chip, const Seen (&seen)[kCount], unsigned n, bool ourselves = false)
 {
     const Place &p = kPlaces[n];
     Found found = {};
     found.count = p.count;
-    found.wasRead = seen[n].read;
+    found.wasRead = seen[n].read && !(ourselves && (p.needs == Needs::Graphics || p.needs == Needs::GraphicsDomain));
     if (!found.wasRead || !answers(chip, p)) return found;
     found.compared = true;
     for (unsigned i = 0; i < p.count; ++i) {
@@ -99,22 +100,54 @@ template <typename Chip> Found compare(const Chip &chip, const Seen (&seen)[kCou
 // register whose clock stands, and that is the end of the machine. They should stay, Linux saves none of them either; so this is a look, and a way back if not.
 constexpr uint32_t kVotes[] = {0x52000, 0x52008, 0x52010, 0x52018, 0x52020, 0x5214c};
 constexpr unsigned kVoteCount = sizeof kVotes / sizeof kVotes[0];
-struct Votes { bool known; uint32_t value[kVoteCount]; };
+struct Votes { bool known; uint32_t value[kVoteCount], left[kVoteCount]; };             // as the drivers have them; what stands during the sleep
+
+// Votes that need not stand while everybody rests. Android gives back every one of them when its drivers are suspended (its clock list asleep, 31 December); ours
+// keep them, because a driver at rest still expects its registers to answer. So the last core takes them back, and gives them again before anybody runs.
+// Only bits whose clock is known (Linux' list for this chip, gcc-kaanapali.c): the others stay as they are.
+struct Group { const char *name; uint32_t bits[kVoteCount]; };
+constexpr Group kGroups[] = {
+    {"the serial blocks'", {0, 0x1c3c0000, 0x00010000, 0x07c20f00, 0, 0}},             // sound's and the motor's, Bluetooth's, touch's, and the boot program's
+    {"the radio's link's", {0x00481000, 0x0000007f, 0, 0x80000000, 0, 0}},
+    {"the graphics block's", {0x00018000, 0, 0, 0, 0, 0}},
+    {"the boot program's", {0, 0, 0x00040000, 0, 0x00000010, 0}},                      // the boot ROM's clock, and the fourth PLL: only the memory card's clocks come from it
+};
+constexpr uint32_t kAllGroups = (1u << sizeof kGroups / sizeof kGroups[0]) - 1;
 template <typename Chip> void noteVotes(const Chip &chip, Votes &votes)
 {
-    for (unsigned n = 0; n < kVoteCount; ++n) votes.value[n] = chip.gcc(kVotes[n]);
+    for (unsigned n = 0; n < kVoteCount; ++n) votes.left[n] = votes.value[n] = chip.gcc(kVotes[n]);
     votes.known = true;
 }
-// By the last core while the others stand. One bit for each word that was not what it had been: it is again.
+// The last core, after noteVotes(): the votes of these GROUPS (one bit each) go. How many went.
+template <typename Chip> unsigned takeVotes(const Chip &chip, Votes &votes, uint32_t groups)
+{
+    unsigned went = 0;
+    for (unsigned n = 0; votes.known && n < kVoteCount; ++n) {
+        uint32_t may = 0;
+        for (unsigned g = 0; g < sizeof kGroups / sizeof kGroups[0]; ++g) if (groups >> g & 1) may |= kGroups[g].bits[n];
+        if (!(votes.value[n] & may)) continue;
+        votes.left[n] = votes.value[n] & ~may;
+        went += unsigned(__builtin_popcount(votes.value[n] & may));
+        chip.gcc(kVotes[n], votes.left[n]);
+    }
+    return went;
+}
+// By the last core while the others stand. One bit for each word that was not what it had been left at: it is again as the drivers have it.
 template <typename Chip> uint32_t giveVotes(const Chip &chip, const Votes &votes)
 {
     uint32_t gone = 0;
     for (unsigned n = 0; votes.known && n < kVoteCount; ++n) {
-        if (chip.gcc(kVotes[n]) == votes.value[n]) continue;
-        chip.gcc(kVotes[n], votes.value[n]);
-        gone |= 1u << n;
+        const uint32_t now = chip.gcc(kVotes[n]);
+        if (now != votes.left[n]) gone |= 1u << n;
+        if (now != votes.value[n]) chip.gcc(kVotes[n], votes.value[n]);
     }
     return gone;
+}
+// After giveVotes(): whether the engines' clocks run again that ran before (SEEN, the vote alone starts none). Their registers do not answer before that.
+template <typename Chip> bool clocksRun(const Chip &chip, const Seen (&seen)[kCount])
+{
+    for (unsigned n = 0; n < kCount; ++n) if (kPlaces[n].needs == Needs::Clocks && seen[n].read && !answers(chip, kPlaces[n])) return false;
+    return true;
 }
 
 }  // namespace baldur_kept

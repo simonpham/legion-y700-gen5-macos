@@ -1043,6 +1043,8 @@ public:
         native_legacy_swap_info_dispatch(this, &info);
         return kIOReturnSuccess;
     }
+    // The base class says yes. Then the kernel throws the address away that a program gives for its reports, and all of them go nowhere.
+    bool finfoSupportIOSharedQueue() override {return false;}
     IOReturn doSwapInfoNotify(void *request, const void *blob) override
     {
         uint8_t *r = static_cast<uint8_t *>(request);

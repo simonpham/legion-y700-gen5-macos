@@ -1,0 +1,268 @@
+baldur: what has passed on the tablet is on without a word
+
+Six switches of ours were off in the driver and on through six words of the kernel's command line: argument buffers of tier 2 (nm-argbuf, 0056), real samples
+(nm-msaa, 0069), LRZ with several samples (nm-msaa-lrz, 0070), the limit of a queue (nm-queue-limit, 0067), jobs sent without the device's lock
+(nm-unlocked-submit) and compiling on all processors (nm-par, 0087, 0088). UniXNU takes 1000 characters there, and the sixth word made 1005 of them.
+They are the default now. The word with =0 takes one back for everybody, its variable for one process. The driver's tests ran without them before, that is
+not as programs run on the tablet; now they do.
+
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -4081,12 +4081,12 @@
+ // The LRZ image of a pass, if one of `bytes` can serve it. The one answer for the pass's setup and for its draws: a draw that tests without a setup
+ // tests against the image of an earlier pass, and visible blocks go missing.
+ //
+-// Several samples: the LRZ image is finer, a block covers fewer pixels (Mesa's lrz_block_sizes). Off unless asked for, with the boot word
+-// nm-msaa-lrz=1 or for one program with NATIVE_METAL_MSAA_LRZ=1 (0: off, whatever the boot line says).
++// Several samples: the LRZ image is finer, a block covers fewer pixels (Mesa's lrz_block_sizes). Off with the boot word
++// nm-msaa-lrz=0 or for one program with NATIVE_METAL_MSAA_LRZ=0 (1: on, whatever the boot line says).
+ static bool msaa_lrz_enabled() {
+     static const bool on = []() {
+         const char *e = getenv("NATIVE_METAL_MSAA_LRZ");
+-        return e && e[0] != '\0' ? e[0] != '0' : boot_word("nm-msaa-lrz=1");
++        return e && e[0] != '\0' ? e[0] != '0' : !boot_word("nm-msaa-lrz=0");
+     }();
+     return on;
+ }
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1449,14 +1449,14 @@
+ // NATIVE_METAL_SINGLE_SAMPLE=0 turns it off there (real 2x/4x MSAA). Other chips keep upstream's opt-in.
+ // Read on every call, as upstream does (the runtime test changes it between parts).
+ // Baldur (0069): with one sample there is no antialiasing at all: no smooth edges, no sample masks, a resolve that copies.
+-// The A840 does it right (tools/msaatest: 0 of 630 wrong with real samples, 378 of 462 with one). For every program with
+-// the boot word nm-msaa=1; the variable wins over the word.
++// The A840 does it right (tools/msaatest: 0 of 630 wrong with real samples, 378 of 462 with one). So real samples are
++// what every program gets; the boot word nm-msaa=0 takes them away, and the variable wins over the word.
+ static bool nm_v2_boot_word_present(const char *word);   // defined with the NMX bridges below
+ static inline BOOL nm_v2_single_sample_enabled(uint32_t chip_id) {
+     const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
+     if (env != nullptr && env[0] != '\0') return (strcmp(env, "0") != 0) ? YES : NO;
+     if (nm_chip_is_gen8(chip_id) == 0) return NO;
+-    static const bool real = nm_v2_boot_word_present("nm-msaa=1");
++    static const bool real = !nm_v2_boot_word_present("nm-msaa=0");
+     return real ? NO : YES;
+ }
+ static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chip_id) {
+@@ -4072,10 +4072,10 @@
+         setenv("NATIVE_METAL_LOCKFREE_PREP", "1", 0);
+ }
+ // W6 G14 unlocked submit (UniXNU/NativeMetal PR #74 093bd685, BSD-2-Clause-Patent; read by the Rust
+-// device at creation). High risk, default off until the tablet passes: on with the boot word
+-// nm-unlocked-submit=1 -> NATIVE_METAL_UNLOCKED_SUBMIT=1 at dylib load, or that env var for one process.
++// device at creation): on, since the tablet passed; off with the boot word nm-unlocked-submit=0, or
++// NATIVE_METAL_UNLOCKED_SUBMIT=0 for one process.
+ __attribute__((constructor)) static void nm_v2_unlocked_submit_bridge(void) {
+-    if (getenv("NATIVE_METAL_UNLOCKED_SUBMIT") == nullptr && nm_v2_boot_word_present("nm-unlocked-submit=1"))
++    if (getenv("NATIVE_METAL_UNLOCKED_SUBMIT") == nullptr && !nm_v2_boot_word_present("nm-unlocked-submit=0"))
+         setenv("NATIVE_METAL_UNLOCKED_SUBMIT", "1", 0);
+ }
+ // W7 G28 binning-pass pipeline state on the A840 (UniXNU/NativeMetal PR #73 e82098e7 / ff59e207 + PR #74
+@@ -4260,14 +4260,13 @@
+ #endif
+ // Shaders are compiled at the same time by all threads that ask, with one compiler for the process (nm_air_compile_shared):
+ // no thread waits for another one's compile, equal requests are joined, and at most two programs that need hundreds of
+-// megabytes run at once. Off, every compile of a device waits for the one before it, and three asynchronous requests run at
+-// a time. Default off until the tablet passes: on with the boot word nm-par=1, or NATIVE_METAL_PAR_COMPILE=1 for one
+-// process (=0 wins over the word). Method: UniXNU/NativeMetal pull request 96 (BSD-2-Clause-Patent).
++// megabytes run at once. With the boot word nm-par=0, or NATIVE_METAL_PAR_COMPILE=0 for one process,
++// every compile of a device waits for the one before it, and three asynchronous requests run at a time (the variable wins). Method: UniXNU/NativeMetal pull request 96 (BSD-2-Clause-Patent).
+ static bool nm_v2_par_compile_on(void) {
+     static const bool on = []() -> bool {
+         const char *e = getenv("NATIVE_METAL_PAR_COMPILE");
+         if (e && e[0] != '\0') return e[0] == '1';
+-        return nm_v2_boot_word_present("nm-par=1");
++        return !nm_v2_boot_word_present("nm-par=0");
+     }();
+     return on;
+ }
+@@ -7295,7 +7294,7 @@
+ }
+ 
+ #if NM_V2_HAS_AIR_CACHE
+-// nm-par=1, the run's proof (every process that compiles, with the first and every 32nd request and at the end of a burst):
++// nm-par, the run's proof (every process that compiles, with the first and every 32nd request and at the end of a burst):
+ // most >= 2 says that compiles overlapped; work_ms is what they took one by one, wall_ms the time in which any of them ran.
+ static void nm_v2_log_par_compile(void) {
+     NmAirSharedStats c{};
+@@ -7304,7 +7303,7 @@
+            c.joined, c.waited, (unsigned long long)(c.work_ns / 1000000ULL), (unsigned long long)(c.wall_ns / 1000000ULL));
+ }
+ 
+-// nm-par=1: gives the process's compilers back once they have been idle that long; asks again as long as one is left.
++// nm-par: gives the process's compilers back once they have been idle that long; asks again as long as one is left.
+ static void nm_v2_trim_shared_compilers_after(uint64_t delayNs) {
+     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayNs), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+         const uint64_t again = nm_air_shared_compilers_trim(nm_v2_air_compiler_idle_teardown_ns());
+@@ -11062,7 +11061,7 @@
+ // NS-inspired (ios-on-switch-lmao 32d576be) bounded async shader/PSO compile dispatcher at caller QoS
+ // (capped at USER_INITIATED): caps concurrent background compilations to 3 so cold-start / streaming
+ // compile storms never starve foreground render/dispatch threads or NativeAdrenoMetalV2.submit.
+-// With nm-par=1 there is no such cap: the queue runs as many as there are processors at the caller's priority. `block` calls
++// Without nm-par=0 there is no such cap: the queue runs as many as there are processors at the caller's priority. `block` calls
+ // the program's completion handler, and three handlers that each wait for another asynchronous request would hold all three
+ // places for ever.
+ static constexpr long kNMV2AsyncCompilesWithoutPar = 3;
+@@ -12752,7 +12751,7 @@
+     uint32_t _openLockableWrites;                        // Committed, not retired CBs with _hasLockableWrite (protected by _queueCond)
+     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
+     NSUInteger _maxCommandBufferCount;                   // set with -_setMaxCommandBufferCount: only
+-    dispatch_semaphore_t _places;                        // as many as that; nil without nm-queue-limit=1
++    dispatch_semaphore_t _places;                        // as many as that; nil with nm-queue-limit=0
+     NSUInteger _gpuPriority;
+     NSUInteger _bgPriority;
+     NMV2QueuePrioAgg::Request _prioReq;   // WB U7: what this queue has counted in gNMV2QueuePrioAgg
+@@ -22735,12 +22734,12 @@
+ 
+ // A queue gives out no more command buffers than its maxCommandBufferCount: -commandBuffer waits until one has ended, as
+ // on Apple's GPUs. This is what slows a program down that never waits for a drawable (vertical sync off, offscreen work).
+-// Without it its work piles up in the one ring, in front of the desktop's. Off until it has run on the tablet: on with the
+-// boot word nm-queue-limit=1, or NM_V2_QUEUE_LIMIT=1 for one process; NM_V2_QUEUE_LIMIT=0 wins over the word.
++// Without it its work piles up in the one ring, in front of the desktop's. The boot word nm-queue-limit=0
++// takes the limit away, NM_V2_QUEUE_LIMIT=0 or 1 decides for one process.
+ static bool nm_v2_queue_limit_on(void) {
+     static const bool on = []() -> bool {
+         const char *e = getenv("NM_V2_QUEUE_LIMIT");
+-        return e ? e[0] == '1' : nm_v2_boot_word_present("nm-queue-limit=1");
++        return e ? e[0] == '1' : !nm_v2_boot_word_present("nm-queue-limit=0");
+     }();
+     return on;
+ }
+@@ -36137,11 +36136,11 @@
+     return (st && nm_chip_is_gen8(st->_devInfo.chip_id) != 0) ? YES : NO;
+ }
+ // Argument buffers as Metal 3 programs use them (Tier 2: pointers and handles in memory). On the A840 since tools/ordertest and tools/tabletest passed there:
+-// word nm-argbuf=1, or NATIVE_METAL_TIER2_ARGBUF=1 for one process. Without it such a program reads zeros and its writes are lost, without a word.
++// off with the word nm-argbuf=0, or NATIVE_METAL_TIER2_ARGBUF=0 for one process. Without them such a program reads zeros and its writes are lost, without a word.
+ static inline BOOL nm_v2_argument_tables(id device) {
+     static const BOOL gen8 = []() -> BOOL {
+         const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
+-        return (e && (e[0] == '0' || e[0] == '1')) ? e[0] == '1' : nm_v2_boot_word_present("nm-argbuf=1");
++        return (e && (e[0] == '0' || e[0] == '1')) ? e[0] == '1' : !nm_v2_boot_word_present("nm-argbuf=0");
+     }();
+     return !nm_v2_device_is_gen8(device) || gen8;
+ }
+@@ -36447,16 +36446,16 @@
+ - (NSUInteger)sparseTexturesSupport { return 0; }
+ - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
+ - (MTLArgumentBuffersTier)argumentBuffersSupport {
+-    // W4 (NMNATIVE R7 / A840CAP W4): ONE consistent truth on gen8. The device answers
+-    // supportsArgumentBuffers=NO / Tier2=NO / maxArgumentBufferSamplerCount=0. Tier1
+-    // lowering exists host-side (non-tier2 argbuf field resolution in air_to_nir, real
+-    // handles from the basic encoder setters) but has never been device-verified on
+-    // A840 silicon; per the audit the YES flip waits for that device test. The SDK
+-    // enum has no TierNone case (only Tier1/Tier2; CI 48926760353), so gen8 returns
+-    // the inert Tier1 value here and the NO is carried by supportsArgumentBuffers /
+-    // supportsArgumentBuffersTier2 / maxArgumentBufferSamplerCount above; loud error
+-    // on fake/null encode writes (see NMV2ArgumentEncoder). The AIR compile-flag pick
+-    // above only tests ==Tier2, so gen8 shader compilation is unchanged.
++    // ONE consistent truth on gen8. By default it answers Tier 2, proven on the A840 (17 cases
++    // of the port's tools/tabletest, and games).
++    //
++    // With nm-argbuf=0 (or NATIVE_METAL_TIER2_ARGBUF=0) it answers supportsArgumentBuffers=NO,
++    // Tier2=NO and maxArgumentBufferSamplerCount=0. The SDK enum has no TierNone case (only
++    // Tier1/Tier2; CI 48926760353), so this getter returns the inert Tier1 value then, and
++    // the NO is carried by the three others.
++    //
++    // Loud errors on fake/null encode writes: see NMV2ArgumentEncoder. The AIR compile-flag
++    // pick above only tests ==Tier2.
+     return nm_v2_argument_tables(self) ? MTLArgumentBuffersTier2 : MTLArgumentBuffersTier1;
+ }
+ - (BOOL)areRasterOrderGroupsSupported { return NO; }
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -410,7 +410,7 @@
+     };
+ 
+     // A program may ask for all processors to compile its shaders (Godot 4 does); the answer says how many at once.
+-    const bool par = getenv("NATIVE_METAL_PAR_COMPILE") && getenv("NATIVE_METAL_PAR_COMPILE")[0] == '1';
++    const bool par = !getenv("NATIVE_METAL_PAR_COMPILE") || getenv("NATIVE_METAL_PAR_COMPILE")[0] != '0';
+     NMV2_CAP_CHECK(dev.maximumConcurrentCompilationTaskCount == (par ? NSProcessInfo.processInfo.activeProcessorCount : 3u));
+     NMV2_CAP_CHECK(!dev.shouldMaximizeConcurrentCompilation);
+     dev.shouldMaximizeConcurrentCompilation = YES;
+@@ -441,10 +441,14 @@
+         }
+     }
+     // iceland NMUP7 (0051): upstream bd92010 (NativeMetal pull request 69) answers argument buffers Tier 2 and
+-    // shader barycentric coordinates YES; gen8 (the A840 mock) keeps the f884d7e answers checked here before.
++    // shader barycentric coordinates YES; gen8 (the A840 mock) has no barycentric coordinates, and argument
++    // buffers unless somebody took them back.
+     const bool gen8 = nmv2_mock_is_a840();
++    const char *argbufEnv = getenv("NATIVE_METAL_TIER2_ARGBUF");
++    const bool tables = !gen8 || !(argbufEnv && argbufEnv[0] == '0');
++    NMV2_CAP_CHECK(getBool("supportsArgumentBuffers") == (tables ? YES : NO));
+     const char *const chipAnswered[] = {
+-        "supportsArgumentBuffers", "areBarycentricCoordsSupported", "supportsShaderBarycentricCoordinates",
++        "areBarycentricCoordsSupported", "supportsShaderBarycentricCoordinates",
+     };
+     for (const char *name : chipAnswered) {
+         if (getBool(name) != (gen8 ? NO : YES)) {
+@@ -462,11 +466,11 @@
+     NMV2_CAP_CHECK(!getBool("supportsSamplerAddressModeClampToHalfBorder"));
+ 
+     NMV2_CAP_CHECK([dev queryTimestampFrequency] == 19200000ULL); // W1: 19.2 MHz GPU counter
+-    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == (gen8 ? 0u : 2048u));
++    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == (tables ? 2048u : 0u));
+     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
+     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);
+-    NMV2_CAP_CHECK([dev argumentBuffersSupport] == (gen8 ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2)); // W4: gen8 inert Tier1 value (no TierNone in SDK), NO carried by supportsArgumentBuffers=NO
+-    NMV2_CAP_CHECK(getBool("supportsArgumentBuffersTier2") == (gen8 ? NO : YES));
++    NMV2_CAP_CHECK([dev argumentBuffersSupport] == (tables ? MTLArgumentBuffersTier2 : MTLArgumentBuffersTier1)); // the SDK has no "none"; supportsArgumentBuffers says NO
++    NMV2_CAP_CHECK(getBool("supportsArgumentBuffersTier2") == (tables ? YES : NO));
+     const MTLSize sparseSz = [dev sparseTileSizeWithTextureType:MTLTextureType2D
+                                                     pixelFormat:MTLPixelFormatBGRA8Unorm
+                                                     sampleCount:1];
+@@ -2091,7 +2095,7 @@
+ }
+ 
+ // What the asynchronous creation methods were given is read at the call, so the program may change it at once, with and without
+-// nm-par: Godot 4 has one options object for all shaders. With nm-par on (NATIVE_METAL_PAR_COMPILE=1 for the process) a
++// nm-par: Godot 4 has one options object for all shaders. Unless nm-par is off (NATIVE_METAL_PAR_COMPILE=0 for the process) a
+ // completion handler may also wait for another asynchronous request, even when more handlers do so than the three that run at a
+ // time without the word: they would wait for each other for ever.
+ static void test_async_compile_in_parallel(id<MTLDevice> dev) {
+@@ -2121,7 +2125,7 @@
+         assert(byDescriptor != nil && byName != nil);
+     }
+     const char *par = getenv("NATIVE_METAL_PAR_COMPILE");
+-    if (!par || par[0] != '1') {
++    if (par && par[0] == '0') {
+         printf("PASS: asynchronous creation: arguments are read at the call (nm-par is off here: the handlers are not checked)\n");
+         return;
+     }
+@@ -2152,7 +2156,7 @@
+ static void test_pass_without_a_picture(id<MTLDevice> dev) {
+     const char *single = getenv("NATIVE_METAL_SINGLE_SAMPLE");
+     const std::string before = single ? single : "";
+-    setenv("NATIVE_METAL_SINGLE_SAMPLE", "0", 1);   // several samples on the 840 too, as with the boot word nm-msaa=1
++    setenv("NATIVE_METAL_SINGLE_SAMPLE", "0", 1);   // several samples on both chips
+     id<MTLCommandQueue> q = [dev newCommandQueue];
+     for (NSUInteger samples : {(NSUInteger)0, (NSUInteger)1, (NSUInteger)4}) {
+         MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+@@ -3604,11 +3608,8 @@
+     id<MTLCommandQueue> q = [dev newCommandQueue];
+     assert(q != nil);
+ 
+-    // --- Part A: NATIVE_METAL_SINGLE_SAMPLE=1 (default) ---
+-    // iceland NMUP7 (0053): the default since bd92010 is off; gen8 (the A840 mock) keeps f884d7e's built-in
+-    // lowering, so the A840 run checks the default and other chips check the switch set to 1.
+-    if (nmv2_mock_is_a840()) unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
+-    else setenv("NATIVE_METAL_SINGLE_SAMPLE", "1", 1);
++    // --- Part A: NATIVE_METAL_SINGLE_SAMPLE=1 (one sample; the default is real samples) ---
++    setenv("NATIVE_METAL_SINGLE_SAMPLE", "1", 1);
+     assert([dev supportsTextureSampleCount:1]);
+     assert([dev supportsTextureSampleCount:2]);
+     assert([dev supportsTextureSampleCount:4]);
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -1557,8 +1557,8 @@
+     unlocked_no_tunnel: AtomicU64,
+ }
+ 
+-/// W6 G14 switch `NATIVE_METAL_UNLOCKED_SUBMIT` ("1" on; the ObjC boot word nm-unlocked-submit=1
+-/// sets it at dylib load). Default off (O4). Read once per process; copied into each device.
++/// W6 G14 switch `NATIVE_METAL_UNLOCKED_SUBMIT` ("1" on; the ObjC part sets it at dylib
++/// load unless the boot word nm-unlocked-submit=0 is there). Read once per process; copied into each device.
+ fn unlocked_submit_env() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *ON.get_or_init(|| std::env::var("NATIVE_METAL_UNLOCKED_SUBMIT").as_deref() == Ok("1"))

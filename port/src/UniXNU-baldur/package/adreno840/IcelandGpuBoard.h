@@ -435,6 +435,36 @@ static inline int ig_back_on(const struct ig_io *io, struct ig_result *r, struct
     return clocks->step == 7 && !r->io_error;
 }
 
+static inline int ig_change(const struct ig_io *io, struct ig_result *r, uint32_t off, uint32_t clear, uint32_t set) {
+    uint32_t v = 0;
+    return ig_rd(io, r, IG_WIN_GPUCC, off, &v) || ig_wr(io, r, IG_WIN_GPUCC, off, (v & ~clear) | set) ? -1 : 0;
+}
+/* The other way, before the chip's main supply goes: the clocks of the block's address unit and of its registers, its two clock sources to the crystal, its PLL, and
+ * last its domain. Until 31 December the domain stayed on and the PLL ran when that supply went; Linux (a6xx_gmu_suspend, gdsc.c) and yzddmr6's port switch them off
+ * before each such sleep. What Linux never switches off again stays on here too: three branches from its start (gpu_cc_kaanapali_critical_cbcrs), four from their
+ * first use (clk_branch2_aon_ops), and the way to these registers. The PLL needs GPLL0's votes until it is off; they are not touched here, the sleep has them
+ * (SleepKept.h). Only with the block's controller stopped, and its settings noted (GpuKept.h).
+ * 1: the domain is off. 0: somebody else still holds it (it is a votable one), or a step had no answer; ig_back_on brings back either. */
+static inline int ig_switch_off(const struct ig_io *io, struct ig_result *r) {
+    uint32_t v = 0;
+    unsigned polls = 0;
+    __builtin_memset(r, 0, sizeof *r);
+    if (ig_rd(io, r, IG_WIN_GCC_GPU, IG_GCC_GPU_CFG_AHB, &v) || !ig_clock_on(v)) return 0;     // nothing behind it answers
+    if (ig_change(io, r, IG_CC_SMMU_VOTE_CLK, IG_CBCR_ENABLE, 0) || ig_change(io, r, IG_CC_AHB_CLK, IG_CBCR_ENABLE, 0)) return 0;
+    ig_delay(io, 10);
+    if (ig_rcg_shared_enable(io, r, IG_CC_HUB_RCGR, 0, &polls) || ig_rcg_shared_enable(io, r, IG_CC_GMU_RCGR, 0, &polls)) return 0;     // a PLL under a running source stays
+    if (ig_change(io, r, IG_CC_PLL0 + IG_PLL_MODE, IG_PLL_OUTCTRL, 0) || ig_change(io, r, IG_CC_PLL0 + IG_PLL_USER_CTL, IG_PLL_OUT_MASK, 0) ||
+        ig_wr(io, r, IG_WIN_GPUCC, IG_CC_PLL0 + IG_PLL_OPMODE, 0) || ig_change(io, r, IG_CC_CX_GDSCR, 0, IG_GDSC_SW_COLLAPSE))
+        return 0;
+    for (unsigned waited = 0;; waited += 10) {
+        ++r->cx_polls;
+        if (ig_rd(io, r, IG_WIN_GPUCC, IG_CC_CX_GDS_HW_CTRL, &r->cx_hwctrl)) return 0;
+        if (!ig_gdsc_on(r->cx_hwctrl)) return 1;
+        if (waited >= 500) return 0;
+        ig_delay(io, 10);
+    }
+}
+
 static inline const char *ig_state_text(enum ig_state s) {
     return s == IG_DONE ? "ok" : s == IG_SKIPPED_PREREQ ? "skip" : s == IG_SKIPPED_MODE ? "off" : s == IG_NOMAP ? "nomap" : "-";
 }

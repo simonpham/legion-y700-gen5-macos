@@ -1,0 +1,41 @@
+Apple M1 Pro
+depth32 shared 8x8, 1 levels, written: | getBytes all | copy all
+depth32 shared 8x8, 1 levels, cleared: | getBytes all | copy all
+depth32 shared 8x8, 4 levels, written: | getBytes all all all all | copy all all all all
+depth32 shared 8x8, 4 levels, cleared: | getBytes all all all all | copy all all all all
+depth32 shared 64x40, 3 levels, written: | getBytes all all all | copy all all all
+depth32 shared 64x40, 3 levels, cleared: | getBytes all all all | copy all all all
+depth32 shared 200x120, 8 levels, written: | getBytes all all all all all all all all | copy all all all all all all all all
+depth32 shared 200x120, 8 levels, cleared: | getBytes all all all all all all all all | copy all all all all all all all all
+depth32 managed 8x8, 1 levels, written: | getBytes all | copy all
+depth32 managed 8x8, 1 levels, cleared: | getBytes all | copy all
+depth32 managed 8x8, 4 levels, written: | getBytes all all all all | copy all all all all
+depth32 managed 8x8, 4 levels, cleared: | getBytes all all all all | copy all all all all
+depth32 managed 64x40, 3 levels, written: | getBytes all all all | copy all all all
+depth32 managed 64x40, 3 levels, cleared: | getBytes all all all | copy all all all
+depth32 managed 200x120, 8 levels, written: | getBytes all all all all all all all all | copy all all all all all all all all
+depth32 managed 200x120, 8 levels, cleared: | getBytes all all all all all all all all | copy all all all all all all all all
+depth32 private 8x8, 1 levels, cleared: | copy all
+depth32 private 8x8, 4 levels, cleared: | copy all all all all
+depth32 private 64x40, 3 levels, cleared: | copy all all all
+depth32 private 200x120, 8 levels, cleared: | copy all all all all all all all all
+depth16 shared 8x8, 1 levels, written: | getBytes all | copy all
+depth16 shared 8x8, 1 levels, cleared: | getBytes all | copy all
+depth16 shared 8x8, 4 levels, written: | getBytes all all all all | copy all all all all
+depth16 shared 8x8, 4 levels, cleared: | getBytes all all all all | copy all all all all
+depth16 shared 64x40, 3 levels, written: | getBytes all all all | copy all all all
+depth16 shared 64x40, 3 levels, cleared: | getBytes all all all | copy all all all
+depth16 shared 200x120, 8 levels, written: | getBytes all all all all all all all all | copy all all all all all all all all
+depth16 shared 200x120, 8 levels, cleared: | getBytes all all all all all all all all | copy all all all all all all all all
+depth16 managed 8x8, 1 levels, written: | getBytes all | copy all
+depth16 managed 8x8, 1 levels, cleared: | getBytes all | copy all
+depth16 managed 8x8, 4 levels, written: | getBytes all all all all | copy all all all all
+depth16 managed 8x8, 4 levels, cleared: | getBytes all all all all | copy all all all all
+depth16 managed 64x40, 3 levels, written: | getBytes all all all | copy all all all
+depth16 managed 64x40, 3 levels, cleared: | getBytes all all all | copy all all all
+depth16 managed 200x120, 8 levels, written: | getBytes all all all all all all all all | copy all all all all all all all all
+depth16 managed 200x120, 8 levels, cleared: | getBytes all all all all all all all all | copy all all all all all all all all
+depth16 private 8x8, 1 levels, cleared: | copy all
+depth16 private 8x8, 4 levels, cleared: | copy all all all all
+depth16 private 64x40, 3 levels, cleared: | copy all all all
+depth16 private 200x120, 8 levels, cleared: | copy all all all all all all all all

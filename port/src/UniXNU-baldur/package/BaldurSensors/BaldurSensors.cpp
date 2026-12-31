@@ -32,6 +32,7 @@
 #include "BaldurSensorsHub.h"
 #include "BaldurSensorsSmmu.h"
 #include "BaldurSensorsTurn.h"
+#include "BaldurQcom/PlainIo.h"
 #include "QcomQrtr.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
@@ -94,9 +95,9 @@ volatile uint32_t *map(uint64_t pa, uint32_t bytes)                 // for the l
 }
 
 struct Smmu {
-    volatile uint32_t *regs;
-    uint32_t get(uint32_t at) const {return regs[at / 4];}
-    void put(uint32_t at, uint32_t value) const {regs[at / 4] = value; barrier();}
+    volatile uint32_t *regs;                                        // the hypervisor answers for them: plain loads and stores only
+    uint32_t get(uint32_t at) const {return baldur_io::load32(reinterpret_cast<uintptr_t>(regs) + at);}
+    void put(uint32_t at, uint32_t value) const {baldur_io::store32(reinterpret_cast<uintptr_t>(regs) + at, value);}
     void pause(uint32_t us) const {IODelay(us);}
 };
 

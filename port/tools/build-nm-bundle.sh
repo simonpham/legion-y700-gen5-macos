@@ -35,6 +35,14 @@ step() { echo "== $(date +%H:%M:%S) $*"; }
 # The proxy drops long downloads now and then.
 retry() { local n; for n in 1 2 3 4 5 6; do "$@" && return 0; echo "retry $n: $1 $2"; sleep 5; done; return 1; }
 mkdir -p "$W"; cd "$W"
+# A folder here without a .git of its own is an error: git must not take the repository around it and check NativeMetal out there.
+export GIT_CEILING_DIRECTORIES=$PWD
+# One build at a time in a folder: a second one deletes the tree the first one works in. A build that was killed leaves its number, which nobody has.
+if ! mkdir .building 2>/dev/null; then
+  other=$(cat .building/pid 2>/dev/null || true)
+  if [ -n "$other" ] && kill -0 "$other" 2>/dev/null; then echo "another build works in $W (process $other)"; exit 1; fi
+fi
+echo $$ > .building/pid; trap 'rm -rf "$W/.building"' EXIT
 
 TRY=${NM_TRY:-0}
 o=objs out=out lib=.
@@ -57,11 +65,11 @@ bison --version | head -1; flex --version; meson --version
 
 if [ "$TRY" != 1 ]; then
 step "sources ($REF)"
-rm -rf ci && mkdir ci && git -C "$SRC" archive "$REF" | tar -xf - -C ci
+rm -rf ci; mkdir ci; git -C "$SRC" archive "$REF" | tar -xf - -C ci
 git -C "$SRC" rev-parse "$REF^{commit}" > ref.txt
 NM_REPO=$(sed -n 's/^ *NM_REPO: *//p' ci/.github/workflows/nm.yml | head -1)
 NM_COMMIT=$(sed -n 's/^ *NM_COMMIT: *//p' ci/.github/workflows/nm.yml | head -1)
-rm -rf nm && git init -q nm
+rm -rf nm; git init -q nm
 git -C nm fetch -q --depth 1 "$L/ref/NativeMetal" "$NM_COMMIT" 2>/dev/null || retry git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT"
 git -C nm checkout -q FETCH_HEAD
 [ "$(git -C nm rev-parse HEAD)" = "$NM_COMMIT" ]
@@ -71,7 +79,7 @@ echo "NativeMetal $NM_COMMIT + $(git -C nm rev-list --count "$NM_COMMIT"..HEAD) 
 for p in "$P"/*.patch; do [ -f "$p" ] || continue; echo "local: $(basename "$p")"; patch -s -d nm -p1 < "$p"; done
 ux=$(python3 -I -c "import json;print(json.load(open('ci/pins/inputs.json'))['unixnu']['commit'])")
 if [ ! -f "ux/$ux" ]; then
-  rm -rf ux && git init -q ux && retry git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux"
+  rm -rf ux; git init -q ux; retry git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux"
   git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py && touch "ux/$ux"
 fi
 pin() { python3 -I -c "import json,sys;print(json.load(open('ci/pins/inputs.json'))['mesa_nm'][sys.argv[1]])" "$1"; }
@@ -79,7 +87,7 @@ mesa_url=$(pin mirror); mesa_base=$(pin base); mesa_tree=$(pin tree); mesa_pin=$
 grep -q "mesa-$mesa_pin" nm/cpp/compiler-shim/src/compiler_shim.cpp || { echo "Mesa pin $mesa_pin is not NativeMetal's"; exit 1; }
 [ "$(pin series_patches)" = 0 ] || { echo "this script does not apply a mesa-iceland-nm series"; exit 1; }
 if [ "$(git -C mesa rev-parse HEAD 2>/dev/null)" != "$mesa_base" ]; then
-  rm -rf mesa && git init -q mesa && retry git -C mesa fetch -q --depth 1 "$mesa_url" "$mesa_base" && git -C mesa checkout -q FETCH_HEAD
+  rm -rf mesa; git init -q mesa; retry git -C mesa fetch -q --depth 1 "$mesa_url" "$mesa_base" && git -C mesa checkout -q FETCH_HEAD
 fi
 git -C mesa checkout -q -f HEAD && git -C mesa clean -qfd
 [ "$(git -C mesa rev-parse HEAD)" = "$mesa_base" ]
@@ -97,7 +105,7 @@ else
   echo "$NM_BUILD_TAG" > $o/tag
 fi
 
-key=$(cat nm/patches/[0-9]*.patch <(echo "$MESA_OPTS $MESA_LIBS $TARGET $mesa_tree $(xcodebuild -version | tr -d '\n')") | shasum -a 256 | cut -c1-16)
+[ "$TRY" = 1 ] || key=$(cat nm/patches/[0-9]*.patch <(echo "$MESA_OPTS $MESA_LIBS $TARGET $mesa_tree $(xcodebuild -version | tr -d '\n')") | shasum -a 256 | cut -c1-16)
 if [ "$TRY" != 1 ] && [ ! -f "build-mesa/.done-$key" ]; then
   step "Mesa compiler libraries"
   cat > cross.ini <<EOF

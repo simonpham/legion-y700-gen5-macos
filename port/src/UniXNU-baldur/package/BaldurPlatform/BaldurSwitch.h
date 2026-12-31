@@ -19,17 +19,17 @@ static inline bool mayTurn()
         IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeConsoleUser) == kIOReturnSuccess;
 }
 
-// The number asked for is told, and one of lowest, lowest + step, .. highest taken. *changed: there is a new one in *wanted. The log then says when, so that
-// watts before and after can be compared.
+// The number asked for is told, and one of lowest .. highest taken. *changed: there is a new one in *wanted. The log then says when, so that watts before and
+// after can be compared. gaps: bit N, N is no value although it lies between.
 static inline int number(struct sysctl_oid *oid, struct sysctl_req *request, uint32_t now, uint32_t lowest, uint32_t highest, uint32_t *wanted, int *changed,
-                  uint32_t step = 1)
+                  uint32_t gaps = 0)
 {
     *changed = 0;
     *wanted = now;
     if (request->newptr && !mayTurn()) return EPERM;
     const int error = sysctl_io_number(request, now, sizeof *wanted, wanted, changed);
     if (error || !*changed) return error;
-    if (*wanted < lowest || *wanted > highest || (*wanted - lowest) % step) {
+    if (*wanted < lowest || *wanted > highest || (*wanted < 32 && gaps >> *wanted & 1)) {
         *changed = 0;
         return EINVAL;
     }

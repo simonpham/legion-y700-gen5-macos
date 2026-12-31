@@ -1,6 +1,7 @@
 #!/bin/bash
 # tools/live/depthtest.sh [CASES] [FIRST]: tools/depthtest on the tablet, random scenes with and without the chip's early depth check: once as the driver
-# places them (tiles, mostly) and once all in main memory. Every colour and every depth must be the same. Ends with the numbers of the cases that differ.
+# places them (tiles, mostly) and once all in main memory. Every colour and every depth must be the same, and no scene may be
+# refused by the driver (FAILED: both runs would be equal). Ends with the cases that differ or were refused.
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 here=local/depthtest; mkdir -p $here; from=tools/depthtest/depthtest.mm
@@ -12,8 +13,8 @@ bad=0
 for where in tiles memory; do
   force=; [ $where = memory ] && force="NATIVE_METAL_FORCE_SYSMEM=1 "
   on 110 "cd ~/.y700; ${force}./depthtest ${1:-200} ${2:-0} 2>/dev/null > /tmp/dt-with; ${force}NATIVE_METAL_DISABLE_LRZ=1 ./depthtest ${1:-200} ${2:-0} 2>/dev/null > /tmp/dt-without
-    grep -c '^case' /tmp/dt-with /tmp/dt-without; grep 'FAILED\|no pipeline\|no shaders' /tmp/dt-with | head -5; diff /tmp/dt-with /tmp/dt-without | grep '^[<>]' | head -60" > $here/$where.txt
-  a=$(sed -n 's/^.*dt-with://p' $here/$where.txt); b=$(sed -n 's/^.*dt-without://p' $here/$where.txt); d=$(grep -c '^<' $here/$where.txt)
-  echo "$where: $a and $b scenes, $d differ"; [ "${a:-0}" = "${1:-200}" ] && [ "${b:-0}" = "${1:-200}" ] && [ "$d" = 0 ] || { bad=1; grep '^[<>]\|FAILED\|no ' $here/$where.txt | cut -c1-190 | head -12; }
+    grep -c '^case' /tmp/dt-with /tmp/dt-without; grep 'FAILED\|no pipeline\|no shaders' /tmp/dt-with; diff /tmp/dt-with /tmp/dt-without | grep '^[<>]' | head -60" > $here/$where.txt
+  a=$(sed -n 's/^.*dt-with://p' $here/$where.txt); b=$(sed -n 's/^.*dt-without://p' $here/$where.txt); d=$(grep -c '^<' $here/$where.txt); f=$(grep -c '^case.*FAILED\|^no ' $here/$where.txt)
+  echo "$where: $a and $b scenes, $d differ, $f refused"; [ "${a:-0}" = "${1:-200}" ] && [ "${b:-0}" = "${1:-200}" ] && [ "$d" = 0 ] && [ "$f" = 0 ] || { bad=1; grep '^[<>]\|FAILED\|no ' $here/$where.txt | cut -c1-190 | head -12; }
 done
-[ $bad = 0 ] && echo "depthtest: the early check changes nothing"; exit $bad
+[ $bad = 0 ] && echo "depthtest: every scene drawn, and the early check changes nothing"; exit $bad

@@ -1,0 +1,18 @@
+Apple M1 Pro
+count each pixel, 320 x 180                  done sum db19f7ff  per box 57600 19071 11431 210  most 1  seen 0  picture 8fc7ddc5
+count each pixel, 1 x 1                      done sum 144deee6  per box 1 1 1 0  most 1  seen 0  picture 69691905
+count each pixel, 1999 x 1251                done sum 9b6111d9  per box 2500749 820120 497437 9740  most 1  seen 0  picture 55c8e005
+count each pixel, cut                        done sum e16978f0  per box 38841 27830 20250 0  most 1  seen 0  picture 9bc99dc5
+count each pixel, asked how many             done sum a4310ee9  per box 230400 75400 45866 840  most 1  seen 352506  picture 9bc99dc5
+count, then show it                          done sum a4310ee9  per box 230400 75400 45866 840  most 1  seen 0  picture d53e65c5
+cells of 32 x 32, early tests                done sum 982b1469  per box 2044 0 0 0  most 9  seen 0  picture 7b619dc5
+cells of 32 x 32, 4 samples                  done sum 982b1469  per box 2044 0 0 0  most 9  seen 0  picture 7b619dc5
+cells of 32 x 32, 4 samples, cut             done sum fea48086  per box 651 0 0 0  most 7  seen 0  picture 7b619dc5
+count each pixel, 2 samples                  done sum 6d797bc5  per box 230400 75725 46008 987  most 1  seen 0  picture 9bc99dc5
+count each pixel, 4 samples                  done sum 6d797bc5  per box 230400 75725 46008 987  most 1  seen 1410785  picture 9bc99dc5
+count each pixel, 4 samples, cut             done sum e16978f0  per box 38841 27830 20250 0  most 1  seen 0  picture 9bc99dc5
+covered samples, 1                           done sum 72500125  per box 73926 24167 14784 261  most 1  seen 0  picture 8145a145
+covered samples, 2                           done sum edad6b2a  per box 73926 24479 14784 348  most 1  seen 0  picture 8145a145
+covered samples, 4                           done sum 700657ed  per box 73926 24480 14872 348  most 1  seen 452698  picture 8145a145
+paint a texture                              done sum 8fc7ddc5  per box 0 0 0 0  most 0  seen 0  picture 838a0ed1
+paint a texture, 4 samples                   done sum 8fc7ddc5  per box 0 0 0 0  most 0  seen 0  picture 26815b31

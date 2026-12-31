@@ -43,6 +43,7 @@ volatile uint32_t gPeak;                                // debug.baldur_mem_peak
 uint32_t gPeakSent;
 bool gTaken;                                            // it is ours
 volatile bool gRest, gAnew;                             // baldur_memory_rest: all cores are about to stand still; afterwards everything is asked for anew
+volatile bool gStill;                                   // the looks have seen gRest, and only the base request stands
 baldur_memory::Governor gGovernor;
 volatile uint32_t gMode;
 uint32_t gAb, gSent, gRequests, gBusy;                  // gSent: the rung last asked for
@@ -180,7 +181,18 @@ uint32_t clockMHz()
 
 // ---- requests ----
 
-bool idle() { return rd(gRsc, kBlock + gLayout.tcs_stride * kSlot + gLayout.status) & 1; }
+// Free again: then the controller has taken the last request, and the sleep may count on it (BaldurIdle/SleepLists.h). Only the sender asks.
+bool idle()
+{
+    const bool is = rd(gRsc, kBlock + gLayout.tcs_stride * kSlot + gLayout.status) & 1;
+    if (is) qcom_rpmh_answered(kSlot);
+    return is;
+}
+bool settled()
+{
+    for (unsigned n = 0; n < 500 && !idle(); ++n) IODelay(10);
+    return idle();
+}
 
 // Both buses in one request. Not waited for: the next one checks whether the slot is free again. False: it is not, ask later.
 bool send(const uint32_t address[2], const uint32_t value[2])
@@ -232,9 +244,7 @@ bool request(bool base, uint32_t rung)
 
 bool askAndWait(uint32_t rung)
 {
-    if (!ask(rung)) return false;
-    for (unsigned n = 0; n < 500 && !idle(); ++n) IODelay(10);
-    return idle();
+    return ask(rung) && settled();
 }
 
 uint32_t startUp(uint32_t mode);
@@ -299,10 +309,11 @@ uint32_t baldur_memory_mhz(void) { return clockMHz(); }
 bool baldur_memory_rest(bool rest, uint32_t *address, uint32_t *word)
 {
     if (!rest) __atomic_store_n(&gAnew, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&gStill, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gRest, rest, __ATOMIC_RELEASE);
     if (!rest || !__atomic_load_n(&gReady, __ATOMIC_ACQUIRE)) return false;
     for (unsigned n = 0; n < 120; ++n) {                 // only the looks send, and with the screen dark they come up to 250 ms apart
-        if (!__atomic_load_n(&gSent, __ATOMIC_ACQUIRE) && gTaken && idle()) {
+        if (__atomic_load_n(&gStill, __ATOMIC_ACQUIRE)) {
             *address = gLeft[0].address, *word = baldur_memory::kSmallRequest;
             return true;
         }
@@ -339,7 +350,8 @@ void baldur_memory_look(const uint32_t mhz[2], const uint32_t busy[2], bool lit,
     uint32_t want = gGovernor.next(look);
     if (mode == 3) want = baldur_memory::kTop;
     if (mode == 1 && !gTaken) want = 0;
-    if (__atomic_load_n(&gRest, __ATOMIC_ACQUIRE)) want = 0;
+    const bool rest = __atomic_load_n(&gRest, __ATOMIC_ACQUIRE);
+    if (rest) want = 0;
     else if (__atomic_exchange_n(&gAnew, false, __ATOMIC_ACQ_REL)) gTaken = false, gSent = 0;  // step() sends both again
     if (const uint32_t peak = base ? __atomic_load_n(&gPeak, __ATOMIC_RELAXED) : 0; (peak || gPeakSent) && gTaken) {
         if (peak == gPeakSent) return;
@@ -349,6 +361,7 @@ void baldur_memory_look(const uint32_t mhz[2], const uint32_t busy[2], bool lit,
         return;
     }
     (void)request(base, want);
+    if (rest && !gSent && gTaken && settled()) __atomic_store_n(&gStill, true, __ATOMIC_RELEASE);
     ++gTold.looks;
     gTold.rungs += gSent;
     if (bandwidth != baldur_memory::kUnknown) {

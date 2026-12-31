@@ -1,0 +1,114 @@
+baldur: a texture lookup takes its own gradient, not the neighbour's
+
+Mesa patch 0014. sample(..., gradient2d(...)) became the chip's samgq, which takes the gradient of the first of four neighbours for all of them. Where a program
+calculates gradients of its own (shading in compute, virtual textures, decals, skies), three of four lookups took the wrong level, up to 5.6 levels off
+(tools/gradtest: 11960 of 16384 wrong in compute). Now such lookups are done one by one (samgp0 to samgp3), and the fast one stays where the four may share the gradient:
+derivatives, uniform and flat values, and what is calculated from these. That is nearly all of it in real programs: in 603 libraries of macOS and games 2 lookups needed
+the exact one. It costs: 3.4 instead of 28 billion lookups a second.
+
+Test: tools/shaderfarm/test.sh, part 7; tools/gradtest on the tablet: 0 of 6 cases wrong.
+
+--- /dev/null
++++ b/patches/0014-ir3-a-gradient-for-every-invocation-where-the-quad-s-may-differ.patch
+@@ -0,0 +1,101 @@
++From: Simon Pham <8846657+simonpham@users.noreply.github.com>
++Subject: [PATCH] ir3: a gradient for every invocation where the quad's may differ
++
++samgq takes the gradient of the quad's first invocation for all four. A program
++that calculates its own gradients (shading in compute, virtual textures, decals)
++got the neighbour's level for three of four lookups, up to 5.6 levels off.
++
++txd now becomes samgp0..3, which look up one invocation each, unless all four may
++share the gradient: it is uniform, comes from flat inputs or derivatives, or is
++calculated from these. ir3_legalize already expands them that way in vertex and
++geometry shaders. samgq does 28 billion lookups a second on an A840, samgp 3.4.
++
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++
++--- a/src/freedreno/ir3/ir3_compiler_nir.c
+++++ b/src/freedreno/ir3/ir3_compiler_nir.c
++@@ -3857,6 +3857,49 @@
++    }
++ 
++    return info;
+++}
+++
+++/* May the four invocations of a quad share this gradient? Yes if it is uniform,
+++ * comes from a fragment shader's flat inputs (a quad belongs to one primitive),
+++ * from derivatives, or is calculated from these. Fine derivatives can differ
+++ * between the quad's rows and columns, but a lookup without a gradient takes one
+++ * for the quad as well.
+++ */
+++static bool
+++quad_shares_gradient(struct ir3_context *ctx, nir_def *def, unsigned depth)
+++{
+++   if (!def->divergent)
+++      return true;
+++   if (!depth)
+++      return false;
+++
+++   nir_instr *instr = nir_def_instr(def);
+++   if (instr->type == nir_instr_type_alu) {
+++      nir_alu_instr *alu = nir_instr_as_alu(instr);
+++      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+++         if (!quad_shares_gradient(ctx, alu->src[i].src.ssa, depth - 1))
+++            return false;
+++      }
+++      return true;
+++   }
+++   if (instr->type == nir_instr_type_intrinsic) {
+++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+++      switch (intr->intrinsic) {
+++      case nir_intrinsic_ddx:
+++      case nir_intrinsic_ddx_coarse:
+++      case nir_intrinsic_ddx_fine:
+++      case nir_intrinsic_ddy:
+++      case nir_intrinsic_ddy_coarse:
+++      case nir_intrinsic_ddy_fine:
+++         return true;
+++      case nir_intrinsic_load_input:
+++         return ctx->so->type == MESA_SHADER_FRAGMENT &&
+++                !nir_src_is_divergent(nir_get_io_offset_src(intr));
+++      default:
+++         return false;
+++      }
+++   }
+++   return false;
++ }
++ 
++ static void
++@@ -3981,7 +4024,17 @@
++       opc = OPC_SAML;
++       break;
++    case nir_texop_txd:
+++      /* samgq takes the gradient of the quad's first invocation for all four.
+++       * Where theirs may differ, samgp0 stands for one lookup each
+++       * (ir3_legalize makes samgp0..3 of it).
+++       */
++       opc = OPC_SAMGQ;
+++      for (unsigned i = 0; i < tex->num_srcs; i++) {
+++         if ((tex->src[i].src_type == nir_tex_src_ddx ||
+++              tex->src[i].src_type == nir_tex_src_ddy) &&
+++             !quad_shares_gradient(ctx, tex->src[i].src.ssa, 8))
+++            opc = OPC_SAMGP0;
+++      }
++       break;
++    case nir_texop_txf:
++       /* isaml with LOD 0 is equivalent to isam. Use isam if possible because it
++--- a/src/freedreno/ir3/ir3_legalize.c
+++++ b/src/freedreno/ir3/ir3_legalize.c
++@@ -825,9 +825,10 @@
++          state->cycle += delay;
++       }
++ 
++-      if (ctx->compiler->samgq_workaround &&
++-          !is_compute_or_frag(ctx->type) &&
++-          n->opc == OPC_SAMGQ) {
+++      if (n->opc == OPC_SAMGP0 ||
+++          (ctx->compiler->samgq_workaround &&
+++           !is_compute_or_frag(ctx->type) &&
+++           n->opc == OPC_SAMGQ)) {
++          struct ir3_instruction *samgp;
++ 
++          list_delinit(&n->node);

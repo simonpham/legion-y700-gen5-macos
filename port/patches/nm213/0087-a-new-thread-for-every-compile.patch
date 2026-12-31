@@ -1,0 +1,544 @@
+Every request to the system's Metal compiler gets a new thread
+
+The compiler ran on four threads that lived as long as the program. Clang notes once in a thread where its stack begins, and MTLCompiler gives every request a stack of its
+own: when the next one lay elsewhere, Clang took its stack for used up and started one more thread for every piece of source it looked at.
+
+Counted on the tablet, 48 small libraries, four at a time: 1652 to 4124 threads before, 48 now. Godot 4.8's 3d_variable_rate_shading had 1532 at the same time on its
+first start, macOS's limit there is 1536, and LLVM ends the program when a thread cannot be started. It now starts without any shader cache and never has 100.
+
+At most four requests at a time and the priorities are as before. The class has a file and a test of its own: tests/nm_large_stack_test.cpp.
+Counting: tools/compilethreads.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -63,6 +63,7 @@
+ #include "nm_ws_capture_skip.h"
+ #include "nm_shcache_files.h"
+ #include "nm_import_budget.h"
++#include "nm_large_stack.h"
+ #include "nm_pointer_steps.h"
+ #include "nm_surface_use_count.h"
+ #include "nm_xr10.h"
+@@ -39280,254 +39281,9 @@
+ #if NM_V2_HAS_AIR_COMPILER
+ typedef void (^NMV2CodeGenReply)(int32_t status, const void *reply, size_t length, const char *message);
+ 
+-// Persistent 16 MiB-stack worker for Apple's Metal front end (MTLCompiler DAG stitching &
+-// source compilation), adapted from ios-on-switch-lmao compiler_large_stack.h:
+-// reuses one persistent pthread across compiles (eliminating per-call 16 MiB pthread_create/join),
+-// floors live compiles at QOS_CLASS_UTILITY so background priority cannot stall holding the front end,
+-// and priority-orders waiters with pthread_override_qos_class_start_np active boost.
+-static inline qos_class_t nm_v2_floor_live_qos(qos_class_t qos) {
+-    if (qos == QOS_CLASS_UNSPECIFIED) return QOS_CLASS_USER_INTERACTIVE;
+-    return qos < QOS_CLASS_UTILITY ? QOS_CLASS_UTILITY : qos;
+-}
+-
+-static constexpr uint32_t kNMV2MaxCompilerWorkers = 8u;
++static constexpr uint32_t kNMV2MaxCompilerWorkers = NmLargeStackPool::kMost;
+ static constexpr uint32_t kNMV2DefaultCompilerWorkers = 4u;
+ 
+-class NMV2LargeStackPool {
+-public:
+-    static constexpr size_t kStackBytes = 16u << 20;
+-
+-    explicit NMV2LargeStackPool(uint32_t maxWorkers)
+-        : maxWorkers_(std::max(1u, std::min(maxWorkers, kNMV2MaxCompilerWorkers))) {}
+-
+-    uint32_t maxWorkers() const { return maxWorkers_; }
+-
+-    bool run(void (^body)(uint32_t slotIdx), qos_class_t callerQos = qos_class_self()) {
+-        std::unique_lock<std::mutex> g(lock_);
+-        qos_class_t reqQos = nm_v2_floor_live_qos(callerQos);
+-
+-        int slotIdx = acquireSlotLocked(g, reqQos);
+-        if (slotIdx < 0) return false;
+-
+-        Slot &slot = slots_[slotIdx];
+-        const qos_class_t launchQos = std::max(reqQos, maxWaitingQosLocked());
+-        slot.busy = true;
+-        slot.activeTaskRunning = true;
+-        slot.block = body;
+-        slot.activeQos = launchQos;
+-        slot.done = false;
+-        ++activeCount_;
+-        if (activeCount_ > peakActive_) peakActive_ = activeCount_;
+-
+-        slot.wake.notify_one();
+-        if (!waiting_.empty() && (findIdleStartedLocked() >= 0 || findUnstartedLocked() >= 0)) {
+-            slotFree_.notify_all();
+-        }
+-        slot.finished.wait(g, [&] { return slot.done; });
+-
+-        const uint64_t doneJobs = ++jobs_;
+-        const uint64_t boosts = qosBoosts_;
+-        const uint64_t waitHits = contendedWaits_;
+-        const uint32_t startedNow = startedCount_;
+-        const uint32_t peakNow = peakActive_;
+-        if (activeCount_ > 0) --activeCount_;
+-        slot.busy = false;
+-        g.unlock();
+-        slotFree_.notify_all();
+-
+-        static const bool sLogAll = []() {
+-            const char *e = getenv("NATIVE_METAL_LOG_LARGE_STACK");
+-            return e && e[0] != '\0' && e[0] != '0';
+-        }();
+-        if (sLogAll || doneJobs == 1 || (doneJobs % 16) == 0) {
+-            fprintf(stderr, "[NM-V2 pid=%d] LargeStackPool jobs=%llu workers=%u/%u peak=%u contended=%llu qos_boosts=%llu\n",
+-                    (int)getpid(), (unsigned long long)doneJobs,
+-                    (unsigned)startedNow, (unsigned)maxWorkers_, (unsigned)peakNow,
+-                    (unsigned long long)waitHits, (unsigned long long)boosts);
+-        }
+-        return true;
+-    }
+-
+-private:
+-    struct Waiting {
+-        uint64_t seq = 0;
+-        qos_class_t qos = QOS_CLASS_UTILITY;
+-    };
+-
+-    struct Slot {
+-        NMV2LargeStackPool *pool = nullptr;
+-        uint32_t index = 0;
+-        pthread_t thread{};
+-        bool started = false;
+-        bool failed = false;
+-        bool busy = false;
+-        bool activeTaskRunning = false;
+-        bool done = false;
+-        void (^block)(uint32_t) = nullptr;
+-        qos_class_t activeQos = QOS_CLASS_UTILITY;
+-        std::vector<pthread_override_t> activeOverrides;
+-        std::condition_variable wake;
+-        std::condition_variable finished;
+-    };
+-
+-    int findIdleStartedLocked() const {
+-        for (uint32_t i = 0; i < maxWorkers_; ++i) {
+-            if (slots_[i].started && !slots_[i].busy) return (int)i;
+-        }
+-        return -1;
+-    }
+-
+-    int findUnstartedLocked() const {
+-        for (uint32_t i = 0; i < maxWorkers_; ++i) {
+-            if (!slots_[i].started && !slots_[i].failed && !slots_[i].busy) return (int)i;
+-        }
+-        return -1;
+-    }
+-
+-    bool startSlotLocked(uint32_t idx) {
+-        Slot &slot = slots_[idx];
+-        slot.pool = this;
+-        slot.index = idx;
+-        pthread_attr_t attr;
+-        if (pthread_attr_init(&attr) != 0) {
+-            slot.failed = true;
+-            return false;
+-        }
+-        const bool ok = (pthread_attr_setstacksize(&attr, kStackBytes) == 0) &&
+-                        (pthread_create(&slot.thread, &attr, &NMV2LargeStackPool::entry, &slot) == 0);
+-        pthread_attr_destroy(&attr);
+-        if (ok) {
+-            slot.started = true;
+-            ++startedCount_;
+-            return true;
+-        }
+-        slot.failed = true;
+-        return false;
+-    }
+-
+-    int tryClaimOrStartSlotLocked() {
+-        int idx = findIdleStartedLocked();
+-        if (idx >= 0) return idx;
+-        while ((idx = findUnstartedLocked()) >= 0) {
+-            if (startSlotLocked((uint32_t)idx)) return idx;
+-        }
+-        return -1;
+-    }
+-
+-    int acquireSlotLocked(std::unique_lock<std::mutex> &g, qos_class_t &reqQos) {
+-        if (waiting_.empty()) {
+-            int idx = tryClaimOrStartSlotLocked();
+-            if (idx >= 0) return idx;
+-        }
+-        if (startedCount_ == 0 && findUnstartedLocked() < 0) return -1;
+-
+-        const uint64_t seq = nextSeq_++;
+-        waiting_.push_back({seq, reqQos});
+-        boostActiveLocked(reqQos);
+-
+-        int claimed = -1;
+-        slotFree_.wait(g, [&] {
+-            if (!isNextWaiterLocked(seq)) return false;
+-            claimed = tryClaimOrStartSlotLocked();
+-            return claimed >= 0 || (startedCount_ == 0 && findUnstartedLocked() < 0);
+-        });
+-        for (auto it = waiting_.begin(); it != waiting_.end(); ++it) {
+-            if (it->seq == seq) {
+-                if (it->qos > reqQos) reqQos = it->qos;
+-                waiting_.erase(it);
+-                break;
+-            }
+-        }
+-        if (claimed < 0) {
+-            slotFree_.notify_all();
+-        }
+-        return claimed;
+-    }
+-
+-    qos_class_t maxWaitingQosLocked() const {
+-        qos_class_t best = QOS_CLASS_UTILITY;
+-        for (const Waiting &w : waiting_) {
+-            if (w.qos > best) best = w.qos;
+-        }
+-        return best;
+-    }
+-
+-    bool isNextWaiterLocked(uint64_t seq) const {
+-        const Waiting *best = nullptr;
+-        for (const Waiting &w : waiting_) {
+-            if (!best || w.qos > best->qos || (w.qos == best->qos && w.seq < best->seq)) {
+-                best = &w;
+-            }
+-        }
+-        return best && best->seq == seq;
+-    }
+-
+-    void boostActiveLocked(qos_class_t target) {
+-        ++contendedWaits_;
+-        for (uint32_t i = 0; i < maxWorkers_; ++i) {
+-            Slot &slot = slots_[i];
+-            if (!slot.started || !slot.activeTaskRunning || target <= slot.activeQos) continue;
+-            slot.activeQos = target;
+-            if (pthread_override_t tok = pthread_override_qos_class_start_np(slot.thread, target, 0)) {
+-                slot.activeOverrides.push_back(tok);
+-                ++qosBoosts_;
+-            }
+-        }
+-    }
+-
+-    static void *entry(void *arg) {
+-        Slot *slot = static_cast<Slot *>(arg);
+-        slot->pool->loop(*slot);
+-        return nullptr;
+-    }
+-
+-    void loop(Slot &slot) {
+-        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+-        std::unique_lock<std::mutex> g(lock_);
+-        for (;;) {
+-            slot.wake.wait(g, [&] { return slot.block != nullptr; });
+-            void (^work)(uint32_t) = slot.block;
+-            const qos_class_t qos = slot.activeQos;
+-            const uint32_t idx = slot.index;
+-            slot.block = nullptr;
+-            g.unlock();
+-
+-            pthread_set_qos_class_self_np(qos, 0);
+-            @autoreleasepool {
+-                work(idx);
+-            }
+-
+-            std::vector<pthread_override_t> toEnd;
+-            g.lock();
+-            slot.activeTaskRunning = false;
+-            toEnd.swap(slot.activeOverrides);
+-            g.unlock();
+-
+-            for (pthread_override_t tok : toEnd) {
+-                if (tok) pthread_override_qos_class_end_np(tok);
+-            }
+-            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+-
+-            g.lock();
+-            slot.done = true;
+-            slot.finished.notify_one();
+-        }
+-    }
+-
+-    uint32_t maxWorkers_ = kNMV2DefaultCompilerWorkers;
+-    uint32_t startedCount_ = 0;
+-    uint32_t activeCount_ = 0;
+-    uint32_t peakActive_ = 0;
+-    std::mutex lock_;
+-    std::condition_variable slotFree_;
+-    Slot slots_[kNMV2MaxCompilerWorkers];
+-    std::vector<Waiting> waiting_;
+-    uint64_t nextSeq_ = 1;
+-    uint64_t jobs_ = 0;
+-    uint64_t contendedWaits_ = 0;
+-    uint64_t qosBoosts_ = 0;
+-};
+-
+ static uint32_t nm_v2_compiler_worker_count(void) {
+     static uint32_t sCount = kNMV2DefaultCompilerWorkers;
+     static dispatch_once_t once;
+@@ -39546,19 +39302,32 @@
+     return sCount;
+ }
+ 
++// Runs `body` on a new thread with a large stack (nm_large_stack.h says why a new one) and waits for it.
+ static void nm_v2_on_large_stack(void (^body)(uint32_t slotIdx)) {
+-    static NMV2LargeStackPool *sPool = nullptr;
++    static NmLargeStackPool *sPool = nullptr;
+     static dispatch_once_t once;
+     dispatch_once(&once, ^{
+-        sPool = new NMV2LargeStackPool(nm_v2_compiler_worker_count());
++        sPool = new NmLargeStackPool(nm_v2_compiler_worker_count());
+     });
+-    if (!sPool || !sPool->run(body)) {
++    NmLargeStackPool::Count count;
++    const bool ran = sPool->run([body](uint32_t slotIdx) { @autoreleasepool { body(slotIdx); } }, qos_class_self(), &count);
++    if (!ran) {
+         static std::mutex sFallbackLock;
+         std::lock_guard<std::mutex> guard(sFallbackLock);
+         @autoreleasepool {
+             body(0u);
+         }
++        return;
+     }
++    static const bool sLogAll = []() {
++        const char *e = getenv("NATIVE_METAL_LOG_LARGE_STACK");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    if (sLogAll || count.jobs == 1 || (count.jobs % 16) == 0) {
++        fprintf(stderr, "[NM-V2 pid=%d] LargeStackPool jobs=%llu most_at_once=%u/%u waited=%llu qos_boosts=%llu\n", (int)getpid(),
++                (unsigned long long)count.jobs, (unsigned)count.atOnce, (unsigned)nm_v2_compiler_worker_count(),
++                (unsigned long long)count.waited, (unsigned long long)count.boosts);
++    }
+ }
+ 
+ // Extract a single function's wrapped AIR bitcode slice from an MTLB container for MTLCompiler DAG stitching (request 14).
+@@ -39606,7 +39375,7 @@
+ }
+ 
+ // Invoke Apple's MTLCompiler.framework codegen service (e.g. request 13 MSL->MTLB, request 14 DAG stitching).
+-// Each NMV2LargeStackPool worker slot owns its own lazily created MTLCodeGenService handle so multi-threaded
++// Each slot of the NmLargeStackPool owns its own lazily created MTLCodeGenService handle so multi-threaded
+ // shader compilers (e.g. Chromium Skia Graphite / Dawn worker pools) compile cold shaders in parallel.
+ static NSData *nm_v2_mtlcompiler_codegen(uint32_t reqType,
+                                          const std::vector<uint8_t> &request,
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/nm_large_stack.h
+@@ -0,0 +1,144 @@
++// The system's Metal compiler (MTLCompiler: source to AIR, and DAG stitching) runs inside the program, up to a few requests at the same time. It needs a large
++// stack, and it needs a NEW thread for every request: Clang keeps where its stack begins in a thread-local variable, set once, and MTLCompiler gives every request a
++// stack of its own. On a thread that had served a request before, the next one's stack could lie elsewhere; Clang then took its stack for used up and started one
++// more thread for every piece of the source it looked at. 24 small libraries, three at a time, started 1445 threads on the tablet, and Godot 4's first start of a
++// demo reached macOS's limit for one program, which ends it ("pthread_create failed" is fatal in LLVM).
++//
++// Who waits is served by priority, then by order, and lends its priority to the requests that run.
++#pragma once
++
++#include <pthread.h>
++#include <pthread/qos.h>
++
++#include <algorithm>
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <mutex>
++#include <vector>
++
++class NmLargeStackPool {
++public:
++    static constexpr size_t kStackBytes = 16u << 20;
++    static constexpr uint32_t kMost = 8u;
++
++    struct Count {
++        uint64_t jobs = 0, waited = 0, boosts = 0;
++        uint32_t atOnce = 0;   // the most at the same time
++    };
++
++    explicit NmLargeStackPool(uint32_t atOnce) : atOnce_(std::max(1u, std::min(atOnce, kMost))) {}
++
++    // Runs `body` on a new thread and returns when it has ended. `body` gets a number below atOnce that no other running request has. False: no thread could be
++    // started, `body` has not run.
++    bool run(const std::function<void(uint32_t)> &body, qos_class_t qos, Count *count = nullptr) {
++        std::unique_lock<std::mutex> g(lock_);
++        if (qos == QOS_CLASS_UNSPECIFIED) qos = QOS_CLASS_USER_INTERACTIVE;
++        qos = std::max(qos, QOS_CLASS_UTILITY);   // a request at background priority would keep the others waiting
++        Slot &slot = slots_[take(g, qos)];
++        slot.body = &body;
++        slot.qos = qos;
++        for (const Waiting &w : waiting_) slot.qos = std::max(slot.qos, w.qos);
++        pthread_attr_t attr;
++        bool started = pthread_attr_init(&attr) == 0;
++        if (started) {
++            started = pthread_attr_setstacksize(&attr, kStackBytes) == 0 && pthread_attr_set_qos_class_np(&attr, slot.qos, 0) == 0 &&
++                      pthread_create(&slot.thread, &attr, &NmLargeStackPool::entry, &slot) == 0;
++            pthread_attr_destroy(&attr);
++        }
++        slot.running = started;
++        if (started) {
++            uint32_t now = 0;
++            for (const Slot &s : slots_) now += s.running ? 1u : 0u;
++            count_.atOnce = std::max(count_.atOnce, now);
++            ++count_.jobs;
++            const pthread_t thread = slot.thread;
++            g.unlock();
++            pthread_join(thread, nullptr);
++            g.lock();
++        }
++        slot.taken = false;
++        if (count) *count = count_;
++        g.unlock();
++        free_.notify_all();
++        return started;
++    }
++
++private:
++    struct Waiting {
++        uint64_t order;
++        qos_class_t qos;
++    };
++    struct Slot {
++        NmLargeStackPool *pool = nullptr;
++        uint32_t number = 0;
++        pthread_t thread{};
++        bool taken = false, running = false;   // running: its thread exists and may be given a higher priority
++        const std::function<void(uint32_t)> *body = nullptr;
++        qos_class_t qos = QOS_CLASS_UTILITY;
++        std::vector<pthread_override_t> lent;
++    };
++
++    int freeSlot() const {
++        for (uint32_t i = 0; i < atOnce_; ++i) if (!slots_[i].taken) return (int)i;
++        return -1;
++    }
++
++    // A free slot, at once or when it is this request's turn.
++    uint32_t take(std::unique_lock<std::mutex> &g, qos_class_t qos) {
++        int i = waiting_.empty() ? freeSlot() : -1;
++        if (i < 0) {
++            const uint64_t order = order_++;
++            waiting_.push_back({order, qos});
++            ++count_.waited;
++            for (Slot &s : slots_) {
++                if (!s.running || qos <= s.qos) continue;
++                s.qos = qos;
++                if (pthread_override_t o = pthread_override_qos_class_start_np(s.thread, qos, 0)) {
++                    s.lent.push_back(o);
++                    ++count_.boosts;
++                }
++            }
++            const auto first = [this] {
++                return std::min_element(waiting_.begin(), waiting_.end(),
++                                        [](const Waiting &a, const Waiting &b) { return a.qos != b.qos ? a.qos > b.qos : a.order < b.order; });
++            };
++            free_.wait(g, [&] { return first()->order == order && (i = freeSlot()) >= 0; });
++            waiting_.erase(first());
++            if (!waiting_.empty() && slotsLeft() > 1u) free_.notify_all();   // two slots may have become free at once
++        }
++        slots_[i].pool = this;
++        slots_[i].number = (uint32_t)i;
++        slots_[i].taken = true;
++        return (uint32_t)i;
++    }
++
++    uint32_t slotsLeft() const {
++        uint32_t n = 0;
++        for (uint32_t i = 0; i < atOnce_; ++i) n += slots_[i].taken ? 0u : 1u;
++        return n;
++    }
++
++    static void *entry(void *p) {
++        Slot &slot = *static_cast<Slot *>(p);
++        NmLargeStackPool &pool = *slot.pool;
++        (*slot.body)(slot.number);
++        std::vector<pthread_override_t> lent;
++        {
++            std::lock_guard<std::mutex> g(pool.lock_);   // also waits until run() has noted this thread
++            slot.running = false;
++            lent.swap(slot.lent);
++        }
++        for (pthread_override_t o : lent) pthread_override_qos_class_end_np(o);
++        return nullptr;
++    }
++
++    const uint32_t atOnce_;
++    std::mutex lock_;
++    std::condition_variable free_;
++    Slot slots_[kMost];
++    std::vector<Waiting> waiting_;
++    uint64_t order_ = 1;
++    Count count_;
++};
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/tests/nm_large_stack_test.cpp
+@@ -0,0 +1,72 @@
++// The threads the system's Metal compiler runs on (nm_large_stack.h).
++#include "../nm_large_stack.h"
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <thread>
++
++static int bad = 0;
++#define CHECK(c) do { if (!(c)) { std::printf("FAIL: %s (line %d)\n", #c, __LINE__); ++bad; } } while (0)
++static thread_local int served = 0;   // what Clang does with the beginning of its stack: noted once in a thread
++static void nap(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
++
++int main() {
++    {   // Every request has a thread that has served no other, and a large stack; not the caller's thread. One after another, and several at a time.
++        NmLargeStackPool pool(3);
++        std::atomic<int> used{0}, now{0}, most{0}, same{0}, small{0}, own{0};
++        std::atomic<unsigned> slots{0};
++        const auto from = [&](int times) {
++            for (int i = 0; i < times; ++i) {
++                const pthread_t caller = pthread_self();
++                CHECK(pool.run([&](uint32_t slot) {
++                    if (served++) ++used;
++                    if (pthread_equal(caller, pthread_self())) ++own;
++                    if (pthread_get_stacksize_np(pthread_self()) < NmLargeStackPool::kStackBytes) ++small;
++                    if (slots.fetch_or(1u << slot) & (1u << slot)) ++same;   // nobody else has this number now
++                    const int n = ++now;
++                    for (int m = most; n > m && !most.compare_exchange_weak(m, n);) {}
++                    volatile char deep[4 << 20];
++                    for (size_t k = 0; k < sizeof deep; k += 16384) deep[k] = 1;
++                    std::this_thread::sleep_for(std::chrono::microseconds(200));
++                    --now;
++                    slots.fetch_and(~(1u << slot));
++                    if (slot >= 3u) ++same;
++                }, QOS_CLASS_USER_INITIATED));
++            }
++        };
++        from(50);
++        CHECK(most == 1);
++        std::vector<std::thread> t;
++        for (int i = 0; i < 10; ++i) t.emplace_back(from, 100);
++        for (auto &x : t) x.join();
++        NmLargeStackPool::Count c;
++        CHECK(pool.run([](uint32_t) {}, QOS_CLASS_DEFAULT, &c));
++        CHECK(used == 0 && own == 0 && small == 0 && same == 0 && most == 3);
++        CHECK(c.jobs == 1051 && c.atOnce == 3 && c.waited > 0);
++    }
++    {   // Who waits: the higher priority first, then in order; and the running request gets the highest priority of those that wait for it.
++        NmLargeStackPool pool(1);
++        std::mutex m;
++        std::vector<int> order;
++        std::atomic<bool> go{false};
++        std::atomic<int> began{0};
++        std::vector<std::thread> t;
++        t.emplace_back([&] { pool.run([&](uint32_t) { began = 1; while (!go) nap(1); }, QOS_CLASS_BACKGROUND); });
++        while (!began) nap(1);
++        const struct { int id; qos_class_t q; } who[] = {{1, QOS_CLASS_UTILITY}, {2, QOS_CLASS_DEFAULT}, {3, QOS_CLASS_USER_INTERACTIVE}, {4, QOS_CLASS_DEFAULT}, {5, QOS_CLASS_USER_INTERACTIVE}};
++        for (const auto &w : who) {
++            t.emplace_back([&, w] { pool.run([&](uint32_t) { std::lock_guard<std::mutex> g(m); order.push_back(w.id); }, w.q); });
++            nap(20);
++        }
++        go = true;
++        for (auto &x : t) x.join();
++        CHECK((order == std::vector<int>{3, 5, 2, 4, 1}));
++        NmLargeStackPool::Count c;
++        pool.run([](uint32_t) {}, QOS_CLASS_DEFAULT, &c);
++        CHECK(c.boosts == 2 && c.waited == 5 && c.atOnce == 1);   // utility is lent nothing, default and user-interactive are
++    }
++    std::printf(bad ? "FAIL: large stack threads: %d checks failed\n" : "PASS: large stack threads: a new one for every request, no more than allowed, in order of priority\n", bad);
++    return bad != 0;
++}

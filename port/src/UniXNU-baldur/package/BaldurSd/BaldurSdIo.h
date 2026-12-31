@@ -2,6 +2,7 @@
 #pragma once
 // Register windows, time and cache care. Every wait in this driver ends. tests/sd_model.h replaces what the kernel gives with a model of the
 // hardware and its own clock.
+#include "../BaldurQcom/PlainIo.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -40,28 +41,12 @@ uintptr_t sd_map(uint64_t pa, uint32_t bytes)           // for the life of the s
     return map ? static_cast<uintptr_t>(map->getVirtualAddress()) : 0;
 }
 
-// One plain load or store of the register's own size, a barrier after every store.
-inline uint32_t ld32(uintptr_t at)
-{
-    uint32_t value;
-    __asm__ volatile("ldr %w0, [%1]" : "=r"(value) : "r"(at) : "memory");
-    return value;
-}
-inline uint16_t ld16(uintptr_t at)
-{
-    uint32_t value;
-    __asm__ volatile("ldrh %w0, [%1]" : "=r"(value) : "r"(at) : "memory");
-    return uint16_t(value);
-}
-inline uint8_t ld8(uintptr_t at)
-{
-    uint32_t value;
-    __asm__ volatile("ldrb %w0, [%1]" : "=r"(value) : "r"(at) : "memory");
-    return uint8_t(value);
-}
-inline void st32(uintptr_t at, uint32_t value) {__asm__ volatile("str %w0, [%1]\n dsb sy" : : "r"(value), "r"(at) : "memory");}
-inline void st16(uintptr_t at, uint16_t value) {__asm__ volatile("strh %w0, [%1]\n dsb sy" : : "r"(uint32_t(value)), "r"(at) : "memory");}
-inline void st8(uintptr_t at, uint8_t value) {__asm__ volatile("strb %w0, [%1]\n dsb sy" : : "r"(uint32_t(value)), "r"(at) : "memory");}
+inline uint32_t ld32(uintptr_t at) {return baldur_io::load32(at);}
+inline uint16_t ld16(uintptr_t at) {return baldur_io::load16(at);}
+inline uint8_t ld8(uintptr_t at) {return baldur_io::load8(at);}
+inline void st32(uintptr_t at, uint32_t value) {baldur_io::store32(at, value);}
+inline void st16(uintptr_t at, uint16_t value) {baldur_io::store16(at, value);}
+inline void st8(uintptr_t at, uint8_t value) {baldur_io::store8(at, value);}
 
 void sd_pause(uint32_t us)                              // IODelay gives the processor away when the time is worth it
 {

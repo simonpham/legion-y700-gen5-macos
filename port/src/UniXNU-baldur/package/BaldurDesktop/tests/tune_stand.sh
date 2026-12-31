@@ -34,7 +34,7 @@ printf '#!/bin/bash\necho "$*" >> "$P/mdutil"\n[ ! -e "$P/mdutil-fails" ]\n' > "
 printf '#!/bin/bash\necho "$1 $2 ${@: -1}" >> "$P/sampled"\n' > "$tmp/bin/sample"
 for t in pmset PlistBuddy logger readlink chmod ln cp killall sleep; do printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/$t"; done
 echo '#!/bin/sh' > "$tmp/bin/id"; echo 'echo 501' >> "$tmp/bin/id"
-for t in touch rm grep sed head cmp basename; do ln -s "$(command -v $t)" "$tmp/bin/$t"; done
+for t in touch rm grep sed head cmp basename ls; do ln -s "$(command -v $t)" "$tmp/bin/$t"; done
 chmod +x "$tmp"/bin/{defaults,sudo,launchctl,pmset,mdutil,sample,PlistBuddy,ioreg,logger,readlink,chmod,ln,cp,killall,sleep,id}
 for script in tune.sh login-note.sh; do
     sed -E "s#/usr/(bin|sbin|libexec)/#$tmp/bin/#g; s#(^|[ (\"])/bin/#\1$tmp/bin/#g; s#/private/var/db/#$tmp/db/#g; s#/Library/Logs#$tmp/logs#g; s#/Library/Launch#$tmp/Launch#g; s#\"/Library/Application Support#\"$tmp/none#g" \

@@ -1,0 +1,150 @@
+simdgroup_async_copy: copies a SIMD group shares out among its threads
+
+Apple's matrix kernels for chips from the A14 on move blocks between device and threadgroup memory with simdgroup_async_copy, and the translator refused them:
+MatrixMultiplyA14X was the last of the matrix library's 159 functions, five of the tensor library go with it, three of them for weights of 4 bits.
+
+What the copy does was read off an M1 Pro with tools/simdcopy (572 copies, origins before the start and past the end, 1 to 128 threads). Into threadgroup memory every
+element of the target is written; what lies outside the source is zero or, with mode 1, its nearest element. On the way out every element of the source is written
+unless it lands outside the target. All elements are copied however many threads the group has, so the threads that run share them out.
+
+The copy is over when the call returns. An event says only whether it is one: a pointer that is 0 or 1. Waiting for events is a barrier of the SIMD group.
+The reader gives every module the whole numbers of 8, 16 and 32 bits, because a shader names only the types it uses. The copies of memory pieces that were there before
+took type 0 when theirs was missing.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -820,6 +820,107 @@
+             return true;
+         }
+         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported AIR/LLVM intrinsic: " + name);
++    }
++
++    // Copies between device and threadgroup memory that a SIMD group shares out among its threads. What they do as seen on an M1 Pro (tools/simdcopy): into threadgroup
++    // memory every element of the target is written, from outside the source comes zero or, with mode 1, its nearest element. On the way out every element of the source
++    // is written unless it lands outside the target. Our copy is over when the call returns, so an event only says whether it is one: a pointer that is 0 or 1.
++    bool lower_group_copy(const std::string &name, const std::vector<AirVal> &args, AirVal &out) {
++        const auto event = [&](uint64_t number) {
++            out.is_ptr = true;
++            out.ptr = PointerRef{};
++            out.ptr.kind = PtrKind::GlobalAddr;
++            out.ptr.global_va = nir_imm_int64(&b_, static_cast<int64_t>(number));
++            out.ptr.byte_offset = nir_imm_int(&b_, 0);
++            return true;
++        };
++        if (name == "air.get_null_simdgroup_event") return event(0);
++        if (name == "air.is_null_simdgroup_event" && !args.empty() && args[0].is_ptr) {
++            out.ssa = nir_ieq_imm(&b_, pointer_as_number(args[0].ptr), 0);
++            return true;
++        }
++        meta_.uses_subgroups = true;
++        if (name == "air.wait_simdgroup_events") {
++            struct _nir_barrier_indices idx{};
++            idx.execution_scope = SCOPE_SUBGROUP;
++            idx.memory_scope = SCOPE_WORKGROUP;
++            idx.memory_semantics = static_cast<nir_memory_semantics>(NIR_MEMORY_ACQ_REL);
++            idx.memory_modes = static_cast<nir_variable_mode>(nir_var_mem_shared | nir_var_mem_ssbo | nir_var_mem_global);
++            _nir_build_barrier(&b_, idx);
++            return true;
++        }
++        const bool in = name == "air.simdgroup_async_copy_2d.p3i8.p1i8";
++        if (!simd32() || (!in && name != "air.simdgroup_async_copy_2d.p1i8.p3i8")) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported here: " + name);
++        // size and alignment of an element; target, from row to row and from column to column, columns and rows; source, the same; first column and row; mode
++        uint64_t size = 0, align = 0;
++        bool good = args.size() >= 12 && args[2].is_ptr && args[6].is_ptr;
++        for (int i : {0, 1, 3, 4, 5, 7, 8, 9, 10, 11}) good = good && args[i].ssa;
++        for (int i : {5, 9, 10}) good = good && args[i].ssa->num_components == 2;
++        if (!good || !eval_const_u64(args[0].ssa, size) || !eval_const_u64(args[1].ssa, align) || size == 0 || align == 0) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unexpected arguments: " + name);
++        const uint32_t piece = 1u << std::min(2, std::min(__builtin_ctzll(size), __builtin_ctzll(align)));
++        uint32_t number = 0;   // the reader gives every module the whole numbers of 8, 16 and 32 bits
++        while (cur_mod_->types[number].kind != TypeKind::Integer || cur_mod_->types[number].bit_width != piece * 8u) ++number;
++
++        const auto part = [&](int i, unsigned c) { return as_u32(nir_channel(&b_, args[i].ssa, c)); };
++        nir_def *columns = part(in ? 5 : 9, 0), *rows = part(in ? 5 : 9, 1), *other_columns = part(in ? 9 : 5, 0), *other_rows = part(in ? 9 : 5, 1);
++        nir_def *lane = nir_iand_imm(&b_, nir_load_subgroup_invocation(&b_), 31), *running = simd32_ballot(nir_imm_true(&b_));
++        nir_def *threads = nir_bit_count(&b_, running), *mine = nir_bit_count(&b_, nir_iand(&b_, running, nir_iadd_imm(&b_, nir_ishl(&b_, nir_imm_int(&b_, 1), lane), -1)));
++        nir_def *some = nir_ine_imm(&b_, columns, 0), *width = nir_umax(&b_, columns, nir_imm_int(&b_, 1));
++        nir_def *step_x = nir_umod(&b_, threads, width), *step_y = nir_udiv(&b_, threads, width);
++        nir_variable *at_x = create_temp_var(glsl_uint_type(), "copied_x"), *at_y = create_temp_var(glsl_uint_type(), "copied_y");
++        nir_store_var(&b_, at_x, nir_umod(&b_, mine, width), 1);
++        nir_store_var(&b_, at_y, nir_bcsel(&b_, some, nir_udiv(&b_, mine, width), rows), 1);
++
++        ++dynamic_cf_depth_;
++        nir_loop *loop = nir_push_loop(&b_);
++        nir_def *x = nir_load_var(&b_, at_x), *y = nir_load_var(&b_, at_y);
++        nir_break_if(&b_, nir_uge(&b_, y, rows));
++        nir_def *ox = nir_iadd(&b_, x, part(10, 0)), *oy = nir_iadd(&b_, y, part(10, 1));   // in the other of the two pieces
++        nir_def *inside = nir_iand(&b_, nir_ult(&b_, ox, other_columns), nir_ult(&b_, oy, other_rows));
++        const auto place = [&](int pointer, nir_def *px, nir_def *py, uint32_t more) {
++            PointerRef q = args[pointer].ptr;
++            nir_def *off = nir_iadd(&b_, nir_imul(&b_, py, as_u32(args[pointer + 1].ssa)), nir_imul(&b_, px, as_u32(args[pointer + 2].ssa)));
++            off = nir_iadd_imm(&b_, nir_imul_imm(&b_, off, static_cast<uint32_t>(size)), more);
++            q.byte_offset = q.byte_offset ? nir_iadd(&b_, q.byte_offset, off) : off;
++            return q;
++        };
++        if (in) {
++            nir_def *edge = nir_ine_imm(&b_, args[11].ssa, 0), *zero = nir_imm_int(&b_, 0);
++            const auto nearest = [&](nir_def *v, nir_def *count) { return nir_bcsel(&b_, edge, nir_imax(&b_, zero, nir_imin(&b_, v, nir_iadd_imm(&b_, count, -1))), v); };
++            nir_def *sx = nearest(ox, other_columns), *sy = nearest(oy, other_rows);
++            nir_def *has = nir_ior(&b_, inside, nir_iand(&b_, edge, nir_iand(&b_, nir_ine_imm(&b_, other_columns, 0), nir_ine_imm(&b_, other_rows, 0))));
++            std::vector<nir_variable *> have;
++            for (uint32_t off = 0; off < size; off += piece) {
++                have.push_back(create_temp_var(glsl_type_for(number), "copied"));
++                nir_store_var(&b_, have.back(), nir_imm_intN_t(&b_, 0, piece * 8u), 1);
++            }
++            nir_if *reads = nir_push_if(&b_, has);
++            for (uint32_t i = 0; i < have.size(); ++i) {
++                AirVal v;
++                if (!lower_load(place(6, sx, sy, i * piece), number, piece, v)) return false;
++                nir_store_var(&b_, have[i], v.ssa, 1);
++            }
++            nir_pop_if(&b_, reads);
++            for (uint32_t i = 0; i < have.size(); ++i) {
++                AirVal v;
++                v.type_id = number;
++                v.ssa = nir_load_var(&b_, have[i]);
++                if (!lower_store(place(2, x, y, i * piece), v, piece)) return false;
++            }
++        } else {
++            nir_if *writes = nir_push_if(&b_, inside);
++            for (uint32_t off = 0; off < size; off += piece) {
++                AirVal v;
++                if (!lower_load(place(6, x, y, off), number, piece, v) || !lower_store(place(2, ox, oy, off), v, piece)) return false;
++            }
++            nir_pop_if(&b_, writes);
++        }
++        nir_def *next = nir_iadd(&b_, x, step_x), *over = nir_uge(&b_, next, width);
++        nir_store_var(&b_, at_x, nir_bcsel(&b_, over, nir_isub(&b_, next, width), next), 1);
++        nir_store_var(&b_, at_y, nir_iadd(&b_, nir_iadd(&b_, y, step_y), nir_b2i32(&b_, over)), 1);
++        nir_pop_loop(&b_, loop);
++        --dynamic_cf_depth_;
++        return event(1);
+     }
+ 
+     // The threads of this thread's quad for which cond is true, bits 0 to 3; threads that do not run count as false.
+@@ -5885,6 +5986,7 @@
+         }
+ 
+         if (starts_with(name, "air.simdgroup_matrix_8x8_")) return lower_group_matrix(name, inst, args, out);
++        if (starts_with(name, "air.simdgroup_async_copy_2d.") || name == "air.wait_simdgroup_events" || name == "air.get_null_simdgroup_event" || name == "air.is_null_simdgroup_event") return lower_group_copy(name, args, out);
+ 
+         // Conversions
+         if (!starts_with(name, "air.convert.")) {
+--- a/cpp/air-to-nir/src/bitcode_reader.cpp
++++ b/cpp/air-to-nir/src/bitcode_reader.cpp
+@@ -2254,6 +2254,16 @@
+     }
+     BitcodeParser parser(bc_ptr, bc_size, out);
+     if (!parser.run(err)) return false;
++    // A shader names only the types it uses. What moves memory piece by piece needs the whole numbers of 8, 16 and 32 bits in every module.
++    for (uint32_t bits : {8u, 16u, 32u}) {
++        const auto is_it = [&](const AirType &t) { return t.kind == TypeKind::Integer && t.bit_width == bits; };
++        if (std::none_of(out.types.begin(), out.types.end(), is_it)) {
++            AirType t;
++            t.kind = TypeKind::Integer;
++            t.bit_width = bits;
++            out.types.push_back(std::move(t));
++        }
++    }
+     out.precompute_type_layouts();
+     for (AirFunction &fn : out.functions) restore_copied_handles(out, fn);
+     return true;

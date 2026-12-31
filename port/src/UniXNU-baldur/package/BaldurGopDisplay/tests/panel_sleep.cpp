@@ -4,6 +4,7 @@
 // than 120 ms after sleep in, a link that is reset while pictures still come, a clock that stops under a running engine. And the transmitters: they forget
 // everything while they are off, their clock generator has no registers without power, and a link's clock without a generator behind it never starts.
 // The glass's own start: its reset makes it forget everything, it takes no command for 5 ms after it, and without Lenovo's commands it stays without a picture.
+// The display's power domain: when it goes, the controller, the hosts, the port and the transmitters forget everything, and whoever touches them stops the bus.
 // The touch half lives in the gaps between the pictures; a glass that slept gives it those only after such a start (that is what the logs show).
 #include "../PanelSleep.h"
 #include <map>
@@ -62,8 +63,52 @@ struct Origin {
     bool high() const { return (word.at(4) & 1) || (word.at(0x1004) & 1); }         // a generator needs the level for pictures
 };
 
+// What the boot loader set in the controller, its port to the memory and the first page: made up, a different number everywhere.
+using Words = std::map<uint32_t, uint32_t>;
+struct Settings {
+    Words mdp, top, bus;
+    static bool isState(uint32_t at)                    // of a pipe, a path or an engine: it moves by itself or is a trigger
+    {
+        const uint32_t in = at & 0xfff;
+        if (at >= 0x1f000 && at < 0x25000) return in == 0x18 || in == 0x1c || in == 0x30 || in == 0xd0 || (in >= 0x100 && in < 0x12c) || in >= 0x138;
+        if (at >= 0x18e000 && at < 0x190000) return !in || in == 0xac || in == 0xb0 || in == 0x26c;
+        return at < 0x1000 && (at == 0x14 || at == 0x18 || at == 0x0c || at == 0x2c || at == 0x360 || at == 0x364);
+    }
+    void fill()
+    {
+        const auto block = [&](uint32_t from, uint32_t bytes) { for (uint32_t at = from; at < from + bytes; at += 4) if (!isState(at)) mdp[at] = 0x51000000 + at * 5; };
+        for (const uint32_t at : {0x04, 0x2ac, 0x2f4, 0x2f8, 0x3f0, 0x414, 0x450, 0x460}) mdp[at] = 0x77000000 + at;
+        for (const uint32_t pipe : {0x2b000, 0x34000, 0x97000}) {
+            for (const uint32_t at : {0x00, 0x10, 0x14, 0x24, 0x28, 0x3c}) mdp[pipe + at] = 0x66000000 + pipe + at;
+            for (const uint32_t record : {0x1000, 0x3000}) block(pipe + record, 0x64), block(pipe + record + 0x78, 0x20), block(pipe + record + 0xb4, 0x18), block(pipe + record + 0x150, 0x2c);
+        }
+        block(0x2c800, 0x48), block(0x2d004, 0x44);
+        for (const uint32_t mixer : {0x103000, 0x10b000}) block(mixer, 0x30), block(mixer + 0x30, 0x60), block(mixer + 0x3700, 0x40), block(mixer + 0x50c0, 0x24);
+        block(0x181000, 8);
+        for (const uint32_t half : {0u, 1u}) mdp[0x181100 + 0x100 * half] = 0x31, block(0x181130 + 0x100 * half, 0x6c), block(0x181f00 + 0x80 * half, 0x10);
+        block(0x163000, 8);
+        for (const uint32_t engine : {0x18e000, 0x18f000}) {
+            block(engine + 4, 0x68);
+            for (const uint32_t at : {0x90, 0xa8, 0x170, 0x25c, 0x274, 0x27c}) mdp[engine + at] = 0x44000000 + engine + at;
+        }
+        mdp[0x20014] = 0x20, mdp[0x200e4] = 1, mdp[0x200e8] = 3, mdp[0x200f4] = 6, mdp[0x200fc] = 0x30000, mdp[0x2012c] = 0x30000, mdp[0x20130] = 3, mdp[0x20134] = 2;
+        mdp[0x1067c0] = mdp[0x10e7c0] = 0x10;           // the curve: there, not on
+        top = {{0x144, 0x11}, {0x150, 0x22}, {0x154, 0x33}};
+        bus = {{0x04, 0x4000}, {0xb0, 0x18181818}, {0xc0, 0x20202020}, {0x160, 0x33333333}, {0x550, 0x65544443}, {0x5cc, 0x3}};
+    }
+};
+
 struct Model {
     Sender sender[2];
+    Settings set, was;                                  // now, and as the boot loader left it
+    Words hostWas[2], branch{{0xa024, 0x80000000}, {0xa014, 0x80000000}, {0xa004, 0x80000000}, {0x8030, 1}, {0xa028, 0x80000000}, {0x80c0, 1}, {0x80c4, 1}},
+          branchWas, main{{0x2701c, 0x08200001}, {0x27008, 0x08000001}}, mainWas = main;
+    Words power{{0x9000, 0x80f22802}, {0xb000, 0x00f22001}};    // the display's domain on, the second half's off
+    int offs = 0, ons = 0, holdsOn = 0, staysOff = 0;           // so many times it does not go off, does not come on
+    bool portStuck = false, forgets = true;
+    uint32_t locked = 0;                                // a setting that does not take its value
+    std::vector<uint32_t> memoryRoom;
+    int noRoom = 0;
     Origin origin;
     bool lostReference = false;                         // the second one's never comes
     int slowGenerators = 0;                             // so many starts do not lock
@@ -106,7 +151,71 @@ struct Model {
         return true;
     }
 
-    Model() { for (auto &l : link) l = {{0x04, 0x1f7}, {0x11c, 0x23f}, {0x3c, 0x14000000}, {0xac, 0x10000000}, {0x110, 0x02000000}}; link[1][0x3c] = 0x10000000; sender[0].fill(0), sender[1].fill(1); }
+    Model() { set.fill(), was = set, branchWas = branch; for (auto &l : link) { for (const uint32_t at : {0x10, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x40, 0x44, 0x84, 0xb0, 0xbc, 0xc4, 0xcc, 0x10c, 0x1b8, 0x1e8, 0x2a0, 0x390}) hostWas[&l - link][at] = 0x9000 + at + (&l - link); }
+              hosts(); }
+    void hosts() { for (int i = 0; i < 2; ++i) hostWas[i][0x1e8] = 1;
+              for (auto &l : link) l = {{0x04, 0x1f7}, {0x11c, 0x23f}, {0x3c, 0x14000000}, {0xac, 0x10000000}, {0x110, 0x02000000}}; link[1][0x3c] = 0x10000000; sender[0].fill(0), sender[1].fill(1);
+              for (int i = 0; i < 2; ++i) link[i].insert(hostWas[i].begin(), hostWas[i].end()); }
+    // ---- the domain
+    bool lives() { return power[0x9000] >> 31; }
+    void touched(const char *what) { if (!lives() || !(branch[0x80c4] & 1)) { printf("%s: ", what); wrong("touched without power or bus clock"); } }
+    uint32_t *room(uint32_t words) { if (noRoom) return --noRoom, nullptr; if (memoryRoom.size() < words) memoryRoom.resize(words); return memoryRoom.data(); }
+    uint32_t gcc(uint32_t at) { return main.at(at); }
+    void gcc(uint32_t at, uint32_t value)
+    {
+        if (!main.count(at)) return wrong("another clock of the chip");
+        if (!(value & 1) && !(set.bus[0x20c] & 1)) wrong("the way's clock stops under a running port");
+        main[at] = value;
+    }
+    uint32_t top(uint32_t at) { touched("the first page"); return set.top[at]; }
+    void top(uint32_t at, uint32_t value) { touched("the first page"); set.top[at] = value; }
+    uint32_t bus(uint32_t at) { touched("the port"); if (!(main[0x2701c] & 1) || !on(0x8010)) wrong("the port was read without its clocks"); return set.bus[at]; }
+    void bus(uint32_t at, uint32_t value)
+    {
+        touched("the port");
+        if (at == 0x208 && (value & 1) && (engine[0] || engine[1])) wrong("the port stops under pictures");
+        if (at == 0x208 && (value & 1) && !(set.bus[0x04] & 1)) wrong("the port stops without its own clock");
+        if (at == 0x208) set.bus[0x20c] = (value & 1) && !portStuck;
+        set.bus[at] = value;
+    }
+    void switchPower(uint32_t at, uint32_t value)
+    {
+        const bool was = !(power[at] & 1), will = !(value & 1);
+        const uint32_t on = power[at] & 0x80000000;
+        if (will != was && ((value | power[at]) & 2)) wrong("the hardware's own switch is still in force");
+        power[at] = (value & 0x7fffffff) | on;
+        if (!will && was) {
+            if (at != 0x9000) return wrong("a domain that was off is switched");
+            if (!on) return;                            // it never came on
+            for (const auto &[where, what] : branch) if ((what & 1) && where != 0x8030) wrong("a bus clock runs into a domain that goes off");
+            for (const uint32_t where : {0x8010, 0x8020, 0x8040}) if (this->on(where)) wrong("the controller's clock runs into a domain that goes off");
+            if (linkClock() || !(set.bus[0x20c] & 1) || (main[0x2701c] & 1)) wrong("the domain goes off under traffic");
+            if (holdsOn) return void(--holdsOn);
+            power[at] &= 0x7fffffff, ++offs;
+            if (!forgets) return;
+            set = {};
+            for (int i = 0; i < 2; ++i) { link[i].clear(); for (auto &[where, what] : sender[i].word) what = 0; sender[i].anew = false, sender[i].begun = 0; }
+        }
+        if (will && !was) {
+            if (staysOff) return void(--staysOff);
+            power[at] |= 0x80000000, ++ons;
+        }
+    }
+    bool settingsAre()
+    {
+        bool good = true;
+        const auto same = [&](const char *what, Words &now, const Words &then) {
+            for (const auto &[at, value] : then) if (now[at] != value) printf("%s %#x: %#x, not %#x\n", what, at, now[at], value), good = false;
+        };
+        same("controller", set.mdp, was.mdp), same("first page", set.top, was.top), same("port", set.bus, was.bus), same("bus clock", branch, branchWas), same("way", main, mainWas);
+        for (int i = 0; i < 2; ++i) same("host", link[i], hostWas[i]);
+        return good && !(set.bus[0x208] & 1) && lives();
+    }
+    bool announced()                                    // everything that waits for a picture's beginning
+    {
+        return set.mdp[0x20100] == 1 && set.mdp[0x20104] == 3 && set.mdp[0x20110] == 6 && set.mdp[0x2013c] == 0x10 && set.mdp[0x20140] == 0x10 &&
+               (set.mdp[0x20018] & 0xa0c200c0) == 0xa0c200c0 && !(set.mdp[0x20018] & 0x08300700);
+    }
     void wrong(const char *what) { printf("the model: %s\n", what), ++errors; }
     int lockless = 0;
     bool o_ready() { return origin.lit && origin.taken[0] == 0x100105 && origin.gives(0); }
@@ -125,6 +234,7 @@ struct Model {
     {
         ++phyTouched;
         Sender &s = sender[side];
+        touched("a transmitter");
         if (at >= 0x500 && !s.powered()) return wrong("the generator was read without power"), ~0u;
         if (at == 0x140) return s.referenced(now) && !(side && lostReference);
         if (at == 0x6b0) return s.word[at] = !side && (s.word[0x3c] & 1) && s.begun && now - s.begun >= 0.3;
@@ -134,6 +244,7 @@ struct Model {
     {
         ++phyTouched;
         Sender &s = sender[side];
+        touched("a transmitter");
         if (linkClock() && at != 0x1c) wrong("a transmitter was changed under a link's clock");
         if (at >= 0x500 && !s.powered()) return wrong("the generator was written without power");
         if (at == 0x140 || at == 0x6b0) return wrong("a measured value was written");
@@ -171,18 +282,26 @@ struct Model {
     uint32_t mdp(uint32_t at)
     {
         if (!on(0x8010)) wrong("the controller was read without its clock");
+        touched("the controller");
         const int side = at >= 0x18f000;
+        if (at < 0x18e000 || at >= 0x190000) return set.mdp.count(at) ? set.mdp[at] : 0;
         switch (at & 0xfff) {
         case 0: return engine[side];
         case 0xac: return frames;
         case 0x26c: return engine[side];
         }
-        return 0;
+        return set.mdp.count(at) ? set.mdp[at] : 0;
     }
     void mdp(uint32_t at, uint32_t value)
     {
         if (!on(0x8010)) wrong("the controller was written without its clock");
-        if (at & 0xfff) return wrong("another register of an engine");
+        touched("the controller");
+        if (at != 0x18e000 && at != 0x18f000) {
+            if (engine[0] || engine[1]) wrong("settings under a running engine");
+            if ((at >= 0x18e000 || at < 0x1f000 || at >= 0x25000) && Settings::isState(at)) wrong("a state or a trigger was written");
+            if (at != locked) set.mdp[at] = value;
+            return;
+        }
         const int side = at >= 0x18f000;
         if (value && !sends(side)) wrong("an engine starts without the link's clocks");
         if (value && (link[side][0x04] & 3) != 3) wrong("an engine starts before its link takes video");
@@ -191,11 +310,13 @@ struct Model {
     }
     uint32_t dsi(uint32_t side, uint32_t at)
     {
+        touched("a host");
         if (at == 0x110 && video(side)) link[side][at] |= 1u << 16;
         return link[side][at];
     }
     void dsi(uint32_t side, uint32_t at, uint32_t value)
     {
+        touched("a host");
         auto &l = link[side];
         if (at == 0x110) {l[at] = (value & 0x02220202) | (l[at] & ~value & ~0x02220202u); return;}
         if (at == 0x118 && value && engine[side]) wrong("reset under a running engine");
@@ -225,9 +346,9 @@ struct Model {
         if (memory.size() != 4 || memory[1] || memory[2] != 0x05 || memory[3] != 0x80) return wrong("a command in the wrong format");
         switch (memory[0]) {
         case 0x28: shows[side] = false; break;
-        case 0x29: if (now - wokeAt < (blank[side] ? 105 : 120)) wrong("display on too early"); shows[side] = !sleeps[side] && (!blank[side] || isSetUp(side)); break;
+        case 0x29: if (now - wokeAt < (blank[side] ? 105 : 120) - 0.001) wrong("display on too early"); shows[side] = !sleeps[side] && (!blank[side] || isSetUp(side)); break;
         case 0x10: if (shows[side]) wrong("sleep in with the display on"); sleeps[side] = true; touch[side] = false; sleptAt = now; break;
-        case 0x11: if (now - sleptAt < 120) wrong("sleep out too early"); if (sleeps[side]) wokeAt = now; sleeps[side] = false; touch[side] = blank[side] && isSetUp(side); break;
+        case 0x11: if (now - sleptAt < 119.999) wrong("sleep out too early"); if (sleeps[side]) wokeAt = now; sleeps[side] = false; touch[side] = blank[side] && isSetUp(side); break;
         default: wrong("an unknown command");
         }
         l[0x110] |= told;
@@ -255,6 +376,9 @@ struct Model {
     uint32_t cc(uint32_t at)
     {
         auto &o = origin;
+        if (power.count(at)) return power[at];
+        if (at == 0x9004 || at == 0xb004) return power[at - 4] >> 31 ? 1u << 16 : 1u << 15;
+        if (branch.count(at)) return branch[at];
         if (at == 0 || at == 0x1000) {
             uint32_t &mode = o.word[at];
             const bool runs = (o.word[at + 4] & 1) && now - o.run[at >> 12] >= 0.05 && !(o.noLock && !(mode >> 31));
@@ -273,6 +397,8 @@ struct Model {
     }
     void cc(uint32_t at, uint32_t value)
     {
+        if (power.count(at)) return switchPower(at, value);
+        if (branch.count(at)) return void(branch[at] = (value & 1) | (value & 1 ? 0 : 0x80000000));
         if (auto &o = origin; o.word.count(at)) {
             if (at == 4 || at == 0x1004) {
                 const int g = at >> 12;
@@ -308,9 +434,11 @@ int main()
         for (int i = 0; i < 2; ++i) {
             CHECK(p.down(depth) && p.depth == depth && m.asleep());
             CHECK(m.on(0x8044) == (depth < kLinks) && m.on(0x8010) == (depth < kController) && m.on(0x8020) == (depth < kController));
-            CHECK(m.sendersAre(depth < kSenders) && m.originIs(depth < kSupplies) && m.wide == (depth < kPath));
+            CHECK((depth >= kDomain || m.sendersAre(depth < kSenders)) && m.originIs(depth < kSupplies) && m.wide == (depth < kPath));
+            CHECK(m.lives() == (depth < kDomain) && m.offs == (depth < kDomain ? 0 : i + 1));
             m.ms(5000);
-            CHECK(p.up() && !p.depth && m.awake() && m.restarts == i + 1);
+            CHECK(p.up() && !p.depth && m.awake() && m.restarts == i + 1 && m.settingsAre());
+            CHECK(depth < kDomain || (m.announced() && p.power().lost > 300 && !p.power().stubborn && !p.power().others && m.link[0][0x1e4] == 1 && m.link[1][0x1e4] == 1));
             CHECK(!m.on(0x8058));                                               // stays as it was
         }
         CHECK(!m.errors && !p.failures && p.sleeps == 2);
@@ -350,6 +478,79 @@ int main()
         CHECK(p.down(kLinks));
         m.deafFrom = m.commands + 9, m.deafTo = m.commands + 10;
         CHECK(p.up() && m.awake() && m.touch[0] && m.touch[1] && p.failures == 1 && !strcmp(p.failed, "setup") && !m.errors);
+    }
+    {                                                                           // a word that nobody here knows, a setting that does not take its value: both are named
+        Model m;
+        m.set.mdp[0x18e200] = 7;
+        PanelSleep<Model> p(m);
+        CHECK(p.down(kDomain) && !m.lives());
+        m.locked = 0x103004;
+        CHECK(p.up() && m.awake() && p.power().others == 1 && p.power().stubborn == 1 && p.power().names == 2 && !m.errors);
+        CHECK((p.power().named[0] & 0xfffffff) == 0x18e200 && (p.power().named[1] & 0xfffffff) == 0x103004 && m.set.mdp[0x18e200] == 0);
+    }
+    {                                                                           // a domain that keeps everything after all: nothing is written but the port's own clock and what announces it
+        Model m;
+        m.forgets = false;
+        PanelSleep<Model> p(m);
+        CHECK(p.down(kDomain) && !m.lives() && p.up() && m.awake() && m.settingsAre() && p.power().lost == 1 && p.power().settings > 4000 && !m.errors);
+    }
+    {                                                                           // for a monitor and back while the glass sleeps, twice: the hosts' settings are kept meanwhile
+        Model m;
+        PanelSleep<Model> p(m);
+        CHECK(p.down(kDomain) && !m.lives());
+        for (int i = 0; i < 2; ++i) {
+            CHECK(p.deeper(kLinks) && p.depth == kLinks && m.lives() && m.on(0x8010) && m.wide && !(m.set.bus[0x208] & 1) && !m.linkClock() && m.asleep());
+            CHECK(p.deeper(kDomain) && p.depth == kDomain && !m.lives() && !m.wide);
+        }
+        CHECK(p.up() && m.awake() && m.settingsAre() && !m.errors && !p.failures);
+    }
+    for (uint32_t from = kGlass; from < kDomain; ++from) {                      // asked for while it sleeps less deep already
+        Model m;
+        PanelSleep<Model> p(m);
+        CHECK(p.down(from) && p.deeper(kDomain) && p.depth == kDomain && !m.lives() && p.deeper(from) && p.depth == from && m.lives());
+        CHECK(p.up() && m.awake() && m.settingsAre() && !m.errors && !p.failures);
+    }
+    {                                                                           // it does not come on: nothing behind it is touched, and it is asked again
+        Model m;
+        PanelSleep<Model> p(m);
+        CHECK(p.down(kDomain));
+        m.staysOff = 2;
+        CHECK(!p.up() && p.depth == kDomain && !p.deeper(kLinks) && p.depth == kDomain && !m.on(0x8010) && !m.linkClock() && !m.errors);
+        CHECK(p.up() && m.awake() && m.settingsAre() && !m.errors && p.failures == 2);
+    }
+    {                                                                           // it does not go off: on again, the rest sleeps, and pictures come back
+        Model m;
+        m.holdsOn = 1;
+        PanelSleep<Model> p(m);
+        CHECK(p.down(kDomain) && p.depth == kPath && m.lives() && m.asleep() && p.failures == 1 && !m.offs);
+        CHECK(p.deeper(kDomain) && p.depth == kDomain && !m.lives() && p.up() && m.awake() && m.settingsAre() && !m.errors);
+    }
+    {                                                                           // the port does not stop: it runs on, the rest sleeps; after three times nobody asks again
+        Model m;
+        m.portStuck = true;
+        PanelSleep<Model> p(m);
+        for (int i = 0; i < 5; ++i) CHECK(p.down(kDomain) && p.depth == kPath && m.lives() && m.asleep() && !(m.set.bus[0x208] & 1) && p.up() && m.awake() && m.settingsAre());
+        CHECK(!m.errors && p.failures == 3 && !m.offs);
+    }
+    {                                                                           // no room to keep them, a colour table that cannot be kept, two paths for one panel: it stays on
+        for (int why = 0; why < 3; ++why) {
+            Model m;
+            if (!why) m.noRoom = 1;
+            if (why == 1) m.set.mdp[0x1067c0] |= 1;
+            if (why == 2) m.set.mdp[0x210f4] = 2;
+            PanelSleep<Model> p(m);
+            CHECK(p.down(kDomain) && p.depth == kPath && m.lives() && m.asleep() && p.failures == 1 && p.up() && m.awake() && !m.errors);
+        }
+    }
+    {                                                                           // a part of the rest stays on: then so does the domain
+        Model m;
+        m.stuckClock = 0x8044;
+        PanelSleep<Model> p(m);
+        CHECK(p.down(kDomain) && p.depth == kPath && m.lives() && p.up() && m.awake() && m.settingsAre() && !m.errors);
+        Model n;
+        n.origin.noAnswer = 1;
+        PanelSleep<Model> q(n);
+        CHECK(q.down(kDomain) && q.depth == kPath && n.lives() && q.up() && n.awake() && n.settingsAre() && !n.errors);
     }
     {                                                                           // the transmitters: deeper and back while the glass sleeps, for a monitor
         Model m;

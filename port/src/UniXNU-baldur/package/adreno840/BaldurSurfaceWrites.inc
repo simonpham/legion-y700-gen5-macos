@@ -10,6 +10,9 @@
 enum : uint32_t {BaldurMethodSurfaceWrites=64,BaldurSurfaceWritesMost=13,BaldurSurfacesOnlyRead=0x80000000u};
 struct BaldurAbiSurfaceWrites {uint64_t fence;uint32_t count;uint32_t surface[BaldurSurfaceWritesMost];};
 static_assert(sizeof(BaldurAbiSurfaceWrites)==64,"the Metal driver sends exactly this");
+/* The next number of ours: {first, last} job in, {begin, end} in ns of the processor's time out (JobTimes.cpp). */
+enum : uint32_t {BaldurMethodJobTimes=65};
+extern "C" int32_t baldur_job_times_ask(int32_t pid,const void *input,size_t input_size,void *output,size_t output_size);
 
 /* IOSurface's own functions, at Apple's places: baldur_archive_util.py's surface_calls makes a jump for each, under this prefix because the video driver
  * has its own. The control function's pointer is signed for its type, as everywhere in the kernel. */

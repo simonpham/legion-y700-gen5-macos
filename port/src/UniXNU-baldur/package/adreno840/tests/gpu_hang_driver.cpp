@@ -2,8 +2,9 @@
 // The hang rule inside the driver: NativeAdrenoSubmit.cpp as the kernel's build makes it (scripts/baldur_adreno_submit.py) on this board's ring
 // (driver_bench.h). Built and run by driver.sh.
 #include "driver_bench.h"
+#include "../BaldurGpuHang.h"
 
-extern "C" volatile uint32_t baldur_gpu_hang_rule;
+extern "C" {extern volatile uint32_t baldur_gpu_hang_rule;extern void (*native_adreno_board_counts)(bgh_counts *out);}
 extern "C" bool baldur_gpu_hang_ask(uint64_t now_us);
 constexpr uint32_t Works=0x00ec2405,Rests=0x00000005;      // the status at the hang of m3-log14; the command processor alone
 static unsigned times(const char *text) {unsigned n=0;for(size_t at=0;(at=gLog.find(text,at))!=std::string::npos;++at)++n;return n;}
@@ -88,6 +89,15 @@ int main()
         clock_us+=800000;b.done(two);
         CHECK(b.wait(one)==kIOReturnSuccess && b.wait(two)==kIOReturnSuccess);
         CHECK(gUse[1507]==std::make_pair(1u,uint64_t(700000)) && gUse[178]==std::make_pair(1u,uint64_t(2000)));
+        // Metal is told each one's own begin and end, in the processor's time, and nobody another program's.
+        uint64_t b1=0,e1=0,b2=0,e2=0;
+        CHECK(gTimes.read(one,one,1507,&b1,&e1) && gTimes.read(two,two,178,&b2,&e2) && !gTimes.read(two,two,1507,&b1,&e1));
+        const auto about=[](uint64_t is,uint64_t ns) {return is+60>ns && is<ns+60;};       // a tick is 52 ns
+        CHECK(about(e1-b1,700000000) && about(e2-b2,2000000) && e1<=(clock_us+1)*1000 && e2<=(clock_us+1)*1000);
+        // The end is written by the event that waits for the work: RB_DONE_TS with the always-on counter as its source, as Mesa does it.
+        unsigned ends=0;
+        for(unsigned i=0;i+3<sizeof ringmem/4;++i)ends+=ringmem[i]==0x70468003u && ringmem[i+1]==(0x16u|3u<<20|1u<<27);
+        CHECK(ends==2);
         puts("ok  time by program");
     }
     {   // Endless work is a hang after 10 s. The log says whose it was and shows its commands up to the place where it stands.
@@ -146,6 +156,31 @@ int main()
         CHECK(c.untilHang() && c.recover().fence==first);c.done(second);
         CHECK(c.wait(first)==kIOReturnAborted && c.wait(second)==kIOReturnSuccess);
         puts("ok  one job lost, the next one kept");
+    }
+    {   // The chip's counters: rule 2 only writes down what they did, rule 3 believes them. More runs in it from look to look, or not.
+        static bool runs;static uint64_t ran;
+        native_adreno_board_counts=[](bgh_counts *out) {*out={};out->at[2]=ran+=runs?1000:0;};
+        for(uint32_t rule=2;rule<=3;++rule) {
+            Bench b;baldur_gpu_hang_rule=rule;runs=true;
+            const uint32_t slow=b.give(b.page,71);b.stands(Works);
+            CHECK(!b.untilHang(9000));                     // a long shader may go on by both
+            b.done(slow);b.give(b.page,71);CHECK(!b.untilHang(500));
+            CHECK(logged("the old rule would have restarted the GPU; its counters ran in 17 of 17 looks: compute 17000; the chip's own detector is silent"));
+            runs=false;gLog.clear();
+            const uint32_t again=b.give(b.page,71),window=b.give(b.page,72);
+            const unsigned ms=b.untilHang();               // the job after the slow one was looked at once, 500 ms ago
+            CHECK(rule==2?ms>=9500 && ms<=10500:ms==2000);
+            CHECK(rule==2?logged("it has worked too long"):logged("it says that it works, and nothing runs in it"));
+            CHECK(logged("its counters stood still in all of ") && logged("; rule 3 says hung after 2000 ms;"));
+            CHECK(b.recover().fence==slow+1 && b.wait(again)==kIOReturnAborted);     // its queue goes with it, by both
+            b.done(window);CHECK(b.wait(window)==kIOReturnSuccess);
+        }
+        // They cannot be read: rule 3 is rule 2.
+        native_adreno_board_counts=[](bgh_counts *out) {*out={};out->unread="the core has no power";};
+        Bench b;baldur_gpu_hang_rule=3;b.give(b.page,71);b.stands(Works);
+        CHECK(b.untilHang()>=10000 && logged("its counters say nothing (the core has no power)"));
+        native_adreno_board_counts=nullptr;
+        puts("ok  rule 3: a chip in which nothing runs");
     }
     puts("ok");
 }

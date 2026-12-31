@@ -13,11 +13,13 @@ volatile uint32_t baldur_clock_votes_busy = 0;
 
 struct Chip {
     std::map<uint32_t, uint32_t> r;
-    bool wakes = true, deaf = false, stuck = false, locks = true;
+    bool wakes = true, deaf = false, stuck = false, locks = true, held = false;             // HELD: somebody else keeps the domain on
     unsigned writes = 0, woken = 0, waited = 0;
     // The clock controller: what it holds, by window. IcelandGpuBoard.h's own steps work on it, as on the tablet.
     std::map<uint32_t, uint32_t> clocks, gcc = {{IG_GCC_GPU_CFG_AHB, IG_CBCR_ENABLE}};
     uint32_t votes = 0;
+    bool locked() { return clocks[IG_CC_PLL0 + IG_PLL_MODE] & IG_PLL_LOCK_DET; }
+    bool switchOff() { const ig_io io = {this, read, write, nullptr}; ig_result r; return ig_switch_off(&io, &r); }
     bool domain() const { return clocks.at(IG_CC_CX_GDS_HW_CTRL) >> 31; }
     void runs()
     {
@@ -35,8 +37,19 @@ struct Chip {
                                              IG_CC_RSCC_XO_AON_CLK, IG_CC_CXO_AON_CLK, IG_CC_RSCC_HUB_AON_CLK};
     void ccWrite(uint32_t at, uint32_t value)
     {
-        if (at == IG_CC_CX_GDSCR) { clocks[at] = value; if (!(value & IG_GDSC_SW_COLLAPSE) && wakes) clocks[IG_CC_CX_GDS_HW_CTRL] = IG_GDSC_PWR_ON; return; }
+        if (at == IG_CC_CX_GDSCR) {
+            if (value & IG_GDSC_SW_COLLAPSE && !(clocks[at] & IG_GDSC_SW_COLLAPSE)) {       // the domain goes last: nothing of the block hangs on its PLL any more
+                CHECK(!(clocks[IG_CC_PLL0 + IG_PLL_OPMODE] & IG_PLL_RUN) && !(clocks[IG_CC_PLL0 + IG_PLL_MODE] & IG_PLL_OUTCTRL));
+                CHECK(clocks[IG_CC_SMMU_VOTE_CLK] & IG_CBCR_CLK_OFF && clocks[IG_CC_AHB_CLK] & IG_CBCR_CLK_OFF);
+                if (!held) clocks[IG_CC_CX_GDS_HW_CTRL] = 0;
+            }
+            clocks[at] = value;
+            if (!(value & IG_GDSC_SW_COLLAPSE) && wakes) clocks[IG_CC_CX_GDS_HW_CTRL] = IG_GDSC_PWR_ON;
+            return;
+        }
         CHECK(domain());                                            // no clock of the block runs without its domain
+        if (at == IG_CC_PLL0 + IG_PLL_OPMODE && !(value & IG_PLL_RUN))                      // a source that still asks for the PLL would stop with it
+            CHECK(!locked() || (!(clocks[IG_CC_GMU_RCGR + 4] & 0x700) && !(clocks[IG_CC_HUB_RCGR + 4] & 0x700)));
         if (at == IG_CC_GMU_RCGR || at == IG_CC_HUB_RCGR) value = (value & ~(IG_RCG_UPDATE | IG_RCG_ROOT_OFF)) | (value & IG_RCG_ROOT_EN ? 0 : IG_RCG_ROOT_OFF);
         for (const uint32_t branch : kBranches) if (at == branch) {
             const bool pll = at == IG_CC_CX_GMU_CLK || at == IG_CC_HUB_CX_INT_CLK || at == IG_CC_HUB_AON_CLK;     // these hang on the block's own PLL
@@ -45,6 +58,7 @@ struct Chip {
         }
         clocks[at] = value;
         if (at == IG_CC_PLL0 + IG_PLL_OPMODE && value & IG_PLL_RUN && locks) clocks[IG_CC_PLL0 + IG_PLL_MODE] |= IG_PLL_LOCK_DET;
+        if (at == IG_CC_PLL0 + IG_PLL_OPMODE && !(value & IG_PLL_RUN)) clocks[IG_CC_PLL0 + IG_PLL_MODE] &= ~IG_PLL_LOCK_DET;
     }
     static int read(void *cookie, unsigned window, uint32_t at, uint32_t *out)
     {
@@ -152,6 +166,26 @@ int main()
         Kept none;
         CHECK(keep(c, none) && !none.known);
     }
+    // Switched off by ourselves before the supply goes: the PLL, its two sources and the domain, in that order, and all of it comes back. What Linux leaves on stays.
+    c.reset(), c.runs(), c.set(), c.emptied = false;
+    c.clocks[IG_CC_GMU_RCGR + 4] = IG_GMU_CFG, c.clocks[IG_CC_HUB_RCGR + 4] = IG_HUB_CFG;
+    CHECK(!keep(c, k) && c.switchOff() && !c.domain() && c.votes == IG_GPLL0_VOTES);
+    for (const uint32_t stays : {IG_CC_CX_GMU_CLK, IG_CC_CXO_CLK, IG_CC_HUB_CX_INT_CLK, IG_CC_HUB_AON_CLK, IG_CC_RSCC_XO_AON_CLK, IG_CC_CXO_AON_CLK, IG_CC_RSCC_HUB_AON_CLK})
+        CHECK(c.clocks[stays] & IG_CBCR_ENABLE);
+    c.reset(), c.woken = 0, b = back(c, k);
+    CHECK(!b.wrong && b.domain && c.woken == 1 && c.domain() && c.clocks[IG_CC_PLL0 + IG_PLL_OPMODE] & IG_PLL_RUN);
+    CHECK((c.clocks[IG_CC_GMU_RCGR + 4] & 0x700) == 0x200 && (c.clocks[IG_CC_HUB_RCGR + 4] & 0x700) == 0x600);
+    for (const auto &[at, value] : before) CHECK(c.r[at] == value);
+    // The same with somebody else's hand on the domain: it says so, and comes back as well.
+    c.held = true, c.emptied = false;
+    CHECK(!keep(c, k) && !c.switchOff() && c.domain());
+    b = back(c, k);
+    CHECK(!b.wrong && !(c.clocks[IG_CC_SMMU_VOTE_CLK] & kStands));
+    c.held = false;
+    // And with the way to its registers gone: nothing is touched.
+    c.gcc[IG_GCC_GPU_CFG_AHB] = IG_CBCR_CLK_OFF;
+    CHECK(!c.switchOff());
+    c.gcc[IG_GCC_GPU_CFG_AHB] = IG_CBCR_ENABLE;
     c.off();
     CHECK(keep(c, k) && !k.known && back(c, k).wrong);          // off: not read at all, and nothing to bring back
     c.runs(), c.reset();

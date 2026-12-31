@@ -13,7 +13,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
-#define CHECK(what) do { if (!(what)) { printf("job_order_wait.cpp:%d: %s\n", __LINE__, #what); _Exit(1); } } while (0)
+#define CHECK(what) do { if (!(what)) { fprintf(stderr, "job_order_wait.cpp:%d: %s\n", __LINE__, #what); _Exit(1); } } while (0)
 
 // ---- what NativeAdrenoPublish.cpp has around it ----
 struct IOLock { std::mutex mutex; std::map<const void *, std::condition_variable> sleepers; std::mutex names; std::condition_variable &of(const void *e) { std::lock_guard l(names); return sleepers[e]; } };

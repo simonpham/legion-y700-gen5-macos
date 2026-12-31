@@ -1,0 +1,93 @@
+// tools/graphtest: the operations of MPSGraph (what Core ML, PyTorch and JAX use on the graphics chip), one graph each, to compare with another Mac's.
+//   clang++ -std=c++20 -O1 -fobjc-arc -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph graphtest.mm -o graphtest
+//   graphtest OUT [NAMEPART]         the results are compared with: mpstest compare A B [TOLERANCE]
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
+#include <cmath>
+#include <csetjmp>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <string>
+#include <vector>
+
+typedef MPSGraphTensor *T; typedef MPSGraph *G; typedef NSArray<NSNumber *> Shape;
+struct Case { std::string name; std::vector<float> v; };
+static std::vector<Case> all; static id<MTLDevice> dev; static id<MTLCommandQueue> queue; static const char *only = ""; static int refused; static uint32_t seed;
+static sigjmp_buf back; static volatile sig_atomic_t inside;   // Apple's library aborts the program for a kernel it does not get
+static void aborted(int) { if (inside) siglongjmp(back, 1); signal(SIGABRT, SIG_DFL); abort(); }
+static float rnd() { seed = seed * 1664525u + 1013904223u; return float(seed >> 12) / 1048576.0f; }
+static NSData *numbers(size_t n, MPSDataType t, float lo, float hi, uint32_t from) {
+    seed = from; if (t == MPSDataTypeInt32) { std::vector<int32_t> v(n); for (auto &x : v) x = int32_t(floorf(lo + rnd() * (hi - lo))); return [NSData dataWithBytes:v.data() length:n * 4]; }
+    std::vector<float> v(n); for (auto &x : v) x = lo + rnd() * (hi - lo); if (t == MPSDataTypeFloat32) return [NSData dataWithBytes:v.data() length:n * 4]; std::vector<__fp16> h(v.begin(), v.end()); return [NSData dataWithBytes:h.data() length:n * 2]; }
+struct In { Shape *shape; float lo = -1, hi = 1; bool whole = false; };
+// One graph: placeholders for the inputs, what MAKE does with them, and the result as floats; in floats and in halves.
+static void op(const char *name, std::vector<In> in, T (^make)(G, NSArray<T> *), bool halves = true) {
+    for (MPSDataType t : {MPSDataTypeFloat32, MPSDataTypeFloat16}) { if (t == MPSDataTypeFloat16 && !halves) continue; const std::string n = std::string(name) + (t == MPSDataTypeFloat32 ? ", floats" : ", halves"); if (!strstr(n.c_str(), only)) continue;
+        if (getenv("GRAPHTEST_NAMES")) fprintf(stderr, "%s\n", n.c_str());
+        if (sigsetjmp(back, 1)) { inside = 0; printf("ABORTED %s\n", n.c_str()); fflush(stdout); ++refused; queue = [dev newCommandQueue]; continue; } inside = 1;
+        @autoreleasepool { @try { G g = [MPSGraph new]; NSMutableArray<T> *ps = [NSMutableArray array]; NSMutableDictionary *feeds = [NSMutableDictionary dictionary]; MPSGraphDevice *gd = [MPSGraphDevice deviceWithMTLDevice:dev];
+            for (size_t i = 0; i < in.size(); ++i) { const MPSDataType it = in[i].whole ? MPSDataTypeInt32 : t; size_t c = 1; for (NSNumber *d in in[i].shape) c *= d.unsignedLongValue; T p = [g placeholderWithShape:in[i].shape dataType:it name:nil]; [ps addObject:p]; feeds[p] = [[MPSGraphTensorData alloc] initWithDevice:gd data:numbers(c, it, in[i].lo, in[i].hi, 100 + uint32_t(i) * 17) shape:in[i].shape dataType:it]; }
+            T r = make(g, ps); if (!r) { printf("refused %s\n", n.c_str()); ++refused; continue; } r = [g castTensor:r toType:MPSDataTypeFloat32 name:nil];
+            MPSGraphTensorData *o = [g runWithMTLCommandQueue:queue feeds:feeds targetTensors:@[r] targetOperations:nil][r]; size_t c = 1; for (NSNumber *d in o.shape) c *= d.unsignedLongValue; std::vector<float> v(c); [o.mpsndarray readBytes:v.data() strideBytes:nil]; all.push_back({n, v});
+        } @catch (NSException *x) { printf("refused %s: %s\n", n.c_str(), x.reason.UTF8String); ++refused; } } inside = 0; } }
+
+int main(int argc, char **argv) {
+    signal(SIGABRT, aborted);
+    @autoreleasepool {
+        if (argc < 2) { fprintf(stderr, "graphtest OUT [NAMEPART]\n"); return 2; } only = argc > 2 ? argv[2] : ""; dev = MTLCreateSystemDefaultDevice(); queue = [dev newCommandQueue]; Shape *s = @[@3, @37, @50];
+        // one number after the other
+#define ONE(NAME, CALL, LO, HI) op(NAME, {{s, LO, HI}}, ^T(G g, NSArray<T> *p) { return [g CALL##WithTensor:p[0] name:nil]; });
+        ONE("exp", exponent, -4, 4) ONE("exp2", exponentBase2, -4, 4) ONE("log", logarithm, 0.01, 8) ONE("log10", logarithmBase10, 0.01, 8) ONE("square root", squareRoot, 0, 9) ONE("sine", sin, -9, 9) ONE("cosine", cos, -9, 9) ONE("tangent", tan, -1.3, 1.3) ONE("sinh", sinh, -3, 3) ONE("cosh", cosh, -3, 3) ONE("tanh", tanh, -3, 3) ONE("arcsine", asin, -1, 1) ONE("arccosine", acos, -1, 1) ONE("arctangent", atan, -5, 5) ONE("asinh", asinh, -5, 5) ONE("acosh", acosh, 1, 9) ONE("atanh", atanh, -0.95, 0.95)
+        ONE("erf", erf, -3, 3) ONE("floor", floor, -5, 5) ONE("ceil", ceil, -5, 5) ONE("round", round, -5, 5) ONE("round to even", rint, -5, 5) ONE("sign", sign, -1, 1) ONE("absolute", absolute, -1, 1) ONE("square", square, -3, 3) ONE("negative", negative, -1, 1) ONE("relu", reLU, -1, 1) ONE("sigmoid", sigmoid, -6, 6)
+        op("one over", {{s, 0.2, 5}}, ^T(G g, NSArray<T> *p) { return [g reciprocalWithTensor:p[0] name:nil]; }); op("leaky relu", {{s}}, ^T(G g, NSArray<T> *p) { return [g leakyReLUWithTensor:p[0] alpha:0.1 name:nil]; });
+#define TWO(NAME, CALL, LO, HI) op(NAME, {{s, LO, HI}, {@[@37, @1], LO, HI}}, ^T(G g, NSArray<T> *p) { return [g CALL##WithPrimaryTensor:p[0] secondaryTensor:p[1] name:nil]; });
+        TWO("sum", addition, -1, 1) TWO("difference", subtraction, -1, 1) TWO("product", multiplication, -2, 2) TWO("quotient", division, 0.3, 4) TWO("power", power, 0.1, 3) TWO("rest of a division", modulo, 0.3, 4) TWO("least of two", minimum, -1, 1) TWO("most of two", maximum, -1, 1) TWO("atan2", atan2, -3, 3) TWO("less", lessThan, -1, 1) TWO("greater or equal", greaterThanOrEqualTo, -1, 1)
+        op("one of two", {{s}, {s}, {s}}, ^T(G g, NSArray<T> *p) { return [g selectWithPredicateTensor:[g greaterThanWithPrimaryTensor:p[0] secondaryTensor:p[1] name:nil] truePredicateTensor:p[1] falsePredicateTensor:p[2] name:nil]; }); op("clamped", {{s}}, ^T(G g, NSArray<T> *p) { return [g clampWithTensor:p[0] minValueTensor:[g constantWithScalar:-0.3 dataType:p[0].dataType] maxValueTensor:[g constantWithScalar:0.6 dataType:p[0].dataType] name:nil]; });
+        // over an axis
+        for (int a = 0; a < 3; ++a) { char n[60];
+#define AXIS(NAME, CALL) snprintf(n, sizeof n, NAME " along %d", a); op(n, {{s}}, ^T(G g, NSArray<T> *p) { return [g CALL##WithTensor:p[0] axis:a name:nil]; });
+            AXIS("summed", reductionSum) AXIS("most", reductionMaximum) AXIS("least", reductionMinimum) AXIS("place of the most", reductionArgMaximum) AXIS("place of the least", reductionArgMinimum) AXIS("softmax", softMax) AXIS("running sum", cumulativeSum) AXIS("running product", cumulativeProduct) AXIS("running most", cumulativeMaximum) snprintf(n, sizeof n, "turned round along %d", a); op(n, {{s}}, ^T(G g, NSArray<T> *p) { return [g reverseTensor:p[0] axes:@[@(a)] name:nil]; });
+            snprintf(n, sizeof n, "sorted along %d", a); op(n, {{s}}, ^T(G g, NSArray<T> *p) { return [g sortWithTensor:p[0] axis:a descending:a == 1 name:nil]; }); snprintf(n, sizeof n, "order along %d", a); op(n, {{s}}, ^T(G g, NSArray<T> *p) { return [g argSortWithTensor:p[0] axis:a name:nil]; });
+            snprintf(n, sizeof n, "gathered along %d", a); op(n, {{s}, {@[@9], 0, 3, true}}, ^T(G g, NSArray<T> *p) { return [g gatherWithUpdatesTensor:p[0] indicesTensor:p[1] axis:a batchDimensions:0 name:nil]; }); snprintf(n, sizeof n, "joined along %d", a); op(n, {{s}, {s}}, ^T(G g, NSArray<T> *p) { return [g concatTensor:p[0] withTensor:p[1] dimension:a name:nil]; });
+            snprintf(n, sizeof n, "a slice along %d", a); op(n, {{s}}, ^T(G g, NSArray<T> *p) { return [g sliceTensor:p[0] dimension:a start:1 length:2 name:nil]; }); }
+        op("mean of two axes", {{s}}, ^T(G g, NSArray<T> *p) { return [g meanOfTensor:p[0] axes:@[@1, @2] name:nil]; }); op("variance", {{s}}, ^T(G g, NSArray<T> *p) { return [g varianceOfTensor:p[0] axes:@[@2] name:nil]; }); op("the 5 largest", {{s}}, ^T(G g, NSArray<T> *p) { return [g topKWithSourceTensor:p[0] k:5 name:nil][0]; });
+        op("axes changed", {{s}}, ^T(G g, NSArray<T> *p) { return [g transposeTensor:p[0] dimension:0 withDimension:2 name:nil]; }); op("another shape", {{s}}, ^T(G g, NSArray<T> *p) { return [g reshapeTensor:[g transposeTensor:p[0] dimension:1 withDimension:2 name:nil] withShape:@[@25, @222] name:nil]; }); op("repeated", {{s}}, ^T(G g, NSArray<T> *p) { return [g tileTensor:p[0] withMultiplier:@[@2, @1, @3] name:nil]; });
+        op("padded", {{s}}, ^T(G g, NSArray<T> *p) { return [g padTensor:p[0] withPaddingMode:MPSGraphPaddingModeReflect leftPadding:@[@0, @3, @5] rightPadding:@[@0, @2, @7] constantValue:0 name:nil]; }); op("one hot", {{@[@40], 0, 12, true}}, ^T(G g, NSArray<T> *p) { return [g oneHotWithIndicesTensor:p[0] depth:12 name:nil]; }); op("lower triangle", {{@[@41, @41]}}, ^T(G g, NSArray<T> *p) { return [g bandPartWithTensor:p[0] numLower:-1 numUpper:0 name:nil]; });
+        op("scattered", {{@[@30, @20]}, {@[@30], 0, 40, true}}, ^T(G g, NSArray<T> *p) { return [g scatterWithUpdatesTensor:p[0] indicesTensor:p[1] shape:@[@40, @20] axis:0 mode:MPSGraphScatterModeAdd name:nil]; }); op("gathered along an axis", {{@[@30, @20]}, {@[@11, @20], 0, 30, true}}, ^T(G g, NSArray<T> *p) { return [g gatherAlongAxis:0 withUpdatesTensor:p[0] indicesTensor:p[1] name:nil]; });
+        // matrices
+        for (int n : {5, 32, 77, 256}) { const std::string q = std::to_string(n); op(("matrices, " + q).c_str(), {{@[@(n), @(n + 3)]}, {@[@(n + 3), @(n / 2 + 1)]}}, ^T(G g, NSArray<T> *p) { return [g matrixMultiplicationWithPrimaryTensor:p[0] secondaryTensor:p[1] name:nil]; }); op(("matrices, 4 at once, " + q).c_str(), {{@[@4, @(n), @(n)]}, {@[@4, @(n), @(n)]}}, ^T(G g, NSArray<T> *p) { return [g matrixMultiplicationWithPrimaryTensor:p[0] secondaryTensor:p[1] name:nil]; }); }
+        op("inverse", {{@[@24, @24]}}, ^T(G g, NSArray<T> *p) { float eye[24 * 24] = {}; for (int i = 0; i < 24; ++i) eye[i * 25] = 24; return [g inverseOfTensor:[g additionWithPrimaryTensor:p[0] secondaryTensor:[g constantWithData:[NSData dataWithBytes:eye length:sizeof eye] shape:@[@24, @24] dataType:MPSDataTypeFloat32] name:nil] name:nil]; }, false);
+        op("attention", {{@[@1, @4, @33, @16]}, {@[@1, @4, @33, @16]}, {@[@1, @4, @33, @16]}}, ^T(G g, NSArray<T> *p) { return [g scaledDotProductAttentionWithQueryTensor:p[0] keyTensor:p[1] valueTensor:p[2] maskTensor:nil scale:0.25 name:nil]; });
+        // networks
+        for (int k : {1, 3, 5}) for (int st : {1, 2}) for (int gr : {1, 4, 16}) { char n[80]; snprintf(n, sizeof n, "convolution %dx%d, step %d, %d groups", k, k, st, gr); op(n, {{@[@2, @16, @29, @31]}, {@[@32, @(16 / gr), @(k), @(k)]}}, ^T(G g, NSArray<T> *p) { return [g convolution2DWithSourceTensor:p[0] weightsTensor:p[1] descriptor:[MPSGraphConvolution2DOpDescriptor descriptorWithStrideInX:st strideInY:st dilationRateInX:1 dilationRateInY:1 groups:gr paddingStyle:MPSGraphPaddingStyleTF_SAME dataLayout:MPSGraphTensorNamedDataLayoutNCHW weightsLayout:MPSGraphTensorNamedDataLayoutOIHW] name:nil]; }); }
+        op("convolution upwards", {{@[@1, @8, @14, @15]}, {@[@8, @12, @3, @3]}}, ^T(G g, NSArray<T> *p) { return [g convolutionTranspose2DWithSourceTensor:p[0] weightsTensor:p[1] outputShape:@[@1, @12, @28, @30] descriptor:[MPSGraphConvolution2DOpDescriptor descriptorWithStrideInX:2 strideInY:2 dilationRateInX:1 dilationRateInY:1 groups:1 paddingStyle:MPSGraphPaddingStyleTF_SAME dataLayout:MPSGraphTensorNamedDataLayoutNCHW weightsLayout:MPSGraphTensorNamedDataLayoutOIHW] name:nil]; });
+        for (int k : {2, 3}) { MPSGraphPooling2DOpDescriptor *d = [MPSGraphPooling2DOpDescriptor descriptorWithKernelWidth:k kernelHeight:k strideInX:2 strideInY:2 paddingStyle:MPSGraphPaddingStyleTF_SAME dataLayout:MPSGraphTensorNamedDataLayoutNCHW]; op(k == 2 ? "pooling, most, 2" : "pooling, most, 3", {{@[@2, @6, @29, @31]}}, ^T(G g, NSArray<T> *p) { return [g maxPooling2DWithSourceTensor:p[0] descriptor:d name:nil]; }); op(k == 2 ? "pooling, mean, 2" : "pooling, mean, 3", {{@[@2, @6, @29, @31]}}, ^T(G g, NSArray<T> *p) { return [g avgPooling2DWithSourceTensor:p[0] descriptor:d name:nil]; }); }
+        op("normalized", {{@[@2, @6, @29, @31]}}, ^T(G g, NSArray<T> *p) { T m = [g meanOfTensor:p[0] axes:@[@0, @2, @3] name:nil], v = [g varianceOfTensor:p[0] axes:@[@0, @2, @3] name:nil]; return [g normalizationWithTensor:p[0] meanTensor:m varianceTensor:v gammaTensor:nil betaTensor:nil epsilon:1e-4 name:nil]; });
+        for (int mode = 0; mode < 2; ++mode) op(mode ? "resized, linear" : "resized, nearest", {{@[@1, @3, @20, @30]}}, ^T(G g, NSArray<T> *p) { return [g resizeTensor:p[0] size:@[@47, @41] mode:mode ? MPSGraphResizeBilinear : MPSGraphResizeNearest centerResult:YES alignCorners:NO layout:MPSGraphTensorNamedDataLayoutNCHW name:nil]; });
+        op("sampled at a grid", {{@[@1, @20, @30, @3]}, {@[@1, @17, @19, @2]}}, ^T(G g, NSArray<T> *p) { return [g sampleGridWithSourceTensor:p[0] coordinateTensor:p[1] layout:MPSGraphTensorNamedDataLayoutNHWC normalizeCoordinates:YES relativeCoordinates:NO alignCorners:NO paddingMode:MPSGraphPaddingModeZero samplingMode:MPSGraphResizeBilinear constantValue:0 name:nil]; });
+        for (int n : {16, 60, 128}) op(("fourier, " + std::to_string(n)).c_str(), {{@[@3, @(n)]}}, ^T(G g, NSArray<T> *p) { T c = [g realToHermiteanFFTWithTensor:p[0] axes:@[@1] descriptor:[MPSGraphFFTDescriptor descriptor] name:nil]; return [g concatTensor:[g realPartOfTensor:c name:nil] withTensor:[g imaginaryPartOfTensor:c name:nil] dimension:0 name:nil]; }, false);
+        op("lstm", {{@[@7, @2, @8]}, {@[@24, @6]}, {@[@24, @8]}}, ^T(G g, NSArray<T> *p) { MPSGraphLSTMDescriptor *d = [MPSGraphLSTMDescriptor descriptor]; return [g LSTMWithSourceTensor:p[0] recurrentWeight:[g sliceTensor:p[1] dimension:0 start:0 length:24 name:nil] inputWeight:p[2] bias:nil initState:nil initCell:nil descriptor:d name:nil][0]; }, false);
+        op("random numbers", {{@[@4]}}, ^T(G g, NSArray<T> *p) { return [g additionWithPrimaryTensor:[g randomUniformTensorWithShape:@[@64, @33] seed:42 name:nil] secondaryTensor:[g reductionSumWithTensor:[g multiplicationWithPrimaryTensor:p[0] secondaryTensor:[g constantWithScalar:0 dataType:MPSDataTypeFloat32] name:nil] axis:0 name:nil] name:nil]; }, false);
+
+        // compressed weights, as language models have them: whole numbers of 8 or 4 bits, a scale for each row or for each 32 of a row
+        for (int bits : {8, 4}) for (int rows : {1, 7}) for (int groups : {0, 1}) for (int turned : {0, 1}) { const int in = 128, out = 96; char n[90]; snprintf(n, sizeof n, "weights of %d bits, %d rows, %s%s", bits, rows, groups ? "a scale for each 32" : "a scale for each row", turned ? ", turned" : "");
+            op(n, {{@[@(rows), @(in)]}}, ^T(G g, NSArray<T> *p) { const size_t c = size_t(in) * out; seed = 77; std::vector<uint8_t> w(c * bits / 8); for (auto &x : w) x = uint8_t(rnd() * 256); const int per = groups ? in / 32 : 1; std::vector<__fp16> sc(out * per); for (auto &x : sc) x = 0.01f + rnd() * 0.02f; const MPSDataType wt = bits == 8 ? MPSDataTypeInt8 : MPSDataTypeInt4;
+                T wT = [g constantWithData:[NSData dataWithBytes:w.data() length:w.size()] shape:@[@(out), @(in)] dataType:wt], sT = [g castTensor:[g constantWithData:[NSData dataWithBytes:sc.data() length:sc.size() * 2] shape:@[@(out), @(per)] dataType:MPSDataTypeFloat16] toType:p[0].dataType name:nil];
+                T f = [g dequantizeTensor:wT scaleTensor:sT dataType:p[0].dataType name:nil]; return turned ? [g matrixMultiplicationWithPrimaryTensor:f secondaryTensor:[g transposeTensor:p[0] dimension:0 withDimension:1 name:nil] name:nil] : [g matrixMultiplicationWithPrimaryTensor:p[0] secondaryTensor:[g transposeTensor:f dimension:0 withDimension:1 name:nil] name:nil]; }); }
+        // in bfloat, which has no placeholder here: cast there and back
+        op("matrices in bfloat", {{@[@77, @80]}, {@[@80, @33]}}, ^T(G g, NSArray<T> *p) { return [g matrixMultiplicationWithPrimaryTensor:[g castTensor:p[0] toType:MPSDataTypeBFloat16 name:nil] secondaryTensor:[g castTensor:p[1] toType:MPSDataTypeBFloat16 name:nil] name:nil]; });
+        op("attention in bfloat", {{@[@1, @4, @33, @16]}, {@[@1, @4, @33, @16]}}, ^T(G g, NSArray<T> *p) { T a = [g castTensor:p[0] toType:MPSDataTypeBFloat16 name:nil], b = [g castTensor:p[1] toType:MPSDataTypeBFloat16 name:nil]; return [g scaledDotProductAttentionWithQueryTensor:a keyTensor:b valueTensor:b maskTensor:nil scale:0.25 name:nil]; });
+        op("softmax in bfloat", {{s}}, ^T(G g, NSArray<T> *p) { return [g softMaxWithTensor:[g castTensor:p[0] toType:MPSDataTypeBFloat16 name:nil] axis:2 name:nil]; });
+        // what training needs
+        for (int k : {1, 3}) { MPSGraphConvolution2DOpDescriptor *d = [MPSGraphConvolution2DOpDescriptor descriptorWithStrideInX:1 strideInY:1 dilationRateInX:1 dilationRateInY:1 groups:1 paddingStyle:MPSGraphPaddingStyleTF_SAME dataLayout:MPSGraphTensorNamedDataLayoutNCHW weightsLayout:MPSGraphTensorNamedDataLayoutOIHW]; const std::string q = std::to_string(k) + "x" + std::to_string(k);
+            op(("gradient of a convolution's weights, " + q).c_str(), {{@[@2, @32, @29, @31]}, {@[@2, @16, @29, @31]}}, ^T(G g, NSArray<T> *p) { return [g convolution2DWeightsGradientWithIncomingGradientTensor:p[0] sourceTensor:p[1] outputShape:@[@32, @16, @(k), @(k)] forwardConvolutionDescriptor:d name:nil]; });
+            op(("gradient of a convolution's input, " + q).c_str(), {{@[@2, @32, @29, @31]}, {@[@32, @16, @(k), @(k)]}}, ^T(G g, NSArray<T> *p) { return [g convolution2DDataGradientWithIncomingGradientTensor:p[0] weightsTensor:p[1] outputShape:@[@2, @16, @29, @31] forwardConvolutionDescriptor:d name:nil]; }); }
+        op("cross entropy", {{@[@12, @40]}, {@[@12, @40], 0, 1}}, ^T(G g, NSArray<T> *p) { return [g softMaxCrossEntropyWithSourceTensor:p[0] labelsTensor:p[1] axis:1 reductionType:MPSGraphLossReductionTypeNone name:nil]; });
+
+        FILE *f = fopen(argv[1], "wb"); if (!f) { perror(argv[1]); return 1; } for (const Case &c : all) { const uint32_t n = uint32_t(c.name.size()), m = uint32_t(c.v.size()); fwrite(&n, 4, 1, f); fwrite(c.name.data(), 1, n, f); fwrite(&m, 4, 1, f); fwrite(c.v.data(), 4, m, f); } fclose(f);
+        printf("%s: %zu results, %d refused\n", dev.name.UTF8String, all.size(), refused); return 0;
+    }
+}

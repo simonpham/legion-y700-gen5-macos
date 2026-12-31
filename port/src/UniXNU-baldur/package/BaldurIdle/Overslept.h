@@ -46,4 +46,23 @@ template <class Board, unsigned N> unsigned lookAfter(Board &board, Incident (&t
     return found;
 }
 
+// The firmware's rule for who takes a cluster or the chip along may only change while no core is in one of its states. The caller has forbidden retention; whoever
+// had read the old rule is in its wait a moment later, and is called out of it. By a thread. Board: now(), pause() about a millisecond, nap(core), call(core).
+// Returns the cores that did not come out within so many pauses, a bit each.
+template <class Board> uint32_t stillIn(Board &board, unsigned cores, unsigned pauses)
+{
+    uint32_t left = (1u << cores) - 1;
+    board.pause();
+    const uint64_t since = board.now();
+    for (;; board.pause()) {
+        for (unsigned n = 0; n < cores; ++n) {
+            if (!(left >> n & 1)) continue;
+            const uint64_t began = board.nap(n).since;
+            if (!began || began > since) left &= ~(1u << n);
+            else board.call(n);
+        }
+        if (!left || !pauses--) return left;
+    }
+}
+
 }  // namespace baldur_idle

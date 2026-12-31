@@ -20,6 +20,7 @@ extern volatile uint32_t baldur_gpu_hang_rule;              // BaldurGpuHang.inc
 extern volatile uint32_t baldur_gpu_order;                  // BaldurJobOrder.inc
 extern volatile uint32_t baldur_surface_lock;               // BaldurSurfaceWrites.inc
 extern int baldur_surface_lock_text(char *out, uint32_t bytes);
+extern uint32_t baldur_gpu_dark_woken(void);                // IcelandGpuPower.cpp, DarkRest.h
 void baldur_gpu_order_set(uint32_t on);
 int baldur_gpu_order_text(char *out, uint32_t bytes);
 }
@@ -57,7 +58,7 @@ int hangSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
 {
     int changed;
     uint32_t wanted;
-    const int error = baldur_switch::number(oid, request, baldur_gpu_hang_rule, BGH_MODE_OLD, BGH_MODE_BUSY, &wanted, &changed, BGH_MODE_BUSY - BGH_MODE_OLD);
+    const int error = baldur_switch::number(oid, request, baldur_gpu_hang_rule, BGH_MODE_OLD, BGH_MODE_STILL, &wanted, &changed, 1u << 1);
     if (!error && changed) __atomic_store_n(&baldur_gpu_hang_rule, wanted, __ATOMIC_RELAXED);
     return error;
 }
@@ -67,7 +68,8 @@ int clockSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
     baldur_gpu_clock::Live live = {};
     baldur_gpu_clock_now(&live);
     char text[256];
-    const int length = baldur_gpu_clock::tell(live, text, sizeof text, snprintf);
+    int length = baldur_gpu_clock::tell(live, text, sizeof text, snprintf);
+    if (length < int(sizeof text)) length += snprintf(text + length, sizeof text - size_t(length), "; %u times woken by a job on a dark panel", baldur_gpu_dark_woken());
     return SYSCTL_OUT(request, text, size_t(length < int(sizeof text) ? length : int(sizeof text) - 1) + 1);
 }
 
@@ -120,8 +122,9 @@ void baldur_gpu_clock_start()
     baldur_switch::publish(gTurnOid, "baldur_gpu_turn", turnSysctl, "Who turns the pictures: 1 the GPU, with baldur-gpu-turn on the boot line, 0 the processors",
                            baldur_switch::Who::Root);
     uint32_t rule = 0;
-    if (PE_parse_boot_argn("baldur-gpuhang-mode", &rule, sizeof rule) && rule == BGH_MODE_BUSY) baldur_gpu_hang_rule = rule;
-    baldur_switch::publish(gHangOid, "baldur_gpu_hang_rule", hangSysctl, "When a job of the GPU counts as hung: 0 after 0.5 to 1.5 s, 2 after 10 s while the GPU works",
+    if (PE_parse_boot_argn("baldur-gpuhang-mode", &rule, sizeof rule) && (rule == BGH_MODE_BUSY || rule == BGH_MODE_STILL)) baldur_gpu_hang_rule = rule;
+    baldur_switch::publish(gHangOid, "baldur_gpu_hang_rule", hangSysctl, "When a job of the GPU counts as hung: 0 after 0.5 to 1.5 s, 2 after 10 s while the GPU works, "
+                           "3 as 2 but after 2 s in which nothing runs in it",
                            baldur_switch::Who::Screen);
     uint32_t order = 0;
     if (PE_parse_boot_argn("baldur-gpu-order", &order, sizeof order) && order <= 2) baldur_gpu_order_set(order);

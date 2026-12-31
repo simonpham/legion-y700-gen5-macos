@@ -1,0 +1,301 @@
+baldur: a strip starts again only in strips, and lines without samples are one pixel thin
+
+Compared with an Apple M1 Pro in 1208 cases of drawing (tools/statetest):
+- Index 0xFFFF (0xFFFFFFFF) starts a new strip. The chip did that in lists of points, lines and triangles, too, where Metal takes the number for a vertex like
+  any other. A mesh of exactly 65536 vertices lost its last one, and every triangle after it was put together from the wrong three. One function reads the rule now
+  for both ways to draw with indices, read_prim_restart().
+- Lines were always drawn as rectangles. Without samples that covers two pixels on some steps: of 6150 pixels in 41 pictures of lines 1505 were drawn by one of the
+  two chips only, and 762 belonged to another line. Now the chip's thin lines are used without samples (as Mesa's OpenGL driver does), and all are the same.
+
+Test: tools/nm-tests/drawing.sh, mode "raster" (with one and with four samples); tools/statetest on the tablet.
+
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -675,12 +675,14 @@
+ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
+                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
+                                    uint32_t fallback_cull_mode, bool fallback_front_cw,
+-                                   uint32_t raster = 0u);
++                                   uint32_t raster = 0u, uint32_t samples = 1u);
+ // Half the width of a line, from the encoder's word (NM_RASTER_*).
+ inline float raster_line_half_width(uint32_t raster) {
+     const uint32_t eighths = (raster & NM_RASTER_LINE_WIDTH_MASK) >> NM_RASTER_LINE_WIDTH_SHIFT;
+     return eighths != 0u ? static_cast<float>(eighths) / 16.0f : 0.5f;
+ }
++// A line is one pixel per step without samples, and a rectangle around it with them (which without them covers two pixels on some steps).
++inline a5xx_line_mode raster_line_mode(uint32_t samples) { return samples > 1u ? RECTANGULAR : BRESENHAM; }
+ NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a);
+ NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_w, uint32_t render_h,
+                                               uint32_t reset_mask = NM_DYN_RESET_ALL);
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -975,6 +975,26 @@
+     return NM_FMT_RGBA32_UINT; // ASTC blocks are 16 bytes
+ }
+ 
++// Where an indexed draw starts a new strip. Metal does that at 0xFFFF or 0xFFFFFFFF, and an Apple chip only where primitives hang
++// together: in lists of points, lines and triangles the number is a vertex like any other. A mesh of 65536 vertices uses it, and a
++// restart there would lose that vertex and put every triangle after it together from the wrong three.
++struct PrimRestart {
++    bool on = false;
++    uint32_t index = 0u;
++};
++NmEmitStatus read_prim_restart(uint32_t prim_type, bool is_u32, const uint8_t *payload, uint32_t bytes, PrimRestart &out) {
++    uint32_t words[2]{};   // NM_PRIM_RESTART_FLAG_*, an index of the program's own
++    if (bytes > 0u) {
++        if (bytes < sizeof(words)) return NM_EMIT_ERR_INVALID_ARGUMENT;
++        std::memcpy(words, payload, sizeof(words));
++    }
++    const bool list = prim_type == NM_PRIM_POINT_LIST || prim_type == NM_PRIM_LINE_LIST || prim_type == NM_PRIM_TRIANGLE_LIST;
++    const uint32_t all_ones = is_u32 ? 0xFFFFFFFFu : 0xFFFFu;
++    out.on = !list && (words[0] & NM_PRIM_RESTART_FLAG_DISABLE) == 0u;
++    if (out.on) out.index = (words[0] & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u ? words[1] & all_ones : all_ones;
++    return NM_EMIT_OK;
++}
++
+ // The format a copy takes a pixel for: the bits have to arrive, not the colour. Mesa's copy_format (tu_clear_blit.cc):
+ // - SNORM as UNORM: -128 and -127 are both -1.0, and the 2D engine writes -127 for both (the same with 16 bits).
+ // - RGB9E5 as a 32 bit number: one colour can be written in several ways, and the 2D engine would choose its own.
+@@ -1408,6 +1428,7 @@
+         bool gfx_bindless_dirty = false;
+         bool last_pr_valid = false;
+         uint32_t raster = 0u;                 // the encoder's rasterizer settings of the last bind (NM_RASTER_*)
++        uint32_t raster_samples = 1u;         // and that pipeline's samples
+         bool last_pr_en = false;
+         uint32_t last_pr_idx = 0u;
+         // Framebuffer-fetch SB6_FS_TEX placement. The SP_UPDATE_CNTL(.fs_state = 1) written by
+@@ -1940,6 +1961,7 @@
+                 // The corner that gives a flat primitive its values shares its register with the restart index, which the draws write.
+                 if (((pstate.raster ^ rp_pl.fill_mode) & NM_RASTER_PROVOKING_LAST) != 0u) pstate.last_pr_valid = false;
+                 pstate.raster = rp_pl.fill_mode;
++                pstate.raster_samples = rp_pl.sample_count;
+                 pstate.pipe_has_a2c_or_sample_shading = pipe_has_a2c_or_ss;
+                 pstate.pipe_base_late_z = pipe_base_lz;
+                 if (t_prof.armed && !pstate.binning_only) {
+@@ -2190,7 +2212,7 @@
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+                 rs = emit_depth_bias_state(dst_writer, bias, slope, clamp, clip_clamp, db_flags,
+-                                           pstate.cull_mode, pstate.front_cw, pstate.raster);
++                                           pstate.cull_mode, pstate.front_cw, pstate.raster, pstate.raster_samples);
+                 if (rs == NM_EMIT_OK) {
+                     pstate.last_dbias_valid = true;
+                     pstate.last_dbias_a0 = c.inline_args[0];
+@@ -2465,17 +2487,10 @@
+                 const int32_t voff = static_cast<int32_t>(c.inline_args[3] & 0xFFFFFFFFu);
+                 const uint32_t binst = static_cast<uint32_t>(c.inline_args[3] >> 32);
+                 const uint64_t idx_bytes = c.inline_args[4];
+-                bool pr_enable = true;
+-                bool pr_has_custom = false;
+-                uint32_t pr_custom_idx = 0u;
+-                if (c.payload_bytes > 0u) {
+-                    if (c.payload_bytes < 8u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+-                    uint32_t pr_words[2]{};
+-                    std::memcpy(pr_words, batch_bytes + hdr.payload_offset + c.payload_offset, 8u);
+-                    pr_enable = (pr_words[0] & NM_PRIM_RESTART_FLAG_DISABLE) == 0u;
+-                    pr_has_custom = (pr_words[0] & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u;
+-                    pr_custom_idx = pr_words[1];
+-                }
++                PrimRestart pr{};
++                rs = read_prim_restart(prim_type, idx_type == NM_INDEX_TYPE_UINT32,
++                                       batch_bytes + hdr.payload_offset + c.payload_offset, c.payload_bytes, pr);
++                if (rs != NM_EMIT_OK) return rs;
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+                     rs = dst_writer.ensure_budget(46u + oq_dw + fbd_draw_dwords(pstate, record_only), n_new_bo, n_rel,
+@@ -2499,23 +2514,17 @@
+                     rs = ensure_oq_open_for_draw(dst_writer);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+-                const bool is_u32 = (idx_type == NM_INDEX_TYPE_UINT32);
+-                const uint32_t eff_pr_idx = pr_enable
+-                    ? (pr_has_custom
+-                           ? (is_u32 ? pr_custom_idx : (pr_custom_idx & 0xFFFFu))
+-                           : (is_u32 ? 0xFFFFFFFFu : 0xFFFFu))
+-                    : 0u;
+                 const bool emit_pr = !pstate.last_pr_valid ||
+-                                     pstate.last_pr_en != pr_enable ||
+-                                     (pr_enable && pstate.last_pr_idx != eff_pr_idx);
++                                     pstate.last_pr_en != pr.on ||
++                                     (pr.on && pstate.last_pr_idx != pr.index);
+                 pstate.last_pr_valid = true;
+-                pstate.last_pr_en = pr_enable;
+-                if (pr_enable) pstate.last_pr_idx = eff_pr_idx;
++                pstate.last_pr_en = pr.on;
++                if (pr.on) pstate.last_pr_idx = pr.index;
+                 return profiled_draw(icount, inst_cnt, false, [&]() {
+                     return emit_draw_indexed_primitives(dst_writer, prim_type, idx_va, idx_type,
+                                                         icount, inst_cnt, voff, binst, idx_bytes,
+                                                         pstate.vs_dp_offset, pstate.vs_dp_dwords,
+-                                                        pr_enable, pr_has_custom, pr_custom_idx, emit_pr,
++                                                        pr.on, true, pr.index, emit_pr,
+                                                 (pstate.raster & NM_RASTER_PROVOKING_LAST) != 0u);
+                 });
+             }
+@@ -2568,17 +2577,10 @@
+                 const uint32_t max_indices = static_cast<uint32_t>(c.inline_args[3] & 0xFFFFFFFFu);
+                 const uint32_t draw_count = static_cast<uint32_t>(c.inline_args[3] >> 32);
+                 const uint32_t stride = static_cast<uint32_t>(c.inline_args[4] & 0xFFFFFFFFu);
+-                bool pr_enable = true;
+-                bool pr_has_custom = false;
+-                uint32_t pr_custom_idx = 0u;
+-                if (c.payload_bytes > 0u) {
+-                    if (c.payload_bytes < 8u) return NM_EMIT_ERR_INVALID_ARGUMENT;
+-                    uint32_t pr_words[2]{};
+-                    std::memcpy(pr_words, batch_bytes + hdr.payload_offset + c.payload_offset, 8u);
+-                    pr_enable = (pr_words[0] & NM_PRIM_RESTART_FLAG_DISABLE) == 0u;
+-                    pr_has_custom = (pr_words[0] & NM_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u;
+-                    pr_custom_idx = pr_words[1];
+-                }
++                PrimRestart pr{};
++                rs = read_prim_restart(prim_type, idx_type == NM_INDEX_TYPE_UINT32,
++                                       batch_bytes + hdr.payload_offset + c.payload_offset, c.payload_bytes, pr);
++                if (rs != NM_EMIT_OK) return rs;
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+                     rs = dst_writer.ensure_budget(38u + oq_dw + fbd_draw_dwords(pstate, record_only), n_new_bo, n_rel,
+@@ -2605,22 +2607,16 @@
+                 const uint32_t dst_off = pstate.vs_dp_dwords > 0u ? pstate.vs_dp_offset : 0u;
+                 const bool need_wfm = !pstate.indirect_wfm_done;
+                 pstate.indirect_wfm_done = true;
+-                const bool is_u32 = (idx_type == NM_INDEX_TYPE_UINT32);
+-                const uint32_t eff_pr_idx = pr_enable
+-                    ? (pr_has_custom
+-                           ? (is_u32 ? pr_custom_idx : (pr_custom_idx & 0xFFFFu))
+-                           : (is_u32 ? 0xFFFFFFFFu : 0xFFFFu))
+-                    : 0u;
+                 const bool emit_pr = !pstate.last_pr_valid ||
+-                                     pstate.last_pr_en != pr_enable ||
+-                                     (pr_enable && pstate.last_pr_idx != eff_pr_idx);
++                                     pstate.last_pr_en != pr.on ||
++                                     (pr.on && pstate.last_pr_idx != pr.index);
+                 pstate.last_pr_valid = true;
+-                pstate.last_pr_en = pr_enable;
+-                if (pr_enable) pstate.last_pr_idx = eff_pr_idx;
++                pstate.last_pr_en = pr.on;
++                if (pr.on) pstate.last_pr_idx = pr.index;
+                 return profiled_draw(0u, 0u, true, [&]() {
+                     return emit_draw_indexed_primitives_indirect(
+                         dst_writer, prim_type, idx_va, idx_type, max_indices, indirect_va, draw_count, stride, dst_off,
+-                        pr_enable, pr_has_custom, pr_custom_idx, need_wfm, emit_pr,
++                        pr.on, true, pr.index, need_wfm, emit_pr,
+                                                 (pstate.raster & NM_RASTER_PROVOKING_LAST) != 0u);
+                 });
+             }
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2907,7 +2907,7 @@
+         .cull_back = (pl.cull_mode == NM_CULL_BACK),
+         .front_cw = (pl.front_facing_cw != 0),
+         .linehalfwidth = raster_line_half_width(pl.fill_mode),
+-        .line_mode = RECTANGULAR,
++        .line_mode = raster_line_mode(pl.sample_count),
+     );
+     const auto gras_pt_mm = GRAS_SU_POINT_MINMAX(NM_PM4_CHIP, .min = 0.0625f, .max = 4092.0f);
+     const auto gras_pt_sz = GRAS_SU_POINT_SIZE(NM_PM4_CHIP, .gras_su_point_size = 1.0f);
+@@ -3920,7 +3920,7 @@
+ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
+                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
+                                    uint32_t fallback_cull_mode, bool fallback_front_cw,
+-                                   uint32_t raster) {
++                                   uint32_t raster, uint32_t samples) {
+     const bool poly_en = (flags & NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN) != 0u;
+     const bool has_cull = (flags & NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE) != 0u;
+     const uint32_t eff_cull = has_cull
+@@ -3940,7 +3940,7 @@
+         .front_cw = eff_front_cw,
+         .linehalfwidth = raster_line_half_width(raster),
+         .poly_offset = poly_en,
+-        .line_mode = RECTANGULAR,
++        .line_mode = raster_line_mode(samples),
+     );
+ 
+     // Golden A740 Turnip emits all polygon offset / GRAS_SU_CNTL / GRAS_CL_CNTL via PKT4 (never CRB).
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -606,11 +606,12 @@
+ std::vector<std::pair<uint32_t, uint32_t>> reg_writes(const std::vector<uint32_t> &words);
+ 
+ // The encoder's word for the rasterizer (NM_RASTER_*) and a pipeline's sample mask, draw by draw as the chip gets them: which corner colours a flat primitive shares
+-// its register with the restart index, which only the draws write, and the width of lines shares one with the depth bias.
+-void test_raster_word() {
++// its register with the restart index, which only the draws write, and the width of lines shares one with the depth bias. Lines are one pixel per step without samples,
++// and rectangles with them, also after a depth bias.
++void test_raster_word(uint32_t samples) {
+     struct Step {
+         uint32_t raster, left_out;   // of the pipeline bound before the draw
+-        int kind;                    // 0 plain, 1 by index with restart, 2 by index without; 8 more: a depth bias is set after the bind
++        int kind;                    // 0 plain, 1 by index with restart, 2 by index without, 3 a list of triangles by index, 4 a line strip by index; 8 more: a depth bias is set after the bind
+         uint32_t cntl, fill, half_width, mask;
+     };
+     const Step steps[] = {
+@@ -621,12 +622,14 @@
+         {NM_RASTER_FILL_LINES | (40u << NM_RASTER_LINE_WIDTH_SHIFT), 0u, 0, 0u, POLYMODE6_LINES, 10u, 0xFFFFu},     // lines five pixels wide
+         {NM_RASTER_FILL_LINES | (40u << NM_RASTER_LINE_WIDTH_SHIFT), 0u, 8, 0u, POLYMODE6_LINES, 10u, 0xFFFFu},     // and still so with a depth bias
+         {0u, 0xAu, 1, 1u, POLYMODE6_TRIANGLES, 2u, 0xFFF5u},
++        {0u, 0u, 3, 0u, POLYMODE6_TRIANGLES, 2u, 0xFFFFu},     // in a list 0xFFFF is a vertex like any other
++        {0u, 0u, 4, 1u, POLYMODE6_TRIANGLES, 2u, 0xFFFFu},
+         {0u, 0u, 0, 0u, POLYMODE6_TRIANGLES, 2u, 0xFFFFu},
+     };
+     constexpr uint32_t W = 512u, H = 512u;
+     constexpr uint64_t kIndexVa = 0x0000000132000000ULL;
+     std::vector<NmResourceDescriptor> ress = {
+-        make_res(1, NM_RES_TEXTURE_2D, kColorVa, static_cast<uint64_t>(W) * 4u * H, NM_FMT_BGRA8_UNORM, W, H, W * 4u),
++        make_res(1, NM_RES_TEXTURE_2D, kColorVa, static_cast<uint64_t>(W) * 4u * H * samples, NM_FMT_BGRA8_UNORM, W, H, W * 4u * samples),
+         make_res(2, NM_RES_SHADER_BINARY, kVsVa, 4096),
+         make_res(3, NM_RES_SHADER_BINARY, kFsVa, 4096),
+         make_res(6, NM_RES_BUFFER, kIndexVa, 4096),
+@@ -641,15 +644,16 @@
+     NmRenderPassBeginPayload rp{};
+     rp.render_mode = NM_RENDER_MODE_SYSMEM;
+     rp.color_count = 1;
+-    rp.sample_count = 1;
++    rp.sample_count = samples;
++    rp.colors[0].sample_count = samples;
+     rp.render_width = W;
+     rp.render_height = H;
+     rp.colors[0].va = kColorVa;
+     rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+     rp.colors[0].width = W;
+     rp.colors[0].height = H;
+-    rp.colors[0].stride_bytes = W * 4u;
+-    rp.colors[0].array_pitch_bytes = static_cast<uint64_t>(W) * 4u * H;
++    rp.colors[0].stride_bytes = W * 4u * samples;
++    rp.colors[0].array_pitch_bytes = static_cast<uint64_t>(W) * 4u * H * samples;
+     rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+     rp.colors[0].layout = NM_LAYOUT_LINEAR;
+     rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
+@@ -676,6 +680,7 @@
+     for (const Step &k : steps) {
+         Pipe p = blend_pipe();
+         p.pl.fill_mode = k.raster;
++        p.pl.sample_count = samples;
+         p.ext2.reserved1 = k.left_out;
+         const uint32_t off = push(&p.pl, sizeof(p.pl));
+         push(&p.mrt, sizeof(p.mrt));
+@@ -710,7 +715,7 @@
+             d.resource_start = 3;
+             d.resource_count = 1;
+             d.inline_args[0] = kIndexVa;
+-            d.inline_args[1] = NM_PRIM_TRIANGLE_STRIP | (static_cast<uint64_t>(NM_INDEX_TYPE_UINT16) << 32);
++            d.inline_args[1] = ((k.kind & 7) == 3 ? NM_PRIM_TRIANGLE_LIST : (k.kind & 7) == 4 ? NM_PRIM_LINE_STRIP : NM_PRIM_TRIANGLE_STRIP) | (static_cast<uint64_t>(NM_INDEX_TYPE_UINT16) << 32);
+             d.inline_args[2] = 4ULL | (1ULL << 32);
+             d.inline_args[4] = 4096ULL;
+             if ((k.kind & 7) == 2) {
+@@ -748,6 +753,7 @@
+                       k.cntl);
+                 CHECK((now[0x930eu] & 3u) == k.fill, "draw %zu: fill mode %u, want %u", seen, now[0x930eu] & 3u, k.fill);
+                 CHECK(((now[0x8209u] >> 3) & 0xFFu) == k.half_width, "draw %zu: half a line is %u quarters, want %u", seen, (now[0x8209u] >> 3) & 0xFFu, k.half_width);
++                CHECK(((now[0x8209u] >> 13) & 1u) == (samples > 1u ? 1u : 0u), "draw %zu with %u samples: lines are %s", seen, samples, (now[0x8209u] >> 13) & 1u ? "rectangles" : "thin");
+                 CHECK((now[0x8865u] >> 16) == k.mask, "draw %zu: sample mask 0x%x, want 0x%x", seen, now[0x8865u] >> 16, k.mask);
+             }
+             ++seen;
+@@ -5666,7 +5672,7 @@
+         return 0;
+     }
+     if (std::strcmp(argv[1], "raster") == 0) {
+-        test_raster_word();
++        { test_raster_word(1u); test_raster_word(4u); }
+         if (g_fail) {
+             std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
+             return 1;

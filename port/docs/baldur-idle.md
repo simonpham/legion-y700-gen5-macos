@@ -35,7 +35,7 @@ links without them.
 | `baldur-cpuidle-lit=<us>` | longest wake-up on a lit panel (500) |
 | `baldur-cpuidle-touch=<ms>` | only WFI for so long after a touch (1000) |
 | `baldur-cpuidle-ab=<s>` | level 1 and the wanted level in turns, each with the battery's power in the log (at least 20; use 60 or more) |
-| `baldur-gpuidle=1` | panel dark for 2 s: the GPU at its lowest clock without a memory vote (`iceland_gpu_sleep`, which nobody calls today) |
+| `baldur-gpuidle=1` | panel dark for 2 s: a GPU without work rests at its lowest clock without a memory vote (`iceland_gpu_sleep`). A job ends the rest before it runs, and a quarter of a second without work brings it back (`package/adreno840/DarkRest.h`; `sysctl debug.baldur_gpu_clock` counts them). **Never let a job run without that vote:** a game started on a dark panel stopped the tablet within 12 s, the sound processor first, then Wi-Fi, then everything (30 December 2026) |
 | `baldur-sleep=0` or absent | nothing; macOS stays forbidden to sleep |
 | `baldur-sleep=1` | the board alone, only with `-test` or `-dark`: all cores stand still, macOS and its drivers are not told |
 | `baldur-sleep=2` / `3` | macOS may sleep; its cores wait in WFI / in retention |
@@ -45,7 +45,8 @@ links without them.
 | `baldur-sleep-deep=1` | needs `baldur-cpuidle`. The firmware is told that the system coordinates the cores; in a sleep the last core then asks for the chip's own deepest state (SS3): at level 1 from the fifth sleep of a test on, with `baldur-sleep-line=1`, at level 3 always. Not run yet |
 | `baldur-sleep-weigh=1` | level 1 in a test, best with `baldur-sleep-max=40`: the tablet runs on its battery for as long as the test takes, cable or not, and the battery's own charge counter is read before and after each sleep, and around the same time awake with the screen dark. The log ends with what each kind took: `weighed: ...` On 29 December, eight sleeps of 41 s: awake and dark 994 mW, asleep in retention about 1,400 (three sleeps, one of them odd), **in the chip's deepest state 380 mW** (four sleeps, 170 s; one step of the battery's counter is 95 mW there). That image still timed the sleeps by the clock that stands still, so its own lines are wrong |
 | `baldur-sleep-lists=1` | needs `baldur-sleep-deep`. The power controller's sleeping and waking lists carry our bus requests, unchanged; `=2` to `=4`: once that is proven, more and more of them go while asleep, at 4 the main supply's last ones (docs/baldur-sleep.md) |
-| `baldur-sleep-storage=1`, `=2` | needs `baldur-sleep-deep`. While all cores stand still the storage's link and clocks rest; `=2`: its power domains too |
+| `baldur-sleep-storage=1`, `=2`, `=3` | needs `baldur-sleep-deep`. While all cores stand still the storage's link and clocks rest; `=2`: its power domains too; `=3`: and the crystal's clock for its PHY |
+| `baldur-sleep-votes=<1 to 15>` | needs `baldur-sleep-lists=4`. The last core takes back clock votes of whoever rests: 1 the serial blocks', 2 the radio's link's, 4 the graphics block's, 8 the boot program's (docs/baldur-sleep.md); live `debug.baldur_sleep_votes` |
 | `armcpu-idle-latency-us=<n>` | how long a core needs to leave idle, told to the kernel when the cores are registered; `sysctl debug.baldur_idle_latency` (kernel patch 0141) changes it while macOS runs, 0 to 200. **Without it every short delay of a driver sleeps**: `IODelay(1)` sets a timer, switches the thread out and wakes a core again, because XNU spins only through a delay shorter than this. On 29 December the touch driver, which waits for its bus that way, was woken 3,591 times a second. The other side of it: an idle core's timer is set earlier by as much, and the rest is waited out awake |
 | no word needed | `sysctl debug.baldur_woke`: which interrupt lines ended the waits of all cores, as line:times. The first look starts the counting; before it nothing is counted |
 | no word needed | `sysctl debug.baldur_wakers` (kernel patch 0140): the same by name, a line each: `t` threads that an interrupt made run (`program/thread`; a nameless one of the kernel: `+` the function it goes on with, or `@` the places it was called from), `c` functions a timer's thread was called for, `d` functions of drivers' timers, with their addresses in the kernel file |
@@ -98,14 +99,16 @@ No longer missing: the GPU loses its power in the dark ("GPU sleep" in [baldur-g
 Until 2026-12-23 `BaldurPower` held both clusters at the highest level that temperature and battery allowed, also with the cores 90 % idle: 2.9 and
 3.9 GHz, and a resting chip of 60 C and more. `BaldurPower/LoadPolicy.h` (host test `BaldurPower/tests/load_policy.cpp`) now chooses the level 50 times a
 second from the busiest core of each cluster, with the idle times this package counts (so `baldur-cpuidle` must be 1 or more): up at once, down after
-100 ms of less. A finger within the last second holds 78 % of the top level, 30 pictures a second or more hold 58 %. The temperature rules stay above it.
+100 ms of less. A finger within the last second holds 78 % of the top level, 30 pictures a second or more hold 58 %. The temperature rules stay above it:
+`BaldurPower/HeatLimit.h` (host test `tests/heat_limit.cpp`) alone knows at which temperature a cluster gives levels back, 93 °C in the processors, 42 and 44.5 °C
+in the battery.
 
 | argument | meaning |
 |---|---|
 | `baldur-cpu-load=0`, `1`, `2` | the highest level allowed, the same and count, by the work. `sysctl debug.baldur_cpu_load` changes it while macOS runs |
 | `baldur-cpu-ab=<s>` | by the work and at the limit in turns; a line `BALDUR Load:` for each turn with clocks, temperatures and the battery's power |
 | `baldur-cpu-boost=1`, sysctl `debug.baldur_cpu_boost` | while a finger is on the glass (last second) or pictures keep coming (from the first picture after a pause of 100 ms, `baldur_cpu_moved` from the display driver), both clusters take the highest level the temperature allows and the memory its top rung. `sysctl debug.baldur_cpu_boost` changes it. An experiment after round 67 (docs/performance.md): the clocks held high all the time took the small late pictures away; this does the same only while something moves |
-| `baldur-cpu-chase=1`, sysctl `debug.baldur_cpu_chase` | higher clocks for as long as they make more pictures (`PictureChase.h`): while pictures come more slowly than the panel could show them, the highest clock is tried for half a second; if it helps, down again step by step for as long as they stay as many; if not, the next try waits twice as long (1 s to 64 s). The everyday setting since 2026-12-30: a real game went from 72 to 96 pictures a second at a graphics clock of 902 MHz, at 826 MHz from 70 to 88, for the same power (8.8 and 8.6 W). With a film of 60 pictures it tries, finds nothing and rests; a scrolling page never asks for it. 0 off, 2 to 6: its steps 1 to 5 (45, 58, 72, 86, 100 % of the top) for as long as pictures come, for measuring. `debug.baldur_cpu_pictures` says what it does |
+| `baldur-cpu-chase=1`, sysctl `debug.baldur_cpu_chase` | higher clocks for as long as they make more pictures (`PictureChase.h`): while pictures come more slowly than the panel could show them, the highest clock is tried for half a second; if it helps, down again step by step for as long as they stay as many; if not, the next try waits twice as long (1 s to 64 s). The everyday setting since 2026-12-30: a real game went from 72 to 96 pictures a second at a graphics clock of 902 MHz, at 826 MHz from 70 to 88, for the same power (8.8 and 8.6 W). With a film of 60 pictures it tries, finds nothing and rests; a scrolling page never asks for it. 0 off, 2 to 6: its steps 1 to 5 (45, 58, 72, 86, 100 % of the top) for as long as pictures come, for measuring. **It stands back while the heat holds the clocks down**, that is from a battery of 44.5 °C on until it is below 43.5 °C (at 42 °C the clocks lose their top fifth, and a game keeps its help below that), and when the processors had to give back as much as a warm battery takes (22 %) until they have it again; then it waits 4 s, and twice as long each time its own clocks made them hot again. On 30 December it had kept 45 % of the clocks for the App Store's animations with the battery over 44 °C. A game loses its extra pictures there too. The steps 2 to 6 do not stand back. `debug.baldur_cpu_pictures` says what it does, and at the end why it stands back |
 | `baldur-cpu-floors=<n>`, sysctl `debug.baldur_cpu_floors` | the clock levels kept however little there is to do, in percent of the top: 0 (default) dark 20, a finger 78, pictures coming 58, still 30; 1: 20 / 50 / 30 / 15, and the memory's rungs 2 and 1 instead of 4 and 3; 2: hardly any (level 1, no memory floor): the clocks follow the work alone. Build 95; measured by lab mode 1750 (the idle desktop's power) |
 | `iceland-gpu-burst-busy=<percent>` | the GPU does the same: moving pictures raise its clock only when it is that busy, or after a finger |
 
@@ -201,7 +204,8 @@ live `debug.baldur_panelsleep`, says how deep it goes two seconds after the ligh
 | 3 | + the controller's own clocks. The board's default | 2,076 mW |
 | 4 | + both transmitters (DSI PHYs) and the clock generator in them (`PanelSenders.h`) | nothing measurable on 28 December, with the memory still at 3.2 GHz (`baldur-memory-clock.md`); off |
 | 5 | + the display's two clock generators, and less voltage for it (`PanelSource.h`, `PanelPower.h`) | the same; off |
-| 6 | + the display's way to the memory, the bus `MM0`: small instead of what the boot program asks for (`PanelPower.h`) | not measured yet, off |
+| 6 | + the display's way to the memory, the bus `MM0`: small instead of what the boot program asks for (`PanelPower.h`) | in daily use |
+| 7 | + the display's whole power domain (`PanelDomain.h`) | not on the tablet yet, off |
 
 The tablet's own device tree rates a transmitter at 98 mA on the 0.88 V supply while it is on and 0.1 mA while it is off, and says that this panel may lose it
 (`qcom,panel-allow-phy-poweroff`). In Android's dark clock list both generators are off. The transmitter forgets everything, so its registers are read once, before the
@@ -213,6 +217,16 @@ nothing at all there; 56 keeps the registers, and logic still runs at it from th
 counts (`BaldurQcom/Sm8750MmVotes.h`), so the cameras and the video core get theirs in the dark as well. All requests of all drivers to the power controller now take
 turns (`BaldurQcom/RpmhTurn.h`): USB, Wi-Fi and the display had shared its request slots without asking each other. If a supply or a generator does not answer on the
 way up, no clock of the controller is started, and it is tried again every two seconds.
+
+Depth 7 is what Android, Linux and yzddmr6's port do in the dark: all three have the display's power domain (`MDSS` GDSC) off, and all three come back from a sleep in which
+the main supply `cx` goes off. We do not, and we do not come back. Whether the one is the reason for the other is what this depth is for. With the domain goes everything
+the controller, the links' hosts, the port to the memory and the transmitters were set to. So before it, while the controller's clock still runs, about 4,600 words are read:
+the blocks of Linux's own snapshot (`dpu_kms_mdp_snapshot`), and only those that the panel's path names, because this chip has a second domain for a second half of the
+controller. Then the port to the memory is halted (VBIF), the bus clocks stop, and the domain is told to collapse. On the way up the domain comes first, then the
+controller's clock, then every word is compared: a setting that differs is written again and announced for the next picture, a state is left alone, and a word that this driver
+does not know is named in the log (`the display's power was off: … unknown ones differ`). A colour curve or a gamut lives in tables that cannot be read like words: with one
+switched on the domain stays on. If the port does not stop or the domain does not go off, the panel sleeps at depth 6; if it does not come on, nothing behind it is touched and
+it is asked again.
 
 ### Waking up: the picture is not everything
 
@@ -299,3 +313,13 @@ its timer. Not known: whether the ring was lost, was taken and never ended, or t
 So the cores look after each other (`Overslept.h`): four times a second one that has just woken compares the others' timers with the clock. A core more than 100 ms
 late is written down with the state of its timer line in the interrupt controller, and called. The log says "core N SLEEPS PAST ITS TIMER" with that state, and "core N woke ... ms after
 its timer ... by line L after C calls" once it is back. If a call brings it back, macOS goes on.
+
+31 December 2026: twice more, both times core 5 again, at about 60 s after the start, and it stayed in retention for good: over 1,300 calls in eight minutes brought nothing. The control processor's
+own counters (`debug.baldur_depth`) had one single retention for it since the start, the others tens of thousands. Core 4 did it once and answered the third call. All of these starts had PSCI in OS-initiated
+mode (`baldur-sleep-deep=1`), which only the chip's deepest state needs. Linux on this tablet lost cores in retention for good too, as long as its ordinary idling could ask for the system's
+state (joonhoekim, patch 0106). So the mode changes only around a sleep that goes that deep, while no core is in a state of the firmware's (`baldur_idle_coordinate`, `stillIn` in `Overslept.h`), and back
+afterwards. Whether that was the cause, many starts have to show.
+
+The way back is refused: `the firmware does not take the cores' coordination back: -3` after every deep sleep (DENIED). That is the standard: SET_SUSPEND_MODE goes back to the platform's
+coordination only when all other cores are off (Trusted Firmware: `psci_set_suspend_mode`), and ours only rest. So the firmware leads from the start until the first deep sleep, and from then
+on the system does. If a core is ever lost after a sleep, the seven others have to be switched off (CPU_OFF) before the switch back.

@@ -40,6 +40,31 @@ int qcom_cmd_db_find(const uint8_t *db, size_t bytes, const char *name, QcomRpmh
     return QcomRpmhMissing;
 }
 
+/* A bus's aux data: u32 unit, u16 width, u8 domain, u8 reserved. */
+int qcom_cmd_db_bus_domains(const uint8_t *db, size_t bytes, uint8_t domains[QCOM_RPMH_BUSES])
+{
+    if (!db || !domains) return QcomRpmhArgument;
+    for (unsigned n = 0; n < QCOM_RPMH_BUSES; ++n) domains[n] = QCOM_RPMH_NO_DOMAIN;
+    if (bytes < 144 || le32(db + 4) != QCOM_CMD_DB_MAGIC) return QcomRpmhNoDb;
+    unsigned found = 0;
+    for (unsigned s = 0; s < 8; ++s) {
+        const uint8_t *slave = db + 8 + 16 * s;
+        if (!le16(slave)) break;
+        const size_t heads = 144u + le16(slave + 2), data = 144u + le16(slave + 4), count = le16(slave + 6);
+        if (!fits(heads, count * 24, bytes)) return QcomRpmhCorrupt;
+        for (size_t e = 0; e < count; ++e) {
+            const uint8_t *entry = db + heads + 24 * e;
+            const uint32_t address = le32(entry + 16), number = (address & 0xffff) / 4;
+            const size_t at = data + le16(entry + 22);
+            if ((address >> 16 & 7) != 5 || address & 3 || number >= QCOM_RPMH_BUSES || le16(entry + 20) < 7) continue;
+            if (!fits(at, 7, bytes)) return QcomRpmhCorrupt;
+            domains[number] = db[at + 6];
+            ++found;
+        }
+    }
+    return found ? QcomRpmhOk : QcomRpmhMissing;
+}
+
 int qcom_rpmh_level_index(const QcomRpmhResource *r, uint32_t level, uint32_t *index)
 {
     if (!r->level_count) return QcomRpmhNoLevel;
@@ -58,11 +83,10 @@ QcomRscLayout qcom_rsc_layout(uint32_t drv_id)
 
 /* A slot belongs to one sender at a time, but two slots may be at work at once: a line is claimed by its address, and never given back. */
 static struct {uint32_t address, value, state;} asked[QCOM_RPMH_ASKED];    /* state: 1 asked, 2 acknowledged */
-static struct {uint32_t line[4], count;} under_way[3];                     /* of the slots for the running state */
+static struct {uint32_t line[4], count;} under_way[QCOM_RPMH_SLOTS];
 
 static void remember(unsigned tcs, const uint32_t *addresses, const uint32_t *values, unsigned count)
 {
-    if (tcs >= 3) return;
     under_way[tcs].count = 0;
     for (unsigned c = 0; c < count; ++c)
         for (unsigned i = 0; i < QCOM_RPMH_ASKED; ++i) {
@@ -93,10 +117,10 @@ unsigned qcom_rpmh_asked(QcomRpmhAsked *out, unsigned capacity)
 #define CONTROL_ACTIVE_MODE (1u << 16)
 #define CONTROL_TRIGGER (1u << 24)
 
-unsigned qcom_rpmh_active_request(const QcomRscLayout *l, unsigned tcs, const uint32_t *addresses, const uint32_t *values, unsigned count,
-                                  QcomRpmhWrite *w, unsigned capacity)
+unsigned qcom_rpmh_passing_request(const QcomRscLayout *l, unsigned tcs, const uint32_t *addresses, const uint32_t *values, unsigned count,
+                                   QcomRpmhWrite *w, unsigned capacity)
 {
-    if (!count || count > 4 || capacity < 3 * count + 6) return 0;
+    if (tcs >= QCOM_RPMH_SLOTS || !count || count > 4 || capacity < 3 * count + 6) return 0;
     const uint32_t base = l->tcs_stride * tcs;
     unsigned n = 0;
     /* The control register is cleared before the TCS is reprogrammed, then set to active mode and only after that triggered. */
@@ -113,20 +137,31 @@ unsigned qcom_rpmh_active_request(const QcomRscLayout *l, unsigned tcs, const ui
     w[n++] = (QcomRpmhWrite){base + l->cmd_enable, mask};
     w[n++] = (QcomRpmhWrite){base + l->control, CONTROL_ACTIVE_MODE};
     w[n++] = (QcomRpmhWrite){base + l->control, CONTROL_ACTIVE_MODE | CONTROL_TRIGGER};
-    remember(tcs, addresses, values, count);
     return n;
+}
+
+unsigned qcom_rpmh_active_request(const QcomRscLayout *l, unsigned tcs, const uint32_t *addresses, const uint32_t *values, unsigned count,
+                                  QcomRpmhWrite *w, unsigned capacity)
+{
+    const unsigned n = qcom_rpmh_passing_request(l, tcs, addresses, values, count, w, capacity);
+    if (n) remember(tcs, addresses, values, count);
+    return n;
+}
+
+void qcom_rpmh_answered(unsigned tcs)
+{
+    if (tcs >= QCOM_RPMH_SLOTS) return;
+    for (unsigned c = 0; c < under_way[tcs].count; ++c) __atomic_store_n(&asked[under_way[tcs].line[c]].state, 2u, __ATOMIC_RELEASE);
+    under_way[tcs].count = 0;
 }
 
 unsigned qcom_rpmh_finish(const QcomRscLayout *l, unsigned tcs, QcomRpmhWrite *w, unsigned capacity)
 {
-    if (capacity < 3) return 0;
+    if (tcs >= QCOM_RPMH_SLOTS || capacity < 3) return 0;
     const uint32_t base = l->tcs_stride * tcs;
     w[0] = (QcomRpmhWrite){l->irq_clear, 1u << tcs};
     w[1] = (QcomRpmhWrite){base + l->control, 0};
     w[2] = (QcomRpmhWrite){base + l->cmd_enable, 0};
-    if (tcs < 3) {
-        for (unsigned c = 0; c < under_way[tcs].count; ++c) __atomic_store_n(&asked[under_way[tcs].line[c]].state, 2u, __ATOMIC_RELEASE);
-        under_way[tcs].count = 0;
-    }
+    qcom_rpmh_answered(tcs);
     return 3;
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The graphics block over a sleep in which the chip's main supply goes. Its core is off and its controller stopped by then (BaldurGpuPower.h, slumber); what is
-// left are its clock controller and its address unit, and both hang on that supply. The last core notes them before the sleep and, back again, looks whether they
-// still know it. If not, it writes them again, before any thread can use the graphics block: a stream that nobody translates any more would let the block read
+// left are its clock controller and its address unit, and both hang on that supply. The last core notes them, switches the block's clocks and its domain off
+// (ig_switch_off, IcelandGpuBoard.h) and, back again, on (wake below) and looks whether they still know their settings. If not, it writes them again, before any thread can use the graphics block: a stream that nobody translates any more would let the block read
 // and write physical memory at whatever address a program had asked for.
 //
 // Everything else is new at each start after a slumber anyway: the controller's program, the core's registers, the ring.

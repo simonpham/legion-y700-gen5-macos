@@ -163,7 +163,7 @@ Test 40 with level 2: the hang was noticed after 1.4 s and the GPU ran again 22 
 
 ### What counts as a hang
 
-`baldur-gpuhang-mode=2` on the boot line, the everyday setting since 2026-12-30; `sysctl -w debug.baldur_gpu_hang_rule=0` goes back in a running system. Code:
+`baldur-gpuhang-mode=2` on the boot line, the everyday setting since 2026-12-30; `sysctl -w debug.baldur_gpu_hang_rule=0` goes back in a running system, `=3` tries the third. Code:
 `package/adreno840/BaldurGpuHang.h`, taken over from the port author's 074ea44 (the idea is counhopig's). Tried with `tools/killtest` (in the notes): computations of 5 and
 9 s finish, which rule 0 threw away after 1.4 s; one of 14 s is stopped after 10,146 ms, and the desktop goes on.
 
@@ -171,6 +171,7 @@ Test 40 with level 2: the hang was noticed after 1.4 s and the GPU ran again 22 
 |---|---|---|
 | 0 | the command processor stands at the same place for 0.5 to 1.5 s, however busy the rest of the GPU is | that one job is lost |
 | 2 | 10 s have gone while the GPU works, or 0.5 s in which nothing works | the waiting jobs of the same queue are lost too, so that the next one cannot take another 10 s |
+| 3 | as 2, and also 2 s in which the GPU says that it works and nothing runs in it. Off: the tablet has to prove it first | as 2 |
 
 Why: on 2026-12-27 (m3-log14, 1074 s) a page with WebGL in Chrome was stopped by rule 0. The status word, 0x00ec2405, says that the slices, where pixels
 are shaded, and the second level cache were at work, with no geometry left to do and no fault. That fits a long shader as well as an endless one; the log
@@ -182,9 +183,27 @@ could not tell. The second address in that log, 0x0020108000000a06, was read fro
 The price of rule 2: the desktop stands still for up to 10 s when a job really never ends. A drawing that hung the chip (patches/nm213/0071) showed the same status word as a
 long shader the whole time, so the word alone cannot tell them apart.
 
+Rule 3 asks the chip's performance counters (`package/adreno840/GpuProgress.h`): instructions of vertex, pixel and compute programs, arithmetic, reads of the second level cache,
+tiles that are filled, pixels that are copied. A chip that works moves at least one of them from one look to the next. When none has moved in four looks in a row, 500 ms apart, and
+the command processor stands too, it is a hang. Qualcomm did the same for its chips before the A6xx, every 200 ms, and one look was enough. Counters that cannot be read, or that did not
+run while jobs finished, decide nothing, and rule 3 is rule 2 then.
+
+Rule 2 reads them as well, for the log only. Both of its lines, `... hangs: ...` and `... finished after more than ...`, end with what they did:
+
+`its counters ran in 9 of 9 looks: compute 81234567 arithmetic 912345678; the chip's own detector is silent`, or
+
+`its counters stood still in all of 20 looks; rule 3 says hung after 2003 ms; the chip's own detector says hung`
+
+The detector is a part of the chip that counts clocks in which nothing moves; Linux restarts the chip when it speaks up, this driver only writes it down.
+
+What proves rule 3, in a running system: `killtest 5 0` and `killtest 9 0` (honest long jobs) must end with counters that ran and without "rule 3 says hung"; `edgetest` with
+`NATIVE_METAL_UNBOUND_MRT=0` in its environment hangs the chip for real and must end with counters that stood still and "rule 3 says hung after" about 2000 ms. Then
+`sysctl -w debug.baldur_gpu_hang_rule=3` and the same once more: the long jobs finish, the hang is over after about 2 s. No line of everyday use may have both "finished" and
+"rule 3 says hung": that would be an honest job that rule 3 throws away.
+
 At each hang the log now has the process, its queue and, for the first three of a start, the words of both command lists up to the place where the
 command processor stands. `python3 -I tools/read-gpu-hang.py logs/m3-logN/*/msgbuf.txt` shows them by name. Tests: `adreno840/gpu_hang_rule`,
-`gpu_hang_driver` (the patched driver on a model of the GPU), `gpu_recover`.
+`gpu_progress` (the counters), `gpu_hang_driver` (the patched driver on a model of the GPU), `gpu_recover`.
 
 ## Whose job comes next
 
@@ -224,6 +243,13 @@ the word did nothing here). `tools/check-words.py` tells which boot words of the
 `sysctl -n debug.baldur_gpu_long` lists the eight jobs that held the GPU longest since the start and the newest sixteen over 8 ms: when, how long, the time from
 the program's call to the end, fence, parts and bytes of the command stream, clock level, and the program. UniXNU's driver always kept these rows; only a crash
 record showed them. The fence is the one in the Metal driver's own reports, so a long job can be looked up there.
+
+**What a program is told (`GPUStartTime`, `GPUEndTime`).** With `gpu-timeline=1` the ring has the chip's clock written before and after every job, the end one by
+the event that comes when the work is done (`RB_DONE_TS`): a plain register copy came before that. `package/adreno840/JobTimes.h` knows how far the chip's clock is
+from the processor's, from two things that are always true: no job begins before it was given, none ends after its end was seen. Each job narrows it down (to
+within 6 us in the test); when the block was off and its clock began anew, so does this. The last 1024 jobs are kept, and a program can ask for its own
+(call 65, answered without the driver's lock). The Metal driver asks when a command buffer is done (patch 0108). Without the boot word, or with a kernel that
+does not know the call, the two times are the processor's as before.
 
 **Activity Monitor shows it too** (menu Window, GPU History; columns "% GPU" and "GPU Time"). It asks `SafeEjectGPU.framework`, and that reads the registry: the
 accelerator's `PerformanceStatistics` ("Device Utilization %") and, on every program's connection, `IOUserClientCreator` and `AppUsage` with `accumulatedGPUTime` in

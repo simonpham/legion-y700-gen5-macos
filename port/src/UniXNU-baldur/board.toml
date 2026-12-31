@@ -412,16 +412,14 @@ kernel_args = [
   "baldur-gop-sample=1",
   # The loader takes exactly owned_memory_size (payload.adt below).
   "window-auto=0",
-  # The Metal driver: argument buffers of tier 2, and the waits between steps that use pointers (patches/nm213/0056); real samples (0069);
-  # a program gets no more command buffers at a time than its queue has (0067); hidden parts skipped early with several samples, too (0070);
-  # a job goes into the kernel without the lock that a program's other threads need.
-  "nm-argbuf=1", "nm-msaa=1", "nm-queue-limit=1", "nm-msaa-lrz=1", "nm-unlocked-submit=1",
+  # The Metal driver needs no word here: what has passed on the tablet is its default (patches/nm213/0090), and nm-argbuf=0, nm-msaa=0, nm-msaa-lrz=0,
+  # nm-queue-limit=0, nm-unlocked-submit=0 or nm-par=0 takes one of them back. This line may have 1000 characters.
 ]
 
 # The second boot argument line (patches/xnu-12377/0112): only the board's own kernel drivers read it. The line above is almost full
 # (1000 bytes) and is the only one user space sees (kern.bootargs, which NMAdrenoMetal's nm-* switches come from).
 # baldur-gpu=2: start the Adreno 840 and hand it to Metal once its self test passed, else the CPU draws (1: self test only; 0: off).
-# baldur-gpu-order=2: programs' jobs wait their turn, the desktop's do not. baldur-surface-lock=1: IOSurfaceLock waits for the GPU. baldur-gpuhang-mode=2: a job may take 10 s while the chip works.
+# baldur-gpu-order=2: programs' jobs wait their turn, the desktop's do not. baldur-surface-lock=1: IOSurfaceLock waits for the GPU. baldur-gpuhang-mode=2: a job may take 10 s while the chip works (3: 2 s when its counters stand still, not proven yet).
 # baldur-sgx=1: the graphics chip where Unreal Engine looks for it. baldur-gl=1: OpenGL on the graphics chip. baldur-video-enc=1: the video chip encodes, too.
 # baldur-shots=<s>: pictures of the panel every so often for tools/pull-lab.py; baldur-lab=<s>: restart (into Android) after that time.
 # baldur-return=<s>: restart into Android then unless the desktop came up: for images nobody has seen run, when nobody can hold the power key.

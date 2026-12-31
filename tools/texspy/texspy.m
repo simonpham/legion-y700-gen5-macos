@@ -3,11 +3,14 @@
 // gap between two (CAMetalLayer's nextDrawable; a program without that layer, as Flutter's, waits until scheduled once a picture), then a line for each kind with calls, ms for one, MB a second
 // TEXSPY_THREADS=1: also the threads that work, with their priorities and the cores they were seen on, and the last 48 gaps in ms.
 // TEXSPY_TRACE=1: a timeline of 120 ms: hand-ins, waits, and when the graphics chip worked on each job.
+// TEXSPY_BEAT=1: when in the display's beat the pictures are hung into the window, and how many of them macOS never shows because the next one came too soon.
 // TEXSPY_BONJOUR=1: DNSServiceProcessResult returns at once while there is no reply yet (a game whose Bonjour plugin waits for it on the main thread stands still until
 // somebody has answered macOS's question about the local network; the permission itself stays as it is).
-// Build: clang -dynamiclib -O1 -fobjc-arc -arch arm64 -arch arm64e -mmacosx-version-min=12.0 -framework Foundation -framework Metal texspy.m -o texspy.dylib
+// Build: clang -dynamiclib -O1 -fobjc-arc -arch arm64 -arch arm64e -mmacosx-version-min=14.0 -framework Foundation -framework Metal -framework QuartzCore -framework IOSurface texspy.m -o texspy.dylib
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #include <dns_sd.h>
 #include <os/lock.h>
@@ -101,6 +104,7 @@ static id newBuffer(id self, SEL sel, NSUInteger length, MTLResourceOptions o)
 static double gGaps[48]; static unsigned gGapAt;
 static double gLast, gGap; static unsigned gPictures; static bool gLayer;
 static void picture(double at) { os_unfair_lock_lock(&gLock); if (gLast > 0) { gGaps[gGapAt++ % 48] = at - gLast; if (at - gLast > gGap) gGap = at - gLast; } gLast = at; ++gPictures; os_unfair_lock_unlock(&gLock); }
+@interface NSObject (TexspyScreen) - (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)selector; + (id)mainScreen; @end
 static id (*gDrawable)(id, SEL);
 static id drawable(id self, SEL sel) { const double from = now(); id d = gDrawable(self, sel); const double at = now(); gLayer = true; note(@"nextDrawable", at - from, 0); picture(at); return d; }
 static void (*gCommit)(id, SEL);
@@ -116,6 +120,31 @@ static void commit(id self, SEL sel)
 }
 static void (*gScheduled)(id, SEL); static void scheduled(id self, SEL sel) { const double from = now(); gScheduled(self, sel); seen(); const double at = now(); trace("waitUntilScheduled", from, at - from, [objc_getAssociatedObject(self, &gJob) longValue]); note(@"waitUntilScheduled", at - from, 0); if (!gLayer) picture(at); }
 static void (*gContents)(id, SEL, id); static void contents(id self, SEL sel, id what) { const double from = now(); gContents(self, sel, what); trace("layer gets a picture", from, now() - from, 0); }
+// TEXSPY_BEAT=1: when in the display's beat a program hangs a finished picture into its window (layer.contents, as Flutter does). macOS picks the windows up once a beat; of
+// two pictures that came before it the first is never seen. The beat goes from one target of a display link to the next one.
+static bool gBeats; static double gHung[4096]; static struct { const void *layer; unsigned w, h; } gHungOn[4096]; static unsigned gHungAt; static double gTarget, gBeat;
+static void (*gBeatContents)(id, SEL, id);
+static void beatContents(id self, SEL sel, id contents)
+{
+    gBeatContents(self, sel, contents);
+    if (contents && CFGetTypeID((__bridge CFTypeRef)contents) == IOSurfaceGetTypeID() && IOSurfaceGetWidth((__bridge IOSurfaceRef)contents) > 1000) { os_unfair_lock_lock(&gLock); if (gHungAt < 4096) { gHungOn[gHungAt].layer = (__bridge void *)self; gHungOn[gHungAt].w = (unsigned)IOSurfaceGetWidth((__bridge IOSurfaceRef)contents); gHungOn[gHungAt].h = (unsigned)IOSurfaceGetHeight((__bridge IOSurfaceRef)contents); gHung[gHungAt++] = now(); } os_unfair_lock_unlock(&gLock); }
+}
+@interface TexspyBeat : NSObject @end
+@implementation TexspyBeat
+- (void)tick:(CADisplayLink *)link { os_unfair_lock_lock(&gLock); gTarget = link.targetTimestamp * 1e3; gBeat = link.duration * 1e3; os_unfair_lock_unlock(&gLock); }
+@end
+static void tellBeat(void)
+{
+    static double at[4096]; static __typeof(gHungOn) on; os_unfair_lock_lock(&gLock); const unsigned n = gHungAt; memcpy(at, gHung, n * sizeof *at); memcpy(on, gHungOn, sizeof on); gHungAt = 0; const double target = gTarget, beat = gBeat; os_unfair_lock_unlock(&gLock);
+    if (!n || !beat) return;
+    unsigned tenth[10] = {0}, twice[10] = {0};                   // twice[p]: how many are never seen if macOS picks up at p tenths of the beat
+    for (unsigned i = 0; i < n; ++i) { double part = fmod((at[i] - target) / beat, 1); if (part < 0) ++part; ++tenth[(int)(part * 10) % 10]; }
+    for (unsigned c = 0; c < 10; ++c) for (unsigned i = 1; i < n; ++i) if (floor((at[i] - target) / beat - c / 10.0) == floor((at[i - 1] - target) / beat - c / 10.0)) ++twice[c];
+    fprintf(gOut, "  %u pictures hung in, beat %.2f ms; tenths of the beat:", n, beat); for (unsigned i = 0; i < 10; ++i) fprintf(gOut, " %u", tenth[i]);
+    fprintf(gOut, "; never seen if picked up at .0 to .9:"); for (unsigned i = 0; i < 10; ++i) fprintf(gOut, " %u", twice[i]); fputc('\n', gOut);
+    const void *known[8] = {0}; fprintf(gOut, "  one after the other, layer:beat:"); for (unsigned i = 0; i < n && i < 60; ++i) { unsigned k = 0; while (k < 7 && known[k] && known[k] != on[i].layer) ++k; if (!known[k]) { known[k] = on[i].layer; fprintf(gOut, " (%c is %ux%u)", 'a' + k, on[i].w, on[i].h); }
+        fprintf(gOut, " %c%.2f", 'a' + k, (at[i] - at[0]) / beat); } fputc('\n', gOut);
+}
 static void tell(void)
 {
     static double since; const double at = now();
@@ -127,6 +156,7 @@ static void tell(void)
     fprintf(gOut, "%.1f frames/s, longest gap %.1f ms\n", since > 0 ? pictures * 1000 / (at - since) : pictures / 5.0, gap);
     if (getenv("TEXSPY_THREADS")) { if (since > 0) threads(at - since); fprintf(gOut, "  gaps:"); for (unsigned i = 0; i < 48; ++i) fprintf(gOut, " %.0f", gGaps[(gGapAt + i) % 48]); fputc('\n', gOut); }
     if (gTracing) tellTrace(at);
+    if (gBeats) tellBeat();
     since = at;
     NSUInteger n = 0; for (NSString *k in kinds) { NSArray *a = seen[k]; if (++n > 24) break;
         fprintf(gOut, "%7.1f ms  %5.0f calls  %6.3f ms each, %6.2f at most  %7.1f MB/s  %s\n", [a[1] doubleValue], [a[0] doubleValue], [a[1] doubleValue] / [a[0] doubleValue], [a[3] doubleValue], [a[2] doubleValue] / 5e6, k.UTF8String); }
@@ -138,6 +168,12 @@ __attribute__((constructor)) static void begin(void)
     @autoreleasepool {
         gTracing = getenv("TEXSPY_TRACE") != NULL;
         if (gTracing && objc_getClass("CALayer")) take(objc_getClass("CALayer"), sel_registerName("setContents:"), (IMP)contents, (IMP *)&gContents);
+        gBeats = getenv("TEXSPY_BEAT") != NULL;
+        if (gBeats && objc_getClass("CALayer")) {
+            take(objc_getClass("CALayer"), sel_registerName("setContents:"), (IMP)beatContents, (IMP *)&gBeatContents);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ static TexspyBeat *b; b = [TexspyBeat new]; CADisplayLink *l = [[(id)objc_getClass("NSScreen") mainScreen] displayLinkWithTarget:b selector:@selector(tick:)];
+                [l addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes]; });
+        }
         const char *path = getenv("TEXSPY_OUT"); gOut = path ? fopen(path, "w") : NULL; if (!gOut) gOut = stderr;
         gSeen = [NSMutableDictionary dictionary]; Class layer = NSClassFromString(@"CAMetalLayer"); if (layer) take(layer, @selector(nextDrawable), (IMP)drawable, (IMP *)&gDrawable);
         id<MTLDevice> d = MTLCreateSystemDefaultDevice(); if (!d) return;

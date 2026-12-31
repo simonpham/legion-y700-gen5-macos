@@ -2,6 +2,7 @@
 #pragma once
 // Register windows and time. Every wait ends. tests/dp_model.cpp replaces the functions below with a model of the hardware.
 // (The pattern is package/BaldurUsb/BaldurUsbIo.h's.)
+#include "../BaldurQcom/PlainIo.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -35,14 +36,9 @@ uintptr_t dp_map(uint64_t pa, uint32_t bytes)       // for the life of the syste
     return map ? static_cast<uintptr_t>(map->getVirtualAddress()) : 0;
 }
 
-inline uint32_t ld32(uintptr_t at)
-{
-    uint32_t value;
-    __asm__ volatile("ldr %w0, [%1]" : "=r"(value) : "r"(at) : "memory");
-    return value;
-}
+inline uint32_t ld32(uintptr_t at) {return baldur_io::load32(at);}
 
-inline void st32(uintptr_t at, uint32_t value) {__asm__ volatile("str %w0, [%1]\n dsb sy" : : "r"(value), "r"(at) : "memory");}
+inline void st32(uintptr_t at, uint32_t value) {baldur_io::store32(at, value);}
 
 void dp_pause(uint32_t us)
 {

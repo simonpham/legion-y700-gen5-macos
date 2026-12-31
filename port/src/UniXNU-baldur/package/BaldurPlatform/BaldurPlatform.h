@@ -2,6 +2,7 @@
 // The platform power functions of BALDUR (Lenovo Legion Y700 Gen 5, TB323FU, SM8850P) under macOS 27.3. Shared by the files of this
 // package only; the symbols other drivers may use are the extern "C" ones at the end.
 #pragma once
+#include "../BaldurQcom/PlainIo.h"
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -51,12 +52,8 @@ struct BaldurPlatformWindow {
         va = nullptr;
         OSSafeReleaseNULL(map);
     }
-    uint32_t rd(uint64_t at) const { return *reinterpret_cast<volatile uint32_t *>(va + at); }
-    void wr(uint64_t at, uint32_t value) const
-    {
-        *reinterpret_cast<volatile uint32_t *>(va + at) = value;
-        __asm__ volatile("dsb sy" ::: "memory");
-    }
+    uint32_t rd(uint64_t at) const { return baldur_io::load32(reinterpret_cast<uintptr_t>(va + at)); }
+    void wr(uint64_t at, uint32_t value) const { baldur_io::store32(reinterpret_cast<uintptr_t>(va + at), value); }
 };
 
 // A block of a power chip, for package/BaldurQcom/PmicBus.h: its channel in a window of the arbiter.

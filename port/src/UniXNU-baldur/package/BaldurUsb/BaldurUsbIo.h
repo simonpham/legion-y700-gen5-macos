@@ -2,6 +2,7 @@
 #pragma once
 // Register windows. Every access is one plain ldr or str of a word (the hypervisor decodes nothing else where it emulates a block), every
 // write is followed by a barrier, every wait ends. tests/usb_model.cpp replaces the four functions below with a model of the hardware.
+#include "../BaldurQcom/PlainIo.h"
 #include <stdint.h>
 
 #ifdef BALDUR_USB_MODEL
@@ -31,14 +32,9 @@ uintptr_t usb_map(uint64_t pa, uint32_t bytes)      // for the life of the syste
     return map ? static_cast<uintptr_t>(map->getVirtualAddress()) : 0;
 }
 
-inline uint32_t ld32(uintptr_t at)
-{
-    uint32_t value;
-    __asm__ volatile("ldr %w0, [%1]" : "=r"(value) : "r"(at) : "memory");
-    return value;
-}
+inline uint32_t ld32(uintptr_t at) {return baldur_io::load32(at);}
 
-inline void st32(uintptr_t at, uint32_t value) {__asm__ volatile("str %w0, [%1]\n dsb sy" : : "r"(value), "r"(at) : "memory");}
+inline void st32(uintptr_t at, uint32_t value) {baldur_io::store32(at, value);}
 
 void usb_pause(uint32_t us)
 {

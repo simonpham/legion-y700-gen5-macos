@@ -1,10 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Part of NativeAdrenoSubmit.cpp (scripts/baldur_adreno_submit.py puts it there): the hang rule at work, and the fences a restart threw away.
 #include "BaldurGpuHang.h"
+#include "GpuProgress.h"
 extern "C" {
-void (*native_adreno_board_wake)(void);
-volatile uint32_t baldur_gpu_hang_rule;                     // BGH_MODE_OLD or BGH_MODE_BUSY (GpuClock.cpp)
+void (*native_adreno_board_job)(bool comes);                 // the board, around the hand-in of each job (IcelandGpuPower.cpp)
+void (*native_adreno_board_counts)(bgh_counts *out);        // the board reads the chip's counters
+volatile uint32_t baldur_gpu_hang_rule;                     // BGH_MODE_OLD, _BUSY or _STILL (GpuClock.cpp)
 }
+struct BaldurBoardJob {
+    void (*const tell)(bool);
+    BaldurBoardJob():tell(native_adreno_board_job) {if(tell)tell(true);}
+    ~BaldurBoardJob() {if(tell)tell(false);}
+    BaldurBoardJob(const BaldurBoardJob &)=delete;
+    BaldurBoardJob &operator=(const BaldurBoardJob &)=delete;
+};
 static uint32_t baldur_lost_fences[256];                    // wait() answers kIOReturnAborted for them
 static unsigned baldur_lost_next,baldur_lost_count;
 static uint64_t baldur_hang_ask_until;
@@ -28,7 +37,7 @@ static void baldurNoteLostFence(uint32_t fence,uint64_t now)
 }
 extern "C" bool baldur_gpu_hang_ask(uint64_t now_us) {return baldur_hang_ask_until && now_us<baldur_hang_ask_until;}     // publishSharedStatus, driver locked
 
-static bool baldurHangPatient() {return baldur_gpu_hang_rule==BGH_MODE_BUSY;}
+static bool baldurHangPatient() {return baldur_gpu_hang_rule>=BGH_MODE_BUSY;}
 static bool baldurStillWorking(NativeAdrenoRing *ring)
 {
     uint32_t words[NativeAdrenoRingStallWords]={};
@@ -37,20 +46,26 @@ static bool baldurStillWorking(NativeAdrenoRing *ring)
 // True: the job after `fence` is a hang. The words are the ones madeProgress() compares, and RBBM_STATUS.
 static bool baldurHangJudge(NativeAdrenoRing *ring,uint32_t fence,uint32_t last,uint64_t now)
 {
+    char ran[400];
     if(baldur_hang.armed && fence!=baldur_hang.fence && baldur_hang.old_rule && baldur_hang_lines<64) {
         ++baldur_hang_lines;
-        IOLog("BALDUR GpuHang: fence %u finished after more than %u ms, %u of %u looks saw it work (status 0x%08x); the old rule would have restarted the GPU\n",
-              baldur_hang.fence+1u,unsigned((baldur_hang.now_us-baldur_hang.armed_us)/1000u),baldur_hang.working,baldur_hang.looks,baldur_hang.status);
+        baldur_gpu_progress::tell(baldur_hang,ran,sizeof ran,snprintf);
+        IOLog("BALDUR GpuHang: fence %u finished after more than %u ms, %u of %u looks saw it work (status 0x%08x); the old rule would have restarted the GPU; %s\n",
+              baldur_hang.fence+1u,unsigned((baldur_hang.now_us-baldur_hang.armed_us)/1000u),baldur_hang.working,baldur_hang.looks,baldur_hang.status,ran);
     }
     if(fence>=last) {bgh_rest(&baldur_hang);return false;}
     uint32_t cp[BGH_CP_WORDS]={},words[NativeAdrenoRingStallWords]={};
     const bool read=!ring->progressState(cp) && !ring->bvProgressState(cp+6) && !ring->stallState(words);
     if(!read)for(uint32_t &word:cp)word=0;
-    const bgh_verdict verdict=bgh_look(&baldur_hang,now,fence,cp,read?words[0]:0);
+    bgh_counts counts={};
+    if(native_adreno_board_counts)native_adreno_board_counts(&counts);
+    else counts.unread="the board has none";
+    const bgh_verdict verdict=bgh_look(&baldur_hang,baldur_gpu_hang_rule,now,fence,cp,read?words[0]:0,&counts);
     if(verdict==BGH_GO_ON)return false;
-    IOLog("BALDUR GpuHang: fence %u hangs: %s, %u ms after the first look, %u of %u looks saw it work, %u saw the CP move (status 0x%08x)\n",
-          fence+1u,verdict==BGH_HUNG_IDLE?"nothing works any more":"it has worked too long",unsigned((baldur_hang.now_us-baldur_hang.armed_us)/1000u),
-          baldur_hang.working,baldur_hang.looks,baldur_hang.retries,baldur_hang.status);
+    baldur_gpu_progress::tell(baldur_hang,ran,sizeof ran,snprintf);
+    IOLog("BALDUR GpuHang: fence %u hangs: %s, %u ms after the first look, %u of %u looks saw it work, %u saw the CP move (status 0x%08x); %s\n",
+          fence+1u,verdict==BGH_HUNG_IDLE?"nothing works any more":verdict==BGH_HUNG_STILL?"it says that it works, and nothing runs in it":"it has worked too long",
+          unsigned((baldur_hang.now_us-baldur_hang.armed_us)/1000u),baldur_hang.working,baldur_hang.looks,baldur_hang.retries,baldur_hang.status,ran);
     bgh_rest(&baldur_hang);
     return true;
 }

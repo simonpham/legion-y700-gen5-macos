@@ -4,6 +4,7 @@
 #include <IOKit/IOLib.h>
 #include <kern/thread.h>
 #include "BaldurGpiSpi.h"
+#include "../BaldurQcom/PlainIo.h"
 
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 
@@ -34,14 +35,14 @@ volatile uint32_t *mapWindow(uint64_t pa, uint64_t size)   // for the life of th
 }
 uint32_t rd(volatile uint32_t *w, uint32_t off)
 {
-    const uint32_t v = w[off / 4];
+    const uint32_t v = baldur_io::load32(reinterpret_cast<uintptr_t>(w) + off);
     __asm__ volatile("dmb oshld" ::: "memory");
     return v;
 }
 void wr(volatile uint32_t *w, uint32_t off, uint32_t v)
 {
     __asm__ volatile("dmb oshst" ::: "memory");
-    w[off / 4] = v;
+    baldur_io::put32(reinterpret_cast<uintptr_t>(w) + off, v);
     __asm__ volatile("dsb osh" ::: "memory");
 }
 void next(const char *what)   // before the first access to a block: a bus hang leaves this as the last line

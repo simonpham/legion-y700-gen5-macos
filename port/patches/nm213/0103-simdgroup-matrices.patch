@@ -1,0 +1,440 @@
+simdgroup_matrix: 8x8 matrices that a SIMD group shares
+
+The translator refused every shader with one. They are how programs multiply large matrices fast in Metal: 13 kernels of Apple's tensor library, and the
+language models that run on the Mac's own graphics.
+
+To the compiler such a matrix is a vector of 64 numbers, of which each of the 32 threads holds two. Which two was read off an M1 Pro with tools/matrixtest.
+A product collects a row and a column with the chip's shfl.xor (10 shuffles for halves, two numbers in each, 20 for floats) and adds in the M1's order: from the old
+sum upward, in halves when all three are halves, in floats otherwise. A model of that rule gives the M1's results to the last bit for float and half.
+A thread that asks for a number another one holds is refused by name.
+64 numbers are such a matrix only in a program that calls the matrices' functions and only in memory set aside for one. A thread can have long vectors
+of its own (metal_extended_vector, up to 128 numbers). Building one ended the program before; a vector of 5 to 7, 9 to 15 or more than 16 numbers is
+now refused by name, and its caller gets an error.
+
+bfloat: the least, the largest and a product with a sum. The Mac's compiler writes these three only for newer chips, and the tablet calls itself an M3, so tests on an M1 Pro
+never showed them. In fast math a product and a sum are now rounded once, as Apple does; rounded twice, 9343 of 65536 results were a step off.
+
+Tested by tools/shaderfarm/test.sh, part "matrices, bfloats": the translator before refuses four of its functions and rounds twice.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -21,6 +21,7 @@
+ #include <string>
+ #include <unordered_map>
+ #include <unordered_set>
++#include <array>
+ #include <vector>
+ 
+ namespace nm::air {
+@@ -512,6 +513,10 @@
+         if (entry_.stage == AirStage::Vertex) stage = MESA_SHADER_VERTEX;
+         else if (entry_.stage == AirStage::Fragment) stage = MESA_SHADER_FRAGMENT;
+ 
++        whole_products_.clear();
++        calls_matrices_.clear();
++        long_vectors_.clear();
++        matrix_memory_.clear();
+         b_ = nir_builder_init_simple_shader(stage, ir3_get_compiler_options(compiler_),
+                                             "%s", entry_.func_name.c_str());
+         b_.shader->info.internal = false;
+@@ -697,6 +702,124 @@
+ 
+     nir_def *simd32_first_lane() {
+         return nir_find_lsb(&b_, simd32_ballot(nir_imm_true(&b_)));
++    }
++
++    // Is `index` one of the two numbers of matrix `v` that a thread holds? In a loop over the two it is not known here; then v has to come from a matrix's
++    // function, memory or argument. A long vector of the thread's own starts from a constant.
++    bool is_own_number(const AirFunction &fn, uint32_t v, const AirConstant *index) const {
++        if (index && index->kind == ValueKind::ConstInt) return index->int_val < kMatrixNumbersOfThread;
++        if (index && index->kind == ValueKind::ConstNull) return true;
++        std::vector<uint32_t> open{v};
++        std::unordered_set<uint32_t> seen;
++        while (!open.empty()) {
++            const uint32_t value = open.back();
++            open.pop_back();
++            if (!seen.insert(value).second) continue;
++            if (std::find(fn.arg_value_ids.begin(), fn.arg_value_ids.end(), value) != fn.arg_value_ids.end()) return true;
++            for (const auto &bb : fn.blocks) for (const auto &from : bb.insts) {
++                if (from.value_id != value || !is_group_matrix(from.type_id)) continue;
++                if (from.kind == InstKind::Call || from.kind == InstKind::Load) return true;
++                if (from.kind == InstKind::Phi) for (const auto &way : from.phi) open.push_back(way.val_id);
++                else if (from.kind == InstKind::Select || from.kind == InstKind::InsertElement || from.kind == InstKind::ShuffleVector) open.insert(open.end(), from.operands.begin(), from.operands.end());
++            }
++        }
++        return false;
++    }
++    bool fail_foreign_number() { return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "a number of a simdgroup_matrix that another thread holds"); }
++
++    // Thread edcba (its number in the SIMD group, in bits) holds row ecb of a matrix, there column da0 and the next one. This and the order of the sums as
++    // seen on an M1 Pro (tools/matrixtest).
++    bool lower_group_matrix(const std::string &name, const AirInst &inst, const std::vector<AirVal> &args, AirVal &out) {
++        const std::string what = name.substr(std::strlen("air.simdgroup_matrix_8x8_"));
++        const bool stores = starts_with(what, "store.");
++        const uint32_t matrix = stores && !args.empty() ? args[0].type_id : inst.type_id;
++        if (!simd32() || !is_group_matrix(matrix)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported here: " + name);
++        meta_.uses_subgroups = true;
++        const uint32_t number = cur_mod_->types[matrix].elem_type, bytes = cur_mod_->type_size_bytes(number);
++        nir_def *thread = nir_load_subgroup_invocation(&b_);
++        const auto bits = [&](int right, int mask) { return nir_iand_imm(&b_, right < 0 ? nir_ishl_imm(&b_, thread, -right) : nir_ushr_imm(&b_, thread, right), mask); };
++        nir_def *row = nir_ior(&b_, bits(2, 4), bits(1, 3)), *column = nir_ior(&b_, bits(1, 4), bits(-1, 2));
++
++        if (starts_with(what, "init_filled.") && !args.empty() && args[0].ssa) {
++            out.ssa = nir_vec2(&b_, args[0].ssa, args[0].ssa);
++            return true;
++        }
++        if (starts_with(what, "init_diag.") && !args.empty() && args[0].ssa) {
++            nir_def *v = args[0].ssa, *zero = nir_imm_intN_t(&b_, 0, v->bit_size);
++            out.ssa = nir_vec2(&b_, nir_bcsel(&b_, nir_ieq(&b_, row, column), v, zero), nir_bcsel(&b_, nir_ieq(&b_, row, nir_iadd_imm(&b_, column, 1)), v, zero));
++            return true;
++        }
++        if ((stores && args.size() >= 5 && args[0].ssa) || (starts_with(what, "load.") && args.size() >= 4)) {   // [value], place, size, from column to column and from row to row, first column and row
++            const AirVal *a = &args[stores ? 1 : 0];
++            if (!a[0].is_ptr || !a[2].ssa || !a[3].ssa || a[2].ssa->num_components < 2 || a[3].ssa->num_components < 2) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unexpected arguments: " + name);
++            const auto part = [&](const AirVal &v, unsigned i) { return as_u32(nir_channel(&b_, v.ssa, i)); };
++            const auto place = [&](int nth) {
++                nir_def *x = nir_imul(&b_, nir_iadd(&b_, part(a[3], 0), nir_iadd_imm(&b_, column, nth)), part(a[2], 0));
++                nir_def *y = nir_imul(&b_, nir_iadd(&b_, part(a[3], 1), row), part(a[2], 1));
++                nir_def *off = nir_imul_imm(&b_, nir_iadd(&b_, x, y), bytes);
++                PointerRef p = a[0].ptr;
++                p.byte_offset = p.byte_offset ? nir_iadd(&b_, p.byte_offset, off) : off;
++                return p;
++            };
++            uint64_t step = 0;
++            if (eval_const_u64(nir_channel(&b_, a[2].ssa, 0), step) && step == 1) {   // both side by side
++                if (!stores) return lower_load(place(0), matrix, bytes, out);
++                return lower_store(place(0), args[0], bytes);
++            }
++            AirVal one[2];
++            for (int i = 0; i < 2; ++i) {
++                one[i].type_id = number;
++                if (stores) one[i].ssa = nir_channel(&b_, args[0].ssa, i);
++                if (!(stores ? lower_store(place(i), one[i], bytes) : lower_load(place(i), number, bytes, one[i]))) return false;
++            }
++            if (!stores) out.ssa = nir_vec2(&b_, one[0].ssa, one[1].ssa);
++            return true;
++        }
++        if (starts_with(what, "multiply_accumulate.") && args.size() >= 3 && args[0].ssa && args[1].ssa && args[2].ssa) {
++            // What the threads have that differ from this one only in these bits of their number, in the order the bits give, the first the lowest.
++            const auto gather = [&](nir_def *v, std::initializer_list<unsigned> over) {
++                std::vector<nir_def *> have{v};
++                for (unsigned bit : over) {
++                    nir_def *set = nir_test_mask(&b_, thread, 1u << bit);
++                    std::vector<nir_def *> clear_ones, set_ones;
++                    for (nir_def *mine : have) {
++                        nir_def *other = _nir_build_shuffle_xor(&b_, mine, nir_imm_int(&b_, 1 << bit));
++                        clear_ones.push_back(nir_bcsel(&b_, set, other, mine));
++                        set_ones.push_back(nir_bcsel(&b_, set, mine, other));
++                    }
++                    have = clear_ones;
++                    have.insert(have.end(), set_ones.begin(), set_ones.end());
++                }
++                return have;
++            };
++            // Both numbers of each of these threads. Two of 16 bits travel as one of 32.
++            const auto gather_both = [&](nir_def *v, std::initializer_list<unsigned> over) {
++                std::vector<std::array<nir_def *, 2>> all;
++                if (v->bit_size == 16) {
++                    for (nir_def *w : gather(nir_pack_32_2x16(&b_, v), over)) all.push_back({nir_unpack_32_2x16_split_x(&b_, w), nir_unpack_32_2x16_split_y(&b_, w)});
++                } else {
++                    const std::vector<nir_def *> x = gather(nir_channel(&b_, v, 0), over), y = gather(nir_channel(&b_, v, 1), over);
++                    for (size_t i = 0; i < x.size(); ++i) all.push_back({x[i], y[i]});
++                }
++                return all;
++            };
++            // Halves alone are added up as halves, all else as floats.
++            const bool halves = args[0].ssa->bit_size == 16 && args[1].ssa->bit_size == 16 && args[2].ssa->bit_size == 16 && !is_bfloat(args[0].type_id) && !is_bfloat(args[1].type_id) &&
++                                !is_bfloat(args[2].type_id) && cur_mod_->types[number].kind == TypeKind::Half;
++            const auto to_sum = [&](nir_def *v, const AirVal &from) { return is_bfloat(from.type_id) ? bfloat_to_float(v) : !halves && v->bit_size == 16 ? nir_f2f32(&b_, v) : v; };
++            const auto row_of_a = gather_both(args[0].ssa, {0, 3});           // four threads hold a row
++            const auto columns_of_b = gather_both(args[1].ssa, {1, 2, 4});   // eight hold two columns
++            nir_def *sum[2];
++            for (int c = 0; c < 2; ++c) {
++                sum[c] = to_sum(nir_channel(&b_, args[2].ssa, c), args[2]);
++                for (int k = 0; k < 8; ++k) sum[c] = nir_ffma_weak(&b_, to_sum(row_of_a[k / 2][k % 2], args[0]), to_sum(columns_of_b[k][c], args[1]), sum[c]);
++                if (is_bfloat(number)) sum[c] = float_to_bfloat(sum[c]);
++                else if (nir_bit_size_for_scalar(cur_mod_->types[number]) == 16 && sum[c]->bit_size == 32) sum[c] = nir_f2f16_rtne(&b_, sum[c]);
++            }
++            out.ssa = nir_vec2(&b_, sum[0], sum[1]);
++            return true;
++        }
++        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported AIR/LLVM intrinsic: " + name);
+     }
+ 
+     // The threads of this thread's quad for which cond is true, bits 0 to 3; threads that do not run count as false.
+@@ -1255,6 +1378,14 @@
+         return nir_u2u16(&b_, nir_bcsel(&b_, no_number, nir_ior_imm(&b_, upper, 0x7fff), nearest));
+     }
+ 
++    // A product of bfloats fits a float exactly. A sum that may be contracted with it (a * b + c in fast math) takes that one and is rounded once, as
++    // Apple's compiler does; rounded twice, one result in seven was a step off.
++    std::unordered_map<const nir_def *, nir_def *> whole_products_;
++    nir_def *summand_of_bfloats(nir_def *v, bool may_contract) {
++        const auto product = whole_products_.find(v);
++        return may_contract && product != whole_products_.end() ? product->second : bfloat_to_float(v);
++    }
++
+     uint32_t nir_bit_size_for_scalar(const AirType &t) const {
+         switch (t.kind) {
+             case TypeKind::Half:   return opts_.allow_fp16 ? 16u : 32u;
+@@ -1395,21 +1526,67 @@
+         if (!(may & 32u)) rules |= nir_fp_no_contract | nir_fp_no_transform;
+         if (!(may & 128u)) rules |= nir_fp_no_reassoc | nir_fp_no_transform;
+         return rules;
++    }
++
++    // simdgroup_matrix: the 32 threads of a SIMD group hold an 8x8 matrix together. To the compiler it is a vector of 64 numbers, of which a thread has
++    // the first two. A thread can also have a long vector of its own (Apple's kernels for weights of 4 bits have some of 32, 64 and 128 numbers), so 64
++    // numbers are a matrix only in a program that calls the matrices' functions, and only in memory that was set aside for one.
++    static constexpr uint32_t kMatrixNumbers = 64u, kMatrixNumbersOfThread = 2u;
++    mutable std::unordered_map<const AirModule *, bool> calls_matrices_;
++    std::unordered_set<const nir_variable *> matrix_memory_;
++    bool module_has_matrices() const {
++        const auto known = calls_matrices_.find(cur_mod_);
++        if (known != calls_matrices_.end()) return known->second;
++        const bool calls = std::any_of(cur_mod_->functions.begin(), cur_mod_->functions.end(),
++                                       [](const AirFunction &f) { return f.is_declaration && starts_with(f.name, "air.simdgroup_matrix_8x8_"); });
++        return calls_matrices_[cur_mod_] = calls;
++    }
++    bool is_group_matrix(uint32_t tid) const {
++        return tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Vector && cur_mod_->types[tid].count == kMatrixNumbers && module_has_matrices();
++    }
++    uint32_t lanes_of_vector(const AirType &t) const { return t.count == kMatrixNumbers && module_has_matrices() ? kMatrixNumbersOfThread : static_cast<uint32_t>(t.count); }
++    // The vectors we can build. Metal's long ones (metal_extended_vector) have any width up to 128, and building one of the others stopped the program.
++    static bool can_build_vector_of(uint32_t n) { return (n >= 1 && n <= 4) || n == 8 || n == 16; }
++    mutable std::unordered_map<const AirModule *, bool> long_vectors_;
++    bool is_long_vector(uint32_t tid) const {
++        if (tid >= cur_mod_->types.size() || cur_mod_->types[tid].kind != TypeKind::Vector) return false;
++        return !can_build_vector_of(lanes_of_vector(cur_mod_->types[tid]));
+     }
++    bool uses_long_vector(const AirFunction &fn, const AirInst &inst) const {
++        auto known = long_vectors_.find(cur_mod_);
++        if (known == long_vectors_.end()) {
++            bool any = false;
++            for (uint32_t tid = 0; tid < cur_mod_->types.size() && !any; ++tid) any = is_long_vector(tid);
++            known = long_vectors_.emplace(cur_mod_, any).first;
++        }
++        if (!known->second) return false;
++        return is_long_vector(inst.type_id) || std::any_of(inst.operands.begin(), inst.operands.end(), [&](uint32_t v) {
++            const AirValueRef *value = cur_mod_->lookup_value(&fn, v);
++            return value && is_long_vector(value->type_id);
++        });
++    }
++    bool holds_matrix(uint32_t tid, int depth = 0) const {
++        if (tid >= cur_mod_->types.size() || depth > 8) return false;
++        const AirType &t = cur_mod_->types[tid];
++        if (t.kind == TypeKind::Array) return holds_matrix(t.elem_type, depth + 1);
++        if (t.kind == TypeKind::Struct) return std::any_of(t.fields.begin(), t.fields.end(), [&](uint32_t f) { return holds_matrix(f, depth + 1); });
++        return is_group_matrix(tid);
++    }
++    void remember_matrix_memory(const PointerRef &p, uint32_t tid) { if (holds_matrix(tid)) matrix_memory_.insert(p.local_var); }
++    bool is_matrix_memory(const PointerRef &p) const { return p.kind == PtrKind::LocalAlloca && p.local_var && matrix_memory_.count(p.local_var); }
+ 
+     bool get_vec_info(uint32_t tid, uint32_t &ncomp, uint32_t &bit_size, bool &is_fp) const {
+         if (tid >= cur_mod_->types.size()) return false;
+         const AirType &t = cur_mod_->types[tid];
+         if (t.kind == TypeKind::Vector) {
+-            const bool valid_w = (t.count == 1 || t.count == 2 || t.count == 3 ||
+-                                  t.count == 4 || t.count == 8 || t.count == 16);
++            const bool valid_w = can_build_vector_of(lanes_of_vector(t));
+             if (t.elem_type >= cur_mod_->types.size() || !valid_w) return false;
+             const AirType &et = cur_mod_->types[t.elem_type];
+             if (et.kind != TypeKind::Half && et.kind != TypeKind::Float &&
+                 et.kind != TypeKind::Double && et.kind != TypeKind::Integer && et.kind != TypeKind::BFloat16) {
+                 return false;
+             }
+-            ncomp = static_cast<uint32_t>(t.count);
++            ncomp = lanes_of_vector(t);
+             bit_size = nir_bit_size_for_scalar(et);
+             is_fp = is_fp_type(t.elem_type);
+             return true;
+@@ -2587,10 +2764,10 @@
+         }
+         if (c.kind == ValueKind::ConstDataSeq) {
+             const AirType &t = cur_mod_->types[c.type_id];
+-            if (t.kind == TypeKind::Vector && t.count > 0 && t.count <= 16) {
++            if (t.kind == TypeKind::Vector && t.count > 0 && lanes_of_vector(t) <= 16) {
+                 const AirType &et = cur_mod_->types[t.elem_type];
+                 nir_def *lanes[16];
+-                for (size_t i = 0; i < t.count; ++i) {
++                for (size_t i = 0; i < lanes_of_vector(t); ++i) {
+                     const uint64_t dv = i < c.data.size() ? c.data[i] : 0;
+                     if (is_fp_type(t.elem_type)) {
+                         lanes[i] = make_scalar_const_float(t.elem_type, dv);
+@@ -2600,7 +2777,7 @@
+                                              : nir_imm_intN_t(&b_, dv, bs);
+                     }
+                 }
+-                av.ssa = nir_vec(&b_, lanes, static_cast<unsigned>(t.count));
++                av.ssa = nir_vec(&b_, lanes, lanes_of_vector(t));
+                 return av;
+             }
+             if (t.kind == TypeKind::Array) {
+@@ -2617,14 +2794,14 @@
+         }
+         if (c.kind == ValueKind::ConstAggregate) {
+             const AirType &t = cur_mod_->types[c.type_id];
+-            if (t.kind == TypeKind::Vector && t.count > 0 && t.count <= 16) {
++            if (t.kind == TypeKind::Vector && t.count > 0 && lanes_of_vector(t) <= 16) {
+                 nir_def *lanes[16];
+-                for (size_t i = 0; i < t.count; ++i) {
++                for (size_t i = 0; i < lanes_of_vector(t); ++i) {
+                     AirVal ev = get_val(fn, empty_map_, i < c.elems.size() ? c.elems[i] : 0);
+                     lanes[i] = ev.ssa ? nir_channel(&b_, ev.ssa, 0)
+                                       : nir_imm_zero(&b_, 1, nir_bit_size_for_scalar(cur_mod_->types[t.elem_type]));
+                 }
+-                av.ssa = nir_vec(&b_, lanes, static_cast<unsigned>(t.count));
++                av.ssa = nir_vec(&b_, lanes, lanes_of_vector(t));
+                 return av;
+             }
+             av.is_agg = true;
+@@ -5698,11 +5875,20 @@
+             starts_with(name, "air.get_num_samples_texture_") || starts_with(name, "air.get_num_samples_depth_")) {
+             return lower_texture_call(name, inst, args, out);
+         }
++
++        if (starts_with(name, "air.simdgroup_matrix_8x8_")) return lower_group_matrix(name, inst, args, out);
+ 
+         // Conversions
+-        if (!starts_with(name, "air.convert.")) {   // no other function takes or gives a bfloat, up to the matrices of an M3
++        if (!starts_with(name, "air.convert.")) {
+             bool bfloats = is_bfloat(inst.type_id);
+             for (const AirVal &arg : args) bfloats = bfloats || (arg.ssa && is_bfloat(arg.type_id));
++            // For a chip that has them, the compiler makes these three out of comparisons and calculations.
++            const bool sum = starts_with(name, "llvm.fmuladd."), least = starts_with(name, "llvm.minnum."), most = starts_with(name, "llvm.maxnum.");
++            if (bfloats && (sum || least || most) && args.size() >= (sum ? 3u : 2u) && args[0].ssa && args[1].ssa && (!sum || args[2].ssa)) {
++                nir_def *x = bfloat_to_float(args[0].ssa), *y = bfloat_to_float(args[1].ssa);
++                out.ssa = float_to_bfloat(sum ? nir_ffma_weak(&b_, x, y, bfloat_to_float(args[2].ssa)) : least ? nir_fmin(&b_, x, y) : nir_fmax(&b_, x, y));
++                return true;
++            }
+             if (bfloats) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported function of bfloat: " + name);
+         }
+         if (starts_with(name, "air.convert.") && !args.empty() && args[0].ssa) {
+@@ -7180,6 +7366,7 @@
+         b_.fp_math_ctrl = math_rules(inst);
+         AirVal res;
+         res.type_id = inst.type_id;
++        if (uses_long_vector(fn, inst)) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "a vector of 5 to 7, 9 to 15 or more than 16 numbers");
+ 
+         switch (inst.kind) {
+             case InstKind::Phi:
+@@ -7191,7 +7378,8 @@
+                 if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "BinOp missing SSA operand");
+                 nir_def *a = lv.ssa, *c = rv.ssa;
+                 const bool bfloats = is_bfloat(inst.type_id);
+-                if (bfloats) { a = bfloat_to_float(a); c = bfloat_to_float(c); }
++                const bool may_contract = bfloats && !(math_rules(inst) & nir_fp_no_contract);
++                if (bfloats) { a = summand_of_bfloats(a, may_contract && inst.opcode < 2u); c = summand_of_bfloats(c, may_contract && inst.opcode < 2u); }
+                 const bool fp = bfloats || is_fp_type(inst.type_id);
+                 if (fp) {
+                     switch (inst.opcode) {
+@@ -7202,7 +7390,11 @@
+                         case 5: case 6: res.ssa = nir_frem(&b_, a, c); break;
+                         default: return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported FP BinOp " + std::to_string(inst.opcode));
+                     }
+-                    if (bfloats) res.ssa = float_to_bfloat(res.ssa);
++                    if (bfloats) {
++                        nir_def *whole = res.ssa;
++                        res.ssa = float_to_bfloat(whole);
++                        if (inst.opcode == 2u && may_contract) whole_products_[res.ssa] = whole;
++                    }
+                 } else {
+                     if (inst.opcode == 4 || inst.opcode == 6 || inst.opcode == 9) a = with_sign(a, inst.type_id);
+                     if (inst.opcode == 4 || inst.opcode == 6) c = with_sign(c, inst.type_id);
+@@ -7529,6 +7721,7 @@
+                 AirVal iv = get_val(fn, vals, inst.operands[1]);
+                 if (!vv.ssa || !iv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractElement missing operands");
+                 const AirConstant *ic = cur_mod_->lookup_constant(&fn, inst.operands[1]);
++                if (is_group_matrix(vv.type_id) && !is_own_number(fn, inst.operands[0], ic)) return fail_foreign_number();
+                 if (ic && ic->kind == ValueKind::ConstInt && ic->int_val < vv.ssa->num_components) {
+                     res.ssa = nir_channel(&b_, vv.ssa, static_cast<unsigned>(ic->int_val));
+                 } else if (ic && ic->kind == ValueKind::ConstNull) {
+@@ -7545,6 +7738,7 @@
+                 AirVal iv = get_val(fn, vals, inst.operands[2]);
+                 if (!vv.ssa || !ev.ssa || !iv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertElement missing operands");
+                 const AirConstant *ic = cur_mod_->lookup_constant(&fn, inst.operands[2]);
++                if (is_group_matrix(inst.type_id) && !is_own_number(fn, inst.operands[0], ic)) return fail_foreign_number();
+                 if (ic && (ic->kind == ValueKind::ConstInt || ic->kind == ValueKind::ConstNull)) {
+                     const uint32_t lane = (ic->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(ic->int_val) : 0u;
+                     res.ssa = nir_vector_insert_imm(&b_, vv.ssa, ev.ssa, lane);
+@@ -7559,13 +7753,18 @@
+                 AirVal v2 = get_val(fn, vals, inst.operands[1]);
+                 if (!v1.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ShuffleVector missing v1");
+                 const AirConstant *mc = cur_mod_->lookup_constant(&fn, inst.operands[2]);
+-                const uint32_t n1 = v1.ssa->num_components;
++                const bool from_matrix = is_group_matrix(v1.type_id), to_matrix = is_group_matrix(inst.type_id);
++                const uint32_t n1 = from_matrix ? kMatrixNumbers : v1.ssa->num_components;
+                 const uint32_t bs = v1.ssa->bit_size;
+                 uint32_t out_n = 1;
+                 if (inst.type_id < cur_mod_->types.size() && cur_mod_->types[inst.type_id].kind == TypeKind::Vector) {
+-                    out_n = static_cast<uint32_t>(cur_mod_->types[inst.type_id].count);
++                    out_n = lanes_of_vector(cur_mod_->types[inst.type_id]);
+                 }
+                 nir_def *lanes[16];
++                // Behind the first two numbers of a matrix nothing of a vector may be left that is not in them already.
++                for (uint32_t i = kMatrixNumbersOfThread; to_matrix && !from_matrix && mc && mc->kind == ValueKind::ConstDataSeq && i < mc->data.size(); ++i) {
++                    if (static_cast<int32_t>(mc->data[i]) >= static_cast<int32_t>(kMatrixNumbersOfThread)) return fail_foreign_number();
++                }
+                 for (uint32_t i = 0; i < out_n && i < 16; ++i) {
+                     int64_t idx = 0;
+                     bool is_undef = false;
+@@ -7583,6 +7782,8 @@
+                     }
+                     if (is_undef || idx < 0) {
+                         lanes[i] = nir_undef(&b_, 1, bs);
++                    } else if (from_matrix && static_cast<uint32_t>(idx) % kMatrixNumbers >= kMatrixNumbersOfThread) {
++                        return fail_foreign_number();
+                     } else if (static_cast<uint32_t>(idx) < n1) {
+                         lanes[i] = nir_channel(&b_, v1.ssa, static_cast<unsigned>(idx));
+                     } else if (v2.ssa && static_cast<uint32_t>(idx) - n1 < v2.ssa->num_components) {
+@@ -7695,6 +7896,7 @@
+                         if (get_vec_info(at.elem_type, nc, bs, fp)) {
+                             const struct glsl_type *et = glsl_type_for(at.elem_type);
+                             res.ptr.local_var = create_temp_var(glsl_array_type(et, static_cast<unsigned>(at.count), 0), "alloca_arr");
++                            remember_matrix_memory(res.ptr, atid);
+                             res.ptr.local_is_typed_array = true;
+                             res.ptr.local_elem_tid = at.elem_type;
+                             const uint32_t esz = cur_mod_->type_size_bytes(at.elem_type);
+@@ -7707,6 +7909,7 @@
+                         uint32_t nc = 1, bs = 32; bool fp = false;
+                         if (get_vec_info(atid, nc, bs, fp)) {
+                             res.ptr.local_var = create_temp_var(glsl_type_for(atid), "alloca_val");
++                            remember_matrix_memory(res.ptr, atid);
+                             res.ptr.local_is_scalar_or_vec = true;
+                             res.ptr.local_elem_tid = atid;
+                             vals[inst.value_id] = std::move(res);
+@@ -7720,6 +7923,7 @@
+                 const uint32_t total_b = std::max(4u, elem_stride * alloc_count);
+                 const uint32_t nwords = (total_b + 3u) / 4u;
+                 res.ptr.local_var = create_temp_var(glsl_array_type(glsl_uint_type(), nwords, 0), "alloca_raw");
++                remember_matrix_memory(res.ptr, atid);
+                 res.ptr.local_elem_stride = 4;
+                 if (alloc_count <= 64u) {
+                     std::vector<uint64_t> poffs;
+@@ -7744,6 +7948,7 @@
+             case InstKind::Load: {
+                 AirVal pv = get_val(fn, vals, inst.operands[0]);
+                 if (!pv.is_ptr) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Load from non-pointer");
++                if (is_group_matrix(inst.type_id) && !is_matrix_memory(pv.ptr)) return fail_foreign_number();
+                 if (!lower_load(pv.ptr, inst.type_id, inst.alignment, res)) return false;
+                 vals[inst.value_id] = std::move(res);
+                 return true;
+@@ -7752,6 +7957,7 @@
+                 AirVal pv = get_val(fn, vals, inst.operands[0]);
+                 AirVal vv = get_val(fn, vals, inst.operands[1]);
+                 if (!pv.is_ptr) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Store to non-pointer");
++                if (is_group_matrix(vv.type_id) && !is_matrix_memory(pv.ptr)) return fail_foreign_number();
+                 return lower_store(pv.ptr, vv, inst.alignment);
+             }
+             case InstKind::Fence: {
+@@ -8394,6 +8600,10 @@
+         if (entry_.stage == AirStage::Vertex) stage = MESA_SHADER_VERTEX;
+         else if (entry_.stage == AirStage::Fragment) stage = MESA_SHADER_FRAGMENT;
+ 
++        whole_products_.clear();
++        calls_matrices_.clear();
++        long_vectors_.clear();
++        matrix_memory_.clear();
+         b_ = nir_builder_init_simple_shader(stage, ir3_get_compiler_options(compiler_),
+                                             "%s", root_graph.symbol_name.c_str());
+         b_.shader->info.internal = false;

@@ -14,6 +14,8 @@ bool baldurLocked(void);                                    // as last seen; any
 bool baldurLockRaise(NSWindow *window, bool above);         // false: this macOS does not have the calls
 void baldurLockKeyboard(bool wanted, void (*log)(const char *format, ...));      // for a test: the lock screen's keyboard without a lock screen
 bool baldurLockKey(uint16_t code, unsigned mods);           // mods: bits of OskMod. false: not sent, nothing happened. Never logs what
+void baldurLockLevels(int *lock, int *keyboard);            // how high the lock screen and macOS's Accessibility Keyboard are drawn, -1: not there
+void baldurLockTellAgain(void);                             // "the screen is locked" once more, to every program
 bool baldurLockNow(void);                                   // for a test: locks the screen
 
 static inline uint32_t baldur_lock_usage(uint16_t code) {   // macOS's key code -> usage on the HID keyboard page, 0: none

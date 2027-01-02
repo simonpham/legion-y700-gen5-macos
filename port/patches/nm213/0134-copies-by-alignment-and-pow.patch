@@ -1,0 +1,491 @@
+Shader compiler: copies and clears by their own alignment, and pow as on Apple's chips
+
+Copying and clearing memory (llvm.memcpy, memmove, memset). Every call says how its addresses are aligned, and we threw that away. A copy always went in whole
+words: a struct of 6 or 10 bytes landed beside its place. A clear went byte by byte (156 steps for a struct of 80 bytes), and one of more than 4 KB was refused.
+Now both go in the largest whole numbers that fit: 14 steps for that struct, and nothing is refused. A memmove reads everything before it writes.
+
+pow. 0 to the power of 0, infinity to the power of 0 and 1 to the power of infinity were no numbers; on an M1 all are 1 (measured, for pow, fast::pow and
+precise::pow alike). NativeMetal's way (713d051) is not taken: it gives no number for every negative base, and Apple gives pow(-2, 3) = -8. What is known while
+compiling is used: small whole powers are multiplications, the questions about a constant power are answered, and a base that is never negative needs none.
+
+Over 4603 shaders of Apple's libraries: no new failure, fragment shaders with a pow as long as before, kernels that clear memory up to eight times shorter.
+
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -138,6 +138,7 @@
+     std::vector<AirPhiIncoming> phi;    // Phi incoming pairs
+     std::vector<AirSwitchCase> sw_cases;// Switch cases
+     uint32_t callee_val_id = 0;         // Call callee value ID
++    uint32_t promises = 0;              // Call: what it promises about its arguments, a list of AirModule::promises counted from 1
+     uint32_t br_true_bb = 0;            // Unconditional target OR conditional true target
+     uint32_t br_false_bb = 0;           // Conditional false target (or switch default)
+     bool br_is_cond = false;
+@@ -159,6 +160,7 @@
+ struct AirArgPromise {
+     bool no_alias = false;  // "air-buffer-no-alias": no other argument reaches the same memory. Apple's compiler puts it on every buffer argument of an entry point
+     bool read_only = false; // readonly: the function never writes through it, whatever the source declares
++    uint32_t align = 0;     // align N: a multiple of N. Nothing said: any address
+ };
+ 
+ struct AirFunction {
+@@ -377,6 +379,7 @@
+     std::vector<AirGlobalVar> globals;
+     std::vector<AirFunction> functions;
+     std::vector<AirConstant> constants;
++    std::vector<std::vector<AirArgPromise>> promises; // by list, by argument; shorter than the arguments when the last ones have none
+ 
+     // Module-level value table (globals, functions, module constants)
+     std::vector<AirValueRef> values;
+@@ -403,6 +406,12 @@
+ 
+     // Helpers
+     const AirType &type(uint32_t id) const { return types[id]; }
++    // The type of a whole number of 8, 16 or 32 bits: the reader sees to it that there is one.
++    uint32_t int_type(uint32_t bits) const {
++        for (uint32_t t = 0; t < types.size(); ++t)
++            if (types[t].kind == TypeKind::Integer && types[t].bit_width == bits) return t;
++        return 0;
++    }
+     void precompute_type_layouts();
+     uint32_t type_size_bytes(uint32_t id) const;
+     uint32_t type_align_bytes(uint32_t id) const;
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "compiler/nir/nir_builtin_builder.h"
+ #include "compiler/nir/nir_format_convert.h"
++#include "compiler/nir/nir_range_analysis.h"
+ 
+ #include <map>
+ #include <tuple>
+@@ -1744,6 +1745,62 @@
+         }
+         all = nir_bcsel(&b_, nir_flt(&b_, x, num(0)), nir_fneg(&b_, all), all);
+         return nir_bcsel(&b_, nir_flt(&b_, ax, num(0.125)), nir_fmul(&b_, x, series), all);
++    }
++
++    // pow(x, y) of one number, with the special values that Metal gives on Apple's chips: a negative x has a power for a whole y, and pow(x, 0) and pow(1, y) are 1
++    // for every x and y, infinity and no-number included. The rest is 2^(y * log2(x)). Mostly the program gives one of them as a constant, and the questions about it
++    // are answered here; small whole powers are a few multiplications. Fast math promises that neither is infinite or no number: pow(1, y) needs no care then.
++    nir_def *power(nir_scalar base, nir_scalar exponent) {
++        const uint32_t bs = base.def->bit_size, rules = b_.fp_math_ctrl;
++        const bool any_number = (rules & nir_fp_preserve_nan) == 0;
++        base = nir_scalar_resolved(base.def, base.comp);
++        exponent = nir_scalar_resolved(exponent.def, exponent.comp);
++        nir_def *x = nir_mov_scalar(&b_, base), *y = nir_mov_scalar(&b_, exponent), *result = nullptr;
++        const auto num = [&](double v) { return nir_imm_floatN_t(&b_, v, bs); };
++        const auto bits = [&](uint64_t v) { return nir_imm_intN_t(&b_, v & mask_for_bits(bs), bs); };
++        const auto constant = [](nir_scalar s) {
++            return nir_scalar_is_const(s) ? nir_scalar_as_float(s) : std::numeric_limits<double>::quiet_NaN();
++        };
++        nir_fp_analysis_state analysis = nir_create_fp_analysis_state(b_.impl);
++        const fp_class_mask can_be = nir_analyze_fp_class(&analysis, base.def);   // what Mesa knows of x: saturate() and max(0, ...) are never negative
++        nir_free_fp_analysis_state(&analysis);
++        const bool has_sign = (can_be & (FP_CLASS_ANY_NEG | ((rules & nir_fp_preserve_signed_zero) ? FP_CLASS_NEG_ZERO : 0))) != 0;
++        const uint64_t sign = 1ull << (bs - 1u);
++        b_.fp_math_ctrl |= nir_fp_preserve_inf | nir_fp_preserve_nan;
++        if (const double fixed = constant(exponent); std::isfinite(fixed)) {
++            const bool whole = fixed == std::trunc(fixed), odd = whole && std::fmod(fixed, 2.0) != 0.0;
++            if (fixed == 0.0) {
++                result = num(1);
++            } else if (fixed == -1.0) {
++                result = nir_frcp(&b_, x);
++            } else if (whole && fixed > 0 && fixed <= 16 && util_logbase2(static_cast<uint32_t>(fixed)) + util_bitcount(static_cast<uint32_t>(fixed)) <= 5) {
++                nir_def *square = x;   // at most four multiplications
++                for (uint32_t left = static_cast<uint32_t>(fixed); left; left >>= 1u) {
++                    if (left & 1u) result = result ? nir_fmul(&b_, result, square) : square;
++                    if (left > 1u) square = nir_fmul(&b_, square, square);
++                }
++            } else {
++                // The logarithm of a negative number is no number, and so is its power if y is not whole.
++                result = nir_fexp2(&b_, nir_fmul(&b_, nir_flog2(&b_, whole ? nir_fabs(&b_, x) : x), num(fixed)));
++                if (odd && has_sign) result = nir_ior(&b_, result, nir_iand(&b_, x, bits(sign)));
++            }
++        } else if (const double of = constant(base); std::isfinite(of) && of > 0) {
++            result = of == 1.0 ? num(1) : nir_fexp2(&b_, nir_fmul(&b_, y, num(std::log2(of))));
++        } else if (any_number && !has_sign) {
++            // pow(0, 0) alone is left: 0 times the lowest number there is, instead of 0 times minus infinity.
++            result = nir_fexp2(&b_, nir_fmul(&b_, y, nir_fmax(&b_, nir_flog2(&b_, x), num(bs == 16 ? -65504.0 : -3.4028234663852886e38))));
++        } else {
++            nir_def *half = nir_fmul(&b_, y, num(0.5)), *whole = nir_feq(&b_, y, nir_ftrunc(&b_, y)), *is_zero = nir_feq(&b_, y, num(0));
++            nir_def *odd = nir_iand(&b_, whole, nir_fneu(&b_, half, nir_ftrunc(&b_, half)));
++            // y is mostly the same for all threads, and then so are these three patterns: what of x counts (without its sign for a whole y, nothing for 0), what
++            // stands in for it (1 for 0), and where a sign belongs. With them a thread has two steps to do, not seven.
++            nir_def *counts = nir_bcsel(&b_, is_zero, bits(0), nir_bcsel(&b_, whole, bits(~sign), bits(~0ull))), *stands_in = nir_bcsel(&b_, is_zero, num(1), bits(0));
++            nir_def *log = nir_flog2(&b_, nir_ior(&b_, nir_iand(&b_, x, counts), stands_in)), *product = nir_fmul(&b_, y, log);
++            if (!any_number) product = nir_bcsel(&b_, nir_feq(&b_, log, num(0)), num(0), product);
++            result = nir_ior(&b_, nir_fexp2(&b_, product), nir_iand(&b_, x, nir_bcsel(&b_, odd, bits(sign), bits(0))));
++        }
++        b_.fp_math_ctrl = rules;
++        return result;
+     }
+ 
+     bool is_fp_type(uint32_t tid) const {
+@@ -6070,7 +6127,51 @@
+             return true;
+         }
+ 
+-        // Memory intrinsics: llvm.memcpy / llvm.memmove / llvm.memset (constant size)
++        // llvm.memcpy, llvm.memmove and llvm.memset of a constant size: front to back in the largest whole numbers that fit the address. The call itself says how
++        // it is aligned (align 16, align 2; formerly one number for all after the size); a word at an address in between lands beside its place, and single bytes
++        // cost many times as much. More than 4 KB: a loop.
++        const auto aligned_to = [&](uint32_t arg) -> uint32_t {
++            if (inst.operands.size() >= 5) {
++                const AirConstant *c = cur_mod_->lookup_constant(cur_fn_, inst.operands[3]);
++                return c && c->kind == ValueKind::ConstInt && c->int_val ? static_cast<uint32_t>(c->int_val) : 1u;
++            }
++            if (inst.promises == 0 || inst.promises > cur_mod_->promises.size()) return 1u;
++            const std::vector<AirArgPromise> &said = cur_mod_->promises[inst.promises - 1u];
++            return arg < said.size() && said[arg].align ? said[arg].align : 1u;
++        };
++        const auto add_off = [&](nir_def *base, uint32_t o) -> nir_def * {
++            if (!base) return nir_imm_int(&b_, static_cast<int>(o));
++            return (o > 0) ? nir_iadd_imm(&b_, base, static_cast<int>(o)) : base;
++        };
++        // at(p, off, done): p moved on. step(off, done, type, bytes) handles one whole number.
++        const auto at = [&](const PointerRef &p, uint32_t off, nir_def *done) {
++            PointerRef q = p;
++            q.byte_offset = add_off(q.byte_offset, off);
++            if (done) q.byte_offset = nir_iadd(&b_, q.byte_offset, done);
++            return q;
++        };
++        const auto in_steps = [&](uint32_t nbytes, uint32_t align, const auto &step) -> bool {
++            const uint32_t most = align >= 4u ? 4u : align >= 2u ? 2u : 1u;
++            uint32_t off = 0;
++            if (nbytes > 4096u) {
++                nir_variable *var = create_temp_var(glsl_uint_type(), "moved");
++                nir_store_var(&b_, var, nir_imm_int(&b_, 0), 1);
++                ++dynamic_cf_depth_;
++                nir_loop *loop = nir_push_loop(&b_);
++                nir_def *done = nir_load_var(&b_, var);
++                nir_break_if(&b_, nir_uge_imm(&b_, done, nbytes & ~15u));
++                for (uint32_t k = 0; k < 16u; k += most)
++                    if (!step(k, done, cur_mod_->int_type(most * 8u), most)) return false;
++                nir_store_var(&b_, var, nir_iadd_imm(&b_, done, 16), 1);
++                nir_pop_loop(&b_, loop);
++                --dynamic_cf_depth_;
++                off = nbytes & ~15u;
++            }
++            for (uint32_t size = most; size; size >>= 1)
++                for (; off + size <= nbytes; off += size)
++                    if (!step(off, nullptr, cur_mod_->int_type(size * 8u), size)) return false;
++            return true;
++        };
+         if ((starts_with(name, "llvm.memcpy.") || starts_with(name, "llvm.memmove.")) &&
+             args.size() >= 3 && args[0].is_ptr && args[1].is_ptr) {
+             const AirConstant *len_c = cur_mod_->lookup_constant(cur_fn_, inst.operands[2]);
+@@ -6079,18 +6180,6 @@
+                 (large && (starts_with(name, "llvm.memmove.") || args[0].ptr.kind == PtrKind::LocalAlloca || args[1].ptr.kind == PtrKind::LocalAlloca))) {
+                 return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " with non-constant length, or a large one with a variable");
+             }
+-            uint32_t i32_tid = 0;
+-            for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
+-                if (cur_mod_->types[t].kind == TypeKind::Integer && cur_mod_->types[t].bit_width == 32) { i32_tid = t; break; }
+-            }
+-            uint32_t i8_tid = 0;
+-            for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
+-                if (cur_mod_->types[t].kind == TypeKind::Integer && cur_mod_->types[t].bit_width == 8) { i8_tid = t; break; }
+-            }
+-            auto add_off = [&](nir_def *base, uint32_t o) -> nir_def * {
+-                if (!base) return nir_imm_int(&b_, static_cast<int>(o));
+-                return (o > 0) ? nir_iadd_imm(&b_, base, static_cast<int>(o)) : base;
+-            };
+             const uint32_t nbytes = static_cast<uint32_t>(len_c->int_val);
+             const PointerRef &dst_p = args[0].ptr;
+             const PointerRef &src_p = args[1].ptr;
+@@ -6165,60 +6254,38 @@
+                 }
+             }
+ 
+-            uint32_t off = 0;
+-            if (large) {
+-                nir_variable *at = create_temp_var(glsl_uint_type(), "copied");
+-                nir_store_var(&b_, at, nir_imm_int(&b_, 0), 1);
+-                ++dynamic_cf_depth_;
+-                nir_loop *loop = nir_push_loop(&b_);
+-                nir_def *done = nir_load_var(&b_, at);
+-                nir_break_if(&b_, nir_uge_imm(&b_, done, nbytes & ~15u));
+-                for (uint32_t k = 0; k < 16u; k += 4u) {
+-                    PointerRef dp = args[0].ptr, sp = args[1].ptr;
+-                    dp.byte_offset = nir_iadd(&b_, add_off(dp.byte_offset, k), done);
+-                    sp.byte_offset = nir_iadd(&b_, add_off(sp.byte_offset, k), done);
+-                    AirVal tmp;
+-                    if (!lower_load(sp, i32_tid, 4, tmp) || !lower_store(dp, tmp, 4)) return false;
+-                }
+-                nir_store_var(&b_, at, nir_iadd_imm(&b_, done, 16), 1);
+-                nir_pop_loop(&b_, loop);
+-                --dynamic_cf_depth_;
+-                off = nbytes & ~15u;
+-            }
+-            while (off + 4 <= nbytes) {
+-                PointerRef dp = args[0].ptr; dp.byte_offset = add_off(dp.byte_offset, off);
+-                PointerRef sp = args[1].ptr; sp.byte_offset = add_off(sp.byte_offset, off);
+-                AirVal tmp;
+-                if (!lower_load(sp, i32_tid, 4, tmp) || !lower_store(dp, tmp, 4)) return false;
+-                off += 4;
+-            }
+-            while (off < nbytes) {
+-                PointerRef dp = args[0].ptr; dp.byte_offset = add_off(dp.byte_offset, off);
+-                PointerRef sp = args[1].ptr; sp.byte_offset = add_off(sp.byte_offset, off);
+-                AirVal tmp;
+-                if (!lower_load(sp, i8_tid, 1, tmp) || !lower_store(dp, tmp, 1)) return false;
+-                off += 1;
++            const uint32_t align = std::min(aligned_to(0), aligned_to(1));
++            if (starts_with(name, "llvm.memmove.")) {
++                // The two may overlap: everything is read before anything is written.
++                std::vector<AirVal> read;
++                size_t next = 0;
++                return in_steps(nbytes, align, [&](uint32_t off, nir_def *done, uint32_t type, uint32_t bytes) {
++                           return lower_load(at(src_p, off, done), type, bytes, read.emplace_back());
++                       }) &&
++                       in_steps(nbytes, align, [&](uint32_t off, nir_def *done, uint32_t, uint32_t bytes) {
++                           return lower_store(at(dst_p, off, done), read[next++], bytes);
++                       });
+             }
+-            return true;
++            return in_steps(nbytes, align, [&](uint32_t off, nir_def *done, uint32_t type, uint32_t bytes) {
++                AirVal v;
++                return lower_load(at(src_p, off, done), type, bytes, v) && lower_store(at(dst_p, off, done), v, bytes);
++            });
+         }
+         if (starts_with(name, "llvm.memset.") && args.size() >= 3 && args[0].is_ptr && args[1].ssa) {
+             const AirConstant *len_c = cur_mod_->lookup_constant(cur_fn_, inst.operands[2]);
+-            if (!len_c || len_c->kind != ValueKind::ConstInt || len_c->int_val > 4096) {
+-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " with non-constant or >4KB length");
++            if (!len_c || len_c->kind != ValueKind::ConstInt || len_c->int_val >= (1ull << 31)) {
++                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " with non-constant length");
+             }
+-            uint32_t i8_tid = 0;
+-            for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
+-                if (cur_mod_->types[t].kind == TypeKind::Integer && cur_mod_->types[t].bit_width == 8) { i8_tid = t; break; }
+-            }
+-            AirVal bv; bv.type_id = i8_tid; bv.ssa = args[1].ssa;
+-            for (uint32_t off = 0; off < static_cast<uint32_t>(len_c->int_val); ++off) {
+-                PointerRef dp = args[0].ptr;
+-                dp.byte_offset = dp.byte_offset
+-                                     ? (off ? nir_iadd_imm(&b_, dp.byte_offset, static_cast<int>(off)) : dp.byte_offset)
+-                                     : nir_imm_int(&b_, static_cast<int>(off));
+-                if (!lower_store(dp, bv, 1)) return false;
+-            }
+-            return true;
++            uint64_t byte = 0;
++            nir_def *word = eval_const_u64(args[1].ssa, byte)
++                                ? nullptr
++                                : nir_imul_imm(&b_, nir_iand_imm(&b_, nir_u2u32(&b_, args[1].ssa), 0xFF), 0x01010101);
++            return in_steps(static_cast<uint32_t>(len_c->int_val), aligned_to(0), [&](uint32_t off, nir_def *done, uint32_t type, uint32_t bytes) {
++                AirVal v;
++                v.type_id = type;
++                v.ssa = word ? nir_u2uN(&b_, word, bytes * 8u) : nir_imm_intN_t(&b_, (byte & 0xFFu) * 0x01010101ull, bytes * 8u);
++                return lower_store(at(args[0].ptr, off, done), v, bytes);
++            });
+         }
+ 
+         // Discard / derivatives (fragment)
+@@ -6885,16 +6952,10 @@
+             return true;
+         }
+         if ((starts_with(op, "air.pow.") || starts_with(op, "llvm.pow.")) && a0() && a1()) {
+-            nir_def *x = a0(), *y = a1();
+-            const uint32_t bs = x->bit_size;
+-            nir_def *mag = nir_fexp2(&b_, nir_fmul(&b_, y, nir_flog2(&b_, nir_fabs(&b_, x))));
+-            nir_def *is_neg = nir_flt(&b_, x, nir_imm_floatN_t(&b_, 0.0, bs));
+-            nir_def *is_int = nir_feq(&b_, y, nir_ftrunc(&b_, y));
+-            nir_def *half_y = nir_fmul(&b_, y, nir_imm_floatN_t(&b_, 0.5, bs));
+-            nir_def *is_odd = nir_fneu(&b_, half_y, nir_ftrunc(&b_, half_y));
+-            nir_def *nan_v = nir_imm_floatN_t(&b_, std::numeric_limits<double>::quiet_NaN(), bs);
+-            nir_def *neg_res = nir_bcsel(&b_, is_int, nir_bcsel(&b_, is_odd, nir_fneg(&b_, mag), mag), nan_v);
+-            out.ssa = nir_bcsel(&b_, is_neg, neg_res, mag);
++            nir_def *each[NIR_MAX_VEC_COMPONENTS];
++            const unsigned n = a0()->num_components;
++            for (unsigned c = 0; c < n; ++c) each[c] = power(nir_get_scalar(a0(), c), nir_get_scalar(a1(), a1()->num_components == n ? c : 0u));
++            out.ssa = n == 1 ? each[0] : nir_vec(&b_, each, n);
+             return true;
+         }
+         if (starts_with(op, "air.fmod.") && a0() && a1()) {
+--- a/cpp/air-to-nir/src/bitcode_reader.cpp
++++ b/cpp/air-to-nir/src/bitcode_reader.cpp
+@@ -372,7 +372,6 @@
+         AirArgPromise promise;
+     };
+     std::unordered_map<uint32_t, AttributeGroup> attribute_groups_;
+-    std::vector<std::vector<uint64_t>> attribute_lists_;
+     uint32_t mod_version_ = 0;
+     size_t next_fn_body_idx_ = 0;
+ 
+@@ -613,7 +612,7 @@
+ 
+     bool parse_type_block(unsigned abbrev_w, size_t end_pos, std::string &err) {
+         std::string pending_struct_name;
+-        return walk_block(
++        const bool ok = walk_block(
+             BLK_TYPE_NEW, abbrev_w, end_pos,
+             [&](uint32_t, unsigned, size_t, std::string &) { return true; },
+             [&](const Record &rec, std::string &e) {
+@@ -737,6 +736,12 @@
+                 }
+             },
+             err);
++        // A copy moves whole numbers of these sizes, whether or not the program has one itself (AirModule::int_type).
++        for (const uint32_t bits : {8u, 16u, 32u}) {
++            const auto there = [bits](const AirType &t) { return t.kind == TypeKind::Integer && t.bit_width == bits; };
++            if (std::none_of(mod_.types.begin(), mod_.types.end(), there)) mod_.types.push_back(make_type(TypeKind::Integer, bits));
++        }
++        return ok;
+     }
+ 
+     bool parse_constants_block(unsigned abbrev_w, size_t end_pos, AirFunction *fn, std::string &err) {
+@@ -1525,7 +1530,7 @@
+                     case FN_INST_CALL: {
+                         if (rec.vals.size() < 3) { e = "INST_CALL malformed"; return false; }
+                         size_t idx = 0;
+-                        (void)rec.vals[idx++]; // param_attr_id
++                        const uint32_t promises = static_cast<uint32_t>(rec.vals[idx++]);
+                         const uint64_t ccinfo = rec.vals[idx++];
+                         uint32_t fmf = 0;
+                         if (ccinfo & (1ull << 17)) {
+@@ -1561,6 +1566,7 @@
+                                                 : nullptr;
+                         AirInst inst;
+                         inst.kind = InstKind::Call;
++                        inst.promises = promises;
+                         inst.flags = fmf;
+                         inst.aux_type_id = ftid;
+                         inst.callee_val_id = callee;
+@@ -1794,7 +1800,7 @@
+     // 5 key | 6 key type. A form newer than these ends the reading of its group: what stood before it counts, and what follows is a promise not used.
+     bool parse_attribute_groups(unsigned abbrev_w, size_t end_pos, std::string &err) {
+         constexpr uint32_t kEntry = 3;
+-        constexpr uint64_t kReadNone = 20, kReadOnly = 21;
++        constexpr uint64_t kAlign = 1, kReadNone = 20, kReadOnly = 21;
+         return walk_block(
+             BLK_PARAMATTR_GROUP, abbrev_w, end_pos,
+             [&](uint32_t, unsigned, size_t, std::string &) { return true; },
+@@ -1808,7 +1814,9 @@
+                     if (form == 0 || form == 1 || form == 5 || form == 6) {
+                         if (++i >= v.size()) break;
+                         if (form == 0 && (v[i] == kReadOnly || v[i] == kReadNone)) g.promise.read_only = true;
++                        const bool is_align = form == 1 && v[i] == kAlign;
+                         if (form == 1 || form == 6) ++i;
++                        if (is_align && i < v.size()) g.promise.align = static_cast<uint32_t>(v[i]);
+                     } else if (form == 3 || form == 4) {
+                         std::string key;
+                         for (++i; i < v.size() && v[i] != 0; ++i) key.push_back(static_cast<char>(v[i]));
+@@ -1831,16 +1839,15 @@
+             BLK_PARAMATTR, abbrev_w, end_pos,
+             [&](uint32_t, unsigned, size_t, std::string &) { return true; },
+             [&](const Record &rec, std::string &) {
+-                if (rec.code == kEntry) attribute_lists_.emplace_back(rec.vals.begin(), rec.vals.end());
++                if (rec.code == kEntry) mod_.promises.push_back(joined_promises(rec.vals));
+                 return true;
+             },
+             err);
+     }
+ 
+-    std::vector<AirArgPromise> arg_promises(uint64_t list) const {
++    template <class Groups> std::vector<AirArgPromise> joined_promises(const Groups &groups) const {
+         std::vector<AirArgPromise> out;
+-        if (list == 0 || list > attribute_lists_.size()) return out;
+-        for (const uint64_t id : attribute_lists_[list - 1]) {
++        for (const uint64_t id : groups) {
+             const auto g = attribute_groups_.find(static_cast<uint32_t>(id));
+             if (g == attribute_groups_.end() || g->second.arg >= 4096u) continue;
+             if (out.size() <= g->second.arg) out.resize(g->second.arg + 1u);
+@@ -1972,7 +1979,7 @@
+                         fn.func_type_id = fn_tid;
+                         fn.ptr_type_id = ptr_tid;
+                         fn.is_declaration = is_proto;
+-                        fn.arg_promises = arg_promises(attributes);
++                        if (attributes != 0 && attributes <= mod_.promises.size()) fn.arg_promises = mod_.promises[attributes - 1];
+                         if (sec_idx > 0 && sec_idx <= mod_.sections.size()) {
+                             fn.section = mod_.sections[sec_idx - 1];
+                         }
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -5176,6 +5176,78 @@
+     return true;
+ }
+ 
++// pow: what Metal gives on an M1 for the special values (measured). The shader calculates with constants that the translation does not see as constants (times 1), so
++// that the general way is built; Mesa then calculates all of it, and what is left of the shader is the number of right results. With the constants in sight the short
++// ways are built, which have to agree; so have the ways of fast math, where no number is infinite and 0 has no sign, and the one for an x that is never negative.
++static bool test_pow_special_values(struct ir3_compiler *ir3) {
++    const float inf = INFINITY, nan = NAN;
++    struct Case { float x, y, result; };
++    static const Case cases[] = {
++        {-2, 2, 4}, {-2, 3, -8}, {-2, 0.5f, nan}, {-2, -1, -0.5f}, {-2, 5, -32}, {-2, 16, 65536}, {-2, 17, -131072}, {2, 24, 16777216}, {2, -2, 0.25f}, {4, 0.5f, 2},
++        {0, 0, 1}, {-5, 0, 1}, {inf, 0, 1}, {nan, 0, 1}, {1, inf, 1}, {1, -inf, 1}, {1, nan, 1}, {1, 2.2f, 1}, {-1, inf, 1}, {-1, nan, nan}, {nan, 1, nan}, {nan, 2.2f, nan}, {2, nan, nan},
++        {-0.f, 3, -0.f}, {-0.f, 2, 0}, {0, 2.2f, 0}, {0, -1, inf}, {-0.f, -1, -inf}, {0, -2.2f, inf}, {inf, 2, inf}, {inf, -2, 0}, {-inf, 3, -inf}, {-inf, 2, inf},
++        {2, inf, inf}, {2, -inf, 0}, {0.5f, inf, 0}, {-2, inf, inf}, {0, inf, 0}, {0, -inf, inf},
++    };
++    constexpr uint32_t count = sizeof(cases) / sizeof(cases[0]);
++    struct Way { const char *name; bool in_sight, fast, never_negative; };
++    for (const Way &way : {Way{"hidden", false, false, false}, Way{"in sight", true, false, false}, Way{"hidden, in fast math", false, true, false},
++                           Way{"in sight, in fast math", true, true, false}, Way{"hidden, x never negative", false, true, true}}) {
++        uint32_t asked = 0;
++        ModBuilder mb;
++        mb.mod.fast_math_enabled = false;
++        const uint32_t tv = mb.t_void(), ti1 = mb.t_int(1), ti32 = mb.t_int(32), tf32 = mb.t_float(), tp = mb.t_ptr(ti32, 1);
++        const uint32_t pow = mb.add_func("air.pow.f32", mb.t_fn(tf32, {tf32, tf32}), true);
++        const uint32_t fabs = mb.add_func("air.fabs.f32", mb.t_fn(tf32, {tf32}), true);
++        const uint32_t main = mb.add_func("pow_cs", mb.t_fn(tv, {tp}), false);
++        const uint32_t one = mb.add_const_float(tf32, 1), zero = mb.add_const_int(ti32, 0), step = mb.add_const_int(ti32, 1);
++        uint32_t x[count], y[count], r[count];
++        for (uint32_t i = 0; i < count; ++i) {
++            uint32_t bits = 0;
++            std::memcpy(&bits, &cases[i].result, 4);
++            x[i] = mb.add_const_float(tf32, cases[i].x); y[i] = mb.add_const_float(tf32, cases[i].y); r[i] = mb.add_const_int(ti32, bits);
++        }
++        mb.begin_func_body(main, 1);
++        const uint32_t out = mb.mod.functions[main].arg_value_ids[0];
++        const auto put = [&](InstKind kind, uint32_t type, uint32_t opcode, std::vector<uint32_t> operands, uint32_t callee = 0) {
++            AirInst in{}; in.kind = kind; in.type_id = type; in.opcode = opcode; in.operands = std::move(operands); in.callee_val_id = callee;
++            in.flags = way.fast && kind == InstKind::Call ? 1u : 0u;
++            return mb.emit(main, 0, in, type != tv);
++        };
++        uint32_t right = zero;
++        for (uint32_t i = 0; i < count; ++i) {
++            const float from = cases[i].x;
++            if ((way.fast && !(std::isfinite(from) && std::isfinite(cases[i].y) && (from != 0 || !std::signbit(from)))) || (way.never_negative && from < 0)) continue;
++            ++asked;
++            uint32_t a = way.in_sight ? x[i] : put(InstKind::BinOp, tf32, 2, {x[i], one}), b = way.in_sight ? y[i] : put(InstKind::BinOp, tf32, 2, {y[i], one});
++            if (way.never_negative) a = put(InstKind::Call, tf32, 0, {a}, mb.mod.functions[fabs].value_id);
++            const uint32_t v = put(InstKind::Call, tf32, 0, {a, b}, mb.mod.functions[pow].value_id);
++            const uint32_t same = cases[i].result != cases[i].result ? put(InstKind::Cmp, ti1, 8, {v, v})                                       // no number: unordered
++                                                                     : put(InstKind::Cmp, ti1, 32, {put(InstKind::Cast, ti32, 11, {v}), r[i]});   // the same bits
++            right = put(InstKind::BinOp, ti32, 0, {right, put(InstKind::Select, ti32, 0, {same, step, zero})});
++        }
++        put(InstKind::Store, tv, 0, {out, right});
++        put(InstKind::Ret, tv, 0, {});
++        AirEntryPointMeta ep;
++        ep.stage = AirStage::Compute;
++        ep.func_val_id = mb.mod.functions[main].value_id;
++        ep.func_name = "pow_cs";
++        ep.reqd_workgroup_size[0] = 1; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
++        ep.inputs = {make_buf_arg(0, 0, 1)};
++        LoweringOptions opts;
++        opts.capture_nir = true;
++        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++        char all[32];
++        std::snprintf(all, sizeof(all), "(0x%08x = ", asked);
++        if (res.status != NM_AIR_OK || res.nir_text.find(all) == std::string::npos || res.nir_text.find("fexp2") != std::string::npos) {
++            std::fprintf(stderr, "[FAIL] pow with its constants %s: st=%d err=%s, expected %u right results\n%s\n", way.name, res.status,
++                         res.error_detail.c_str(), asked, res.nir_text.c_str());
++            return false;
++        }
++    }
++    std::printf("[PASS] pow gives Metal's special values (%u cases, five ways)\n", count);
++    return true;
++}
++
+ // nm-vfx, what the shaders of VFX.framework (Weather's sky) need: the amplification inputs of a vertex and a fragment
+ // function (id 0, count 1; read from the AIR metadata), a null test of a buffer in both stages (size query of the
+ // slot in set 0 / 1), and a compare-and-exchange whose expected value is given by address. Amplification
+@@ -6559,6 +6631,7 @@
+     if (!test_v22_fp16_and_fast_derivatives(ir3)) ++failures;
+     if (!test_v23_argbuf_layout_nested_and_imageio()) ++failures;
+     if (!test_air_mad_intrinsics(ir3)) ++failures;
++    if (!test_pow_special_values(ir3)) ++failures;
+     if (!test_vfx_inputs(ir3)) ++failures;
+     if (!test_v23_abs_diff_signed_and_unsigned_all_widths(ir3)) ++failures;
+     if (!test_odd_widths_and_integer_functions(ir3)) ++failures;

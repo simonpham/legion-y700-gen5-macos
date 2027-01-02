@@ -1,0 +1,59 @@
+Mesa 0022: a read that can be reordered does not wait for writes
+
+A kernel that reads, calculates and writes several values in turn ran at a
+fifth of the speed: every read waited for the write before it, although our
+translation says that nothing in the shader changes what it returns. Copying
+64 MB in structs of 80 bytes on the tablet: 5.5 GB/s before, 27.4 now; one
+value after the other in place, four and eight to a thread: 6.3 and 5.2
+before, 24.3 and 16.0 now. Reads of a buffer the shader writes stay in order.
+509 of 4603 of Apple's own shaders change, none fails newly.
+
+--- /dev/null
++++ b/patches/0022-ir3-a-reorderable-read-does-not-wait-for-a-write.patch
+@@ -0,0 +1,46 @@
++From: Simon Pham <8846657+simonpham@users.noreply.github.com>
++Subject: [PATCH] ir3: a read that can be reordered does not wait for writes
++
++ACCESS_CAN_REORDER says that nothing in the shader changes what the read
++returns. It still had the barrier class of any buffer read, so the scheduler
++kept it behind every write before it. A shader that reads, calculates and
++writes several values in turn then had one read under way at a time, and
++waited for each.
++
++Adreno 840, a kernel that copies 64 MB, 80 bytes an invocation: 5.5 GB/s before,
++27.4 GB/s now.
++
++SPDX-License-Identifier: MIT
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++--- a/src/freedreno/ir3/ir3_compiler_nir.c
+++++ b/src/freedreno/ir3/ir3_compiler_nir.c
++@@ -2109,8 +2109,11 @@
++ 
++    ir3_handle_nonuniform(sam, intr);
++ 
++-   sam->barrier_class = IR3_BARRIER_BUFFER_R;
++-   sam->barrier_conflict = IR3_BARRIER_BUFFER_W;
+++   /* No barrier class: only reads that can be reordered come here, and nothing
+++    * in the shader changes what they return. Kept in order with the writes,
+++    * a shader that reads and writes in turn has one read under way at a time.
+++    */
+++   assert(nir_intrinsic_access(intr) & ACCESS_CAN_REORDER);
++ 
++    ir3_split_dest(b, dst, sam, 0, num_components);
++ 
++--- a/src/freedreno/ir3/ir3_a6xx.c
+++++ b/src/freedreno/ir3/ir3_a6xx.c
++@@ -456,8 +456,10 @@
++    load->cat6.type = type_uint_size(intr->def.bit_size);
++    load->dsts[0]->wrmask = MASK(dest_components);
++ 
++-   load->barrier_class = IR3_BARRIER_BUFFER_R;
++-   load->barrier_conflict = IR3_BARRIER_BUFFER_W;
+++   if (!(nir_intrinsic_access(intr) & ACCESS_CAN_REORDER)) {
+++      load->barrier_class = IR3_BARRIER_BUFFER_R;
+++      load->barrier_conflict = IR3_BARRIER_BUFFER_W;
+++   }
++ 
++    ir3_split_dest(b, dst, load, 0, dest_components);
++ }

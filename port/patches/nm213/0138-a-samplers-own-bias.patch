@@ -1,0 +1,16 @@
+A sampler's own level of detail bias (MTLSamplerDescriptor.lodBias)
+
+macOS 26 has it, the packer packs it, and nothing handed it over. NativeMetal
+#158 does the same. An M1 Pro ignores the value; Apple's header says what it
+does, and tools/biastest holds the driver against that.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -42933,6 +42933,7 @@
+         }
+         sp.lod_min_clamp = descriptor.lodMinClamp;
+         sp.lod_max_clamp = descriptor.lodMaxClamp;
++        if (@available(macOS 26.0, *)) sp.lod_bias = descriptor.lodBias;     // the packer keeps it within S4.8; 0 as a rule
+         s->_label = [descriptor.label copy];
+     }
+     if (nm_v2_pack_sampler_descriptor(&sp, s->_a740Descriptor) != NM_EMIT_OK) {

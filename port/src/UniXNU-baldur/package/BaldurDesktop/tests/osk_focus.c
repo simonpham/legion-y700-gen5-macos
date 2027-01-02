@@ -61,5 +61,18 @@ int main(void) {
     assert(osk_focus((OskFocus){false, false, false, true, true}) == OskKeep);     // too early
     assert(osk_focus((OskFocus){false, false, true, true, true}) == OskHide);
     assert(osk_focus((OskFocus){false, false, true, true, false}) == OskKeep);     // the user opened it from the menu
+    //                     preferred locked
+    assert(osk_apple_goes(false, false));
+    assert(!osk_apple_goes(false, true));       // the lock screen's only keyboard: our start, and the look 25 s later, took it away
+    assert(!osk_apple_goes(true, false) && !osk_apple_goes(true, true));
+    //                   locked lock keyboard looks
+    assert(osk_lock_step(true, 300, 600, 1) == OskLockGood);
+    assert(osk_lock_step(true, 300, 0, 1) == OskLockTell);          // a session that began locked: it runs, under the lock screen
+    assert(osk_lock_step(true, 300, 300, 1) == OskLockTell);
+    assert(osk_lock_step(true, 300, -1, 1) == OskLockWait);         // not started yet
+    assert(osk_lock_step(true, -1, 0, 1) == OskLockWait);           // the lock screen is not up yet: 0 is not above it
+    assert(osk_lock_step(true, 300, 0, OskLockLooks) == OskLockGaveUp && osk_lock_step(true, -1, -1, OskLockLooks) == OskLockGaveUp);
+    assert(osk_lock_step(true, 300, 600, OskLockLooks) == OskLockGood);
+    assert(osk_lock_step(false, 300, 0, 1) == OskLockOver);         // unlocked meanwhile
     puts("all passed");
 }

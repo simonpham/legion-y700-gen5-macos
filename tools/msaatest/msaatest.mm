@@ -67,7 +67,9 @@ int main() { @autoreleasepool {
     int wrong = 0, all = 0;
     struct Format { MTLPixelFormat f; const char *name; } formats[] = {{MTLPixelFormatRGBA8Unorm, "rgba8"}, {MTLPixelFormatBGRA8Unorm, "bgra8"},
         {MTLPixelFormatRGBA16Float, "rgba16f"}, {MTLPixelFormatRGB10A2Unorm, "rgb10a2"}, {MTLPixelFormatR8Unorm, "r8"}, {MTLPixelFormatRG11B10Float, "rg11b10f"},
-        {MTLPixelFormatR32Float, "r32f"}};
+        {MTLPixelFormatR32Float, "r32f"},
+        // averaged as light, not as the bytes that hold it: half of white is 0.5, where the average of the bytes is 0.21 (2 January 2027, after NativeMetal 6644657)
+        {MTLPixelFormatRGBA8Unorm_sRGB, "rgba8srgb"}, {MTLPixelFormatBGRA8Unorm_sRGB, "bgra8srgb"}, {MTLPixelFormatBGR10_XR_sRGB, "bgr10xrsrgb"}, {MTLPixelFormatBGR10_XR, "bgr10xr"}};
     const auto pipeline = [&](MTLPixelFormat f, NSUInteger n, NSString *v, NSString *p) {
         MTLRenderPipelineDescriptor *r = [MTLRenderPipelineDescriptor new];
         r.vertexFunction = [lib newFunctionWithName:v]; r.fragmentFunction = [lib newFunctionWithName:p];

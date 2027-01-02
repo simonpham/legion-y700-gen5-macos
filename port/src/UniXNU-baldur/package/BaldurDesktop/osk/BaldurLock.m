@@ -70,6 +70,37 @@ bool baldurLockRaise(NSWindow *window, bool above) {
     return true;
 }
 
+// macOS's Accessibility Keyboard goes above the lock screen by itself when it hears that the screen was locked, or when the login window says so as the
+// keyboard starts. With a session that begins locked neither happens: the login window puts the lock up, then sets the session to "Desktop showing",
+// and tells of the lock a second before the keyboard is there (27.3.1, 2 January 2027). It ran, unseen, under the lock screen. Hearing it again helps.
+void baldurLockLevels(int *lock, int *keyboard) {
+    static int (*connection)(void), (*level)(int, uint64_t);
+    static CFArrayRef (*spaces)(int, int);
+    static CFStringRef (*name)(int, uint64_t);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *skylight = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL);
+        if (!skylight) return;
+        connection = (int (*)(void))dlsym(skylight, "SLSMainConnectionID");
+        level = (int (*)(int, uint64_t))dlsym(skylight, "SLSSpaceGetAbsoluteLevel");
+        spaces = (CFArrayRef (*)(int, int))dlsym(skylight, "SLSCopySpaces");
+        name = (CFStringRef (*)(int, uint64_t))dlsym(skylight, "SLSSpaceCopyName");
+    });
+    *lock = *keyboard = -1;
+    if (!connection || !level || !spaces || !name) return;
+    enum {EverySpace = 0xf};        // also those that belong to no desktop
+    for (NSNumber *space in CFBridgingRelease(spaces(connection(), EverySpace))) {
+        NSString *called = CFBridgingRelease(name(connection(), space.unsignedLongLongValue));
+        int *which = [called isEqualToString:@"com.apple.loginUI"] ? lock : [called isEqualToString:@"AssistiveControlPanelWindowMultiMonitor"] ? keyboard : NULL;
+        if (which) *which = MAX(*which, level(connection(), space.unsignedLongLongValue));
+    }
+}
+
+void baldurLockTellAgain(void) {
+    [NSDistributedNotificationCenter.defaultCenter postNotificationName:@"com.apple.screenIsLocked" object:[NSString stringWithFormat:@"%u", getuid()]
+                                                               userInfo:nil deliverImmediately:YES];
+}
+
 // ---- typing: a keyboard of our own on the HID bus, there only while the screen is locked; what the lock screen gets is a real keyboard's report ----
 
 static const uint8_t kKeyboardReports[] = {     // the usual eight bytes: modifiers, nothing, six keys

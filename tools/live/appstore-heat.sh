@@ -6,6 +6,7 @@
 #   SLOW  Live Text on, but the reader counts as background work (taskpolicy -b) and such work does not raise the clocks (debug.baldur_cpu_background, BACKLOG 242). Both are undone after the turn.
 # Why: BACKLOG 173. Who in the App Store asks is not known: its own libraries do not link the reader, but AVKit does: each pause of an H.264 film in its view has one picture read (tried on the M1 Pro), and the preview films are AVKit's.
 # Needs the lit, unlocked screen. Stops if the App Store is open already: that is the owner's.
+sysctl -n debug.baldur_screen > /dev/null 2>&1 || { echo "this is not the tablet: tools/live/tablet.sh 'bash -s' < $0"; exit 1; }      # it opens programs
 T=${1:-45}; N=${2:-1}; D=$(mktemp -d /tmp/appstore.XXXXXX) || exit 1
 APP="/System/Applications/App Store.app"
 store() { pgrep -f "^$APP/Contents/MacOS/App Store"; }

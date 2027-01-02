@@ -81,3 +81,17 @@ static inline OskAnswer osk_focus(OskFocus f) {
     if (f.text) return !f.shown && f.inside ? OskShow : OskKeep;     // a field that took the focus by itself asks for no keyboard
     return f.last && f.shown && f.ours ? OskHide : OskKeep;     // focus may still be on its way until the last look
 }
+
+// After a lock: is macOS's keyboard above the lock screen (baldurLockLevels, -1: not there yet)? Looked at once a second until it is.
+typedef enum { OskLockWait, OskLockTell, OskLockGood, OskLockOver, OskLockGaveUp } OskLockStep;
+enum { OskLockLooks = 12 };
+static inline OskLockStep osk_lock_step(bool locked, int lock, int keyboard, int looks) {
+    if (!locked) return OskLockOver;
+    if (lock >= 0 && keyboard > lock) return OskLockGood;
+    if (looks >= OskLockLooks) return OskLockGaveUp;
+    return lock >= 0 && keyboard >= 0 ? OskLockTell : OskLockWait;
+}
+
+// Our keys and macOS's Accessibility Keyboard are never on the screen together: macOS's goes, unless the user prefers it, or the screen is locked. The lock
+// screen has no other, and it is locked at the start already when the display went dark before the session was up.
+static inline bool osk_apple_goes(bool preferred, bool locked) { return !preferred && !locked; }

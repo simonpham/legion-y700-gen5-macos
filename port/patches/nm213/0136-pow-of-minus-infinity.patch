@@ -1,0 +1,62 @@
+pow: minus infinity has a power for every exponent
+
+pow(-INFINITY, 0.5) is infinity and pow(-INFINITY, -0.5) is 0 on an M1, and
+was no number here. Two steps more in strict math; in fast math, where a
+program promises that no number is infinite, nothing changes.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1752,7 +1752,7 @@
+     // are answered here; small whole powers are a few multiplications. Fast math promises that neither is infinite or no number: pow(1, y) needs no care then.
+     nir_def *power(nir_scalar base, nir_scalar exponent) {
+         const uint32_t bs = base.def->bit_size, rules = b_.fp_math_ctrl;
+-        const bool any_number = (rules & nir_fp_preserve_nan) == 0;
++        const bool only_numbers = (rules & nir_fp_preserve_nan) == 0;
+         base = nir_scalar_resolved(base.def, base.comp);
+         exponent = nir_scalar_resolved(exponent.def, exponent.comp);
+         nir_def *x = nir_mov_scalar(&b_, base), *y = nir_mov_scalar(&b_, exponent), *result = nullptr;
+@@ -1767,6 +1767,8 @@
+         const bool has_sign = (can_be & (FP_CLASS_ANY_NEG | ((rules & nir_fp_preserve_signed_zero) ? FP_CLASS_NEG_ZERO : 0))) != 0;
+         const uint64_t sign = 1ull << (bs - 1u);
+         b_.fp_math_ctrl |= nir_fp_preserve_inf | nir_fp_preserve_nan;
++        // Minus infinity is the one negative number with a power for every y. Its logarithm is that of infinity.
++        nir_def *from = !only_numbers && has_sign ? nir_bcsel(&b_, nir_feq(&b_, x, num(-INFINITY)), num(INFINITY), x) : x;
+         if (const double fixed = constant(exponent); std::isfinite(fixed)) {
+             const bool whole = fixed == std::trunc(fixed), odd = whole && std::fmod(fixed, 2.0) != 0.0;
+             if (fixed == 0.0) {
+@@ -1781,12 +1783,12 @@
+                 }
+             } else {
+                 // The logarithm of a negative number is no number, and so is its power if y is not whole.
+-                result = nir_fexp2(&b_, nir_fmul(&b_, nir_flog2(&b_, whole ? nir_fabs(&b_, x) : x), num(fixed)));
++                result = nir_fexp2(&b_, nir_fmul(&b_, nir_flog2(&b_, whole ? nir_fabs(&b_, x) : from), num(fixed)));
+                 if (odd && has_sign) result = nir_ior(&b_, result, nir_iand(&b_, x, bits(sign)));
+             }
+         } else if (const double of = constant(base); std::isfinite(of) && of > 0) {
+             result = of == 1.0 ? num(1) : nir_fexp2(&b_, nir_fmul(&b_, y, num(std::log2(of))));
+-        } else if (any_number && !has_sign) {
++        } else if (only_numbers && !has_sign) {
+             // pow(0, 0) alone is left: 0 times the lowest number there is, instead of 0 times minus infinity.
+             result = nir_fexp2(&b_, nir_fmul(&b_, y, nir_fmax(&b_, nir_flog2(&b_, x), num(bs == 16 ? -65504.0 : -3.4028234663852886e38))));
+         } else {
+@@ -1795,8 +1797,8 @@
+             // y is mostly the same for all threads, and then so are these three patterns: what of x counts (without its sign for a whole y, nothing for 0), what
+             // stands in for it (1 for 0), and where a sign belongs. With them a thread has two steps to do, not seven.
+             nir_def *counts = nir_bcsel(&b_, is_zero, bits(0), nir_bcsel(&b_, whole, bits(~sign), bits(~0ull))), *stands_in = nir_bcsel(&b_, is_zero, num(1), bits(0));
+-            nir_def *log = nir_flog2(&b_, nir_ior(&b_, nir_iand(&b_, x, counts), stands_in)), *product = nir_fmul(&b_, y, log);
+-            if (!any_number) product = nir_bcsel(&b_, nir_feq(&b_, log, num(0)), num(0), product);
++            nir_def *log = nir_flog2(&b_, nir_ior(&b_, nir_iand(&b_, from, counts), stands_in)), *product = nir_fmul(&b_, y, log);
++            if (!only_numbers) product = nir_bcsel(&b_, nir_feq(&b_, log, num(0)), num(0), product);
+             result = nir_ior(&b_, nir_fexp2(&b_, product), nir_iand(&b_, x, nir_bcsel(&b_, odd, bits(sign), bits(0))));
+         }
+         b_.fp_math_ctrl = rules;
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -5187,6 +5187,7 @@
+         {0, 0, 1}, {-5, 0, 1}, {inf, 0, 1}, {nan, 0, 1}, {1, inf, 1}, {1, -inf, 1}, {1, nan, 1}, {1, 2.2f, 1}, {-1, inf, 1}, {-1, nan, nan}, {nan, 1, nan}, {nan, 2.2f, nan}, {2, nan, nan},
+         {-0.f, 3, -0.f}, {-0.f, 2, 0}, {0, 2.2f, 0}, {0, -1, inf}, {-0.f, -1, -inf}, {0, -2.2f, inf}, {inf, 2, inf}, {inf, -2, 0}, {-inf, 3, -inf}, {-inf, 2, inf},
+         {2, inf, inf}, {2, -inf, 0}, {0.5f, inf, 0}, {-2, inf, inf}, {0, inf, 0}, {0, -inf, inf},
++        {-inf, 0.5f, inf}, {-inf, 2.2f, inf}, {-inf, -0.5f, 0}, {-inf, -3, -0.f}, {-inf, -2, 0},
+     };
+     constexpr uint32_t count = sizeof(cases) / sizeof(cases[0]);
+     struct Way { const char *name; bool in_sight, fast, never_negative; };

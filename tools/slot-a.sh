@@ -27,7 +27,7 @@ ready() {  # adb answers long before Android has started, and a restart in betwe
   die "Android has not finished starting after 150 s"
 }
 check() {
-  (cd images && shasum -a 256 -c --quiet SHA256SUMS) || die "a file in images/ is damaged"
+  (cd images && tr '\n' '\0' < SHA256SUMS | xargs -0 -n 1 -P "$(sysctl -n hw.perflevel0.physicalcpu)" sh -c 'echo "$1" | shasum -a 256 -c --quiet' _) || die "a file in images/ is damaged"      # several at once: each is 100 MB
   [ "$(root 'getprop ro.boot.slot_suffix')" = _b ] || die "Android does not run from slot b"
   [ "$(root 'id -u')" = 0 ] || die "no root"
   [ "$(call 7 i32 1)" = "00000000 00000001" ] || die "slot b is not marked successful: no way back"

@@ -1,0 +1,42 @@
+What all threads read alike through a pointer is read once
+
+A shader gets most of what it knows through an argument buffer in games that
+come through MoltenVK or Metal 3: a pointer to constants, and behind it the
+light, the matrices, the time. These reads stayed in every thread, and with
+them everything that is calculated from them. Mesa's step that moves such work
+in front of the threads knew three of the four ways to read by an address, and
+not the one we write (patches/0021). Patch 0003 had meant to do this.
+
+Measured on the tablet (tools/argloads): a layer of 2560 x 1600 with thirteen
+such values, 1.474 ms before and 0.098 ms now, as much as with the constants
+bound directly. In Apple's 4603 shaders 34 change, the two that draw films
+from 214 to 133 and from 201 to 128 steps per thread.
+
+--- /dev/null
++++ b/patches/0021-nir-opt-preamble-move-load-global.patch
+@@ -0,0 +1,25 @@
++From: Simon Pham <8846657+simonpham@users.noreply.github.com>
++Subject: [PATCH] nir/opt_preamble: move load_global that can be reordered
++
++load_global_offset, load_ssbo and load_global_constant could be moved,
++load_global could not. A driver that reads `constant T *` out of an argument
++buffer with it repeated the read, and all that was calculated from it, in
++every thread. Patch 0003 gives the load a cost, but nothing asked for it.
++
++As for load_global_offset: only with ACCESS_CAN_REORDER, and behind a
++condition that differs between the threads only with ACCESS_CAN_SPECULATE.
++A condition that is the same for all is built again in the preamble.
++
++SPDX-License-Identifier: MIT
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++--- a/src/compiler/nir/nir_opt_preamble.c
+++++ b/src/compiler/nir/nir_opt_preamble.c
++@@ -250,6 +250,7 @@
++    case nir_intrinsic_image_samples_identical:
++    case nir_intrinsic_bindless_image_load:
++    case nir_intrinsic_image_heap_load:
+++   case nir_intrinsic_load_global:
++    case nir_intrinsic_load_global_bounded:
++    case nir_intrinsic_load_ssbo:
++    case nir_intrinsic_load_ssbo_intel:

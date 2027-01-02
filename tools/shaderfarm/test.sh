@@ -290,6 +290,47 @@ echo "== numbers of their own, by a function: wrong: ${bad:-none}"; [ -z "$bad" 
 scene=/System/Library/Frameworks/SceneKit.framework/Versions/A/Resources/default.metallib
 "$farm" $scene > "$d/scene.txt" 2>&1 || true; bad=$(sed -nE 's/^FAILED [^ ]* ([^ ]*): .*(metadata for arg [0-9]+ \([a-z]|attribute [0-9]).*/\1/p' "$d/scene.txt" | tr '\n' ' '); /usr/bin/grep -q "^== [1-9][0-9]* functions" "$d/scene.txt" || bad="$scene not read"
 echo "== kernels with attributes: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
+# Copies and clears go in the largest whole numbers that fit their address. A struct of 6 bytes was written as a word beside its place, one of 80 bytes was cleared
+# byte by byte, and a clear of more than 4 KB refused.
+cat > "$d/memory.metal" <<'METAL'
+#include <metal_stdlib>
+using namespace metal;
+struct Six { ushort a[3]; }; struct Light { float3 pos; float range; float4 colour; uint kind; float a[6]; }; struct Big { float a[1500]; };
+kernel void copySix(device Six *o [[buffer(0)]], device const Six *i [[buffer(1)]], uint t [[thread_position_in_grid]]) { o[t] = i[t]; }
+kernel void clearLight(device Light *o [[buffer(0)]], uint t [[thread_position_in_grid]]) { o[t] = Light{}; }
+kernel void clearBig(device Big *o [[buffer(0)]], uint t [[thread_position_in_grid]]) { o[t] = Big{}; }
+METAL
+"$d/mklib" "$d/memory.metal" "$d/memory.metallib" > /dev/null; bad=
+stores() { FARM_ONLY=$1 FARM_SHOW=1 "$farm" "$d/memory.metallib" 2>&1 | /usr/bin/grep -c "^.*stib.*$2" || true; }
+[ "$(stores copySix 'u32')" = 0 ] && [ "$(stores copySix 'u16')" -gt 0 ] || bad="$bad copySix"; n=$(stores clearLight ''); [ "$n" -gt 0 ] && [ "$n" -le 20 ] || bad="$bad clearLight($n)"
+[ "$(stores clearBig '')" -gt 0 ] || bad="$bad clearBig"
+echo "== copies and clears: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
+# What all threads read alike through a pointer in an argument buffer is read before them, once: the thread is left with one addition, in a loop too (Mesa patch 0021).
+cat > "$d/pointers.metal" <<'METAL'
+#include <metal_stdlib>
+using namespace metal;
+struct U { float t, s; uint n; }; struct A { constant U *u; constant float *v; device U *may; };
+kernel void nothing(device float *o [[buffer(0)]], uint id [[thread_position_in_grid]]) { o[id] = id; }
+kernel void straight(device float *o [[buffer(0)]], constant A &p [[buffer(1)]], uint id [[thread_position_in_grid]]) { o[id] = id + sin(p.u->t) * cos(p.u->s) + p.v[3]; }
+kernel void inLoop(device float *o [[buffer(0)]], constant A &p [[buffer(1)]], uint id [[thread_position_in_grid]]) { float a = id; uint i = 0; do a = a * 0.5f + sin(p.u->t) * p.v[3]; while (++i < p.u->n); o[id] = a; }
+kernel void guarded(device float *o [[buffer(0)]], constant A &p [[buffer(1)]], uint id [[thread_position_in_grid]]) { o[id] = id > 7 ? p.may->t : 0; }
+METAL
+"$d/mklib" "$d/pointers.metal" "$d/pointers.metallib" > /dev/null; bad=
+reads() { FARM_ONLY=$1 FARM_SHOW=1 "$farm" "$d/pointers.metallib" 2>&1 | awk '/shpe/{n = 0} /ldg/{n++} END{print n + 0}'; }      # by each thread: "shpe" ends the part before them
+for k in straight inLoop; do n=$(reads $k); [ "$n" = 0 ] || bad="$bad $k($n)"; done; [ "$(reads guarded)" -gt 0 ] || bad="$bad guarded"
+echo "== reads through pointers: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
+# Reads and writes in turn: the reads of another buffer do not wait for the writes (one wait for all of them), those of the same buffer stay behind them.
+cat > "$d/order.metal" <<'EOT'
+#include <metal_stdlib>
+using namespace metal;
+struct Wide { float4 v[5]; };
+kernel void inTurn(const device Wide *a [[buffer(0)]], device Wide *o [[buffer(1)]], uint i [[thread_position_in_grid]]) { for (int k = 0; k < 5; ++k) o[i].v[k] = a[i].v[k] * 2; }
+kernel void sameBuffer(device Wide *o [[buffer(1)]], constant uint *at [[buffer(2)]], uint i [[thread_position_in_grid]]) { for (int k = 0; k < 4; ++k) o[i].v[at[k]] = o[i].v[at[k + 4]] * 2; }
+EOT
+"$d/mklib" "$d/order.metal" "$d/order.metallib" > /dev/null; bad=
+turns() { FARM_ONLY=$1 FARM_SHOW=1 "$farm" "$d/order.metallib" 2>&1 | awk '/stib/{w = 1} /isam|ldib/{if (w) n++; w = 0} END{print n + 0}'; }      # how often a read comes after a write
+[ "$(turns inTurn)" = 0 ] || bad="$bad inTurn($(turns inTurn))"; [ "$(turns sameBuffer)" = 3 ] || bad="$bad sameBuffer($(turns sameBuffer))"
+echo "== reads and writes in turn: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
 known="image_atomic_ulong m_mesh m_object raster_rate ray_query t_tile v_tessellation"
 mkdir "$d/words"; python3 -I "$here/words.py" > "$d/words.txt"; "$d/mklib" "$d/words.txt" "$d/words/" > /dev/null
 find "$d/words" -name '*.metallib' -print0 | xargs -0 -P 4 -n 60 "$farm" > "$d/out" 2>&1 || true

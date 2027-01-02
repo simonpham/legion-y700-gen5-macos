@@ -1,5 +1,6 @@
 // mfxtest OUT.raw [W H]: MetalFX's two upscalers (spatial, temporal) on a made-up scene that moves, twice as wide and high as what is drawn. Writes the pictures, so that
 // those of the tablet can be compared with a Mac's (mfxtest compare A.raw B.raw). Says how long the graphics chip took for each.
+// mfxtest truth OUT.raw [W H]: the same three pictures drawn in full size, nothing enlarged. Two ways through MetalFX never give equal pictures: compare each with this.
 // MetalFX picks its shaders by what the device says of itself. ANSWER=own (without it): as the device is. ANSWER=ours: as our driver answers (Mac2, no Apple family).
 // ANSWER=7: as an Apple7, which is what games expect of a Mac. On this Mac "ours" makes the temporal picture black: that way through MetalFX was for AMD's chips, and its
 // shader reads beyond its own memory (MTL_SHADER_VALIDATION=1 says so). So the question for the tablet is how "7" does there.
@@ -64,6 +65,7 @@ static int compare(const char *a, const char *b) {
 
 int main(int n, char **word) { @autoreleasepool {
   if (n == 4 && !strcmp(word[1], "compare")) return compare(word[2], word[3]);
+  const int truth = n > 2 && !strcmp(word[1], "truth"); if (truth) { --n; ++word; }
   if (n < 2) return 2;
   real = MTLCreateSystemDefaultDevice();
   const char *as = getenv("ANSWER") ?: "own"; answer = !strcmp(as, "ours") ? 2 : atoi(as); id<MTLDevice> d = answer ? (id)[LikeOurs alloc] : real;
@@ -72,6 +74,17 @@ int main(int n, char **word) { @autoreleasepool {
          [MTLFXSpatialScalerDescriptor supportsDevice:d], [MTLFXTemporalScalerDescriptor supportsDevice:d], [MTLFXFrameInterpolatorDescriptor supportsDevice:d]);
   NSError *e = nil; id<MTLLibrary> l = [real newLibraryWithSource:source options:nil error:&e]; if (!l) { printf("FAILED: %s\n", e.description.UTF8String); return 1; }
   id<MTLComputePipelineState> draw = [real newComputePipelineStateWithFunction:[l newFunctionWithName:@"draw"] error:&e]; if (!draw) { printf("FAILED: %s\n", e.description.UTF8String); return 1; }
+  if (truth) {
+    id<MTLTexture> t[3]; for (int i = 0; i < 3; ++i) t[i] = texture(MTLPixelFormatRGBA16Float, W, H, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    id<MTLBuffer> back = [real newBufferWithLength:W * H * 8 options:MTLResourceStorageModeShared]; id<MTLCommandQueue> q = [real newCommandQueue];
+    NSMutableData *file = [NSMutableData data]; const uint32_t head[4] = {0x5846464d, (uint32_t)W, (uint32_t)H, 3}; [file appendBytes:head length:16];
+    for (int i = 0; i < 3; ++i) { const int f = i ? 23 : 0; const struct S s = {{W, H}, {0, 0}, 0.02f * f, 0.02f * (f - (f > 0))};
+      id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLComputeCommandEncoder> k = [c computeCommandEncoder]; [k setComputePipelineState:draw]; for (int j = 0; j < 3; ++j) [k setTexture:t[j] atIndex:j]; [k setBytes:&s length:sizeof s atIndex:0];
+      [k dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)]; [k endEncoding]; id<MTLBlitCommandEncoder> b = [c blitCommandEncoder];
+      [b copyFromTexture:t[0] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:back destinationOffset:0 destinationBytesPerRow:W * 8 destinationBytesPerImage:W * 8 * H]; [b endEncoding];
+      [c commit]; [c waitUntilCompleted]; if (c.error) return 1; [file appendBytes:back.contents length:W * H * 8]; }
+    [file writeToFile:@(word[1]) atomically:YES]; printf("the scene in full size: %lu x %lu\n", (unsigned long)W, (unsigned long)H); return 0;
+  }
   const MTLTextureUsage all = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
   id<MTLTexture> color = texture(MTLPixelFormatRGBA16Float, w, h, all), motion = texture(MTLPixelFormatRG16Float, w, h, all), depthColor = texture(MTLPixelFormatR32Float, w, h, all),
                  depth = texture(MTLPixelFormatDepth32Float, w, h, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget), out = texture(MTLPixelFormatRGBA16Float, W, H, all);

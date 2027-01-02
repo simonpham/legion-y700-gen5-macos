@@ -1,0 +1,455 @@
+Four faults found by holding NativeMetal's changes of 2 January 2027 against ours (BACKLOG 263)
+
+1. A render pass that reads one of its own pictures. Reading and writing the picture inside the pass is the program's own business, but the next pass
+   waited only for the readers it knew of: the read inside the pass had replaced the note that the pass writes it. The pass's pictures are noted once more
+   at its end. The same fault as in NativeMetal's b0471f3, mended at another place.
+
+2. Smoothed edges in sRGB pictures. The quick averaging of a tile averages the stored bytes, and for sRGB that is not the average of the light: edges came
+   out too dark. Both sRGB formats go the long way now, as in 6644657.
+
+3. A program that asks for a mesh pipeline was ended by an exception. Metal's own part of the work asks every function whether it still needs its constants
+   (-needsFunctionConstantValues), and ours had no answer. With the answer the program gets an error that it can read, as for everything else this chip's
+   driver says no to. Measured on an M1: a function with constants says YES until it was made with values, and lists none afterwards.
+
+4. A shared picture (IOSurface) that came right after another one of the same size was sometimes not there at all: Chrome's window flashed (b901096). The
+   driver took down the old ones once, and gave up when the chip was still busy with them. It waits for them now, two seconds at most.
+
+Each has a test that fails without it.
+
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -355,6 +355,27 @@
+ /// (left by an unusually big command buffer) is shrunk so one spike does not pin memory forever.
+ const MAX_RETAINED_ARENA_BYTES: usize = 2 * 1024 * 1024;
+ const MAX_SPARE_COLOR_VECS: usize = 8;
++
++/// What the pass that is being put together writes as its pictures: at most 8 colours and their resolve targets, depth, stencil and theirs.
++/// Noted once more at its end, because a draw in the middle may read such a picture: that takes the writing so far out of the history, and the draws after
++/// it write again.
++struct PassWrites {
++    count: usize,
++    list: [(NmResourceToken, u32); 20],
++}
++impl PassWrites {
++    fn new() -> Self {
++        let none = NmResourceToken { id: 0, generation: 0, kind: 0, flags: 0 };
++        Self { count: 0, list: [(none, 0); 20] }
++    }
++    fn add(&mut self, token: NmResourceToken, stage: u32) {
++        self.list[self.count] = (token, stage);
++        self.count += 1;
++    }
++    fn take(&mut self) -> &[(NmResourceToken, u32)] {
++        &self.list[..core::mem::take(&mut self.count)]
++    }
++}
+ 
+ #[inline]
+ fn clear_and_cap<T>(v: &mut Vec<T>) {
+@@ -3218,6 +3239,7 @@
+ 
+         let mut cur_pass_id = 0u32;
+         let mut cur_pass_unsplittable = false;
++        let mut pass_writes = PassWrites::new();
+         let mut copy_run = CopyRun::default();
+ 
+         // R16-2: 2-slot MRU cache avoids FxHashMap lookup on repeated IB/pool/shader/RT tokens.
+@@ -3920,6 +3942,7 @@
+                 } => {
+                     cur_pass_id = pass_id;
+                     cur_pass_unsplittable = unsplittable;
++                    pass_writes.count = 0;
+                     cur_pass_vis_buf_size = 0;
+                     pass_read_synced.clear();
+                     let vis_entry = pass_visibility_for(pass_visibility, pass_id);
+@@ -4262,6 +4285,7 @@
+                                 stage_mask::COLOR_OUTPUT,
+                                 ACCESS_READ | ACCESS_WRITE,
+                             );
++                            pass_writes.add(att.texture, stage_mask::COLOR_OUTPUT);
+                             let mut att_eff = *att;
+                             if samples == 1
+                                 && rdesc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16
+@@ -4309,6 +4333,7 @@
+                                     stage_mask::COLOR_OUTPUT,
+                                     ACCESS_WRITE,
+                                 );
++                                pass_writes.add(res_tok, stage_mask::COLOR_OUTPUT);
+                                 att_flags |= native_metal_schema::attachment_flags::HAS_RESOLVE_TARGET;
+                                 // C1-P0.2: Tiled6_3 and UBWC_4 resolve attachments must use hardware layer_size,
+                                 // NOT stride_bytes * logical height!
+@@ -4418,6 +4443,9 @@
+                                     ACCESS_READ | ACCESS_WRITE
+                                 },
+                             );
++                            if !ds_read_only_for_hazards {
++                                pass_writes.add(ds.texture, stage_mask::DEPTH_STENCIL);
++                            }
+                             let is_s8_only = rdesc.pixel_format
+                                 == native_metal_schema::PixelFormat::Stencil8 as u16;
+                             let has_sep_stencil = sep_stencil_entry.is_some();
+@@ -4539,6 +4567,7 @@
+                                     stage_mask::DEPTH_STENCIL,
+                                     ACCESS_WRITE,
+                                 );
++                                pass_writes.add(res_tok, stage_mask::DEPTH_STENCIL);
+                                 let res_array_pitch = if res_desc.layout
+                                     == native_metal_schema::ImageLayout::Tiled6_3 as u16
+                                 {
+@@ -4596,6 +4625,9 @@
+                                         ACCESS_READ | ACCESS_WRITE
+                                     },
+                                 );
++                                if !st_read_only_for_hazards {
++                                    pass_writes.add(st.texture, stage_mask::DEPTH_STENCIL);
++                                }
+                                 use native_metal_schema::attachment_flags;
+                                 let (s_load, s_store) =
+                                     if (rp.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+@@ -4694,6 +4726,7 @@
+                                         stage_mask::DEPTH_STENCIL,
+                                         ACCESS_WRITE,
+                                     );
++                                    pass_writes.add(res_tok, stage_mask::DEPTH_STENCIL);
+                                     let res_array_pitch = if res_desc.layout
+                                         == native_metal_schema::ImageLayout::Tiled6_3 as u16
+                                     {
+@@ -5264,6 +5297,10 @@
+                     }
+                 }
+                 PlannedOp::EndPass { pass_id } => {
++                    for &(token, stage) in pass_writes.take() {
++                        // what it would wait for is this pass itself
++                        let _ = hazards.record_access(registry, token, stage, ACCESS_WRITE);
++                    }
+                     commands.push(NmCommandRecord {
+                         opcode: CommandOpcode::EndPass as u16,
+                         flags: command_flags::SAFE_SPLIT_POINT,
+@@ -11443,6 +11480,45 @@
+                 .any(|c| c.inline_args[0] == 1 && c.inline_args[2] == 0),
+             "fb_fetch_only keeps [1, 0, 0]"
+         );
++    }
++
++    #[test]
++    fn a_picture_read_inside_its_own_pass_is_waited_for_after_it() {
++        // A pass draws, sets a barrier, reads its own picture and draws on. The read takes the first drawing out of the history; the drawing after it
++        // belongs there as well, or what reads the picture next does not wait for it.
++        for (barrier, reads) in [(false, false), (true, false), (true, true)] {
++            let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++            let (rt, pool) = (reg_rt(&mut reg, 1), reg_buf(&mut reg, 2, 256));
++            let color = [RenderPassAttachment {
++                texture: rt,
++                resolve_texture: None,
++                load_action: LoadAction::Clear,
++                store_action: StoreAction::Store,
++                clear_value: [0; 4],
++            }];
++            let mut plan = CommandPlan::new(31, BackendKind::XnuAdreno, 0, 0);
++            plan.begin_render_pass_from_parts(&color, None, 256, 256, 1, RenderMode::Sysmem, 0, 0, false, 0).unwrap();
++            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++            if barrier {
++                plan.explicit_barrier_scoped(true, true, false, false);
++            }
++            if reads {
++                plan.set_graphics_bindless_with_refs(0, pool, vec![(rt, ACCESS_READ)]).unwrap();
++            }
++            plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++            plan.end_render_pass().unwrap();
++            plan.use_resource(rt, ACCESS_READ);
++            let mut cache = CacheOwnershipTracker::default();
++            let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let (cmds, _) = decode_batch(&frozen.batch_bytes);
++            let end = cmds.iter().position(|c| c.opcode == CommandOpcode::EndPass as u16).unwrap();
++            assert!(
++                cmds[end..].iter().any(|c| c.opcode == CommandOpcode::Barrier as u16
++                    && c.inline_args[0] as u32 & stage_mask::COLOR_OUTPUT != 0
++                    && c.flags & command_flags::REQUIRES_CACHE_FLUSH != 0),
++                "barrier {barrier}, reads {reads}: nothing waits for the pass's last drawing"
++            );
++        }
+     }
+ 
+     #[test]
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -1291,13 +1291,13 @@
+     // Exact match to Mesa 85fda3b36405 tu_clear_blit.cc:5690-5722 (`blit_can_resolve`):
+     // BLIT_EVENT_STORE hardware averages <= 10-bit unsigned normalized color formats only
+     // (excludes RGBA16_FLOAT > 10b and RG8_UNORM HW quirk — those use A2D MSAA resolve).
++    // It averages the stored bytes. In an sRGB picture those are not amounts of light: half white over black must come out as 188, not 128. Mesa allows it and
++    // says itself that the 2D draw gives another result; the draw is the right one, it reads and writes through the sRGB curve.
+     switch (pixel_format) {
+         case NM_FMT_A8_UNORM:
+         case NM_FMT_R8_UNORM:
+         case NM_FMT_RGBA8_UNORM:
+-        case NM_FMT_RGBA8_UNORM_SRGB:
+         case NM_FMT_BGRA8_UNORM:
+-        case NM_FMT_BGRA8_UNORM_SRGB:
+         case NM_FMT_RGB10A2_UNORM:
+         case NM_FMT_BGR10A2_UNORM:
+         case NM_FMT_BGR10_XR_UNORM:
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -2498,7 +2498,9 @@
+ 
+     // 1. Validate GMEM blit_can_resolve matches Mesa tu_clear_blit.cc:5690-5722
+     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_BGRA8_UNORM) == 1);
+-    assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGBA8_UNORM_SRGB) == 1);
++    // Averaging the stored bytes of an sRGB picture is not averaging its light.
++    assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGBA8_UNORM_SRGB) == 0);
++    assert(nm_a740_gmem_blit_can_resolve(NM_FMT_BGRA8_UNORM_SRGB) == 0);
+     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGB10A2_UNORM) == 1);
+     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RGBA16_FLOAT) == 0);
+     assert(nm_a740_gmem_blit_can_resolve(NM_FMT_RG8_UNORM) == 0);
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1537,6 +1537,8 @@
+ 
+ #ifdef NM_V2_HOST_TEST
+ static constexpr BOOL kNMV2AllowNullAcceleratorPort = YES;
++static std::atomic<int> gNMV2TestPendingDestroys{0};  // so many surface imports are answered "not gone yet" before one is really taken down
++extern "C" void nm_v2_host_test_pending_destroys(int n) { gNMV2TestPendingDestroys.store(n); }
+ #else
+ static constexpr BOOL kNMV2AllowNullAcceleratorPort = NO;
+ #endif
+@@ -3046,6 +3048,8 @@
+ // Device Backing State (retained via associated object on dynamic _MTLDevice)
+ // ============================================================================
+ #define NM_V2_HEAP_SLOTS_MOST 17u   // of the heap for one texture: its own description, and one for each of up to 15 levels (_heapSlotCount)
++struct NMV2OldImports { uint32_t goes; uint64_t deadlineNs; };  // one import that waits until older ones of the same pages are gone
++
+ @interface NMV2DeviceState : NSObject {
+ @public
+     NMV2Lock _lock;
+@@ -3255,6 +3259,7 @@
+ - (void)_scheduleIoSurfaceSweepForDeadlineNs:(uint64_t)deadlineNs;
+ - (void)_destroyMarkedIoSurfaceRoots:(NSArray<NMV2IoSurfaceRoot *> *)roots;
+ - (void)_reapPendingDestroyIoSurfaceRoots;
++- (BOOL)_takeDownOldImportsAgain:(NMV2OldImports *)o;
+ - (void)_sweepExpiredIoSurfaceRoots;
+ - (BOOL)_purgeIdleIoSurfaceRootsForFault:(BOOL)faulted bumpEpoch:(BOOL)bumpEpoch;
+ - (BOOL)_hasIdleOrPendingIoSurfaceRoots;
+@@ -5381,6 +5386,12 @@
+         if (!r) continue;
+         NmV2Device *dev = r->_backendBox ? r->_backendBox->_dev : _dev;
+         uint32_t destroyStatus = NM_V2_DESTROY_FREED;
++#ifdef NM_V2_HOST_TEST
++        if (gNMV2TestPendingDestroys.load() > 0 && gNMV2TestPendingDestroys.fetch_sub(1) > 0) {
++            [pendingRoots addObject:r];
++            continue;
++        }
++#endif
+         if (r->_res.token_id != 0 && dev) {
+             (void)nm_v2_resource_destroy_ex(dev, r->_res.token_id, r->_res.token_generation,
+                                             r->_res.token_kind, r->_res.token_flags,
+@@ -5452,6 +5463,22 @@
+     freedRoots = nil;
+     pendingRoots = nil;
+     failedRoots = nil;
++}
++
++// With `_ioSurfaceRootCond` locked, from an import that has to wait until an older one of the same pages is gone. NO: it has waited long enough.
++// "Not gone yet" is no promise that it will be gone once the graphics chip has done what it has now: while this thread waits, another one hands in more, and the
++// old import is put off to that. Giving up after the first wait left programs without a texture. Whoever takes one down wakes the others.
++- (BOOL)_takeDownOldImportsAgain:(NMV2OldImports *)o {
++    const uint64_t now = nm_v2_uptime_ns();
++    if (o->goes == 0u) o->deadlineNs = now + 2ULL * NSEC_PER_SEC;
++    if (now >= o->deadlineNs) return NO;
++    const uint32_t go = o->goes++;
++    if (go > 1u) [_ioSurfaceRootCond waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:go < 10u ? 0.0001 : 0.001]];
++    [_ioSurfaceRootCond unlock];
++    if (go > 0u && _dev) (void)nm_v2_device_wait_idle(_dev, o->deadlineNs - now);
++    [self _reapPendingDestroyIoSurfaceRoots];
++    [_ioSurfaceRootCond lock];
++    return YES;
+ }
+ 
+ - (void)_reapPendingDestroyIoSurfaceRoots {
+@@ -5593,8 +5620,7 @@
+     uint64_t reqVmObjOff = 0ULL;
+     (void)nm_v2_query_vm_object_identity(base, bytes, &reqVmObjId, &reqVmObjOff);
+     BOOL retriedFailedDestroy = NO;
+-    BOOL reapedPendingLease = NO;
+-    BOOL waitedIdleForPendingLease = NO;
++    NMV2OldImports oldImports{};
+     BOOL disabledAnyCpuTag = NO;
+ 
+     [_ioSurfaceRootCond lock];
+@@ -5658,22 +5684,7 @@
+         }
+         if (mustWait) {
+             if (hasIdlePendingLease) {
+-                if (!reapedPendingLease) {
+-                    reapedPendingLease = YES;
+-                    [_ioSurfaceRootCond unlock];
+-                    [self _reapPendingDestroyIoSurfaceRoots];
+-                    [_ioSurfaceRootCond lock];
+-                    continue;
+-                }
+-                if (!waitedIdleForPendingLease && _dev) {
+-                    waitedIdleForPendingLease = YES;
+-                    NmV2Device *dev = _dev;
+-                    [_ioSurfaceRootCond unlock];
+-                    (void)nm_v2_device_wait_idle(dev, 2000000000ULL);
+-                    [self _reapPendingDestroyIoSurfaceRoots];
+-                    [_ioSurfaceRootCond lock];
+-                    continue;
+-                }
++                if ([self _takeDownOldImportsAgain:&oldImports]) continue;
+                 [_ioSurfaceRootCond unlock];
+                 if (outRc) *outRc = NM_V2_ERR_TIMEOUT;
+                 return nil;
+@@ -7387,8 +7398,7 @@
+     uint64_t importEpoch = 0ULL;
+     BOOL hadIdleBeforeImport = NO;
+     BOOL retriedFailedDestroy = NO;
+-    BOOL reapedPendingLease = NO;
+-    BOOL waitedIdleForPendingLease = NO;
++    NMV2OldImports oldImports{};
+     // A live read-only import of the same pages. The GPU reads it through the CPU caches, and the kernel refuses a second
+     // map of the pages that does not (NativeAdrenoVm::preflight, kIOReturnBadArgument).
+     BOOL activeCachedRo = NO;
+@@ -7527,22 +7537,7 @@
+         if (mustWait) {
+             waitedSincePurgeCheck = YES;
+             if (hasIdlePendingLease) {
+-                if (!reapedPendingLease) {
+-                    reapedPendingLease = YES;
+-                    [_ioSurfaceRootCond unlock];
+-                    [self _reapPendingDestroyIoSurfaceRoots];
+-                    [_ioSurfaceRootCond lock];
+-                    continue;
+-                }
+-                if (!waitedIdleForPendingLease && _dev) {
+-                    waitedIdleForPendingLease = YES;
+-                    NmV2Device *dev = _dev;
+-                    [_ioSurfaceRootCond unlock];
+-                    (void)nm_v2_device_wait_idle(dev, 2000000000ULL);
+-                    [self _reapPendingDestroyIoSurfaceRoots];
+-                    [_ioSurfaceRootCond lock];
+-                    continue;
+-                }
++                if ([self _takeDownOldImportsAgain:&oldImports]) continue;
+                 [_ioSurfaceRootCond unlock];
+                 if (outRc) *outRc = NM_V2_ERR_TIMEOUT;
+                 return nil;
+@@ -20865,7 +20860,12 @@
+         _functionConstantSource = hasMeta ? nil : proto;
+     }
+ }
++// Metal itself asks this before it hands a description with mesh shaders on, and only Apple's own function class answers it: the program was ended there instead
++// of hearing that such a pipeline can't be made.
++- (BOOL)needsFunctionConstantValues { return self.functionConstantsDictionary.count != 0; }
+ - (NSDictionary<NSString *, MTLFunctionConstant *> *)functionConstantsDictionary {
++    // Made with values, a function has no constants left to give, whether or not each of them got one (measured on an M1).
++    if (_constantValuesSnapshot) return @{};
+     [self _ensureFunctionConstantMetadata];
+     NMV2_LOCK(self) {
+         return _functionConstantsDictionary ?: @{};
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -221,6 +221,7 @@
+                                                              const NmAirInspectedReflection *refl);
+ extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs, void (^acquired)(void));
+ extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf);
++extern "C" void nm_v2_host_test_pending_destroys(int n);
+ extern "C" const void *nm_v2_host_test_shared_desc_arena_ptr(id<MTLDevice> device);
+ extern "C" uint64_t nm_v2_host_test_table_pieces(id<MTLDevice> device, NSUInteger pieces);
+ extern "C" BOOL nm_v2_host_test_texel_desc(id<MTLTexture> tex, uint32_t level, uint32_t outDwords[16]);
+@@ -334,8 +335,85 @@
+         free(descs);
+     }
+     return missing;
++}
++
++// Mesh and tile shaders: this chip's driver has neither. A program that asks for such a pipeline hears so, by the error and by the handler, and goes on.
++static void test_mesh_and_tile_pipelines_are_refused(id<MTLDevice> dev) {
++    for (int mesh = 0; mesh < 2; ++mesh) {
++        MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new];
++        m.meshFunction = make_synthetic_ir3_function(dev, @"mesh_main", (MTLFunctionType)7 /* MTLFunctionTypeMesh */);
++        m.fragmentFunction = make_synthetic_ir3_function(dev, @"fragment_main", MTLFunctionTypeFragment);
++        m.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
++        MTLTileRenderPipelineDescriptor *t = [MTLTileRenderPipelineDescriptor new];
++        t.tileFunction = make_synthetic_ir3_function(dev, @"tile_main", MTLFunctionTypeKernel);
++        t.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
++        NSError *e = nil;
++        id<MTLRenderPipelineState> p = mesh ? [dev newRenderPipelineStateWithMeshDescriptor:m options:MTLPipelineOptionNone reflection:nil error:&e]
++                                            : [dev newRenderPipelineStateWithTileDescriptor:t options:MTLPipelineOptionNone reflection:nil error:&e];
++        assert(p == nil && e != nil);
++        dispatch_semaphore_t told = dispatch_semaphore_create(0);
++        __block BOOL refused = NO;
++        auto handler = ^(id<MTLRenderPipelineState> q, MTLRenderPipelineReflection *, NSError *x) {
++            refused = q == nil && x != nil;
++            dispatch_semaphore_signal(told);
++        };
++        if (mesh) [dev newRenderPipelineStateWithMeshDescriptor:m options:MTLPipelineOptionNone completionHandler:handler];
++        else [dev newRenderPipelineStateWithTileDescriptor:t options:MTLPipelineOptionNone completionHandler:handler];
++        assert(dispatch_semaphore_wait(told, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0 && refused);
++    }
++    printf("PASS: mesh and tile pipelines are refused with an error\n");
+ }
+ 
++// Which constants a function still wants, as Apple's functions say it: those it declares, until it was made with values.
++static void test_constants_a_function_still_needs(id<MTLDevice> dev) {
++    for (int declares = 0; declares < 2; ++declares) for (int given = 0; given < 2; ++given) {
++        id fn = make_synthetic_ir3_function(dev, @"with_constants", MTLFunctionTypeKernel);
++        auto put = [&](const char *name, id value) { object_setIvar(fn, class_getInstanceVariable(object_getClass(fn), name), value); };
++        if (declares) put("_functionConstantsDictionary", @{@"a" : [NSNull null]});
++        const BOOL yes = YES;
++        memcpy((uint8_t *)(__bridge void *)fn + ivar_getOffset(class_getInstanceVariable(object_getClass(fn), "_hasFunctionConstantMetadata")), &yes, sizeof(yes));
++        if (given) put("_constantValuesSnapshot", [MTLFunctionConstantValues new]);
++        const BOOL wants = declares && !given;
++        assert([fn functionConstantsDictionary].count == (wants ? 1u : 0u));
++        assert([fn respondsToSelector:sel_registerName("needsFunctionConstantValues")]);
++        assert(((BOOL (*)(id, SEL))objc_msgSend)(fn, sel_registerName("needsFunctionConstantValues")) == wants);
++    }
++    printf("PASS: a function wants its constants until it was made with values\n");
++}
++
++// A surface that was only read is taken in again to be written. Its old import has to go first, and that can take several goes: another thread hands the graphics
++// chip work in between, and the import waits for that too. The program must get its texture (Chrome starts its whole graphics process anew when it gets none),
++// and nil only when the old import never goes.
++static void test_surface_import_waits_for_the_old_one(id<MTLDevice> dev) {
++    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{
++        (id)kIOSurfaceWidth : @256, (id)kIOSurfaceHeight : @64, (id)kIOSurfaceBytesPerElement : @4, (id)kIOSurfaceBytesPerRow : @1024,
++        (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA')});
++    assert(surf != nullptr);
++    auto take = [&](MTLTextureUsage use) {
++        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:256 height:64 mipmapped:NO];
++        d.usage = use;
++        return [dev newTextureWithDescriptor:d iosurface:surf plane:0];
++    };
++    for (int goes : {0, 1, 2, 3, 5, 24, INT_MAX}) {
++        @autoreleasepool { assert(take(MTLTextureUsageShaderRead) != nil); }
++        nm_v2_host_test_pending_destroys(goes);
++        const CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
++        @autoreleasepool {
++            const BOOL got = take(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget) != nil;
++            const double s = CFAbsoluteTimeGetCurrent() - start;
++            if (got != (goes != INT_MAX) || s > 4.0) fprintf(stderr, "a surface whose old import needs %d goes: %s after %.2f s\n", goes, got ? "a texture" : "no texture", s);
++            assert(got == (goes != INT_MAX) && s < 4.0);
++        }
++        nm_v2_host_test_pending_destroys(0);
++        // The next round starts with a read-only import again.
++        assert(IOSurfaceSetPurgeable(surf, kIOSurfacePurgeableVolatile, nullptr) == kIOReturnSuccess);
++        @autoreleasepool { (void)take(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget); }
++        assert(IOSurfaceSetPurgeable(surf, kIOSurfacePurgeableNonVolatile, nullptr) == kIOReturnSuccess);
++    }
++    CFRelease(surf);
++    printf("PASS: a surface taken in again waits until its old import is gone\n");
++}
++
+ static void test_protocol_selector_coverage(id<MTLDevice> dev) {
+     unsigned missing = 0;
+     Class devCls = object_getClass(dev);
+@@ -8051,6 +8129,9 @@
+         NMV2_RUN_TEST(test_fragmentless_pipeline_with_color_attachment, dev);
+         NMV2_RUN_TEST(test_windowserver_linear_textures_all_geometries, dev);
+         NMV2_RUN_TEST(test_protocol_selector_coverage, dev);
++        NMV2_RUN_TEST(test_surface_import_waits_for_the_old_one, dev);
++        NMV2_RUN_TEST(test_mesh_and_tile_pipelines_are_refused, dev);
++        NMV2_RUN_TEST(test_constants_a_function_still_needs, dev);
+         NMV2_RUN_TEST(test_device_capability_answers, dev);
+         NMV2_RUN_TEST(test_residency_set_roundtrip, dev);
+         NMV2_RUN_TEST(test_protocol_fallback_scalar_only);

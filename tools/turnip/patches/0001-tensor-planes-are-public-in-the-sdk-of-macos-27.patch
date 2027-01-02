@@ -1,0 +1,21 @@
+--- a/driver/MetalSPI.h
++++ b/driver/MetalSPI.h
+@@ -185,11 +185,17 @@
+ @interface _MTLResource : _MTLObjectWithLabel <MTLResource>
+ @end
+ 
++#ifndef __MAC_27_0                      // public since the SDK of macOS 27.0
+ @interface MTLTensorAuxiliaryPlaneDescriptorMap : NSObject
++@end
++@interface MTLTensorDescriptor (AuxiliaryPlanes)
++@property (nonatomic, readonly, nullable) MTLTensorAuxiliaryPlaneDescriptorMap *auxiliaryPlanes;
++@end
++#endif
++@interface MTLTensorAuxiliaryPlaneDescriptorMap (SPI)
+ @property (nonatomic, readonly) BOOL isEmpty;
+ @end
+ @interface MTLTensorDescriptor (SPI)
+-@property (nonatomic, readonly, nullable) MTLTensorAuxiliaryPlaneDescriptorMap *auxiliaryPlanes;
+ - (BOOL)validateWithDevice:(id<MTLDevice>)device error:(NSError **)error;
+ - (BOOL)validateWithBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset error:(NSError **)error;
+ @end

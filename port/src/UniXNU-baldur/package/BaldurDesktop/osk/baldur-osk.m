@@ -146,8 +146,10 @@ static void setKeyboard(bool show, const CGPoint *tapped) {     // main thread
 // macOS keeps the Accessibility Keyboard's switch, and earlier versions of this program left it on: without this both would be on the screen,
 // and its own close button has been seen to do nothing here. So its program is ended too if it is still there two seconds later.
 static void appleAtLock(bool locked);
+static void appleAboveLock(unsigned look, int looks);
+static unsigned gLockLook;      // the newest look; main thread
 static void putAppleAway(const char *when) {
-    if (gApple || !gUa.ready) return;
+    if (!gUa.ready || !osk_apple_goes(gApple, baldurLocked())) return;
     const bool on = gUa.isEnabled() != false;
     if (on) {
         gUa.setEnabled(false, false, true, true);
@@ -155,7 +157,7 @@ static void putAppleAway(const char *when) {
         note("Accessibility Keyboard was on (%s) -> off, on now: %d", when, gUa.isEnabled() ? 1 : 0);
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (gApple || gUa.isEnabled() || (gUa.switchControlEnabled && gUa.switchControlEnabled())) return;
+        if (!osk_apple_goes(gApple, baldurLocked()) || gUa.isEnabled() || (gUa.switchControlEnabled && gUa.switchControlEnabled())) return;
         for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
             if (![app.bundleURL.lastPathComponent isEqualToString:@"Assistive Control.app"]) continue;
             note("Accessibility Keyboard switched off but still running (%s): ended %d", when, [app forceTerminate]);
@@ -591,7 +593,8 @@ static void touchReport(void *context, IOReturn result, void *sender, IOHIDRepor
     switch (event) {
         case OskTouchTap: {
             if (baldurLocked()) {       // the lock screen has macOS's own keyboard (appleAtLock); a tap asks for it again if it went away
-                if (gApple || gOnKeyboard || gExternalCount || !gUa.ready || gUa.isEnabled()) break;
+                if (gApple || gOnKeyboard || gExternalCount || !gUa.ready) break;
+                if (gUa.isEnabled()) { appleAboveLock(++gLockLook, 0); break; }     // it is there, if it is above the lock screen
                 appleAtLock(true);
                 note("lock screen: tap -> Accessibility Keyboard");
                 break;
@@ -686,8 +689,23 @@ static void byHand(bool show) {         // it stays that way until the user or a
 // The lock screen takes keys only from keyboards it trusts: ours (the user-space device and the kernel's) typed nothing into the password field in
 // rounds 59 to 64, a USB keyboard does. macOS's own Accessibility Keyboard types there, so the lock screen gets that one (as the Gen 4 port does),
 // and ours comes back with the desktop.
+static void later(double seconds, dispatch_block_t then) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), then); }
+// looks: 1 after a lock, 0 after a tap, which says nothing when all is well: the log must not count the taps of a password.
+static void appleAboveLock(unsigned look, int looks) {
+    later(1, ^{
+        if (look != gLockLook) return;
+        int lock = -1, keyboard = -1;
+        baldurLockLevels(&lock, &keyboard);
+        const OskLockStep step = osk_lock_step(baldurLocked(), lock, keyboard, looks);
+        if (step == OskLockTell) baldurLockTellAgain();
+        if (step != OskLockWait && !(step == OskLockGood && looks == 0)) note("lock screen at %d, Accessibility Keyboard at %d after %d s: %s", lock, keyboard, looks + !looks, step == OskLockGood ? "above it" :
+                                      step == OskLockTell ? "told it again" : step == OskLockOver ? "unlocked" : "gave up");
+        if (step == OskLockWait || step == OskLockTell) appleAboveLock(look, looks + 1);
+    });
+}
 static void appleAtLock(bool locked) {
     if (gApple || !gUa.ready) return;
+    ++gLockLook;
     if (!locked) { putAppleAway("unlock"); return; }
     gUa.setEnabled(true, false, true, true);
     CFPreferencesAppSynchronize(UA_DOMAIN);
@@ -697,9 +715,9 @@ static void appleAtLock(bool locked) {
     NSError *error = nil;
     const bool started = [task launchAndReturnError:&error];
     note("lock screen: Accessibility Keyboard asked for (on now %d, start %d)", gUa.isEnabled() ? 1 : 0, started ? 1 : 0);
+    appleAboveLock(gLockLook, 1);
 }
 
-static void later(double seconds, dispatch_block_t then) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), then); }
 // For a test without hands: notifyutil -p org.baldur.osk.lock-test. Locks the screen, shows the keyboard on it, types three letters and takes them
 // back a good minute later: three dots in the password's field mean that typing works. The screen stays locked.
 static void lockTest(void) {

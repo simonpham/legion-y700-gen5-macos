@@ -59,7 +59,7 @@ exercise() {
     # Before anything else opens: how evenly the pictures come while a window's round buttons grow (baldur-pace=1). Times only.
     if [ -c /dev/baldurpace ] && [ -x /private/var/ngpu/bin/baldur-smooth ]; then
         report smooth.txt 45 "launchctl asuser $uid /private/var/ngpu/bin/baldur-smooth --user $uid"
-        # Again with one refresh instead of two for every picture of WindowServer (patches/nm/0006).
+        # Again with one refresh instead of two for every picture of WindowServer (patches/nm213/0006).
         triple 2
         report smooth-double.txt 45 "launchctl asuser $uid /private/var/ngpu/bin/baldur-smooth --user $uid"
         triple 1

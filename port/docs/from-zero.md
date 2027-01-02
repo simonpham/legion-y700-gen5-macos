@@ -2,13 +2,15 @@
 
 For the **Lenovo Legion Y700 Gen 5, model TB323FU**, and no other. Another Snapdragon tablet: [reuse.md](reuse.md).
 
-**Nobody has done this on a second tablet.** Everything below comes from one tablet (Chinese firmware, 16 GB memory, 512 GB storage). Each step says
-how well it is known:
+**Two tablets so far.** Everything below was worked out on one (Chinese firmware, 16 GB memory, 512 GB storage) and done again in this order on a second
+one on 26 December 2026 (Chinese hardware with international firmware 18.0.12.187, the same memory and storage). The second one's bootloader refuses
+`fastboot boot`, so macOS starts from its slot `a`. Each step says how well it is known:
 
 | mark | meaning |
 | --- | --- |
-| **[lab]** | done on the author's tablet, never on another one. Small differences (folders, one command instead of two) are possible |
-| **[Mac]** | tried on a Mac from an empty folder, without a tablet |
+| **[both]** | done on both tablets |
+| **[lab]** | done on the first tablet only. Small differences (folders, one command instead of two) are possible |
+| **[Mac]** | tried on a Mac from an empty folder, without a tablet (the last time on 2 January 2027) |
 | **[not tried]** | put together from the code and from what was done by hand; never run in this form |
 | **[others]** | other people's work and tests; we only link to it |
 
@@ -63,8 +65,8 @@ Before you go on: Android runs, USB debugging is on, and `adb shell su -c id` pr
 
 ## 2. The repository and all sources [Mac]
 
-    git clone https://github.com/juniorWee/y700-gen5-macos
-    cd y700-gen5-macos
+    git clone https://github.com/simonpham/legion-y700-gen5-macos
+    cd legion-y700-gen5-macos/port
     bash tools/setup-sources.sh
 
 This fetches UniXNU, Mu-Silicium, ShengUfs, the Wi-Fi driver's sources and the rest at the exact versions this port was built with, puts our patches
@@ -73,21 +75,22 @@ something differs. `--check` only looks. At the end it lists by name what only y
 
 All paths below start in this folder.
 
-## 3. Firmware from your tablet [not tried]
+## 3. Firmware from your tablet [both]
 
     bash tools/pull-firmware.sh --dry-run      # prints the list, does not touch the tablet
     bash tools/pull-firmware.sh
 
-It only reads. Everything lands in `local/` and `hwinfo/`, which Git ignores. The list is the one the build uses in the lab, where the files were
-copied by hand; the script's copying has not been run on a tablet yet. Compare what it says is missing with the list from `--dry-run`: files marked
+It only reads. Everything lands in `local/` and `hwinfo/`, which Git ignores. The list is the one the build uses. On the first
+tablet the files were copied by hand, on the second by this script. Compare what it says is missing with the list from `--dry-run`: files marked
 "optional" may be absent.
 
 `hwinfo/facts.txt` at the end holds the numbers for step 4.
 
 The firmware must be the one your tablet runs. After an Android update run the script again with `--force`, and expect surprises: the lab used ZUXOS
-2.0.12.043.
+2.0.12.043, the second tablet has 18.0.12.187. Lenovo signs `gen80200_zap.mbn` anew for each firmware. The build knows the file of these two. With another
+one it stops, says the number of yours and where to add it.
 
-## 4. Your tablet's own numbers [lab]
+## 4. Your tablet's own numbers [both]
 
 1. A platform number of your own. macOS derives its device keys from it. Make it once and keep it: with another number the macOS installation loses
    them.
@@ -99,7 +102,7 @@ The firmware must be the one your tablet runs. After an Android update run the s
 
 Serial numbers are made up for you at the first build and kept in `local/identity`.
 
-## 5. Apple's kernel [lab]
+## 5. Apple's kernel [both, Mac]
 
     cd src/UniXNU
     ../../venv/bin/python ./unixnu ipsw fetch -D ../UniXNU-baldur --os macos-27.3-26C5035r
@@ -110,7 +113,7 @@ has to be this build, **26C5035r**: many addresses in the kernel drivers fit no 
 For step 6 you need the whole restore file too. Its address stands in `src/UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml` (`url`). It was a
 beta; if Apple has taken it away, you cannot go on from here.
 
-## 6. The system image [lab]
+## 6. The system image [both; the signing also Mac]
 
 Still in `src/UniXNU`, with the restore file as `IPSW`:
 
@@ -147,16 +150,18 @@ clean` deletes it, and a kernel made with another key refuses this image.
 
 If the kernel build in step 12 stops with "Root policy preflight failed", these signatures are missing.
 
-## 7. The user's volume [lab]
+## 7. The user's volume [both]
 
 macOS keeps settings, programs and your files on a second volume. A small seed of it travels in the start image. `sudo` is needed because the files
 belong to macOS's own users:
 
-    sudo ../../venv/bin/python scripts/make-macos-data-seed.py ../../work/seed/OS.img ../../work/seed/data-seed.img --gib 32 \
+    mkdir -p ../../local/disks/macos-27.3-26C5035r
+    sudo ../../venv/bin/python scripts/make-macos-data-seed.py ../../work/seed/OS.img ../../local/disks/macos-27.3-26C5035r/data-seed.img --gib 32 \
         --skip-setup --interactive-user --volume-uuid 79157BD4-6A8C-45D6-A0EB-11FEA89BDE46
 
-It asks for the name and password of your macOS account. Keep the seed as long as you use this installation, and take 32: other sizes move the places
-where the log scripts look.
+It asks for the name and password of your macOS account. Keep the seed as long as you use this installation: what macOS writes later is stored as changes
+to exactly this seed. The size is `data_gib` in `board.toml`, 32 here. Take what you want to have from the start; the scripts that read the logs work out
+the places from it (`tools/places.py`). Making it larger later keeps all files but needs a second macOS file (end of step 9).
 
 Then, from the top folder:
 
@@ -167,16 +172,16 @@ password in a form that can be turned back. The lab has always used it. Without 
 a USB keyboard on the connector at the short edge, and the script that prepares the desktop for this tablet (`package/BaldurDesktop/tune.sh`) does
 nothing. **[not tried]**
 
-## 8. The Metal plug-in [lab]
+## 8. The Metal plug-in [both, Mac]
 
 From the top folder:
 
     bash tools/build-nm-bundle.sh
 
-It fetches NativeMetal and parts of Mesa at fixed versions and needs the network. Result: `work/nm/out/NMAdrenoMetal.bundle`. Without it there is no
+It fetches NativeMetal and parts of Mesa at fixed versions and needs the network. Result: `work/nm213/out/NMAdrenoMetal.bundle`. Without it there is no
 graphics driver.
 
-## 9. A place for macOS inside Android [lab]
+## 9. A place for macOS inside Android [both]
 
 macOS lives in one large file whose blocks Android has promised never to move ("pinned"). Android does not see its content, because we write below the
 encryption.
@@ -190,10 +195,12 @@ Build the small helper with Homebrew's clang (Apple's cannot make Linux programs
 Make the file, 50 GiB, and write down where it lies:
 
     adb shell "su -c '/data/local/tmp/pinfile create /data/local/tmp/macos-root.img 53687091200'"
-    adb shell "su -c '/data/local/tmp/pinfile extents /data/local/tmp/macos-root.img'" | tr -d '\r' > hwinfo/extents.txt
-    python3 src/UniXNU-baldur/tools/pinned-extents-header.py hwinfo/extents.txt src/ShengUfs/PinnedExtentsTable.h
+    DISK=local/disks/macos-27.3-26C5035r
+    echo /data/local/tmp/macos-root.img > $DISK/path
+    adb shell "su -c '/data/local/tmp/pinfile extents /data/local/tmp/macos-root.img'" | tr -d '\r' > $DISK/extents.txt
+    venv/bin/python tools/places.py
 
-The last command must say `13107200 blocks`. Then write the image and read it back:
+The last command must say `bytes 53687091200`. The build makes the storage driver's table from that list. Then write the image and read it back:
 
     IMG=src/UniXNU/out/baldur/macos-27.3-26C5035r/baldur_macos/userdata/userdata-root.img
     adb shell "su -c '/data/local/tmp/pinfile write /data/local/tmp/macos-root.img /dev/block/by-name/userdata'" < $IMG
@@ -201,32 +208,48 @@ The last command must say `13107200 blocks`. Then write the image and read it ba
     adb shell "su -c '/data/local/tmp/pinfile read /data/local/tmp/macos-root.img /dev/block/by-name/userdata 17603493888 | sha256sum'"
     shasum -a 256 $IMG
 
-Both sums must be equal. In the lab the file was made smaller and enlarged later (`pinfile grow`); making it 50 GiB at once is the simpler way **[not
-tried]**.
+Both sums must be equal. In the lab the file was made smaller and enlarged later (`pinfile grow`); on the second tablet it was made
+50 GiB at once, which is simpler.
 
 **Rules for this file.** Never delete, copy over or enlarge it without making the table and the kernel again. A factory reset of Android removes it:
 an old macOS image must not be started after that, because it would write into places that now belong to other files. Another tablet's table does the
 same damage from the first start on.
 
-What lies where in the file: the system image at the start, the changes to your volume from byte 18,252,558,336, pictures and reports of automatic
-tests at 53,385,101,312, the kernel's log at 53,653,536,768. `tools/pull-*.sh` and `tools/pull-lab.py` have these numbers built in; they hold only for
-a file of 50 GiB and a volume of 32 GiB.
+What lies where in the file: the system image at the start, then the changes to your volume, pictures and reports of automatic tests, and the kernel's log
+at the end. `tools/places.py` works out the numbers from the size of the file and of the volume; the scripts that read the file ask it.
 
-## 10. Before every build: the clock [lab]
+**Another macOS, or more room [tested against a pretended tablet, not done on one yet].** Each macOS has a file of its own, so the old one stays as the way
+back. `tools/new-disk.sh` makes the second file, writes the system into it and carries your volume over. First set `data_gib` for that macOS in
+`board.toml` and build the image of its system (step 6), then:
+
+    bash tools/storemove/build.sh
+    python3 -I tools/pinned-tablet-test.py                   # both programs on two small files of their own, a minute
+    export BALDUR_MACOS=macos-27.3.1-26C91
+    SYSTEM=src/UniXNU/out/baldur/$BALDUR_MACOS/baldur_macos/userdata/userdata-root.img
+    tools/new-disk.sh look   macos-27.3-26C5035r $SYSTEM     # how large, how much is free; changes nothing
+    tools/new-disk.sh make   macos-27.3-26C5035r $SYSTEM
+    tools/new-disk.sh system $SYSTEM
+    tools/new-disk.sh move   macos-27.3-26C5035r
+
+The old file is only read. What you write in one of the two from then on is not in the other. In the new macOS `diskutil apfs resizeContainer` gives the
+new room to the volume: `diskutil list` names the disk, and size 0 means all of it. Both files together need their room in Android.
+
+## 10. Before every build: the clock [both]
 
     bash tools/pull-firmware.sh --only clock
 
 This measures how far the tablet's clock chip is from the real time. The chip starts again at zero after every forced restart, and with an old value
 macOS starts with a time that is too early.
 
-## 11. Careful settings for the first start [not tried]
+## 11. Careful settings for the first start [second tablet]
 
-The line `baldur-boot-args` in `src/UniXNU-baldur/board.toml` switches the drivers. In the repository it stands the way the author uses the tablet.
+The line `baldur-boot-args` in `src/UniXNU-baldur/board.toml` switches the drivers. In the repository it stands the way the tablet is used every day, with the sleep after the power button.
 Every driver has a level: 0 is off, 1 only looks at the hardware, 2 works. On a tablet nobody has tried, start with less:
 
     baldur-boot-args = "baldur-gpu=2 iceland-gpu-perf=14 iceland-gpu-dcvs-min=5 iceland-gpu-dcvs-max=18 baldur-clock=2 baldur-backlight=2 baldur-battery=1 baldur-buttons=2 baldur-poweroff=2 baldur-syscfg=2 baldur-thermal=2 baldur-usb=1 baldur-wifi=1 baldur-audio=1 baldur-drivers=8 baldur-drivers-gap=2 baldur-shots=0"
 
 With this line there is no sound, no network and no rotation, and the desktop should still come up. Read the log (step 14), then raise one at a time.
+On the second tablet the first start with this line went straight to the login window.
 The page of each driver in `docs/` lists its levels and what the log should say. What drives rails and amplifiers deserves most care: audio, USB,
 camera.
 
@@ -238,11 +261,12 @@ MiaM1ku, whose port for the same tablet offers both, uses rounder numbers (12.75
 For the very first start add `"data-reset=1",` to `kernel_args` in the section `[os_overrides."macos-27.3-26C5035r".payload]`. It makes the store for
 your volume. **Take it out again afterwards** (step 13): with it, every start throws away what macOS has saved.
 
-## 12. Build [lab]
+## 12. Build [both, Mac]
 
     bash tools/build-m3-image.sh logs/build.log
     tail -3 logs/build.log
 
+At its end the build checks itself (`tools/check-build.py`) and says `the image is as board.toml says`. With `WRONG`, don't start it.
 The first time takes long. Result: `src/UniXNU/out/baldur/macos-27.3-26C5035r/baldur_macos/boot/boot.img`. Copy it to a folder `images/`, which Git
 ignores, under a name you recognise.
 
@@ -265,7 +289,7 @@ Every start needs the Mac and `fastboot boot`. A normal restart brings Android.
 After the first login: the time zone is set to Shanghai once; change it in System Settings and it stays. Signing in with an Apple Account works in
 the lab.
 
-## 14. Reading the log [lab]
+## 14. Reading the log [both]
 
 macOS writes the kernel's log into the last 32 MiB of the file. Back in Android:
 

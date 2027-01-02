@@ -157,6 +157,7 @@ struct Hardware {
             const uint32_t bank = uint32_t((smmu >> 12) - 128), offset = smmu & 0xfff;
             if (refusedBanks.count(bank)) return;
             if (offset == 0x58) value = get(pa) & ~value;
+            if (offset == 0x10) check(value == (1u | 7u << 15), "a width the SMMU does not have");
         }
         if (pa >= kSmmuPa + 0x1000 && pa < kSmmuPa + 0x2000 && refusedBanks.count(uint32_t(smmu & 0x3ff) / 4)) return;
         at(pa) = value;
@@ -205,6 +206,7 @@ void prepare(Hardware &h, Found how)
     h.at(kSmmuPa) = 0x002e0406;
     h.at(kSmmuPa + 0x20) = 0xf800067a;
     h.at(kSmmuPa + 0x24) = 0x60000051;
+    h.at(kSmmuPa + 0x28) = 0x5211;                                                             // 36 bits out
     h.at(kSmmuPa + 0x800 + 4 * 2) = 0x80020800;
     h.at(kSmmuPa + 0xc00 + 4 * 2) = 2;
     h.at(kSmmuPa + 0x1000 + 4 * 2) = 0x1f000;

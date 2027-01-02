@@ -31,6 +31,7 @@ extern "C" struct vnode *rootvnode;
 extern "C" void baldur_touch_start(void) __attribute__((weak_import));
 extern "C" void baldur_cpufreq_start(void) __attribute__((weak_import));
 extern "C" void baldur_more_pages_start(void) __attribute__((weak_import));
+extern "C" void baldur_app_password_start(void);
 extern "C" void baldur_lab_start(void);
 extern "C" void baldur_drivers_start(void);
 extern "C" bool baldur_wifi_ethernet_start(void);
@@ -265,6 +266,7 @@ extern "C" void native_baldur_services_start(void)
         return;
     }
 
+    baldur_app_password_start();
     if (IOService *aks = native_keyevents_allocate()) {
         const char *step = !aks->init() ? "init" : !aks->attach(resources) ? "attach" :
                            !aks->start(resources) ? "start" : nullptr;

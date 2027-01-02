@@ -8,7 +8,7 @@ What I'm working on, in order. What works today is in the [README](README.md#-wh
 
 ## Next
 
-- 😴 **Real sleep.** macOS itself goes to sleep, as on every Mac, for 15 minutes at a time. It still takes 0.6 W. In test images the Wi-Fi radio, the storage and the graphics chip rest meanwhile too. Next: the chip's main supply. With it off the tablet has not woken up yet.
+- 😴 **Deeper sleep.** The whole chip sleeps now, and a night takes about 1 % of the battery. At the cable I measure 0.16 W, Android takes 0.09 W there. Next: the supplies that macOS still holds and Android lets go, most of them for the Wi-Fi and Bluetooth chip.
 - 🔋 **Less power with the screen on.** Every wake-up of a core now has a name. The biggest ones go first.
 - 🎬 Films at a lower graphics clock
 - 🖥️ The second monitor: no copy of each picture, 60 Hz and more, sound, smooth dragging

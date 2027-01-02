@@ -3,7 +3,7 @@
 """Compile the TB323FU DisplayPort driver (package/BaldurDp) into build/baldur-dp/libBaldurDp.a. Needs libBaldurGopDisplay.a at link time.
 
 The external display is a second object of the family class that drives the panel; its layout is generated from the same description
-(scripts/legacy-display-26C5035r.json) by the same functions as for the panel's (scripts/build-baldur-gop-display.py)."""
+(scripts/legacy-display-BUILD.json) by the same functions as for the panel's (scripts/build-baldur-gop-display.py)."""
 import importlib.util
 import json
 import subprocess
@@ -15,11 +15,14 @@ from baldur_archive_util import (  # noqa: E402
     build_compile_cmd,
     coalesce_weak_for_fixup_chains,
     defer_constructor,
+    layout,
     load_compile_record,
     load_helper,
+    macos_build,
     pack_archive_and_invalidate,
     resolve_context,
 )
+from baldur_places import MONITOR, write_places  # noqa: E402
 
 CLASS = "BaldurDpDisplay"
 
@@ -52,22 +55,24 @@ def check_methods(gop, abi: dict, data: bytes) -> dict:
 
 
 def main() -> None:
-    device, tree, framework, lock = resolve_context()
+    device, tree, framework = resolve_context()
+    macos = macos_build()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
     spec = importlib.util.spec_from_file_location("gop_display", device / "scripts/build-baldur-gop-display.py")
     gop = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gop)
     source, output = device / "package/BaldurDp", tree / "build/baldur-dp"
     output.mkdir(parents=True, exist_ok=True)
-    abi = json.loads((device / "scripts" / gop.FIXTURE).read_text())
-    need(abi["kernelcache_sha256"] == lock["ipsw"]["kernelcache_sha256"], "the class description is for another system")
+    abi = layout(gop.LAYOUT, macos)
     gop.generate_abi_header(output / "OriginalLegacyFramebufferABI.h", abi)
+    write_places(output / "ApplePlaces.h", framework, device, macos, MONITOR)
     by_label = {gop.IOSERVICE_SLOTS[i]: slot for i, slot in enumerate((190, 191, 22, 259, 245, 188))}  # checked against the compiled class below
     gop.generate_traits(output / "GopDisplayTraits.h", abi, sorted(abi["methods"].values()), by_label)
     (output / "GopDisplayTraits.cpp").unlink()  # its tables are in libBaldurGopDisplay.a
 
     record = load_compile_record(tree, "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
     includes = [output, source, framework / "drivers/GopFramebuffer", device / "package/BaldurGopDisplay", device / "package/BaldurBacklight",
+                device / "package/BaldurQcom",
                 tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]
     flags = ["-Os", "-Dconstinit=", "-Wno-sign-conversion", "-Wno-shorten-64-to-32", "-Wno-missing-field-initializers", "-Wno-unused-function",
              "-Wno-unused-const-variable"]

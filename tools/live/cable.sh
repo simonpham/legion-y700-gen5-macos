@@ -1,15 +1,14 @@
 #!/bin/bash
 # tools/live/cable.sh [on|off]: the network over the USB cable between this Mac and the tablet's macOS (port docs/baldur-usb.md, "The port as a device").
 # Without a word: prints the tablet's address on it, such as fe80::1%en12, or fails. on, off: turns it on and off, over whatever way there is.
-# The Mac at this end is found by the address our driver gives it, the tablet by its own (gadget/UsbDescriptors.h); both are made up and always the same.
-here=02:50:49:41:4e:3; there=2:50:49:41:4e:2
+# The Mac's interface is found by the name that our driver gives the device (gadget/UsbDescriptors.h). The cable has two ends, so the tablet is whoever else answers
+# there; that it is this tablet, its SSH key says (tablet.sh). Not by hardware addresses: macOS hides those from some programs (seen 1 January 2027).
 address() {
-    for i in $(ifconfig -lu); do
-        case $i in en*) ;; *) continue;; esac
-        ifconfig "$i" | grep -q "ether 02:50:49:41:4e:0${here##*:}" || continue
+    for i in $(ioreg -r -n "baldur macOS debug" -l -w0 | sed -n 's/.*"BSD Name" = "\(en[0-9]*\)".*/\1/p'); do
+        own=$(ifconfig "$i" | awk '$1 == "inet6" && $2 ~ /^fe80/ {print $2; exit}')
         for _ in 1 2 3; do
-            a=$(ndp -an | awk -v m=$there -v i="%$i" '$2 == m && index($1, i) {print $1; exit}'); [ -n "$a" ] && { echo "$a"; return 0; }
-            ping6 -c 2 -i 0.3 "ff02::1%$i" >/dev/null 2>&1
+            a=$(ping6 -c 2 -i 0.3 "ff02::1%$i" 2>/dev/null | awk -v own="$own" '/ bytes from fe80/ {sub(/,$/, "", $4); if ($4 != own) {print $4; exit}}')
+            [ -n "$a" ] && { echo "$a"; return 0; }
         done
     done
     return 1

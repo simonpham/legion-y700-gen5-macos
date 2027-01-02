@@ -24,6 +24,9 @@ SPEC = importlib.util.spec_from_file_location('boot_runtime', TREE / 'scripts/bu
 runtime = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runtime)
 DEVICE = Path(os.environ['UNIXNU_DEVICE'])
+PAGES = importlib.util.spec_from_file_location('program_pages', DEVICE / 'scripts/baldur_program_pages.py')
+program_pages = importlib.util.module_from_spec(PAGES)
+PAGES.loader.exec_module(program_pages)
 boot_shims = runtime.build_boot_shims
 # Upstream took its session restorer out again (UniXNU 484b8a6, 2026-12-22); here it was only one more "App Background Activity" notice.
 runtime.build_session_restorer_runtime = lambda addon, *args, **kwargs: (addon, None)
@@ -75,6 +78,7 @@ def build_boot_shims(work, *args, **kwargs):
     shutil.copy(camera / 'jobs/org.baldur.camera.extension.plist', work / 'baldur-desktop-jobs')
     video = work / 'baldur-video-service'       # hardware decoding for programs in a sandbox; the kernel shows it (patches/xnu-12377/0134)
     subprocess.run([sys.executable, str(DEVICE / 'package/BaldurVideo/userland/build-service.py'), '--out', str(video)], check=True)
+    print('on pages of 16 KiB:', program_pages.check(bundles, tools, audio, camera, video), 'programs and libraries')
     candidate = work / 'softmetal-addon.bin'
     runtime.script('addon-add-dir.py', addon, candidate, 'GPUBundles', bundles, 'Library/Managed Preferences', prefs,
                    'Library/Application Support/UniXNU/Desktop', work / 'baldur-desktop', 'Library/LaunchDaemons', work / 'baldur-desktop-jobs',

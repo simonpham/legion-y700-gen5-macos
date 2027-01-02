@@ -524,7 +524,9 @@ public:
             continue;
           if (type == 0x06000001 || type == 0x06000002 || type == 0x06000004) {
             frameError = true;
-            fail(kErrHfi, type, flags, port, p[5], b[2]);
+            // Damaged data and an overflow are about one picture (iris_hfi_gen2_response.c:208-215): the stream goes on.
+            if (type == 0x06000001 || !streaming)
+              fail(kErrHfi, type, flags, port, p[5], b[2]);
           }
           if (type == 0x06000006) {
             if (!drainSent)
@@ -760,64 +762,54 @@ public:
     const bool isAvc = !layout.general || layout.codec == caps::CodecId::Avc;
     const bool isVp9OrAv1 = layout.general && (layout.codec == caps::CodecId::Vp9 || layout.codec == caps::CodecId::Av1);
     const bool noShow = streaming && !isAvc && (picture & hfi::kHfiPictureNoshow);
-    if (!v[7] && !noShow) {
-      if (v[10] & 0x10000000)
-        return;
-      if (streaming && !cleanup) {
-        const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
-        const auto *rec = ledger.find(returnedToken);
-        if (!rawStarted || v[6] || b->readonly || frameError) {
-          fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
-        }
-        if (isVp9OrAv1 && rec && (rec->flags & stream::kFlagNoShow)) {
-          if (outputCount == stream::Credits || !ledger.picture(returnedToken, b->index)) {
-            fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
-          }
-          outputs[(outputHead + outputCount) % stream::Credits] = {returnedToken, b->index, 0, b->extSlot};
-          ++outputCount; ++r.decoded;
-          deadline = o.hw.nowUs() + 5000000;
-          return;
-        }
-        // Streaming non-LAST empty RAW without NOSHOW (iris_hfi_gen2_response.c:393-396): recycle buffer.
-        if (!(r.drainAck && r.last) && buffer(*b)) return;
-        deadline = o.hw.nowUs() + 5000000;
-        return;
-      }
-      if (!cleanup)
-        fail(kErrHfi, Buffers);
+    if (!v[7] && !noShow && (v[10] & 0x10000000))
       return;
-    }
     if (streaming) {
       if (cleanup) return; // cancellation never delivers a late success
       const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
-      if (isVp9OrAv1 && noShow) {
-        const auto *rec = ledger.find(returnedToken);
-        if (!rawStarted || v[6] || b->readonly || frameError || !rec) {
+      const auto *rec = ledger.find(returnedToken);
+      if (!rawStarted || v[6] || b->readonly) {
+        fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
+      }
+      // The frame ends with this buffer: with its picture, or without one (no bytes).
+      const auto complete = [&](uint32_t pictureBytes) {
+        if (outputCount == stream::Credits || !ledger.picture(returnedToken, b->index)) {
           fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
         }
-        if (rec->flags & stream::kFlagNoShow) {
-          if (outputCount == stream::Credits || !ledger.picture(returnedToken, b->index)) {
-            fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
-          }
-          outputs[(outputHead + outputCount) % stream::Credits] = {returnedToken, b->index, 0, b->extSlot};
-          ++outputCount; ++r.decoded;
-          deadline = o.hw.nowUs() + 5000000;
-          return;
-        }
-        // Hidden VP9/AV1 frame (HFI_GEN2_PICTURE_NOSHOW -> V4L2_BUF_FLAG_ERROR in iris_hfi_gen2_response.c:104):
-        // drop and re-queue the RAW buffer immediately while keeping the caller's token for the shown FBD.
+        outputs[(outputHead + outputCount) % stream::Credits] = {returnedToken, b->index, pictureBytes, b->extSlot};
+        ++outputCount; ++r.decoded;
+        deadline = o.hw.nowUs() + 5000000;
+      };
+      // The buffer goes back to the firmware, and the frame goes on waiting for its picture.
+      const auto recycle = [&] {
         if (!(r.drainAck && r.last) && buffer(*b)) return;
         deadline = o.hw.nowUs() + 5000000;
+      };
+      if (isVp9OrAv1 && noShow) {
+        // A hidden VP9/AV1 frame (HFI_GEN2_PICTURE_NOSHOW -> V4L2_BUF_FLAG_ERROR in iris_hfi_gen2_response.c:104): the unit's shown frame is still to come,
+        // unless it only has hidden ones.
+        if (!rec) { fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return; }
+        if (rec->flags & stream::kFlagNoShow) complete(0); else recycle();
+        return;
+      }
+      if (frameError || (!v[7] && !noShow)) {
+        // A damaged picture and an empty buffer end their frame without one, as Linux's do with V4L2_BUF_FLAG_ERROR (iris_hfi_gen2_response.c:113, 393-396).
+        // Only behind an empty buffer a VP9 or AV1 unit may still show a picture. A buffer that names no waiting frame just comes back.
+        const bool last = frameError || !isVp9OrAv1 || (rec && (rec->flags & stream::kFlagNoShow));
+        if (rec && rec->phase == stream::Phase::Submitted && last) complete(0); else recycle();
         return;
       }
       const bool showExisting = isVp9OrAv1 && !picture && v[7] >= layout.rawBytes();
       const bool kind = (picture & (!isAvc ? (0x3fu | hfi::kHfiPictureNoshow | hfi::kHfiPictureS) : 15u)) || noShow || showExisting;
-      if (!rawStarted || v[6] || (!noShow && v[7] < layout.rawBytes()) || b->readonly || frameError || !kind || (isAvc && (picture & hfi::kHfiPictureNoshow)) ||
-          outputCount == stream::Credits || !ledger.picture(returnedToken,b->index)) {
+      if ((!noShow && v[7] < layout.rawBytes()) || !kind || (isAvc && (picture & hfi::kHfiPictureNoshow))) {
         fail(kErrHfi, Buffers, p[2], p[4], p[5], header); return;
       }
-      outputs[(outputHead+outputCount)%stream::Credits]={returnedToken,b->index,noShow?0:v[7],b->extSlot};++outputCount;++r.decoded;
-      deadline = o.hw.nowUs()+5000000;
+      complete(noShow ? 0 : v[7]);
+      return;
+    }
+    if (!v[7]) {
+      if (!cleanup)
+        fail(kErrHfi, Buffers);
       return;
     }
     if (cleanup || !rawStarted || v[6] || v[8] != uint32_t(token) || v[9] != uint32_t(token >> 32) || frameError || !(picture & 1) || (picture & 0x40) ||

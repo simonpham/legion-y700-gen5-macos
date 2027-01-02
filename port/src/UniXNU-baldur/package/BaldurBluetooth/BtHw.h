@@ -98,7 +98,7 @@ constexpr uint32_t kInitBaud = 115200, kOperBaud = 3200000, kPeriBaud = 8000000;
 constexpr unsigned kBtEnLowMs = 100, kBtEnHighMs = 100;   // BT_EN between two attempts
 
 // ---- firmware (private: read at run time from the tablet's own partitions, never in this repository) ----
-// Linux's names without "qca/": brhbtfw20.tlv/.mbn, brhbtnv20.bin/.bXX, brhperifw20.tlv, brhperinv20.bin; tmel_peach_20.elf.
+// Linux's names without "qca/": brhbtfw20.tlv/.mbn, brhbtnv20.bin/.bXX, brhperifw20.mbn, brhperinv20.bin; tmel_peach_20.elf.
 constexpr uint32_t kFirmwareMaxBytes = 512 * 1024, kNvmMaxBytes = 16 * 1024;
 
 }  // namespace baldurbt

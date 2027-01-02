@@ -15,6 +15,7 @@
 // Qualcomm chips (a hypervisor there drops a store of the zero register to them; our video driver writes all ones too).
 #include "BaldurDpBoard.h"
 #include "BaldurDpIo.h"
+#include "SmmuWidth.h"
 
 namespace {
 
@@ -27,8 +28,8 @@ struct Translation {
         Fsr = 0x58, Far = 0x60, FarHigh = 0x64, Fsynr0 = 0x68, TlbiAsid = 0x610, TlbSync = 0x7f0, TlbStatus = 0x7f4,   // context bank
     };
     static constexpr uint32_t kValid = 1u << 31, kFaults = 0xc00001fe, kStage1 = 1, kDummy = 0xffffffffu, GlobalFault = 0x48;
-    // Input 32 bits (T0SZ 32), walks cached and inner shareable, 4 KiB granule, TTBR1 off; 40-bit outputs; attribute 0 Normal, not cached.
-    static constexpr uint32_t kTcr = 32u | 1u << 8 | 1u << 10 | 3u << 12 | 1u << 23, kTcr2 = 2u | 7u << 15, kMair0 = 0x44;
+    // Input 32 bits (T0SZ 32), walks cached and inner shareable, 4 KiB granule, TTBR1 off; attribute 0 Normal, not cached.
+    static constexpr uint32_t kTcr = 32u | 1u << 8 | 1u << 10 | 3u << 12 | 1u << 23, kMair0 = 0x44;
     // On, remapped attributes, access flag, faults reported and ended (not stalled), later accesses go on after one (HUPCF), and bit 12 (ASIDPNE) as
     // Linux writes it. This SMMU does not keep bit 12 (the USB driver's bank reads 0x27 for the 0x1027 it writes, ours read 0x127, log 166), so only
     // the first four bits are required back, and bit 7 (CFCFG, stalling on a fault) must stay clear; the word read is in the log.
@@ -141,8 +142,12 @@ struct Translation {
         if (on) return true;
         if (doubt) return refuse("the stream's route is in doubt from an earlier try");
         why = nullptr;
-        if (!tablePa || (tablePa & 0xfff) || (tablePa >> 40)) return refuse("no table within 40 bits");
         if (!look()) return false;
+        const uint32_t width = smmu.get(baldur_smmu::kIdr2), tcr2 = baldur_smmu::tcr2(width);
+        if (!baldur_smmu::reaches(width, tablePa)) {
+            dp_log("SMMU: a table at %08x%08x is out of its reach (%08x)", uint32_t(tablePa >> 32), uint32_t(tablePa), width);
+            return refuse("the table is out of the SMMU's reach");
+        }
         bank = freeBank();
         if (bank >= banks) {
             dp_log("SMMU: no bank is idle for the display's stream (bank %u is %s)", home, sharer < matches ? "shared" : "the boot loader's");
@@ -154,7 +159,7 @@ struct Translation {
         const uint32_t foundControl = smmu.get(context(bank, Sctlr)), high = uint32_t(tablePa >> 32) | asid << 16;
         smmu.put(page + 4 * bank, attribute(home));                    // the same kind of bank as home: stage 1, stage 2 bypassed, the same VMID
         if (smmu.get(page + Cba2r + 4 * bank) != 1) smmu.put(page + Cba2r + 4 * bank, 1);   // 64-bit descriptors
-        smmu.put(context(bank, Tcr2), kTcr2);                          // controls first, then the table they give a meaning to
+        smmu.put(context(bank, Tcr2), tcr2);                           // controls first, then the table they give a meaning to
         smmu.put(context(bank, Tcr), kTcr);
         smmu.put(context(bank, Ttbr0), uint32_t(tablePa));
         smmu.put(context(bank, Ttbr0High), high);
@@ -168,7 +173,7 @@ struct Translation {
         }
         smmu.put(context(bank, Fsr), smmu.get(context(bank, Fsr)));
         smmu.put(context(bank, Sctlr), kControl);
-        const bool kept = attribute(bank) == attribute(home) && smmu.get(page + Cba2r + 4 * bank) == 1 && (smmu.get(context(bank, Tcr2)) & (7u | 7u << 15)) == kTcr2 &&
+        const bool kept = attribute(bank) == attribute(home) && smmu.get(page + Cba2r + 4 * bank) == 1 && (smmu.get(context(bank, Tcr2)) & (7u | 7u << 15)) == tcr2 &&
             smmu.get(context(bank, Tcr)) == kTcr && smmu.get(context(bank, Ttbr0)) == uint32_t(tablePa) && smmu.get(context(bank, Ttbr0High)) == high &&
             smmu.get(context(bank, Ttbr1)) == 0 && smmu.get(context(bank, Ttbr1High)) == 0 && (smmu.get(context(bank, Mair0)) & 0xffu) == kMair0 &&
             (smmu.get(context(bank, Sctlr)) & (kControlKept | kStall)) == kControlKept && !(smmu.get(context(bank, Fsr)) & kFaults);   // the fault word's bit 10 (FORMAT) is read-only and set

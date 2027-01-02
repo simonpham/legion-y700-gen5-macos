@@ -1,5 +1,5 @@
 #!/bin/bash
-# tools/shaderfarm/test.sh [PROGRAM]: compiles two sets of shaders with our compiler (PROGRAM: a finished shaderfarm, else it is built). Runs on this Mac, in about a
+# tools/shaderfarm/test.sh [PROGRAM [JOINED]]: compiles two sets of shaders with our compiler (PROGRAM: a finished shaderfarm, JOINED: a finished joined, else they are built). Runs on this Mac, in about a
 # minute. 1: shaders that never end (endless.metal), three crashed it once. 2: the shaders of tools/arraytest, which carry a texture from one part of a program to
 # another: none of them may read the table of argument buffers (base2 in the chip's code), only the one that has such a buffer. 3: one small shader for each function
 # of Metal (words.py); it may refuse only the features named here, which need more than a function. 4: a vertex shader is compiled once; the version for the
@@ -82,11 +82,14 @@ K cubeWrite(texturecube<float, access::write> t [[texture(2)]], uint2 g [[thread
 K levelTwo(texture2d<float, access::write> t [[texture(0)]], texture2d<float> u [[texture(4)]], uint2 g [[thread_position_in_grid]]) { t.write(u.read(g, 1), g, 2); }
 K anyLevel(texture2d_array<float, access::write> t [[texture(0)]], constant uint &l [[buffer(0)]], uint2 g [[thread_position_in_grid]]) { t.write(float4(1), g, 1, l); }
 K none(texture2d<float, access::write> t [[texture(0)]], texturecube<float> c [[texture(1)]], sampler s [[sampler(0)]], uint2 g [[thread_position_in_grid]]) { t.write(c.sample(s, float3(1, 2, 3), level(1)), g, 0); }
+kernel void lineWrite(texture_buffer<uint, access::write> t [[texture(0)]], uint i [[thread_position_in_grid]]) { t.write(uint4(i), i); }
+kernel void lineBoth(texture_buffer<float, access::read_write> t [[texture(0)]], uint i [[thread_position_in_grid]]) { t.write(t.read(i) + 1, i); }
 METAL
 "$d/mklib" "$d/texels.metal" "$d/texels.metallib" > /dev/null; bad=
 slots() { FARM_ONLY=$1 FARM_SHOW=1 "$farm" "$d/texels.metallib" 2>&1 | /usr/bin/grep '^slot ' || true; }
 [ "$(slots cubeRead)" = "slot 33: texture 0 from level 0, an array" ] || bad="$bad cubeRead"; [ "$(slots cubeWrite)" = "slot 35: texture 2 from level 0, an array" ] || bad="$bad cubeWrite"
 [ "$(slots levelTwo)" = "slot 37: texture 0 from level 2" ] || bad="$bad levelTwo"; [ -z "$(slots none)" ] || bad="$bad none"
+[ -z "$(slots line)" ] || bad="$bad textureBuffer"       # it has no levels: the number after the color is the access (tools/texbuffer)
 [ "$(slots anyLevel | wc -l | tr -d ' ')$(slots anyLevel | tail -1)" = "15slot 47: texture 0 from level 14, an array" ] || bad="$bad anyLevel"
 echo "== texels: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
 cat > "$d/numbers.metal" <<'METAL'
@@ -226,7 +229,68 @@ echo "== shared copies: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
 sed '/^WIDTHS(/d' "$here/../longvec/longvec.metal" > "$d/long.metal"; echo 'ALL(half, 64) ALL(bfloat, 32) ONE(built, uchar, 128)' >> "$d/long.metal"; "$d/mklib" "$d/long.metal" "$d/long.metallib" > /dev/null
 bad=$("$farm" "$d/long.metallib" 2>&1 | /usr/bin/awk '/^FAILED/ && f++ < 2{print} /^== /{n=$2} END{if (n != 31) print "not all of 31 tried"}' || true)
 echo "== long vectors: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
-known="f_bary image_atomic_ulong m_mesh m_object raster_rate ray_query t_tile v_tessellation"
+
+# A store through a pointer that is surely null carries an alignment of 4 GiB: such a program does nothing there and works everywhere else. And the level a texture
+# would be read at (calculate_clamped_lod), with a sampler that is chosen while the shader runs: one of the two was taken whatever the choice.
+cat > "$d/small.metal" <<'EOT'
+#include <metal_stdlib>
+using namespace metal;
+struct V { float4 p [[position]]; float2 uv; };
+kernel void nowhere(device uint *a [[buffer(0)]], constant uint &n [[buffer(1)]], uint i [[thread_position_in_grid]]) { if (i < n) { device uint *p = nullptr; *p = i; } a[i] = 1; }
+kernel void nowhereByte(device uint *a [[buffer(0)]], constant uint &n [[buffer(1)]], uint i [[thread_position_in_grid]]) { if (i < n) { device uchar *p = nullptr; *p = i; } a[i] = 1; }
+kernel void nowhereInGroup(device uint *a [[buffer(0)]], constant uint &n [[buffer(1)]], uint i [[thread_position_in_grid]]) { if (i < n) { threadgroup uint *p = nullptr; *p = i; } a[i] = 1; }
+fragment float4 levelChosen(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], sampler r [[sampler(1)]], constant uint &n [[buffer(0)]]) { sampler q = n > 3 ? s : r; return float4(t.calculate_clamped_lod(q, v.uv), t.calculate_unclamped_lod(q, v.uv), 0, 1); }
+EOT
+"$d/mklib" "$d/small.metal" "$d/small.metallib" > /dev/null; bad=
+for f in nowhere nowhereByte nowhereInGroup; do FARM_ONLY=$f "$farm" "$d/small.metallib" 2>&1 | /usr/bin/grep -q "^FAILED" && bad="$bad $f"; done
+asked=$(FARM_ONLY=levelChosen FARM_SHOW=1 "$farm" "$d/small.metallib" 2>&1 | /usr/bin/grep -c "^getlod" || true); [ "$asked" = 2 ] || bad="$bad levelChosen($asked)"   # one lookup for each of the two samplers
+echo "== stores to nowhere, levels: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
+
+# Three textures in a row, each chosen by what the one before it gave: every one of them differs between the threads and is taken thread by thread. The third was not.
+cat > "$d/chain.metal" << 'EOT'
+#include <metal_stdlib>
+using namespace metal;
+struct Bag { array<texture2d<float>, 16> color [[id(0)]]; array<texture2d<uint>, 16> pick [[id(16)]]; };
+struct V { float4 p [[position]]; uint n [[flat]]; };
+kernel void chainRead(constant Bag &bag [[buffer(0)]], constant uint2 &at [[buffer(1)]], device uint *which [[buffer(2)]], device float4 *out [[buffer(3)]], uint id [[thread_position_in_grid]]) {
+    const uint second = bag.pick[which[id] & 15].read(at).x, third = bag.pick[second & 15].read(at).x;
+    out[id] = bag.color[third & 15].read(at);
+}
+fragment float4 chainSample(V v [[stage_in]], constant Bag &bag [[buffer(0)]], constant uint2 &at [[buffer(1)]], sampler s [[sampler(0)]]) {
+    const uint second = bag.pick[v.n & 15].read(at).x, third = bag.pick[second & 15].read(at).x;
+    return bag.color[third & 15].sample(s, float2(at), level(0));
+}
+EOT
+"$d/mklib" "$d/chain.metal" "$d/chain.metallib" > /dev/null; bad=
+for f in chainRead chainSample; do
+  own=$(FARM_ONLY=$f FARM_SHOW=1 "$farm" "$d/chain.metallib" 2>&1 | /usr/bin/grep -cE "^(\([a-z0-9]*\))*(isam|sam|saml)\.s2en\.nonuniform" || true); [ "$own" = 3 ] || bad="$bad $f($own of 3)"
+done
+echo "== textures chosen by textures: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
+
+# How far a pixel is from its triangle's corners ([[barycentric_coord]]). The chip may start a triangle at any of its corners, so the vertex shader hands on each vertex's
+# number, flat and to be read at the corners (joined.cpp). Without the numbers the two may not fit together. tools/barytest looks at the pixels, on the tablet.
+awk '/@R"\(/{f=1;next} /^\)";/{f=0} f' "$here/../barytest/barytest.mm" > "$d/corners.txt"; joined=$d/joined; bad=
+[ $# -gt 1 ] && joined=$2 || PROGRAM=joined bash "$here/build.sh" "$joined" 2> /dev/null
+for kind in center_perspective center_no_perspective centroid_perspective sample_no_perspective; do
+  sed "s/KIND/$kind/g; s/MIDDLE/center_perspective/g" "$d/corners.txt" > "$d/corners.metal"; "$d/mklib" "$d/corners.metal" "$d/corners.metallib" > /dev/null
+  for f in fs two; do
+    text=$("$joined" "$d/corners.metallib" vs $f || true)
+    /usr/bin/grep -q "first_corner) mask 3 flat" <<< "$text" && /usr/bin/grep -q "each_corner) mask 3 spread" <<< "$text" && /usr/bin/grep -q "^joined" <<< "$text" || bad="$bad $kind/$f"
+    ! JOINED_PLAIN=1 "$joined" "$d/corners.metallib" vs $f > /dev/null || bad="$bad $kind/$f(without-numbers)"
+  done
+done
+echo "== the corners of a triangle: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
+
+# A thread's and its group's numbers asked for by a function instead of an argument of the kernel. Apple's compiler makes such a call from nobody else's source, so
+# the system's own filters are the test: eight of them were refused.
+image=/System/Library/PrivateFrameworks/CMImaging.framework/Versions/A/Resources/default.metallib
+"$farm" $image > "$d/image.txt" 2>&1 || true; bad=$(sed -n 's/^FAILED [^ ]* \([^ ]*\): .*intrinsic: air\.get_.*/\1/p' "$d/image.txt" | tr '\n' ' '); /usr/bin/grep -q "^== [1-9][0-9]* functions" "$d/image.txt" || bad="$image not read"
+echo "== numbers of their own, by a function: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
+# Kernels that take their attributes through a description: SceneKit moves its characters with them.
+scene=/System/Library/Frameworks/SceneKit.framework/Versions/A/Resources/default.metallib
+"$farm" $scene > "$d/scene.txt" 2>&1 || true; bad=$(sed -nE 's/^FAILED [^ ]* ([^ ]*): .*(metadata for arg [0-9]+ \([a-z]|attribute [0-9]).*/\1/p' "$d/scene.txt" | tr '\n' ' '); /usr/bin/grep -q "^== [1-9][0-9]* functions" "$d/scene.txt" || bad="$scene not read"
+echo "== kernels with attributes: wrong: ${bad:-none}"; [ -z "$bad" ] || exit 1
+known="image_atomic_ulong m_mesh m_object raster_rate ray_query t_tile v_tessellation"
 mkdir "$d/words"; python3 -I "$here/words.py" > "$d/words.txt"; "$d/mklib" "$d/words.txt" "$d/words/" > /dev/null
 find "$d/words" -name '*.metallib' -print0 | xargs -0 -P 4 -n 60 "$farm" > "$d/out" 2>&1 || true
 seen=$(awk '/^== /{n+=$2} END{print n+0}' "$d/out"); all=$(ls "$d/words" | wc -l | tr -d ' ')

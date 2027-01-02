@@ -1,11 +1,11 @@
 #!/bin/bash
 # The rig: our Metal plug-in, with its mock transport as an Adreno 840, under Apple's own OpenGL renderer on this Mac.
-#   rig.sh build             builds it from work/nm (NM_WORK: another folder, tools/build-nm-bundle.sh) into /private/tmp (about a minute, no network)
+#   rig.sh build             builds it from work/nm213 (NM_WORK: another folder, tools/build-nm-bundle.sh) into /private/tmp (about a minute, no network)
 #   rig.sh check             what the chip is told for every draw of some checks of baldur-gl-test: corners, sample masks, depth ranges, widths (10 s)
 #   rig.sh run PROGRAM ...   runs PROGRAM (arm64e, not hardened) in it. RIG_RD=PATH keeps every packet stream as PATH-N.rd for pm4look.py
-# Calls, shader compiles and packets are real; nothing is drawn. Needs Rust 1.98.0 and the results of tools/build-nm-bundle.sh in work/nm.
+# Calls, shader compiles and packets are real; nothing is drawn. Needs Rust 1.98.0 and the results of tools/build-nm-bundle.sh in work/nm213.
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd); L=$(cd "$here/../.." && pwd); W=${RIG_DIR:-/private/tmp/baldur-gl-rig}; NMW=${NM_WORK:-$L/work/nm}
+here=$(cd "$(dirname "$0")" && pwd); L=$(cd "$here/../.." && pwd); W=${RIG_DIR:-/private/tmp/baldur-gl-rig}; NMW=${NM_WORK:-$L/work/nm213}
 if [ "$1" = run ]; then
   shift
   out=$(NM_V2_MOCK_DEVICE=a840 DYLD_INSERT_LIBRARIES="$W/librig.dylib" "$@" 2>&1) && status=0 || status=$?
@@ -24,7 +24,7 @@ mkdir -p "$W/lib" "$W/pac"; cd "$W"
 rm -rf "$W/nm"      # always the present sources
 cp -Rc "$NMW/nm" nm
 F=nm/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-grep -q 'nm-gl-mipmaps=0' $F || patch -s -p1 -d nm < "$L/patches/nm/0005-opengl-mipmaps.patch"
+grep -q 'nm-gl-mipmaps=0' $F || patch -s -p1 -d nm < "$L/patches/nm213/0005-opengl-mipmaps.patch"
 patch -s -p1 -d nm < "$here/rig-only-mock-emits-packets.patch"
 sed -i '' 's/if (!st || !st->_acceleratorPort) return 0;/return st ? 0x7777 : 0; \/\/ rig: rig-window.cpp answers/' $F
 grep -q 'rig-window.cpp answers' $F

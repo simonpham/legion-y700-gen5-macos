@@ -30,6 +30,7 @@ Function gFunctions[] = {
     {"baldur-hang", 2, baldur_platform_hang, 0},
     {"baldur-start-counter", 2, baldur_platform_start_counter, 0},
     {"baldur-powerlab", 1, baldur_platform_power_lab, 0},  // a test image's
+    {"baldur-hyplog", 2, baldur_platform_secure_log, 0},
 };
 uint32_t gStarted, gSysCfgDone;
 
@@ -45,7 +46,8 @@ void startThread(void *, wait_result_t)
 uint32_t wanted(const Function &f)
 {
     uint32_t level = 0;
-    const bool alone = f.start == baldur_platform_acm || f.start == baldur_platform_power_lab || f.start == baldur_platform_hang;     // only by their own word
+    const bool alone = f.start == baldur_platform_acm || f.start == baldur_platform_power_lab || f.start == baldur_platform_hang ||
+                       f.start == baldur_platform_secure_log;     // only by their own word
     if (!alone) (void)PE_parse_boot_argn("baldur-platform", &level, sizeof level);
     if (level > 2) level = 2;
     (void)PE_parse_boot_argn(f.name, &level, sizeof level);

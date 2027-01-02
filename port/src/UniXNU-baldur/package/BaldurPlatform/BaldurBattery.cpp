@@ -133,6 +133,8 @@ uint32_t gOnBattery = kNoWish, gOnBatteryLeft;    // debug.baldur_on_battery: se
 uint32_t gWeighAsked, gWeighGiven;                // baldur_battery_weigh: rounds of readings asked for, and the last one that is complete
 BaldurBatteryWeight gWeight;                      // written before gWeighGiven
 volatile uint32_t gNews;                          // the link thread rests on it: the SOCCP's doorbell, or somebody's wish
+uint32_t gSlept;                                  // the tablet has slept since the last round of readings began
+bool gDeciding;                                   // baldur_empty::Empty::deciding()
 int32_t gPercent = -1;
 uint32_t gTypec;                                  // baldur-typec: 0 nothing, 1 the connectors through UCSI, told to the USB driver
 
@@ -522,6 +524,7 @@ void ask()
         return;
     }
     if (b.subscribed && b.at >= Fields) {
+        if (__atomic_exchange_n(&gSlept, 0u, __ATOMIC_ACQ_REL)) b.changed = true;
         // Somebody measures (debug.baldur_on_battery): what the battery gives now, not twenty seconds ago.
         const uint32_t weigh = __atomic_load_n(&gWeighAsked, __ATOMIC_ACQUIRE);
         if (!b.changed && weigh == b.weighing && now - b.refreshMs < (__atomic_load_n(&gOnBatteryLeft, __ATOMIC_ACQUIRE) ? kMeasureMs : kRefreshMs)) return;
@@ -715,6 +718,7 @@ void publish()
                atEmpty < 2 ? "with baldur-empty=2 the tablet would shut down now" : halts ? "SHUTTING DOWN" : "it cannot shut down");
         if (atEmpty >= 2 && !halts) b.empty.refused(b.completeMs);
     }
+    __atomic_store_n(&gDeciding, b.empty.deciding(atEmpty), __ATOMIC_RELEASE);
     __atomic_store_n(&gPercent, s.percent, __ATOMIC_RELEASE);
     __atomic_store_n(&gDraw, int32_t((int64_t(s.inputMv) * s.inputMa - int64_t(s.voltageMv) * s.currentMa) / 1000), __ATOMIC_RELEASE);
     const bool ok = baldur_platform_smart_battery_publish(s);
@@ -740,6 +744,7 @@ void finish()
     __atomic_store_n(&gTemperature, -1000, __ATOMIC_RELEASE);
     __atomic_store_n(&gOnline, -1, __ATOMIC_RELEASE);
     __atomic_store_n(&gCharge, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDeciding, false, __ATOMIC_RELEASE);
     b->smemWindow.close();
     b->mutexWindow.close();
     b->ipccWindow.close();
@@ -802,6 +807,7 @@ void linkThread(void *, wait_result_t)
             baldur_trail("battery: SOCCP crashed", state, 0);
             BP_LOG("battery: the SOCCP reports a crash (%#x), stopped", state);
             tellCrashNote();
+            baldur_secure_log_crash();
             if (&baldur_requests_tell) baldur_requests_tell("the SOCCP crashed");
             break;
         }
@@ -835,6 +841,12 @@ void linkThread(void *, wait_result_t)
                 BP_LOG("charge: limit taken back before the end: %u of 2 messages answered", taken);
             }
             b.heating = b.holding = false;
+            const uint64_t unaskedAt = baldur_platform_ms();
+            while (!b.typec.leave() && baldur_platform_ms() - unaskedAt < 300) {        // baldur-typec=1: it is not to tell anybody about the connectors
+                tellForTypec();
+                if (qcom_glink_poll(&b.glink) < 0) break;
+                IOSleep(5);
+            }
             if (b.up && b.input.told())
                 BP_LOG("charge: the charger's input given back before the end: %s", settle(baldur_on_battery::kGoOn) ? "answered" : "NOT answered");
             if (b.up && b.heat.mustUndo())
@@ -876,6 +888,7 @@ void linkThread(void *, wait_result_t)
             BP_LOG("battery: no complete readings for %u s (%u requests unanswered)", 5 * kRefreshMs / 1000, b.timeouts);
             __atomic_store_n(&gTemperature, -1000, __ATOMIC_RELEASE);
             __atomic_store_n(&gOnline, -1, __ATOMIC_RELEASE);
+            __atomic_store_n(&gDeciding, false, __ATOMIC_RELEASE);
         }
         stale = old;
         const bool waiting = b.sent || b.limiter.busy() || b.heat.busy() || b.typec.busy() || (b.up && b.at < Fields && !blocked) || (!b.up && age < 60000);
@@ -890,6 +903,18 @@ void linkThread(void *, wait_result_t)
 }  // namespace
 
 void baldur_battery_news(void) { baldur_news(&gNews); }
+// A sleep is over. The thread's clock stood still in it, so its readings look young and are not: read again now. In a night the tablet is awake for less than
+// a minute in all, and the charge that the owner sees in the morning would be hours old.
+extern "C" void baldur_battery_slept(void)
+{
+    __atomic_store_n(&gSlept, 1u, __ATOMIC_RELEASE);
+    baldur_battery_news();
+}
+// Why no sleep may begin now; nullptr: it may.
+extern "C" const char *baldur_platform_stays(void)
+{
+    return baldur_platform_ending() ? "macOS is going down" : __atomic_load_n(&gDeciding, __ATOMIC_ACQUIRE) ? "the battery is empty" : nullptr;
+}
 bool baldur_battery_talks(void) { return __atomic_load_n(&gTalks, __ATOMIC_ACQUIRE); }
 
 // Milliwatts the whole tablet takes: out of the charger, less what goes into the battery (or more, what comes out of it). 0: not known.

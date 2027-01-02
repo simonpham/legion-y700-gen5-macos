@@ -16,6 +16,7 @@
 //   meter on|off|read           the power chips' own meter (PowerMeter.h): the power of each regulator since it was last read
 //   who cx|memory               which processor asks for the main supply, or for the memory, and how much (SupplyVoters.h)
 //   watch cx|chip|off|read      the always-on processor writes that down itself every second, in a sleep too; the log gets it after each sleep
+//   sleep cx|aop stays|goes     one step of the deep sleep is left out (SupplyVoters.h): the main supply does not go off, or the always-on processor does not sleep
 #include <IOKit/IOLib.h>
 #include <libkern/libkern.h>
 #include <string.h>
@@ -237,6 +238,9 @@ void run(const char *line)
         say("%d\n", baldur_touch_tell ? baldur_touch_tell(uint8_t(value), uint8_t(more)) : -1);
     } else if (!strncmp(line, "who ", 4)) {
         who(line[4] == 'm');
+    } else if (!strncmp(line, "sleep ", 6)) {                             // "sleep cx stays": one step of the deep sleep is left out
+        const char *const text = baldur_voters::leave(line + 6), *const wrong = text ? tellAop(text) : "no such step";
+        say("%s\n", wrong ? wrong : text);
     } else if (!strncmp(line, "watch ", 6)) {
         watch(line + 6);
     } else if (!strncmp(line, "meter ", 6)) {

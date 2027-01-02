@@ -16,7 +16,7 @@
 
 static id<MTLDevice> dev; static id<MTLCommandQueue> queue;
 static const uint32_t W = 1024;
-static id<MTLBuffer> A, B, C, D, Args; static id<MTLTexture> t8, tf, tr, t3, tc, ta, td, big, o8, of, orw, small; static std::vector<id<MTLTexture>> many;
+static id<MTLBuffer> A, B, C, D, Args; static id<MTLTexture> t8, tf, tr, t3, tc, ta, td, big, o8, of, orw, small, inBytes; static std::vector<id<MTLTexture>> many;
 
 struct Compute { const char *name, *body, *before; };     // a million threads each; body: r is a float4, i the thread, g its place
 #define K(name, body) {name, body, ""}
@@ -85,6 +85,13 @@ static const Compute kernels[] = {
     K("write halves", "for (uint n = 0; n < 8; ++n) ((device half *)b)[(i * 8 + n) & (M * 2 + 1)] = half(n);"),
     K("write shorts", "for (uint n = 0; n < 8; ++n) ((device ushort *)b)[(i * 8 + n) & (M * 2 + 1)] = ushort(i + n);"),
     K("write bytes", "for (uint n = 0; n < 8; ++n) ((device uchar *)b)[(i * 8 + n) & (M * 4 + 3)] = uchar(i + n);"),
+    // the chip's two own ways to write one byte, BACKLOG 191: by an address, and by a description of the memory in bytes
+    K("write bytes, by address", "for (uint n = 0; n < 8; ++n) reach.bytes[(i * 8 + n) & (M * 4 + 3)] = uchar(i + n);"),
+    K("write bytes, texture buffer", "for (uint n = 0; n < 8; ++n) bytes.write(uint4((i + n) & 255), (i * 8 + n) & (M * 4 + 3));"),
+    K("write shorts, by address", "for (uint n = 0; n < 8; ++n) ((device ushort *)reach.bytes)[(i * 8 + n) & (M * 2 + 1)] = ushort(i + n);"),
+    K("write bytes here and there", "for (uint n = 0; n < 8; ++n) ((device uchar *)b)[((i * 8 + n) * 40503u) & (M * 4 + 3)] = uchar(i + n);"),
+    K("write bytes here and there, by address", "for (uint n = 0; n < 8; ++n) reach.bytes[((i * 8 + n) * 40503u) & (M * 4 + 3)] = uchar(i + n);"),
+    K("write bytes here and there, texture buffer", "for (uint n = 0; n < 8; ++n) bytes.write(uint4((i + n) & 255), ((i * 8 + n) * 40503u) & (M * 4 + 3));"),
     K("write uchar4", "for (uint n = 0; n < 8; ++n) ((device uchar4 *)b)[(i * 8 + n) & M] = uchar4(i + n);"),
     K("write packed_float3", "for (uint n = 0; n < 4; ++n) ((device packed_float3 *)b)[(i * 4 + n) & (M >> 2)] = packed_float3(p.xyz);"),
     K("read, change, write", "for (uint n = 0; n < 8; ++n) b[(i * 8 + n) & M] += 1;"),
@@ -148,7 +155,7 @@ static const Compute kernels[] = {
 };
 static std::string source(const Compute &k)
 {
-    std::string s = "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\n#define L(N) for (uint n = 0; n < N; ++n)\n#define barrier() threadgroup_barrier(mem_flags::mem_threadgroup)\nconstant uint M = 4 * 1024 * 1024 - 1;\n";
+    std::string s = "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\n#define L(N) for (uint n = 0; n < N; ++n)\n#define barrier() threadgroup_barrier(mem_flags::mem_threadgroup)\nconstant uint M = 4 * 1024 * 1024 - 1;\nstruct Reach { device uchar *bytes; };\n";
     s += k.before;
     std::string b = k.body;
     auto has = [&](const char *w) { return b.find(w) != std::string::npos; };
@@ -157,6 +164,8 @@ static std::string source(const Compute &k)
     if (has("o8.")) s += "texture2d<float, access::write> o8 [[texture(8)]], ";
     if (has("of.w")) s += "texture2d<float, access::write> of [[texture(9)]], ";
     if (has("orw.")) s += "texture2d<float, access::read_write> orw [[texture(10)]], ";
+    if (has("reach.")) s += "constant Reach &reach [[buffer(5)]], ";
+    if (has("bytes.w")) s += "texture_buffer<uint, access::write> bytes [[texture(11)]], ";
     if (has("m[")) s += "array<texture2d<float>, 64> m [[texture(16)]], ";
     s += "uint2 g [[thread_position_in_grid]], uint l [[thread_index_in_threadgroup]], uint sl [[thread_index_in_simdgroup]]) {\n uint i = g.y * 1024 + g.x; float4 p = float4(g.x & 255, g.y & 255, (i >> 3) & 255, 77) / 255.0f, r = 0;\n " + b +
          "\n if (any(r != 0.123f)) o[i & 0xffff] = r;\n}\n";
@@ -278,6 +287,8 @@ int main(int argc, char **argv)
         const uint32_t bytes = 64 * 1024 * 1024;
         A = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared]; B = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared]; C = [dev newBufferWithLength:bytes / 4 options:MTLResourceStorageModeShared]; D = [dev newBufferWithLength:1024 * 1024 options:MTLResourceStorageModeShared];
         uint32_t x = 1; for (uint32_t n = 0; n < bytes / 4; ++n) ((float *)A.contents)[n] = float((n * 2654435761u) >> 12) / 1048576.0f; for (uint32_t n = 0; n < bytes / 16; ++n) x = x * 1664525u + 1013904223u, ((uint32_t *)C.contents)[n] = x >> 8;
+        Args = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared]; *(uint64_t *)Args.contents = B.gpuAddress;
+        inBytes = [B newTextureWithDescriptor:[MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR8Uint width:bytes resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderWrite] offset:0 bytesPerRow:bytes];
         const MTLTextureUsage rd = MTLTextureUsageShaderRead, wr = rd | MTLTextureUsageShaderWrite, tg = rd | MTLTextureUsageRenderTarget;
         t8 = texture(MTLPixelFormatRGBA8Unorm, MTLTextureType2D, W, W, 1, 1, 11, tg); tf = texture(MTLPixelFormatRGBA16Float, MTLTextureType2D, W, W, 1, 1, 1, tg); tr = texture(MTLPixelFormatR32Float, MTLTextureType2D, W, W, 1, 1, 1, tg);
         t3 = texture(MTLPixelFormatRGBA8Unorm, MTLTextureType3D, 64, 64, 64, 1, 1, tg); tc = texture(MTLPixelFormatRGBA8Unorm, MTLTextureTypeCube, 256, 256, 1, 1, 1, tg); ta = texture(MTLPixelFormatRGBA8Unorm, MTLTextureType2DArray, 256, 256, 1, 8, 1, tg);
@@ -310,6 +321,7 @@ int main(int argc, char **argv)
             const bool textures = strstr(k.body, "m[") != nullptr; NSString *wrong = nil;
             const double ms = run([&](id<MTLCommandBuffer> cb, int times) {
                 id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder]; [e setComputePipelineState:pso]; [e setBuffer:A offset:0 atIndex:0]; [e setBuffer:B offset:0 atIndex:1]; [e setBuffer:C offset:0 atIndex:2]; [e setBuffer:D offset:0 atIndex:3]; [e setBytes:constants length:256 atIndex:4];
+                [e setBuffer:Args offset:0 atIndex:5]; [e useResource:B usage:MTLResourceUsageWrite]; [e setTexture:inBytes atIndex:11];
                 id<MTLTexture> all[] = {t8, tf, tr, t3, tc, ta, td, big, o8, of, orw}; for (int n = 0; n < 11; ++n) [e setTexture:all[n] atIndex:n];
                 if (textures) for (int n = 0; n < 64; ++n) [e setTexture:many[n] atIndex:16 + n];
                 for (int n = 0; n < times; ++n) [e dispatchThreadgroups:MTLSizeMake(W / 8, W / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];

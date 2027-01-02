@@ -12,10 +12,11 @@ namespace baldur_switch {
 enum class Who {Root, Screen};          // Screen: root, and the user whose desktop is on the screen (Y700.app, "Try Out")
 typedef int (*Handler)(struct sysctl_oid *, void *, int, struct sysctl_req *);
 
+static inline bool isRoot() { return IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) == kIOReturnSuccess; }
 // From any of that user's programs, one started over the network too.
 static inline bool mayTurn()
 {
-    return IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) == kIOReturnSuccess ||
+    return isRoot() ||
         IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeConsoleUser) == kIOReturnSuccess;
 }
 

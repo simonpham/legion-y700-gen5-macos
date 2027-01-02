@@ -21,6 +21,7 @@ PinnedExtentsTable.h
 autologin.json
 unique_chip_id
 tools/pinfile
+tools/storemove/storemove
 .DS_Store
 __pycache__/
 *.pyc

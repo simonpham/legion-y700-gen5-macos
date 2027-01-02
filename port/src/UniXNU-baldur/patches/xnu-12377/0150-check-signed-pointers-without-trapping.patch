@@ -1,0 +1,29 @@
+Subject: [PATCH] baldur: check a program's signed pointers without trapping
+
+On a CPU with FEAT_FPAC an instruction that finds a wrong signature traps instead of spoiling the pointer. The kernel checks pointers that
+programs hand it, such as the program counter of thread_set_state() or the way back from a signal, and must survive a wrong one. XNU has a
+form for that, strip, sign and compare, but builds it only for Armv8.6 and for virtual machines: a wrong pointer from any program stopped the
+whole system. Built here too; it is right on a CPU without the feature as well. tools/badpointer tries both ways.
+
+By yzddmr6 (onepluspad-2pro-macos, 8f4911f).
+
+--- a/osfmk/arm/machine_routines.h
++++ b/osfmk/arm/machine_routines.h
+@@ -1350,7 +1350,7 @@ void ml_thread_set_jop_pid(thread_t thread, task_t task);
+ void *
+ ml_poison_ptr(void *ptr, ptrauth_key key);
+ 
+-#if __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM
++#if __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM || defined(BCM2837)
+ /*
+  * ptrauth_sign_unauthenticated() reimplemented using asm volatile, forcing the
+  * compiler to assume this operation has side-effects and cannot be reordered
+@@ -1382,7 +1382,7 @@ ml_poison_ptr(void *ptr, ptrauth_key key);
+ #else
+ #define _ml_auth_ptr_unchecked(_ptr, _suffix, _modifier) \
+ 	asm volatile ("aut" #_suffix " %[ptr], %[modifier]" : [ptr] "+r"(_ptr) : [modifier] "r"(_modifier));
+-#endif /* __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM */
++#endif /* __ARM_ARCH_8_6__ || APPLEVIRTUALPLATFORM || defined(BCM2837) */
+ 
+ /**
+  * Authenticates a signed pointer without trapping on failure.

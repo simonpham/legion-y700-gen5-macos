@@ -1,0 +1,99 @@
+Subject: [PATCH] baldur: drop the translations of a range with one instruction
+
+The chip has FEAT_TLBIRANGE (ID_AA64ISAR0_EL1 = 0x1221111110212120, bits 59 to 56 are 2), which XNU uses on every Apple chip since A14. The
+board's header did not say so: unmapping more than 1 MiB dropped every translation of the program, and madvise() cleared the reference bits
+of a range page by page. XNU takes the size of a page from the page table it works on, so this fits our 4 KiB ones.
+The board is built for Armv8.3, so the assembler is told of the instructions by name.
+
+By yzddmr6 (onepluspad-2pro-macos, 8f658a6).
+
+diff --git a/osfmk/arm64/tlb.h b/osfmk/arm64/tlb.h
+index c0154ab..85e3a94 100644
+--- a/osfmk/arm64/tlb.h
++++ b/osfmk/arm64/tlb.h
+@@ -359,6 +359,9 @@ flush_core_tlb_asid(uint64_t val)
+ 	#error __ARM_RANGE_TLBI__ + __ARM_KERNEL_PROTECT__ is not currently supported
+ #endif
+ 
++/* The instructions are Armv8.4 ones; a board built for an older level has to name them. */
++#define ARM64_TLB_RANGE_ISA ".arch_extension tlb-rmi\n\t"
++
+ #define ARM64_TLB_RANGE_MIN_PAGES 2
+ #define ARM64_TLB_RANGE_MAX_PAGES (1ULL << 21)
+ #define rtlbi_addr(x, shift) (((x) >> (shift)) & RTLBI_ADDR_MASK)
+@@ -393,20 +396,20 @@ flush_mmu_tlb_range_async(uint64_t val, bool last_level_only, bool strong __unus
+ 	if (last_level_only) {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvale1isnxs, %0" : : "r"(val));
++			asm volatile (ARM64_TLB_RANGE_ISA "tlbi rvale1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvale1is, %0" : : "r"(val));
++			asm volatile (ARM64_TLB_RANGE_ISA "tlbi rvale1is, %0" : : "r"(val));
+ 		}
+ 	} else {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvae1isnxs, %0" : : "r"(val));
++			asm volatile (ARM64_TLB_RANGE_ISA "tlbi rvae1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvae1is, %0" : : "r"(val));
++			asm volatile (ARM64_TLB_RANGE_ISA "tlbi rvae1is, %0" : : "r"(val));
+ 		}
+ 	}
+ }
+@@ -427,20 +430,20 @@ flush_mmu_tlb_allrange_async(uint64_t val, bool last_level_only, bool strong __u
+ 	if (last_level_only) {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvaale1isnxs, %0" : : "r"(val));
++			asm volatile (ARM64_TLB_RANGE_ISA "tlbi rvaale1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvaale1is, %0" : : "r"(val));
++			asm volatile (ARM64_TLB_RANGE_ISA "tlbi rvaale1is, %0" : : "r"(val));
+ 		}
+ 	} else {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvaae1isnxs, %0" : : "r"(val));
++			asm volatile (ARM64_TLB_RANGE_ISA "tlbi rvaae1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvaae1is, %0" : : "r"(val));
++			asm volatile (ARM64_TLB_RANGE_ISA "tlbi rvaae1is, %0" : : "r"(val));
+ 		}
+ 	}
+ }
+@@ -459,9 +462,9 @@ static inline void
+ flush_core_tlb_allrange_async(uint64_t val)
+ {
+ #if HAS_FEAT_XS
+-	asm volatile ("tlbi rvaae1nxs, %0" : : "r"(val));
++	asm volatile (ARM64_TLB_RANGE_ISA "tlbi rvaae1nxs, %0" : : "r"(val));
+ #else
+-	asm volatile ("tlbi rvaae1, %0" : : "r"(val));
++	asm volatile (ARM64_TLB_RANGE_ISA "tlbi rvaae1, %0" : : "r"(val));
+ #endif /* HAS_FEAT_XS */
+ }
+ 
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 718ce83..e735442 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -47,6 +47,9 @@
+ /* FEAT_SSBS2, as Apple's own cores: threads and the kernel start with PSTATE.SSBS set, and a context switch keeps it. */
+ #define HAS_ARM_FEAT_SSBS2        1
+ 
++/* FEAT_TLBIRANGE, as Apple's own cores since A14: one instruction drops the translations of a range. */
++#define __ARM_RANGE_TLBI__        1
++
+ #if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
+ /* Optional native 16 KiB CPU granule with independent 47-bit user / 39-bit kernel L1. */
+ #undef __ARM64_PMAP_SUBPAGE_L1__

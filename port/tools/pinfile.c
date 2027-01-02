@@ -2,104 +2,89 @@
  * pinfile: create an F2FS pinned file and print its physical extents (Android, aarch64, no libc).
  *
  *   pinfile create  <path> <bytes>   pin an empty file, then fallocate it (blocks never move)
+ *   pinfile grow    <path> <bytes>   fallocate the pinned file up to <bytes> (its existing blocks stay put)
  *   pinfile extents <path>           FIEMAP: "logical physical length" in bytes, one extent per line
- *   pinfile write <path> <blockdev>  stdin -> the blockdev bytes under <path>'s extents, in file order (raw:
- *                                    bypasses fscrypt/dm-default-key; FIEMAP physical = offset in <blockdev>)
- *   pinfile read <path> <blockdev> <bytes>  the same bytes back to stdout, for verification
  *
- *   pinfile grow <path> <bytes>      fallocate the pinned file up to <bytes> (its existing blocks stay put)
- *   pinfile readat <path> <blockdev> <offset> <bytes>  file bytes [offset, offset+bytes) to stdout, raw
- *   pinfile zeroat <path> <blockdev> <offset> <bytes>  zero those file bytes on the blockdev (4096-aligned)
+ * The rest reads and writes the bytes of <blockdev> under <path>'s extents, in file order (raw: past fscrypt and dm-default-key; FIEMAP physical = offset
+ * in <blockdev>). <offset> counts from the start of the file; what is written must begin at a multiple of 4096 and is filled up with zeros to one.
+ *   pinfile write   <path> <blockdev>                   stdin to the start of the file
+ *   pinfile writeat <path> <blockdev> <offset>          stdin to <offset>
+ *   pinfile read    <path> <blockdev> <bytes>           the file's first bytes to stdout
+ *   pinfile readat  <path> <blockdev> <offset> <bytes>  file bytes [offset, offset+bytes) to stdout
+ *   pinfile zeroat  <path> <blockdev> <offset> <bytes>  zeros over those bytes (4096-aligned)
  *
- * Build: clang --target=aarch64-linux-gnu -nostdlib -static -ffreestanding -fno-stack-protector -O2 pinfile.c -o pinfile
+ * Build: clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -static -ffreestanding -fno-stack-protector -O2 pinfile.c -o pinfile
+ * Test on a Mac: tools/pinned-test.sh
  */
-typedef unsigned long u64;
-typedef unsigned int u32;
-typedef long s64;
+#include "pinned.h"
 
-#define SYS_ioctl 29
-#define SYS_fallocate 47
-#define SYS_openat 56
-#define SYS_close 57
-#define SYS_read 63
-#define SYS_write 64
-#define SYS_pread64 67
-#define SYS_pwrite64 68
-#define SYS_fsync 82
-#define SYS_exit 93
-#define AT_FDCWD -100
-#define O_RDONLY 0
-#define O_RDWR 2
-#define O_CREAT 0100
-#define O_EXCL 0200
-#define F2FS_IOC_SET_PIN_FILE 0x4004f50dUL
-#define FS_IOC_FIEMAP 0xc020660bUL
-#define FIEMAP_FLAG_SYNC 1
-#define FIEMAP_EXTENT_LAST 1
-#define BLKGETSIZE64 0x80081272UL
-#define O_WRONLY 1
-
-static s64 sys(s64 n, s64 a, s64 b, s64 c, s64 d)
-{
-	register s64 x8 __asm__("x8") = n;
-	register s64 x0 __asm__("x0") = a;
-	register s64 x1 __asm__("x1") = b;
-	register s64 x2 __asm__("x2") = c;
-	register s64 x3 __asm__("x3") = d;
-	__asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory");
-	return x0;
-}
-
-static u64 slen(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
-static void out(const char *s) { sys(SYS_write, 1, (s64)s, (s64)slen(s), 0); }
-static void err(const char *s) { sys(SYS_write, 2, (s64)s, (s64)slen(s), 0); }
-static void die(const char *s, s64 rc)
-{
-	char b[24]; int i = 23; u64 v = (u64)(rc < 0 ? -rc : rc);
-	b[i] = 0;
-	do { b[--i] = '0' + v % 10; v /= 10; } while (v);
-	err(s); err(": errno "); err(&b[i]); err("\n");
-	sys(SYS_exit, 1, 0, 0, 0);
-}
-static void num(u64 v)
+static void num_to(void (*to)(const char *), u64 v)
 {
 	char b[24]; int i = 23;
 	b[i] = 0;
 	do { b[--i] = '0' + v % 10; v /= 10; } while (v);
-	out(&b[i]);
+	to(&b[i]);
 }
-static u64 parse(const char *s) { u64 v = 0; while (*s >= '0' && *s <= '9') v = v * 10 + (u64)(*s++ - '0'); return v; }
-static int eq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+static void num(u64 v) { num_to(out, v); }
+static unsigned char buf[4 << 20];
 
-struct fiemap_extent { u64 fe_logical, fe_physical, fe_length, fe_reserved64[2]; u32 fe_flags, fe_reserved[3]; };
-struct fiemap { u64 fm_start, fm_length; u32 fm_flags, fm_mapped_extents, fm_extent_count, fm_reserved; struct fiemap_extent fm_extents[256]; };
-static struct fiemap fm;
+enum what { READ, WRITE, ZERO };
 
-
-static struct { u64 logical, physical, length; } ext[8192];
-static u32 next;
-static u64 load_extents(const char *path)
+/* stdin until the buffer's n bytes are full or the input ends */
+static u64 fill(u64 n)
 {
-	u64 start = 0, total = 0; int last = 0; s64 rc;
-	s64 fd = sys(SYS_openat, AT_FDCWD, (s64)path, O_RDONLY, 0);
-	if (fd < 0) die("open file", fd);
-	while (!last) {
-		fm.fm_start = start; fm.fm_length = ~0UL - start; fm.fm_flags = FIEMAP_FLAG_SYNC;
-		fm.fm_extent_count = 256; fm.fm_mapped_extents = 0;
-		if ((rc = sys(SYS_ioctl, fd, FS_IOC_FIEMAP, (s64)&fm, 0)) < 0) die("FS_IOC_FIEMAP", rc);
-		if (fm.fm_mapped_extents == 0) break;
-		for (u32 i = 0; i < fm.fm_mapped_extents; i++) {
-			struct fiemap_extent *e = &fm.fm_extents[i];
-			if (next == 8192 || e->fe_logical != total || (e->fe_physical | e->fe_length) & 4095) die("extent layout", (s64)i);
-			ext[next].logical = e->fe_logical; ext[next].physical = e->fe_physical; ext[next].length = e->fe_length; next++;
-			total += e->fe_length; start = e->fe_logical + e->fe_length;
-			if (e->fe_flags & FIEMAP_EXTENT_LAST) last = 1;
+	u64 got = 0;
+	while (got < n) {
+		s64 rc = sys(SYS_read, 0, (s64)(buf + got), (s64)(n - got), 0);
+		if (rc < 0) die("read stdin", rc);
+		if (rc == 0) break;
+		got += (u64)rc;
+	}
+	return got;
+}
+
+/* The file bytes [at, at + want), piece by piece. WRITE: as much of them as stdin has. */
+static void range(const char *path, const char *device, enum what what, u64 at, u64 want)
+{
+	u64 total = load_extents(path), devsize = 0, done = 0;
+	s64 rc, fd = sys(SYS_openat, AT_FDCWD, (s64)device, what == READ ? O_RDONLY : O_RDWR, 0);
+	if (fd < 0) die("open blockdev", fd);
+	if (at > total) die("range beyond the pinned file", (s64)at);
+	if (what == WRITE) want = total - at;
+	if (want > total - at) die("range beyond the pinned file", (s64)at);
+	if (what != READ && at & 4095) die("writing needs a 4096-aligned offset", (s64)at);
+	if (what == ZERO && want & 4095) die("zeroat needs a 4096-aligned length", (s64)want);
+	if ((rc = sys(SYS_ioctl, fd, BLKGETSIZE64, (s64)&devsize, 0)) < 0) die("BLKGETSIZE64", rc);
+	for (u32 i = 0; i < next; i++) if (ext[i].physical > devsize || ext[i].length > devsize - ext[i].physical) die("extent beyond blockdev", (s64)i);
+	if (what == ZERO) for (u64 k = 0; k < sizeof(buf); k++) buf[k] = 0;
+	for (u32 i = 0; i < next && done < want; i++) {
+		if (at + done >= ext[i].logical + ext[i].length) continue;
+		u64 off = at + done - ext[i].logical;
+		while (off < ext[i].length && done < want) {
+			u64 n = ext[i].length - off; if (n > sizeof(buf)) n = sizeof(buf); if (n > want - done) n = want - done;
+			const s64 place = (s64)(ext[i].physical + off);
+			if (what == READ) {
+				u64 sent = 0;
+				if ((rc = sys(SYS_pread64, fd, (s64)buf, (s64)n, place)) != (s64)n) die("pread", rc);
+				while (sent < n) { rc = sys(SYS_write, 1, (s64)(buf + sent), (s64)(n - sent), 0); if (rc <= 0) die("write stdout", rc); sent += (u64)rc; }
+			} else {
+				u64 put = n;
+				if (what == WRITE) {
+					const u64 got = fill(n);
+					put = (got + 4095) & ~4095UL;
+					for (u64 k = got; k < put; k++) buf[k] = 0;
+					if (got < n) { n = got; want = done + got; }            /* the input has ended */
+				}
+				if (put && (rc = sys(SYS_pwrite64, fd, (s64)buf, (s64)put, place)) != (s64)put) die("pwrite", rc);
+			}
+			off += n; done += n;
 		}
 	}
+	if (what == WRITE && done == want && at + done == total && fill(1)) die("more input than the pinned file holds, its end is cut off", (s64)total);
+	if (what != READ && (rc = sys(SYS_fsync, fd, 0, 0, 0)) < 0) die("fsync", rc);
 	sys(SYS_close, fd, 0, 0, 0);
-	return total;
+	err(what == READ ? "read " : what == WRITE ? "written " : "zeroed "); num_to(err, done); err("\n");
 }
-static unsigned char buf[4 << 20];
 
 static int run(int argc, char **argv)
 {
@@ -116,33 +101,6 @@ static int run(int argc, char **argv)
 		out("pinned\n");
 		return 0;
 	}
-	if (argc == 3 && eq(argv[1], "extents")) {
-		u64 start = 0, total = 0;
-		int last = 0;
-		fd = sys(SYS_openat, AT_FDCWD, (s64)argv[2], O_RDONLY, 0);
-		if (fd < 0) die("open", fd);
-		while (!last) {
-			fm.fm_start = start;
-			fm.fm_length = ~0UL - start;
-			fm.fm_flags = FIEMAP_FLAG_SYNC;
-			fm.fm_extent_count = 256;
-			fm.fm_mapped_extents = 0;
-			if ((rc = sys(SYS_ioctl, fd, FS_IOC_FIEMAP, (s64)&fm, 0)) < 0) die("FS_IOC_FIEMAP", rc);
-			if (fm.fm_mapped_extents == 0) break;
-			for (u32 i = 0; i < fm.fm_mapped_extents; i++) {
-				struct fiemap_extent *e = &fm.fm_extents[i];
-				num(e->fe_logical); out(" "); num(e->fe_physical); out(" "); num(e->fe_length);
-				out(" 0x"); { char h[9]; for (int k = 0; k < 8; k++) h[k] = "0123456789abcdef"[(e->fe_flags >> (28 - 4 * k)) & 15]; h[8] = 0; out(h); }
-				out("\n");
-				total += e->fe_length;
-				start = e->fe_logical + e->fe_length;
-				if (e->fe_flags & FIEMAP_EXTENT_LAST) last = 1;
-			}
-		}
-		sys(SYS_close, fd, 0, 0, 0);
-		err("total "); { char b[24]; int i = 23; u64 v = total; b[i] = 0; do { b[--i] = '0' + v % 10; v /= 10; } while (v); err(&b[i]); } err("\n");
-		return 0;
-	}
 	if (argc == 4 && eq(argv[1], "grow")) {
 		fd = sys(SYS_openat, AT_FDCWD, (s64)argv[2], O_RDWR, 0);
 		if (fd < 0) die("open", fd);
@@ -152,75 +110,29 @@ static int run(int argc, char **argv)
 		out("grown\n");
 		return 0;
 	}
-	if (argc == 6 && (eq(argv[1], "readat") || eq(argv[1], "zeroat"))) {
-		const int zeroing = argv[1][0] == 'z';
-		u64 total = load_extents(argv[2]), devsize = 0, at = parse(argv[4]), want = parse(argv[5]), done = 0;
-		if (at > total || want > total - at) die("range beyond the pinned file", (s64)at);
-		if (zeroing && ((at | want) & 4095)) die("zeroat needs 4096-aligned offset and length", (s64)at);
-		fd = sys(SYS_openat, AT_FDCWD, (s64)argv[3], zeroing ? O_RDWR : O_RDONLY, 0);
-		if (fd < 0) die("open blockdev", fd);
-		if ((rc = sys(SYS_ioctl, fd, BLKGETSIZE64, (s64)&devsize, 0)) < 0) die("BLKGETSIZE64", rc);
-		for (u32 i = 0; i < next; i++) if (ext[i].physical + ext[i].length > devsize) die("extent beyond blockdev", (s64)i);
-		if (zeroing) for (u64 k = 0; k < sizeof(buf); k++) buf[k] = 0;
-		for (u32 i = 0; i < next && done < want; i++) {
-			u64 pos = at + done;
-			if (pos >= ext[i].logical + ext[i].length) continue;
-			u64 off = pos - ext[i].logical;
-			while (off < ext[i].length && done < want) {
-				u64 n = ext[i].length - off; if (n > sizeof(buf)) n = sizeof(buf); if (n > want - done) n = want - done;
-				if (zeroing) {
-					if ((rc = sys(SYS_pwrite64, fd, (s64)buf, (s64)n, (s64)(ext[i].physical + off))) != (s64)n) die("pwrite", rc);
-				} else {
-					if ((rc = sys(SYS_pread64, fd, (s64)buf, (s64)n, (s64)(ext[i].physical + off))) != (s64)n) die("pread", rc);
-					u64 sent = 0;
-					while (sent < n) { rc = sys(SYS_write, 1, (s64)(buf + sent), (s64)(n - sent), 0); if (rc <= 0) die("write stdout", rc); sent += (u64)rc; }
-				}
-				off += n; done += n;
-			}
+	if (argc == 3 && eq(argv[1], "extents")) {
+		const u64 total = load_extents(argv[2]);
+		for (u32 i = 0; i < next; i++) {
+			num(ext[i].logical); out(" "); num(ext[i].physical); out(" "); num(ext[i].length);
+			out(" 0x"); { char h[9]; for (int k = 0; k < 8; k++) h[k] = "0123456789abcdef"[(ext[i].flags >> (28 - 4 * k)) & 15]; h[8] = 0; out(h); }
+			out("\n");
 		}
-		if (zeroing && (rc = sys(SYS_fsync, fd, 0, 0, 0)) < 0) die("fsync", rc);
-		sys(SYS_close, fd, 0, 0, 0);
-		err(zeroing ? "zeroed " : "read "); { char b[24]; int k = 23; u64 v = done; b[k] = 0; do { b[--k] = '0' + v % 10; v /= 10; } while (v); err(&b[k]); } err("\n");
+		err("total "); num_to(err, total); err("\n");
 		return 0;
 	}
-	if ((argc == 4 && eq(argv[1], "write")) || (argc == 5 && eq(argv[1], "read"))) {
-		const int writing = argv[1][0] == 'w';
-		u64 total = load_extents(argv[2]), devsize = 0, want = writing ? total : parse(argv[4]), done = 0;
-		fd = sys(SYS_openat, AT_FDCWD, (s64)argv[3], writing ? O_RDWR : O_RDONLY, 0);
-		if (fd < 0) die("open blockdev", fd);
-		if ((rc = sys(SYS_ioctl, fd, BLKGETSIZE64, (s64)&devsize, 0)) < 0) die("BLKGETSIZE64", rc);
-		for (u32 i = 0; i < next; i++) if (ext[i].physical + ext[i].length > devsize) die("extent beyond blockdev", (s64)i);
-		if (want > total) die("more bytes than the pinned file holds", (s64)want);
-		for (u32 i = 0; i < next && done < want; i++) {
-			u64 off = 0;
-			while (off < ext[i].length && done < want) {
-				u64 n = ext[i].length - off; if (n > sizeof(buf)) n = sizeof(buf); if (n > want - done) n = want - done;
-				if (writing) {
-					u64 got = 0;
-					while (got < n) { rc = sys(SYS_read, 0, (s64)(buf + got), (s64)(n - got), 0); if (rc < 0) die("read stdin", rc); if (rc == 0) break; got += (u64)rc; }
-					if (got == 0) { want = done; break; }
-					if (got & 511) { for (u64 k = got; k < ((got + 4095) & ~4095UL); k++) buf[k] = 0; }
-					u64 put = (got + 4095) & ~4095UL;
-					if ((rc = sys(SYS_pwrite64, fd, (s64)buf, (s64)put, (s64)(ext[i].physical + off))) != (s64)put) die("pwrite", rc);
-					n = got;
-				} else {
-					if ((rc = sys(SYS_pread64, fd, (s64)buf, (s64)n, (s64)(ext[i].physical + off))) != (s64)n) die("pread", rc);
-					u64 sent = 0;
-					while (sent < n) { rc = sys(SYS_write, 1, (s64)(buf + sent), (s64)(n - sent), 0); if (rc <= 0) die("write stdout", rc); sent += (u64)rc; }
-				}
-				off += n; done += n;
-				if (writing && n < sizeof(buf) && off < ext[i].length) break;
-			}
-		}
-		if (writing && (rc = sys(SYS_fsync, fd, 0, 0, 0)) < 0) die("fsync", rc);
-		sys(SYS_close, fd, 0, 0, 0);
-		err(writing ? "written " : "read "); { char b[24]; int k = 23; u64 v = done; b[k] = 0; do { b[--k] = '0' + v % 10; v /= 10; } while (v); err(&b[k]); } err("\n");
-		return 0;
-	}
-	err("usage: pinfile create <path> <bytes> | pinfile extents <path> | pinfile write <path> <blockdev> | pinfile read <path> <blockdev> <bytes>\n");
+	if (argc == 4 && eq(argv[1], "write")) { range(argv[2], argv[3], WRITE, 0, 0); return 0; }
+	if (argc == 5 && eq(argv[1], "writeat")) { range(argv[2], argv[3], WRITE, parse(argv[4]), 0); return 0; }
+	if (argc == 5 && eq(argv[1], "read")) { range(argv[2], argv[3], READ, 0, parse(argv[4])); return 0; }
+	if (argc == 6 && eq(argv[1], "readat")) { range(argv[2], argv[3], READ, parse(argv[4]), parse(argv[5])); return 0; }
+	if (argc == 6 && eq(argv[1], "zeroat")) { range(argv[2], argv[3], ZERO, parse(argv[4]), parse(argv[5])); return 0; }
+	err("usage: pinfile create|grow PATH BYTES | extents PATH | write PATH BLOCKDEV | writeat PATH BLOCKDEV OFFSET | read PATH BLOCKDEV BYTES\n"
+	    "       | readat|zeroat PATH BLOCKDEV OFFSET BYTES\n");
 	return 2;
 }
 
+#ifdef PINNED_HOST
+int main(int argc, char **argv) { return run(argc, argv); }
+#else
 __attribute__((naked, noreturn)) void _start(void)
 {
 	__asm__ volatile(
@@ -234,3 +146,4 @@ __attribute__((used, noreturn)) void entry(long argc, char **argv)
 	sys(SYS_exit, run((int)argc, argv), 0, 0, 0);
 	__builtin_unreachable();
 }
+#endif

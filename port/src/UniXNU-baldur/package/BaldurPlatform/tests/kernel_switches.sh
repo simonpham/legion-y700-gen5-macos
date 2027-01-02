@@ -11,6 +11,6 @@ xcrun clang++ -std=c++20 -O1 -Wall -Wextra -fsanitize=address,undefined -fno-san
     -I"$out/kernel" -I"$package/BaldurTorch/tests" -o "$out/test" "$here/kernel_switches.cpp"
 # publish(oid, "NAME", handler, "what", Who::Screen) may run over two lines
 # in whichever file has one
-names=$(find "$package" -name '*.cpp' -not -path '*/tests/*' -exec grep -l 'Who::Screen' {} + | sort | tr '\n' '\0' | xargs -0 cat |
+names=$(find "$package" \( -name '*.cpp' -o -name '*.inc' \) -not -path '*/tests/*' -exec grep -l 'Who::Screen' {} + | sort | tr '\n' '\0' | xargs -0 cat |
     tr '\n' ' ' | grep -o 'baldur_switch::publish([^;]*;' | grep 'Who::Screen' | sed -E 's/^[^"]*"([a-z0-9_]+)".*/\1/')
 "$out/test" $names

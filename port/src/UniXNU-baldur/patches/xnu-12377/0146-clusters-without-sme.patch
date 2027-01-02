@@ -1,0 +1,24 @@
+Subject: [PATCH] baldur: say how many clusters there are on a CPU without SME
+
+A program asks how many threads may share a resource each cluster has once (QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE). The kernel refused
+that on a CPU without SME, and libpthread ends the program at a refusal (pthread_qos_max_parallelism, dispatch_apply with
+DISPATCH_APPLY_AFFINITY_CLUSTER...). Apple's processors have clusters and answer with or without SME; so do we.
+
+After yzddmr6 (onepluspad-2pro-macos, 2c4f1b1).
+
+--- a/bsd/pthread/pthread_workqueue.c
++++ b/bsd/pthread/pthread_workqueue.c
+@@ -2787,13 +2787,6 @@ bsdthread_get_max_parallelism(thread_qos_t qos, unsigned long flags,
+ 		return EINVAL;
+ 	}
+ 
+-#if !HAS_ARM_FEAT_SME
+-	/* No units are present */
+-	if (flags & QOS_PARALLELISM_CLUSTER_SHARED_RESOURCE) {
+-		return ENOTSUP;
+-	}
+-#endif /* !HAS_ARM_FEAT_SME */
+-
+ 	if (flags & QOS_PARALLELISM_REALTIME) {
+ 		if (qos) {
+ 			return EINVAL;

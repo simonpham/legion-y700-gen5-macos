@@ -30,6 +30,7 @@
 #include "GopDisplayTraits.h"
 #include "../BaldurPlatform/BaldurSwitch.h"
 #include "../adreno840/PackedPicture.h"
+#include "ApplePlaces.h"  // the k…Fixture constants: scripts/baldur_places.py, from the kernel file at build time
 
 extern "C" const unsigned native_legacy_request_layout[6];     // NativeLegacyDisplay.cpp
 extern "C" const void *baldur_gputurn_plain(uint32_t, void *, const baldur_packed::Picture *, uint32_t, uint32_t, uint32_t *) __attribute__((weak_import));
@@ -244,8 +245,7 @@ uintptr_t surfaceField(OSObject *surface, unsigned offset, unsigned width)
  * the "display attributes not published" line on COM5.
  *
  * 26C5035r evidence (prelinked IOAVFamily, disassembled from the pl45b image;
- * the fixture addresses below are that image minus its 0xf00000000 image-base
- * difference from the reviewed ABI fixture):
+ * the addresses in this comment are the kernel file's):
  *
  *   IOAVVideoTimingElement::withData (0xfffffe000a7e8d68) allocates through
  *   gMetaClass.alloc and then calls initWithData through the *live* vtable:
@@ -269,27 +269,19 @@ uintptr_t surfaceField(OSObject *surface, unsigned offset, unsigned width)
  * The slide comes from the two IOAV metaclasses (their fixture addresses are in
  * __DATA, which XnuPrelink does not move): live - fixture must agree for both
  * classes and be page aligned. Nothing here is called unless that holds. */
-constexpr uintptr_t kIoavTimingMetaClassFixture = 0xfffffe000cc1c3d8ull;
-constexpr uintptr_t kIoavColorMetaClassFixture = 0xfffffe000cc1c3b0ull;
-constexpr uintptr_t kIoavTimingVtableFixture = 0xfffffe00084fd1c0ull;
-constexpr uintptr_t kIoavColorVtableFixture = 0xfffffe00084fcec0ull;
-constexpr uintptr_t kIoavColorFactoryFixture = 0xfffffe000a7e80c0ull;
 constexpr uintptr_t kIoavTimingInitWithDataSlot = 0x170;
 constexpr uint16_t kIoavTimingInitWithDataDiversity = 0xf722;
 constexpr uintptr_t kIoavTimingSetColorElementsSlot = 0x1a0;
 constexpr uint16_t kIoavTimingSetColorElementsDiversity = 0x828c;
 constexpr uint16_t kMetaClassBaseDiversity = 0xcda1; /* "_ZTV15OSMetaClassBase" */
 
-/* IOMobileFramebufferLegacy 26C5035r senders, same fixture base:
+/* IOMobileFramebufferLegacy senders, at their places in the kernel file too:
  *   swap_notify_dispatch_gated(self, timestamp, continuous host time, interval)
  *     sends the six-word display-refresh message to the clients queued at +0x2078;
  *     without it the render server never sees a vblank.
  *   setDisplayRefreshProperties(self) publishes IOMFBDisplayRefresh; without it
  *     WindowServer falls back to its own 1/60 s heartbeat.
  *   swap_info_notify_dispatch(self, SwapInfoBlob *) forwards swap statistics. */
-constexpr uintptr_t kLegacySwapNotifyDispatchFixture = 0xfffffe000ac2e678ull;
-constexpr uintptr_t kLegacyRefreshPropertiesFixture = 0xfffffe000ac329d0ull;
-constexpr uintptr_t kLegacySwapInfoDispatchFixture = 0xfffffe000ac2e844ull;
 constexpr unsigned kLegacyNotifyObjectOffset = 0x2108;
 
 bool gIoavProbed;
@@ -317,7 +309,7 @@ bool ioavCanonical(uintptr_t address)
     return (address >> 48) == 0xffffull && (address & 1u) == 0;
 }
 
-/* Every target below starts with `bti c` (0xd503245f) in 26C5035r. Requiring it
+/* Every target below starts with `bti c` (0xd503245f) in 26C5035r and 26C91. Requiring it
  * proves the computed address is a function entry and not a data word. */
 bool ioavTextLooksLive(uintptr_t address)
 {

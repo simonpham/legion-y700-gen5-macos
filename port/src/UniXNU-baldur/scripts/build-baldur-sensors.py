@@ -111,12 +111,14 @@ def main() -> None:
         defer_constructor,
         load_compile_record,
         load_helper,
+        macos_build,
         pack_archive_and_invalidate,
         resolve_context,
     )
     from baldur_event_abi import emit_event_slots
 
-    device, tree, framework, lock = resolve_context()
+    device, tree, framework = resolve_context()
+    macos = macos_build()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
     cxx = load_compile_record(tree, "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
     c = load_compile_record(tree, "bsd/DEVELOPMENT/bsd_init.o.json")
@@ -125,7 +127,7 @@ def main() -> None:
 
     output = tree / "build/baldur-sensors"
     output.mkdir(parents=True, exist_ok=True)
-    emit_event_slots(framework, device, lock, output / "BaldurEventSlots.h")
+    emit_event_slots(framework, device, macos, output / "BaldurEventSlots.h")
     rows = "\n".join(",".join(str(b) for b in data[i:i + 32]) + "," for i in range(0, len(data), 32)) or "0,"
     (output / "BaldurSensorsPack.c").write_text(
         "#include <stdint.h>\n"

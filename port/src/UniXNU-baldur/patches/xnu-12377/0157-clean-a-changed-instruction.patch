@@ -1,0 +1,20 @@
+Subject: [PATCH] arm64: a changed instruction reaches the instruction cache on cores that are not Apple's
+
+ml_static_if_entry_patch writes an instruction and drops the line from the instruction cache, which then reads the line again from the
+level both caches share. On Apple's cores the data cache is looked at too (CTR_EL0.IDC); the architecture asks for dc cvau first on any
+other core, and without it the old instruction can come back. 60 places were changed at each start so far; validation_disables with
+0x800 (the kernel's self-checks off, BACKLOG 246) changes 17146, in which an old one would leave a lock marked at one end only.
+
+diff --git a/osfmk/arm64/static_if.c b/osfmk/arm64/static_if.c
+--- a/osfmk/arm64/static_if.c
++++ b/osfmk/arm64/static_if.c
+@@ -66,6 +66,9 @@
+ 		     /* patch the instruction */
+                      "str     %w1, [%0]"     "\n\t"
+ #if !__ARM_IC_NOALIAS_ICACHE__
++		     /* to where instructions are read from: other cores than Apple's may need it (CTR_EL0.IDC) */
++                     "dc      cvau, %0"      "\n\t"
++                     "dsb     ish"           "\n\t"
+ 		     /* invalidate icache cacheline */
+                      "ic      ivau, %0"      "\n\t"
+                      "dsb     sy"            "\n\t"

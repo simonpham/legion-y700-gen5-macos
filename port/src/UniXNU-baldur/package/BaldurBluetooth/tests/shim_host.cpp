@@ -1504,6 +1504,201 @@ static void testLeIntervals()
 
 }  // namespace
 
+// A headset's microphone (BtVoice.h): what bluetoothd asks an Apple radio for, in the words of the enhanced commands.
+using Bytes = std::vector<uint8_t>;
+
+// Linux include/net/bluetooth/hci.h struct hci_cp_enhanced_setup_sync_conn, field by field; `air` 0: the plain command that bluetoothd sends.
+#pragma pack(push, 1)
+struct Coding { uint8_t id; uint16_t cid, vid; };
+struct EnhancedSetup {
+  uint16_t handle;
+  uint32_t txBandwidth, rxBandwidth;
+  Coding txCoding, rxCoding;
+  uint16_t txFrame, rxFrame;
+  uint32_t inBandwidth, outBandwidth;
+  Coding inCoding, outCoding;
+  uint16_t inBits, outBits;
+  uint8_t inFormat, outFormat, inMsb, outMsb, inPath, outPath, inUnit, outUnit;
+  uint16_t maxLatency, packets;
+  uint8_t effort;
+};
+#pragma pack(pop)
+static_assert(sizeof(EnhancedSetup) == 59);
+
+static Bytes command(uint16_t opcode, const Bytes &link, const void *rest, size_t size)
+{
+  Bytes out = {0x01, uint8_t(opcode), uint8_t(opcode >> 8), uint8_t(link.size() + size)};
+  out.insert(out.end(), link.begin(), link.end());
+  const auto *p = static_cast<const uint8_t *>(rest);
+  out.insert(out.end(), p, p + size);
+  return out;
+}
+
+static const Bytes kAddress = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+static Bytes onLink(uint16_t handle) { return {uint8_t(handle), uint8_t(handle >> 8)}; }
+
+// 8000 bytes a second both ways, 13 ms, `voice`, effort 2, packets 0x0380: as AirPods and mSBC headsets are asked for.
+static Bytes plain(bool accept, uint16_t handle, uint16_t voice)
+{
+  const uint8_t rest[15] = {0x40, 0x1f, 0, 0, 0x40, 0x1f, 0, 0, 0x0d, 0, uint8_t(voice), uint8_t(voice >> 8), 2, 0x80, 0x03};
+  return command(accept ? 0x0429 : 0x0428, accept ? kAddress : onLink(handle), rest, sizeof rest);
+}
+static Bytes named(bool accept, uint16_t handle, uint8_t air, uint8_t host, uint32_t bandwidth)
+{
+  EnhancedSetup s = {};
+  s.txBandwidth = s.rxBandwidth = 8000;
+  s.txCoding.id = s.rxCoding.id = air;
+  s.txFrame = s.rxFrame = 60;
+  s.inBandwidth = s.outBandwidth = bandwidth;
+  s.inCoding.id = s.outCoding.id = host;
+  s.inBits = s.outBits = 16;
+  s.inFormat = s.outFormat = 2;
+  s.maxLatency = 13, s.packets = 0x0380, s.effort = 2;
+  return command(accept ? 0x043e : 0x043d, accept ? kAddress : onLink(handle), reinterpret_cast<uint8_t *>(&s) + 2, sizeof s - 2);
+}
+
+static void testVoiceLinks()
+{
+  const Bytes cvsd = named(false, 3, 2, 4, 16000), msbc = named(false, 3, 5, 4, 32000), own = named(false, 3, 3, 3, 8000);
+  BtHciShim shim;
+  Fifo in;
+  std::vector<Bytes> out;
+  Bytes answers;
+  const auto send = [&](const Bytes &c) {
+    out.clear(), answers.clear();
+    in.push(c.data(), c.size());
+    drainAllTx(shim, in, out, answers);
+    return out.empty() ? Bytes{} : out[0];
+  };
+  const auto hear = [&](const Bytes &ev, size_t piece) {
+    Bytes got, kept;
+    for (size_t at = 0; at < ev.size() || !kept.empty();) {          // as the driver does it: what was not taken comes again with what follows
+      const size_t n = ev.size() - at < piece ? ev.size() - at : piece;
+      kept.insert(kept.end(), ev.begin() + long(at), ev.begin() + long(at + n));
+      at += n;
+      const size_t took = shim.forwardRealRx(kept.data(), kept.size(), [&](const uint8_t *p, size_t k) { got.insert(got.end(), p, p + k); return k; });
+      kept.erase(kept.begin(), kept.begin() + long(took));
+      if (!n && !took) break;
+    }
+    return got;
+  };
+  const Bytes wideOn = {0x01, 0x02, 0xfd, 5, 1, 2, 0, 3, 0}, wideOff = {0x01, 0x02, 0xfd, 5, 0, 2, 0, 3, 0};
+  const Bytes srsOn = {0x01, 0xd0, 0xfd, 5, 7, 4, 1, 3, 0}, srsOff = {0x01, 0xd0, 0xfd, 5, 7, 4, 0, 3, 0};
+  const Bytes status = {4, 0x0f, 4, 0, 1, 0x3d, 4}, statusPlain = {4, 0x0f, 4, 0, 1, 0x28, 4};
+  const Bytes acceptStatus = {4, 0x0f, 4, 0, 1, 0x3e, 4}, acceptPlain = {4, 0x0f, 4, 0, 1, 0x29, 4};
+
+  // Off: every command, every answer and the radio's name as before.
+  shim.resetController();
+  for (const uint16_t voice : {0x60, 0x63}) assert(send(plain(false, 3, voice)) == plain(false, 3, voice) && send(plain(true, 0, voice)) == plain(true, 0, voice));
+  assert(send(wideOn).empty() && (answers == Bytes{4, 0x0e, 4, 1, 0x02, 0xfd, 1}));
+  assert(send(srsOn).empty() && (answers == Bytes{4, 0x0e, 6, 1, 0xd0, 0xfd, 1, 7, 4}));
+  assert(send({1, 0x79, 0xfc, 0}).empty() && answers[7] == 0xb8);
+  assert(hear(status, 7) == status && !shim.voice.asked && shim.voice.wide == baldurbt::BtVoice::kNobody);
+
+  // On: CVSD, or what the host codes itself, until a vendor command says that the connection is a wide-band one; both commands that may say so.
+  shim.voice.mode = 1;
+  assert(send(plain(false, 3, 0x60)) == cvsd && send(plain(false, 3, 0x63)) == own && send(plain(true, 0, 0x60)) == named(true, 0, 2, 4, 16000));
+  for (const auto &[on, off] : {std::pair{wideOn, wideOff}, std::pair{srsOn, srsOff}}) {
+    assert(send(on).empty() && answers[6] == 0 && answers.size() == size_t(answers[2]) + 3);
+    assert(send(plain(false, 3, 0x60)) == msbc && send(plain(false, 3, 0x63)) == msbc);
+    assert(send(plain(false, 4, 0x60)) == named(false, 4, 2, 4, 16000) && send(plain(false, 4, 0x63)) == named(false, 4, 3, 3, 8000));
+    assert(send(plain(true, 0, 0x60)) == named(true, 0, 5, 4, 32000) && send(plain(true, 0, 0x63)) == named(true, 0, 3, 3, 8000));
+    assert(send(off).empty() && send(plain(false, 3, 0x60)) == cvsd);
+  }
+  // The connection is gone (its number may come again for another headset), or the controller starts anew. Another connection's end changes nothing.
+  (void)send(wideOn);
+  (void)hear({4, 0x05, 4, 0, 4, 0, 0x13}, 7);
+  assert(send(plain(false, 3, 0x60)) == msbc);
+  (void)hear({4, 0x05, 4, 0, 3, 0, 0x13}, 3);
+  assert(send(plain(false, 3, 0x60)) == cvsd);
+  (void)send(wideOn);
+  (void)send({1, 0x03, 0x0c, 0});
+  assert(send(plain(false, 3, 0x60)) == cvsd);
+  // The radio's to judge: A-law on the air, a command cut short, one too long; and wide-band commands of another length are none.
+  for (const Bytes &c : {plain(false, 3, 0x62), plain(true, 0, 0x61), Bytes{1, 0x28, 4, 2, 3, 0}, command(0x0428, onLink(3), kAddress.data(), 6)}) assert(send(c) == c);
+  assert(send({1, 0x02, 0xfd, 3, 1, 3, 0}).empty() && answers[6] == 1 && send({1, 0xd0, 0xfd, 4, 7, 4, 1, 3}).empty() && answers[6] == 1);
+  assert(send(plain(false, 3, 0x60)) == cvsd);
+
+  // The answer names the command that the host sent, wherever the line cuts it; once for each, and nobody else's.
+  for (size_t piece = 1; piece <= 8; ++piece) {
+    shim.rxFramer.voiceOwed = 0;
+    (void)send(plain(false, 3, 0x60));
+    (void)send(plain(true, 0, 0x60));
+    assert(hear({4, 0x0f, 4, 0, 1, 0x3d, 0x20}, piece) == (Bytes{4, 0x0f, 4, 0, 1, 0x3d, 0x20}));
+    assert(hear({4, 0x0e, 4, 1, 0x3d, 0x20, 0}, piece) == (Bytes{4, 0x0e, 4, 1, 0x3d, 0x20, 0}));
+    assert(shim.rxFramer.voiceOwed == 2 && hear(acceptStatus, piece) == acceptPlain && shim.rxFramer.voiceOwed == 1);
+    Bytes refused = status, refusedPlain = statusPlain;
+    refused[3] = refusedPlain[3] = 0x11;
+    assert(hear(refused, piece) == refusedPlain && !shim.rxFramer.voiceOwed && hear(status, piece) == status);
+  }
+  // The client takes only some bytes at a time, also between the two that belong together.
+  for (size_t most = 1; most < 8; ++most) {
+    (void)send(plain(false, 3, 0x60));
+    Bytes got;
+    for (size_t at = 0; at < status.size();)
+      at += shim.forwardRealRx(status.data() + at, status.size() - at, [&](const uint8_t *p, size_t k) { k = k < most ? k : most; got.insert(got.end(), p, p + k); return k; });
+    assert(got == statusPlain && !shim.rxFramer.voiceOwed);
+  }
+  // While the driver waits for the answer to a scan or to an advertising set it holds every answer until it has seen whose it is. Another's is given on, named as
+  // it would be without that, however little the client takes at a time.
+  const Bytes scanOn = {1, 0xd0, 0xfd, 11, 4, 1, 1, 1, 0, 0, 0, 0x10, 0, 0x10, 0};
+  Bytes set = {1, 0x36, 0x20, 25};
+  set.resize(4 + 25);
+  for (const bool scans : {true, false})
+    for (size_t most = 1; most <= 8; ++most) {
+      shim.resetController();
+      shim.voice.mode = 1;
+      (void)send(plain(false, 3, 0x60));
+      (void)send(scans ? scanOn : set);
+      assert(shim.scanTrans != BtHciShim::ScanTrans::Idle || shim.advRandTrans != BtHciShim::AdvRandTrans::Idle);
+      Bytes got;
+      for (size_t at = 0, tries = 0; tries < 60; ++tries)
+        at += shim.forwardRealRx(status.data() + at, status.size() - at, [&](const uint8_t *p, size_t k) { k = k < most ? k : most; got.insert(got.end(), p, p + k); return k; });
+      assert(got == statusPlain && !shim.rxFramer.voiceOwed);
+    }
+  shim.resetController();
+  shim.voice.mode = 1;
+  in = Fifo();
+  const uint32_t before = shim.voice.made;
+  Bytes link(20, 0);
+  link[0] = 4, link[1] = 0x2c, link[2] = 17, link[3] = 0x11;
+  assert(hear(link, 2) == link && shim.voice.made == before && shim.voice.answer == 0x11);
+  link[3] = 0;
+  assert(hear(link, 20) == link && shim.voice.made == before + 1 && !shim.voice.answer);
+
+  // The radio that gives AirPods one channel in packets this one has, in each of the three answers that name it.
+  shim.voice.mode = 2;
+  assert(send({1, 0x79, 0xfc, 0}).empty() && answers[7] == 0x92 && send({1, 0x5a, 0xfc, 0}).empty() && answers[7] == 0x92);
+  assert(send({1, 0xd0, 0xfd, 2, 1, 0x17}).empty() && answers[9] == 0x92 && answers[10] == 0x79);
+  assert(send(plain(false, 3, 0x60)) == plain(false, 3, 0x60));
+
+  // Any stream of packets, cut anywhere: the same bytes come out as in one piece, and only owed answers are changed.
+  uint32_t seed = 7;
+  const auto any = [&](uint32_t n) { seed = seed * 1664525u + 1013904223u; return (seed >> 8) % n; };
+  for (unsigned round = 0; round < 3000; ++round) {
+    shim.resetController();
+    shim.voice.mode = 1;
+    const uint8_t owed = uint8_t(any(4));
+    shim.rxFramer.voiceOwed = owed;
+    Bytes stream, want;
+    uint8_t left = owed;
+    for (unsigned k = 0; k < 12; ++k) {
+      if (any(3)) {
+        Bytes ev = {4, uint8_t(any(2) ? 0x0f : 0x2c), 4, uint8_t(any(2)), 1, uint8_t(any(2) ? 0x3d : 0x3e), uint8_t(any(3) ? 4 : 0x20)};
+        stream.insert(stream.end(), ev.begin(), ev.end());
+        if (ev[1] == 0x0f && ev[6] == 4 && left) --left, ev[5] = uint8_t(ev[5] - 0x15);
+        want.insert(want.end(), ev.begin(), ev.end());
+      } else {
+        Bytes sound = {3, 9, 0, uint8_t(any(61))};
+        for (unsigned i = 0; i < sound[3]; ++i) sound.push_back(uint8_t(any(2) ? 4 : any(256)));
+        stream.insert(stream.end(), sound.begin(), sound.end());
+        want.insert(want.end(), sound.begin(), sound.end());
+      }
+    }
+    assert(hear(stream, 1 + any(40)) == want);
+  }
+}
+
 int main()
 {
   testVendorCommandsWithPayload();
@@ -1514,6 +1709,7 @@ int main()
   testLeOwnAddressSanitization();
   testOversizedUnknownDropAndA2dpReassembly();
   testHfpScoVscRoutingAndFraming();
+  testVoiceLinks();
   testLeAclPacketBoundarySanitization();
   testLeEventMaskAndLinkReadySynthesis();
   testPlacementNewAndPassiveBle50();

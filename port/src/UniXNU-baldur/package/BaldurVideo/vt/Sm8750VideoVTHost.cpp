@@ -89,6 +89,7 @@ struct Session {
     sm8750video::vtsurface::Caller surface;   // held from its Dbuf reply until the frame is emitted
   } zcRaw[sm8750video::stream::Raws];
   bool frameDbufSent[sm8750video::stream::Credits] = {};
+  unsigned spareBuffers = 0;  // queued with the firmware beyond one for each frame: a frame that had brought one had no picture. The next frame takes it.
   uint64_t currentToken=0;
   bool current=false, currentAccepted=false, currentEmitted=false, currentImage=false;
   int currentError=0;
@@ -160,8 +161,10 @@ bool copyToDescriptor(const Frame &f,const contract::Surface &v,IOMemoryDescript
     }
   } window{md,baseOff,v.size};
   struct Publisher {
-    uintptr_t line;
+    uintptr_t line=64;
+#ifdef KERNEL
     Publisher(){uint64_t ctr;__asm__ volatile("mrs %0, ctr_el0":"=r"(ctr));line=uintptr_t(4)<<((ctr>>16)&15);}
+#endif
     void clean(const uint8_t *start,uint64_t length) const {
       if(!length)return;
       const uintptr_t step=line;
@@ -507,14 +510,16 @@ void worker(void *arg,wait_result_t){
         if(!valid){failure(s,75,kBadData);break;}
         s->current=true;s->currentAccepted=true;s->currentToken=s->frame.token;
         if((flags&2)||s->frame.noOutput){
-          uint32_t nextIova=0;int nextSlot=-1;bool requeue=false;
+          uint32_t nextIova=0;int nextSlot=-1;bool requeue=!s->frameDbufSent[fIdx];  // it brought no buffer: this one was another frame's
           if(s->frame.index!=~0u&&s->frame.index<sm8750video::stream::Raws&&s->zcRaw[s->frame.index].active){
             auto &zr=s->zcRaw[s->frame.index];
             if((zr.direct&&zr.slot!=s->frame.zeroCopySlot)||(!zr.direct&&s->frame.zeroCopySlot>=0)){failure(s,75,kBadData);break;}
             nextIova=zr.direct?zr.iova:0;nextSlot=zr.direct?zr.slot:-1;requeue=true;
           }else if(s->frame.zeroCopySlot>=0){failure(s,75,kBadData);break;}
+          const bool staysQueued=s->frame.index==~0u||requeue;      // ~0: no buffer came back for it
           const int released=baldur_video_native_frame_release_ext(s->native,&s->frame,nextIova,nextSlot,requeue);
           if(released){failure(s,74,released);break;}
+          if(staysQueued&&s->frameDbufSent[fIdx])++s->spareBuffers;
           if(s->tiles)emitTile(s,unsigned(fIdx),0,false);else emitFrame(s,0);
         }else if(s->frame.index<sm8750video::stream::Raws&&s->zcRaw[s->frame.index].active){
           auto &zr=s->zcRaw[s->frame.index];
@@ -553,8 +558,7 @@ void worker(void *arg,wait_result_t){
           emitTile(s,unsigned(fIdx),ok?0:kDecodeError,ok);
         }else{
           if(s->frame.zeroCopySlot>=0){failure(s,75,kBadData);break;}
-          uint64_t dbufTok=s->currentToken;
-          // The program had no surface for a picture, so one picture goes without, with an error. To borrow a later one's, as below, left that one without a buffer:
+          // The program had no surface for a picture, so one picture goes without, with an error. To borrow a later one's left that one without a buffer:
           // the film's last picture never came.
           if(fIdx>=0&&s->frameDbufSent[fIdx]&&s->zcMissing){
             --s->zcMissing;
@@ -563,34 +567,15 @@ void worker(void *arg,wait_result_t){
             emitFrame(s,kDecodeError);
             continue;
           }
-          IOLockLock(s->lock);
-          if(fIdx>=0&&!s->frameDbufSent[fIdx]){
-            s->frameDbufSent[fIdx]=true;
-          }else{
-            dbufTok=0;
-            int bestIdx=-1;uint64_t bestSerial=UINT64_MAX;
-            for(unsigned i=0;i<sm8750video::stream::Credits;++i){
-              const auto &lf=s->frames.frames[i];
-              if((lf.phase==sm8750video::stream::Phase::Queued||lf.phase==sm8750video::stream::Phase::SyncQueued||
-                  lf.phase==sm8750video::stream::Phase::Submitted)&&
-                 !(lf.flags&2)&&!s->frameDbufSent[i]&&!s->inputs[i].dropNoOutput&&lf.serial<bestSerial){
-                bestSerial=lf.serial;bestIdx=int(i);
-              }
-            }
-            if(bestIdx>=0){s->frameDbufSent[bestIdx]=true;dbufTok=s->frames.frames[bestIdx].token;}
-          }
-          IOLockUnlock(s->lock);
-          if(dbufTok){
-            sendDbuf(s,dbufTok);
-          }else{
-            failure(s,75,kBadState);break;
-          }
+          // The buffer a hidden frame brought has no surface: this picture is copied into one of its own.
+          if(fIdx>=0)s->frameDbufSent[fIdx]=true;
+          sendDbuf(s,s->currentToken);
         }
       }
     }
     if(s->zcReady&&!s->current&&!s->zcDbufPending&&!s->frame.hasFrame()){
       const int freeIdx=baldur_video_native_raw_free_index(s->native);
-      if(freeIdx>=0){
+      if(freeIdx>=0||s->spareBuffers){
         IOLockLock(s->lock);
         int pickIdx=-1;uint64_t pickSerial=UINT64_MAX,pickTok=0;bool pickNoOut=false;
         for(unsigned i=0;i<sm8750video::stream::Credits;++i){
@@ -600,13 +585,17 @@ void worker(void *arg,wait_result_t){
             pickSerial=f.serial;pickIdx=int(i);pickTok=f.token;pickNoOut=(f.flags&2)!=0||s->tiles; // a tile's place is known: no Dbuf
           }
         }
+        const bool spare=pickIdx>=0&&s->spareBuffers;
+        if(freeIdx<0&&!spare)pickIdx=-1;
         if(pickIdx>=0){
           s->frameDbufSent[pickIdx]=true;
-          if(!pickNoOut){s->zcDbufPending=true;s->zcDbufToken=pickTok;s->zcDbufFrameIdx=pickIdx;}
+          if(spare)--s->spareBuffers;
+          else if(!pickNoOut){s->zcDbufPending=true;s->zcDbufToken=pickTok;s->zcDbufFrameIdx=pickIdx;}
         }
         IOLockUnlock(s->lock);
         if(pickIdx>=0){
           progress=true;
+          if(spare)continue;
           if(pickNoOut){
             const int rrc=baldur_video_native_raw_requeue(s->native,uint32_t(freeIdx),0,-1);
             if(rrc){failure(s,74,rrc);break;}
@@ -747,6 +736,7 @@ void worker(void *arg,wait_result_t){
   baldur_video_log("vt: surface final lookups %u refused %u",s->surfaceLookups,s->surfaceRefusals);
   s->zcReady=false;s->zcDbufPending=false;s->zcDbufToken=0;s->zcDbufFrameIdx=-1;
   for(unsigned i=0;i<sm8750video::stream::Credits;++i)s->frameDbufSent[i]=false;
+  s->spareBuffers=0;
   for(auto &in:s->inputs)if(in.bytes){IOFree(in.bytes,in.allocBytes);in={};}
   if(finish){Header h;h.type=s->finishType;h.request=finishID;memcpy(h.uuid,s->uuid,16);IOLockLock(s->lock);deliver(s,[&,say=true]()mutable{const bool first=say;say=false;return status(s->client,h,kDecodeError,first);});IOLockUnlock(s->lock);}
   baldur_video_log("vt: worker close session %u status %d pending0 cancelled %u high-water %u worker-joined-next 1",

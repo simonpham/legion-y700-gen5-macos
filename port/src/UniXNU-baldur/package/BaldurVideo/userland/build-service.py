@@ -64,8 +64,8 @@ def main():
     binary.parent.mkdir(parents=True)
     (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps(info(inventory())))
     sdk = run('xcrun', '--sdk', 'macosx', '--show-sdk-path', capture_output=True, text=True).stdout.strip()
-    target, pages = ('arm64-apple-macos14.0', []) if options.host else ('arm64e-apple-macos14.0', ['-Wl,-segalign,0x1000'])
-    run('xcrun', 'clang', '-target', target, '-isysroot', sdk, '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-four-char-constants', '-fvisibility=hidden', *pages, '-bundle',
+    target = 'arm64-apple-macos14.0' if options.host else 'arm64e-apple-macos14.0'
+    run('xcrun', 'clang', '-target', target, '-isysroot', sdk, '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-four-char-constants', '-fvisibility=hidden', '-bundle',
         HERE / f'service/{NAME}.c', '-framework', 'VideoToolbox', '-framework', 'CoreFoundation', '-o', binary)
     binary.chmod(0o755)
     run('codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', IDENTIFIER, bundle)

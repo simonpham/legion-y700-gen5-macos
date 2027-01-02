@@ -17,8 +17,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import baldur_adreno_memory  # noqa: E402
 import baldur_adreno_submit  # noqa: E402
-from baldur_archive_util import surface_calls  # noqa: E402
+from baldur_archive_util import macos_build, surface_calls  # noqa: E402
 
 DEVICE_DEFAULT = Path(__file__).resolve().parents[1]
 
@@ -26,9 +27,9 @@ EXPECTED_FIRMWARE = {
     'iceland_gmu_firmware': ('gen80200_gmu.bin', '06f4484fa06f91638aa4ae2412051bcddffdad69a7e2f83849c72412e6daa44d'),
     'iceland_sqe_firmware': ('gen80200_sqe.fw', 'e2d4e74282f50e40788b83b9ba4a5f5894c7975ed356c03a0161372d78f12932'),
     'iceland_aqe_firmware': ('gen80200_aqe.fw', 'ed7916ca84e663d63fa94b0d40cc8c222e362e6cff860c539a8cca30d3721b68'),
-    # Signed by Lenovo anew for every Android build, and authenticated by TrustZone when it is loaded. This is the file of international
-    # ZUI 18.0.12.187, copied from this tablet on 2026-12-26; the author's Chinese 2.0.12.043 has a2c5c9159e30ce72...
-    'iceland_zap_firmware': ('gen80200_zap.mbn', '0120eb61170b3323109e210fecd93c21be5bf1df2a873759b52bcb993f2cbfe1'),
+    # Signed by Lenovo anew for every Android build, and authenticated by TrustZone when it is loaded. Known: international 18.0.12.187, Chinese 2.0.12.043.
+    'iceland_zap_firmware': ('gen80200_zap.mbn', '0120eb61170b3323109e210fecd93c21be5bf1df2a873759b52bcb993f2cbfe1',
+                             'a2c5c9159e30ce7267997a47d6221e136711cfad43829d228b3401b23cc84a35'),
 }
 
 
@@ -150,6 +151,7 @@ def main():
     tree = args.tree.resolve()
     device = args.device.resolve()
     unixnu = Path(os.environ.get('UNIXNU_ROOT', str(device.parent / 'UniXNU'))).resolve()
+    macos = macos_build()
     a840_dir = device / 'package/adreno840'
 
     def locate(rel: str) -> Path:
@@ -250,11 +252,12 @@ def main():
 
     # 1. Embed verified TB323FU gen80200 GPU firmware blobs
     fw_asm = ['\t.section __DATA,__const\n']
-    for sym, (fname, expected_sha) in EXPECTED_FIRMWARE.items():
+    for sym, (fname, *known) in EXPECTED_FIRMWARE.items():
         fpath = fw_dir / fname
         require(fpath.is_file(), f'Missing GPU firmware: {fpath}')
         actual = sha(fpath)
-        require(actual == expected_sha, f'SHA-256 mismatch for {fname}: got {actual}, want {expected_sha}')
+        require(actual in known, f'{fname} is not one of the {len(known)} known files: {actual}. If it comes from YOUR tablet by tools/pull-firmware.sh, '
+                                 f'its Android is another one: add this number to EXPECTED_FIRMWARE in {Path(__file__).name}')
         size = fpath.stat().st_size
         fw_asm.append(
             f'\t.p2align 4\n'
@@ -417,28 +420,35 @@ def main():
                       '(after.triggers-before.triggers)+(after.completed-before.completed);\n    orderWakeFirst();\n    IOLockUnlock(g.lock);\n')):
         require(publish.count(old) == 1, f'NativeAdrenoPublish.cpp changed: {old!r}')
         publish = publish.replace(old, new)
+    publish = baldur_adreno_memory.patch(publish, baldur_adreno_memory.PUBLISH_EDITS, 'NativeAdrenoPublish.cpp')
     # baldur-gpu-turn: the display lets the GPU turn its pictures. Needs that file's globals, so it is compiled as its end.
     publish += '\n#include "BaldurGpuTurn.inc"\n'
+    # baldur-mirror: Apple's scaling chip for the window server, done by the GPU. Once the driver's service is there.
+    old = '    service->registerService();\n    return kIOReturnSuccess;\n'
+    require(publish.count(old) == 1, f'NativeAdrenoPublish.cpp changed: {old!r}')
+    publish = publish.replace(old, '    service->registerService();\n    baldur_mirror_start();\n    return kIOReturnSuccess;\n')
+    publish = 'extern "C" void baldur_mirror_start(void);\n' + publish + '#include "BaldurMirror.inc"\n'
     patched = objs_dir / 'patched/NativeAdrenoPublish.cpp'
     patched.parent.mkdir(exist_ok=True)
     patched.write_text(publish)
     cpp_sources = [patched if src.name == patched.name else src for src in cpp_sources]
 
-    submit = baldur_adreno_submit.patch((adreno_dir / 'NativeAdrenoSubmit.cpp').read_text())
-    patched_submit = objs_dir / 'patched/NativeAdrenoSubmit.cpp'
-    patched_submit.write_text(submit)
-    cpp_sources = [patched_submit if src.name == patched_submit.name else src for src in cpp_sources]
+    for name, edits in (('NativeAdrenoSubmit.cpp', baldur_adreno_submit), ('NativeAdrenoMemory.cpp', baldur_adreno_memory)):
+        patched = objs_dir / 'patched' / name
+        patched.write_text(edits.patch((adreno_dir / name).read_text()))
+        cpp_sources = [patched if src.name == name else src for src in cpp_sources]
     for src in cpp_sources:
         dst = objs_dir / (src.stem + '.o')
         extra = ('-include', str(a840_dir / 'NativeAdrenoGpuContext.h')) if src.name == 'NativeAdrenoPublish.cpp' else ()
         compile_cpp(src, dst, extra)
         objects.append(dst)
-    objects += surface_calls(rec['arguments'], unixnu, objs_dir, [objs_dir / 'NativeAdrenoPublish.o'], '_baldur_gpu')
+    objects += surface_calls(rec['arguments'], macos, objs_dir, [objs_dir / 'NativeAdrenoPublish.o'], '_baldur_gpu')
 
-    # 4. Build staged AGXAccelerator against macOS 27.3 (26C5035r) IOGraphicsFamily IOAccelerator ABI
-    plan_path = tree / 'scripts/data/ioaccelerator-base-abi-26C5035r.json'
+    # 4. Build staged AGXAccelerator against the IOAccelerator ABI of this macOS build's IOGraphicsFamily
+    plan_path = tree / f"scripts/data/ioaccelerator-base-abi-{macos['build']}.json"
     require(plan_path.is_file(), f'Missing IOAccelerator ABI plan: {plan_path}')
     plan = json.loads(plan_path.read_text())
+    require(plan['kernelcache_sha256'] == macos['kernelcache_sha256'], f'{plan_path.name} belongs to another kernel file')
     require(not plan['operational_overrides'] and plan['instance_bytes'] == 136 and plan['virtual_entries'] == 272,
             'Unexpected macOS 27.3 IOAccelerator base ABI')
     accelerator = (adreno_dir / 'NativeAdrenoAccelerator.cpp').read_text()

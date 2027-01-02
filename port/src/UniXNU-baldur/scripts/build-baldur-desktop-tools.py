@@ -19,7 +19,7 @@ def build(sources, output, identifier, frameworks, extra=(), entitlements=None):
     sdk = subprocess.run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], check=True, capture_output=True, text=True).stdout.strip()
     output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(['xcrun', 'clang', '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-O2', '-Wall', '-Wextra', '-Werror',
-                    '-fobjc-arc', '-fblocks', '-Wl,-segalign,0x1000', f'-I{SOURCE}', *extra, *map(str, sources), '-o', str(output),
+                    '-fobjc-arc', '-fblocks', f'-I{SOURCE}', *extra, *map(str, sources), '-o', str(output),
                     *(word for name in frameworks for word in ('-framework', name))], check=True)
     output.chmod(0o755)
     sign = ['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', identifier]

@@ -189,6 +189,11 @@ extern int sysctl__kern_children;
 #define CTLTYPE_INT 16
 #define CTLTYPE_STRING 32
 #define SYSCTL_OID_VERSION 1
+extern int sysctl__debug_children;
+#define CTLFLAG_WR 8
+#define CTLFLAG_RW (CTLFLAG_RD | CTLFLAG_WR)
+#define CTLFLAG_ANYBODY 64
+int sysctl_io_number(struct sysctl_req *, long long, size_t, void *, int *);
 void sysctl_register_oid(struct sysctl_oid *);
 void sysctl_unregister_oid(struct sysctl_oid *);
 int sysctl_handle_string SYSCTL_HANDLER_ARGS;
@@ -237,6 +242,12 @@ struct IORegistryEntry : OSObject {
   }
   void setName(const char *text) { name = text; }
 };
+#define kIOClientPrivilegeAdministrator "root"
+#define kIOClientPrivilegeConsoleUser "console"
+struct IOUserClient {
+  static IOReturn clientHasPrivilege(void *, const char *) { return kIOReturnSuccess; }
+};
+inline void *current_task() { return nullptr; }
 struct IOPlatformExpert;
 struct IOService : IORegistryEntry {
   bool registered = false, attached = false;

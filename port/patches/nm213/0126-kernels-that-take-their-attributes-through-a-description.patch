@@ -1,0 +1,665 @@
+Kernels that take their attributes through a description
+
+A kernel with [[stage_in]] names its attributes only, the pipeline says where they lie (MTLStageInputOutputDescriptor) and the encoder which part of the grid they
+cover (setStageInRegion:). The compiler refused such a kernel ("unsupported AIR entry argument metadata"), the driver never looked at the description, and the region
+went nowhere. SceneKit moves its characters this way: 17 of the 23 shaders of it that were refused are these, 26 of 89 in VFX.
+
+Nothing in the chip fetches attributes for a compute shader, so the program does it itself: the compiler gets the description (NmAirStageInput), works out the thread's
+element, loads the format and turns it into the type that the program wants. What the description says is part of the shader's key, and of the pipeline's. The region
+changes from one dispatch to the next and may come from a buffer that the GPU has just written, so the program reads it through an address: entry 31 of the table
+of the buffers' addresses, which no buffer has. Strides that come with the buffer (attributeStride:, missing until now: an unknown selector) lie in the same table.
+[[grid_origin]] and [[grid_size]] are that region too.
+
+Which element a thread gets is measured on an M1 Pro, see tools/stagein of the notes: origin + min(thread / rate, size - 1), behind an index buffer origin + index[that].
+
+Test: tools/stagein there, 680 cases: every format into every type that Metal allows, all steps, rates, index buffers, regions, strides, and what changes between two
+dispatches. 0 wrong on the M1.
+
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -242,12 +242,15 @@
+     ThreadsPerQuadgroup,
+     QuadgroupsPerThreadgroup,
+     GridSize,
++    StageInGridOrigin,      // [[grid_origin]], [[grid_size]]: what setStageInRegion: says
++    StageInGridSize,
+     LayerId,
+     ViewportIndex,
+     PrimitiveId,
+     RenderTargetInput,
+     ArgumentBuffer,
+     VisibleFunctionTable,
++    StageIn,                // a kernel's [[attribute(N)]]: the program fetches it itself (NmAirStageInput)
+ };
+ 
+ // The number of its own (a thread's, its group's or the grid's) that goes by this name: an argument of a kernel carries it as air.NAME, a function that asks for it
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -57,6 +57,7 @@
+     bool arrays_in_memory = false;  // local arrays of more than 64 bytes that are indexed at run time stay in memory instead of becoming branches
+     uint32_t raster_sample_count = 1u;
+     uint32_t local_size_override[3] = {0, 0, 0};
++    std::vector<NmAirStageInput> stage_inputs;  // a kernel's attributes
+     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
+     std::unordered_map<std::string, LinkedFunctionTarget> linked_functions;
+     std::unordered_map<uint32_t, std::vector<LinkedFunctionTarget>> visible_function_tables;
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -49,6 +49,7 @@
+     NM_AIR_ERR_IR3_COMPILE_FAILED       = -13,
+     NM_AIR_ERR_BACKEND_UNAVAILABLE      = -14,
+     NM_AIR_ERR_OUT_OF_MEMORY            = -15,
++    NM_AIR_ERR_MISSING_STAGE_INPUT      = -16, /* a kernel with [[stage_in]], and nobody said where its attributes lie */
+ } NmAirStatus;
+ 
+ enum NmAirCompileFlags {
+@@ -217,6 +218,34 @@
+     uint32_t                   function_count;
+ } NmAirStitchGraph;
+ 
++/* Where a kernel finds one of its attributes (MTLStageInputOutputDescriptor). The program fetches it itself: nothing in the chip does that for a compute shader.
++ * Element: origin + min(thread / rate, size - 1), x or y of the thread's place in the grid, or with an index buffer origin + index[that]; 0 for a constant.
++ * Origin and size are those of setStageInRegion:, as MTLStageInRegionIndirectArguments; the driver puts their address into entry 31 of the buffers' table. */
++enum NmAirStageInputType {
++    NM_AIR_STAGE_INPUT_FLOAT = 0,     /* 16 or 32 bits */
++    NM_AIR_STAGE_INPUT_UINT,
++    NM_AIR_STAGE_INPUT_SINT,
++    NM_AIR_STAGE_INPUT_UNORM,
++    NM_AIR_STAGE_INPUT_SNORM,
++    NM_AIR_STAGE_INPUT_UNORM_BGRA8,   /* from here on one word of 32 bits */
++    NM_AIR_STAGE_INPUT_UNORM_1010102,
++    NM_AIR_STAGE_INPUT_SNORM_1010102,
++    NM_AIR_STAGE_INPUT_RG11B10F,
++    NM_AIR_STAGE_INPUT_RGB9E5
++};
++enum NmAirStageInputStep { NM_AIR_STAGE_INPUT_CONSTANT = 0, NM_AIR_STAGE_INPUT_X = 1, NM_AIR_STAGE_INPUT_Y = 2 };
++#define NM_AIR_STAGE_INPUT_STRIDE_DYNAMIC UINT32_MAX /* given with the buffer (attributeStride:): a word for each of them from byte 384 of the table on */
++typedef struct NmAirStageInput {
++    uint32_t index;                   /* [[attribute(index)]] */
++    uint32_t buffer;                  /* [[buffer(buffer)]], below 31 */
++    uint32_t offset, stride;
++    uint32_t type;                    /* NmAirStageInputType */
++    uint32_t bits, components;        /* of one component as it lies in the buffer; how many */
++    uint32_t step, rate;              /* NmAirStageInputStep; threads for each element, at least 1 */
++    uint32_t index_bits;              /* 0: no index buffer; 16, 32 */
++    uint32_t index_buffer;
++} NmAirStageInput;
++
+ typedef struct NmAirCompileRequest {
+     /* Provide EITHER metallib_bytes (+ function_name) OR bitcode_bytes directly
+      * (or both NULL with stitched_functions for a standalone stitched entry function). */
+@@ -249,6 +278,10 @@
+ 
+     /* Optional index of metallib_bytes; ignored unless it was created from that exact buffer. */
+     const NmAirMtlbIndex            *metallib_index;
++
++    /* For a kernel with [[stage_in]] (zero-init safe). */
++    const NmAirStageInput           *stage_inputs;
++    uint32_t                         stage_input_count;
+ } NmAirCompileRequest;
+ 
+ /* Deterministic A740 bindless descriptor slot map (desc_set = 0):
+@@ -573,7 +606,7 @@
+     uint32_t is_multisampled;
+ } NmAirReflArgument;
+ 
+-/* iceland NM-P1 (rank 4): AIR vertex stage input (Metal [[attribute(N)]]), mirroring
++/* iceland NM-P1 (rank 4): AIR stage input of a vertex shader or a kernel (Metal [[attribute(N)]]), mirroring
+  * MTLAttribute (name / attributeIndex / attributeType / active). */
+ typedef struct NmAirStageInputAttribute {
+     char     name[128];
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -195,6 +195,8 @@
+                 arg.has_location_index = true;
+                 ++i;
+             }
++        } else if (key == "air.stage_in") {
++            arg.kind = AirArgKind::StageIn;     // its number follows as air.location_index
+         } else if (key == "air.fragment_input") {
+             arg.kind = AirArgKind::FragmentInput;
+             std::string tag;
+@@ -499,6 +501,8 @@
+         {"threads_per_quadgroup", AirArgKind::ThreadsPerQuadgroup},
+         {"quadgroups_per_threadgroup", AirArgKind::QuadgroupsPerThreadgroup},
+         {"threads_per_grid", AirArgKind::GridSize},
++        {"stage_in_grid_origin", AirArgKind::StageInGridOrigin},
++        {"stage_in_grid_size", AirArgKind::StageInGridSize},
+         // OpenCL's names, which functions use
+         {"local_size", AirArgKind::ThreadsPerThreadgroup},
+         {"local_id", AirArgKind::ThreadPosInThreadgroup},
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -635,7 +635,7 @@
+             vb.desc_set = stage_desc_set();
+             vb.desc_slot = 31u;
+             vb.address_space = 2u;
+-            vb.buffer_size = 384u;
++            vb.buffer_size = 512u;
+             std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
+             meta_.bindings.push_back(vb);
+         }
+@@ -1966,6 +1966,18 @@
+     // The driver writes the addresses of the bound buffers into a table (slot 31) for a shader that asks for it.
+     bool has_buffer_va_table() const {
+         return opts_.bindless && (entry_.stage == AirStage::Compute || entry_.stage == AirStage::Vertex || entry_.stage == AirStage::Fragment);
++    }
++
++    nir_def *buffer_va(uint32_t index) {
++        uses_buffer_va_table_ = true;
++        meta_.uses_bindless = true;
++        nir_def *tbl = make_bindless_handle(stage_desc_set(), 31u);
++        struct _nir_load_ubo_indices idx{};
++        idx.align_mul = 8u;
++        idx.align_offset = 0u;
++        idx.range_base = 0u;
++        idx.range = 256u;
++        return nir_pack_64_2x32(&b_, _nir_build_load_ubo(&b_, 2, 32, tbl, nir_imm_int(&b_, static_cast<int>(index * 8u)), idx));
+     }
+ 
+     bool can_materialize_buffer_va(const PointerRef &p) const {
+@@ -1987,17 +1999,7 @@
+             (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
+              p.kind == PtrKind::ArgumentBuffer) &&
+             p.metal_index < 31u) {
+-            uses_buffer_va_table_ = true;
+-            meta_.uses_bindless = true;
+-            nir_def *tbl = make_bindless_handle(stage_desc_set(), 31u);
+-            nir_def *off = nir_imm_int(&b_, static_cast<int>(p.metal_index * 8u));
+-            struct _nir_load_ubo_indices idx{};
+-            idx.align_mul = 8u;
+-            idx.align_offset = 0u;
+-            idx.range_base = 0u;
+-            idx.range = 256u;
+-            nir_def *pair = _nir_build_load_ubo(&b_, 2, 32, tbl, off, idx);
+-            nir_def *va = nir_pack_64_2x32(&b_, pair);
++            nir_def *va = buffer_va(p.metal_index);
+             if (p.byte_offset) {
+                 uint64_t bo_c = 0;
+                 if (!eval_const_u64(p.byte_offset, bo_c) || bo_c != 0) {
+@@ -2258,6 +2260,10 @@
+                 nir_def *uniform_grid = nir_imul(&b_, nwg, wgs);
+                 return nir_bcsel(&b_, nir_ine_imm(&b_, bg, 0), bg, uniform_grid);
+             }
++            case AirArgKind::StageInGridOrigin:
++            case AirArgKind::StageInGridSize:
++                if (!has_buffer_va_table() || entry_.stage != AirStage::Compute) break;
++                return stage_in_region(kind == AirArgKind::StageInGridSize);
+             default: break;
+         }
+         meta_.uses_subgroups = true;
+@@ -2278,8 +2284,100 @@
+         }
+         (void)fail(NM_AIR_ERR_UNSUPPORTED_STAGE, "a number of a compute shader's threads, asked for in another kind of shader");
+         return nullptr;
++    }
++
++    // Memory that no thread of this dispatch writes.
++    nir_def *load_constant(nir_def *va, uint32_t components, uint32_t bits) {
++        struct _nir_load_global_indices idx{};
++        idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++        idx.align_mul = bits / 8u;
++        return _nir_build_load_global(&b_, components, bits, va, idx);
+     }
+ 
++    // The origin or the size that setStageInRegion: gave, both 0 without it.
++    nir_def *stage_in_region(bool size) {
++        nir_def *va = buffer_va(31u);
++        return load_constant(size ? nir_iadd_imm(&b_, va, 12) : va, 3, 32);
++    }
++
++    // One attribute of a kernel, in the type that the program wants. What the memory has too little is 0, 0, 1. Measured on an M1: tools/stagein of the port.
++    nir_def *fetch_stage_in(const AirArgMeta &arg, uint32_t tid) {
++        uint32_t nc = 1, bs = 32;
++        bool fp = false;
++        get_vec_info(tid, nc, bs, fp);
++        const auto refuse = [&](NmAirStatus status, const std::string &why) -> nir_def * {
++            (void)fail(status, "attribute " + std::to_string(arg.location_index) + " (" + arg.arg_name + ") of a kernel: " + why);
++            return nullptr;
++        };
++        if (!has_buffer_va_table() || entry_.stage != AirStage::Compute) return refuse(NM_AIR_ERR_UNSUPPORTED_STAGE, "no table of the buffers' addresses");
++        const auto found = std::find_if(opts_.stage_inputs.begin(), opts_.stage_inputs.end(), [&](const NmAirStageInput &i) { return i.index == arg.location_index; });
++        if (found == opts_.stage_inputs.end()) return refuse(NM_AIR_ERR_MISSING_STAGE_INPUT, "the stage input descriptor does not say where it lies");
++        const NmAirStageInput &in = *found;
++        const bool whole = in.type == NM_AIR_STAGE_INPUT_UINT || in.type == NM_AIR_STAGE_INPUT_SINT, sign = in.type == NM_AIR_STAGE_INPUT_SINT;
++        const bool wants_sign = starts_with(arg.type_name, "int") || starts_with(arg.type_name, "short") || starts_with(arg.type_name, "char");
++        if (in.buffer >= 31u || (in.index_bits && in.index_buffer >= 31u) || !in.rate || !in.components || in.components > 4u || nc > 4u) return refuse(NM_AIR_ERR_INVALID_ARGUMENT, "its description is wrong");
++        if (fp ? whole && in.bits > 16u : !whole || sign != wants_sign) return refuse(NM_AIR_ERR_INVALID_ARGUMENT, "its format can't become " + arg.type_name);
++
++        AirArgMeta buffer;
++        buffer.access = NM_AIR_ACCESS_READ;
++        buffer.address_space = 1u;
++        nir_def *element = nir_imm_int(&b_, 0);
++        if (in.step != NM_AIR_STAGE_INPUT_CONSTANT) {
++            const unsigned axis = in.step == NM_AIR_STAGE_INPUT_Y ? 1u : 0u;
++            element = nir_udiv_imm(&b_, nir_channel(&b_, own_number(AirArgKind::ThreadPosInGrid), axis), in.rate);
++            element = nir_umin(&b_, element, nir_iadd_imm(&b_, nir_channel(&b_, stage_in_region(true), axis), -1));     // no region: a size of 0, so no end
++            if (in.index_bits) {
++                buffer.location_index = in.index_buffer;
++                record_binding(NM_AIR_BIND_BUFFER_DEVICE, buffer, in.index_buffer);
++                nir_def *at = nir_iadd(&b_, buffer_va(in.index_buffer), nir_u2u64(&b_, nir_imul_imm(&b_, element, in.index_bits / 8u)));
++                element = nir_u2u32(&b_, load_constant(at, 1, in.index_bits));
++            }
++            element = nir_iadd(&b_, element, nir_channel(&b_, stage_in_region(false), axis));
++        }
++        buffer.location_index = in.buffer;
++        record_binding(NM_AIR_BIND_BUFFER_DEVICE, buffer, in.buffer);
++        nir_def *at = nullptr;
++        if (in.stride == NM_AIR_STAGE_INPUT_STRIDE_DYNAMIC) {
++            struct _nir_load_ubo_indices idx{};
++            idx.align_mul = 4u;
++            idx.range = 512u;
++            at = nir_imul(&b_, element, _nir_build_load_ubo(&b_, 1, 32, make_bindless_handle(stage_desc_set(), 31u), nir_imm_int(&b_, static_cast<int>(384u + in.buffer * 4u)), idx));
++        } else {
++            at = nir_imul_imm(&b_, element, in.stride);
++        }
++        nir_def *va = nir_iadd(&b_, buffer_va(in.buffer), nir_u2u64(&b_, nir_iadd_imm(&b_, at, in.offset)));
++
++        nir_def *value = nullptr;
++        if (in.type >= NM_AIR_STAGE_INPUT_UNORM_BGRA8) {
++            static constexpr unsigned kTens[4] = {10, 10, 10, 2}, kEights[4] = {8, 8, 8, 8};
++            nir_def *word = load_constant(va, 1, 32);
++            switch (in.type) {
++                case NM_AIR_STAGE_INPUT_RG11B10F: value = nir_format_unpack_11f11f10f(&b_, word); break;
++                case NM_AIR_STAGE_INPUT_RGB9E5: value = nir_format_unpack_r9g9b9e5(&b_, word); break;
++                case NM_AIR_STAGE_INPUT_SNORM_1010102: value = nir_format_snorm_to_float(&b_, nir_format_unpack_sint(&b_, word, kTens, 4), kTens); break;
++                case NM_AIR_STAGE_INPUT_UNORM_1010102: value = nir_format_unorm_to_float(&b_, nir_format_unpack_uint(&b_, word, kTens, 4), kTens); break;
++                default: {
++                    static constexpr unsigned kTurned[4] = {2, 1, 0, 3};
++                    value = nir_swizzle(&b_, nir_format_unorm_to_float(&b_, nir_format_unpack_uint(&b_, word, kEights, 4), kEights), kTurned, 4);
++                    break;
++                }
++            }
++        } else {
++            value = load_constant(va, in.components, in.bits);
++            const unsigned bits[4] = {in.bits, in.bits, in.bits, in.bits};
++            if (in.type == NM_AIR_STAGE_INPUT_UNORM) value = nir_format_unorm_to_float(&b_, nir_u2u32(&b_, value), bits);
++            else if (in.type == NM_AIR_STAGE_INPUT_SNORM) value = nir_format_snorm_to_float(&b_, nir_i2i32(&b_, value), bits);
++            else if (whole && fp) value = sign ? nir_i2f32(&b_, value) : nir_u2f32(&b_, value);
++        }
++        if (fp) value = nir_f2fN(&b_, value, bs);
++        else value = sign ? nir_i2iN(&b_, value, bs) : nir_u2uN(&b_, value, bs);
++        nir_def *all[4];
++        for (unsigned n = 0; n < nc; ++n) {
++            all[n] = n < value->num_components ? nir_channel(&b_, value, n) : fp ? nir_imm_floatN_t(&b_, n == 3u, bs) : nir_imm_intN_t(&b_, n == 3u, bs);
++        }
++        return nir_vec(&b_, all, nc);
++    }
++
+     void record_binding(uint32_t kind, const AirArgMeta &arg, uint32_t desc_slot) {
+         const uint64_t key = (static_cast<uint64_t>(kind) << 32) | desc_slot;
+         if (!recorded_bindings_.insert(key).second) return;
+@@ -2757,7 +2855,9 @@
+             case AirArgKind::QuadgroupIndexInThreadgroup:
+             case AirArgKind::ThreadsPerQuadgroup:
+             case AirArgKind::QuadgroupsPerThreadgroup:
+-            case AirArgKind::GridSize: {
++            case AirArgKind::GridSize:
++            case AirArgKind::StageInGridOrigin:
++            case AirArgKind::StageInGridSize: {
+                 nir_def *number = own_number(arg.kind);
+                 if (!number) return false;
+                 av.ssa = cast_sysval_to_type(number, tid);
+@@ -2803,6 +2903,9 @@
+                 }
+                 break;
+             }
++            case AirArgKind::StageIn:
++                if (!(av.ssa = fetch_stage_in(arg, tid))) return false;
++                break;
+             case AirArgKind::FragmentInput: {
+                 uint32_t loc = 0;
+                 uint32_t parsed_locn = 0;
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -1401,7 +1401,7 @@
+         // NM-P1 (rank 4): vertex stage inputs ([[attribute(N)]]) mirrored into stage_inputs
+         // with the same FC index/predicate evaluation as resource arguments. Fragment
+         // inputs are varyings, not stage inputs, and stay unreflected here.
+-        if (raw_a.kind == nm::air::AirArgKind::VertexInput) {
++        if (raw_a.kind == nm::air::AirArgKind::VertexInput || raw_a.kind == nm::air::AirArgKind::StageIn) {
+             NmAirStageInputAttribute si{};
+             std::snprintf(si.name, sizeof(si.name), "%s", raw_a.arg_name.c_str());
+             si.index = raw_a.location_index;
+@@ -1719,6 +1719,7 @@
+                ? 4u
+                : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_2) ? 2u : 1u));
+     for (int i = 0; i < 3; ++i) lopts.local_size_override[i] = req->local_size_override[i];
++    if (req->stage_inputs) lopts.stage_inputs.assign(req->stage_inputs, req->stage_inputs + req->stage_input_count);
+     if (req->func_constants && req->func_constant_count > 0) {
+         for (uint32_t i = 0; i < req->func_constant_count; ++i) {
+             nm::air::FuncConstBinding fb;
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -333,7 +333,7 @@
+ 
+ // "" when the request has something the description has no word for.
+ std::string describe_request(const NmAirCompileRequest &req) {
+-    if (req.missing_linked_function_count > 0u || req.visible_function_table_count > 0u ||
++    if (req.missing_linked_function_count > 0u || req.visible_function_table_count > 0u || req.stage_input_count > 0u ||
+         (req.linked_function_count > 0u && !req.linked_functions) ||
+         (req.stitched_function_count > 0u && !req.stitched_functions)) {
+         return {};
+@@ -721,6 +721,16 @@
+     }
+     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
++    // Where a kernel's attributes lie is part of its program. Nothing is added without them, so the other keys stay as they were.
++    if (req->stage_input_count > 0u) {
++        if (!req->stage_inputs) return NM_AIR_ERR_INVALID_ARGUMENT;
++        put_lstr(buf, "stage-inputs");
++        put_u32(buf, req->stage_input_count);
++        for (uint32_t i = 0; i < req->stage_input_count; ++i) {
++            const NmAirStageInput &in = req->stage_inputs[i];
++            for (const uint32_t word : {in.index, in.buffer, in.offset, in.stride, in.type, in.bits, in.components, in.step, in.rate, in.index_bits, in.index_buffer}) put_u32(buf, word);
++        }
++    }
+     put_u8(buf, is_standalone_stitch ? 1u : 0u);
+     put_lstr(buf, target_fn);
+     put_bytes(buf, payload_hash, 32);
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12068,6 +12068,7 @@
+     NSMutableDictionary<NSNumber *, id> *_tpgSpecCache;
+     NMV2Lock _lock;
+     BOOL _isTpgSpecialized;
++    MTLStageInputOutputDescriptor *_stageInputDescriptor;   // of a kernel with [[stage_in]]: where its attributes lie
+ }
+ @property(readonly, nullable) NSString *label;
+ - (NMV2ComputePipelineState *)_specializedPipelineForThreadsPerThreadgroup:(MTLSize)tpg;
+@@ -13229,6 +13230,11 @@
+     __unsafe_unretained NMV2SamplerState *_boundSamplers[kNMV2MaxSamplerSlots];
+     __unsafe_unretained NMV2VisibleFunctionTable *_boundVFTs[kNMV2MaxComputeBufferSlots];
+     NSData *_boundInlineBytes[kNMV2MaxComputeBufferSlots];
++    // For kernels with [[stage_in]]: the region (or where the GPU finds it) and the strides that came with the buffers.
++    MTLStageInRegionIndirectArguments _stageInRegion;
++    __unsafe_unretained NMV2Buffer *_stageInRegionBuffer;   // retained in _cmdBuf->_retainedObjects
++    uint64_t _stageInRegionOffset;
++    uint32_t _stageInStrides[kNMV2MaxComputeBufferSlots];
+ }
+ @property(copy, nullable) NSString *label;
+ @end
+@@ -13428,6 +13434,7 @@
+                                                     linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
+                                                  preloadedLibraries:(NSArray *)preloadedLibraries
+                                                               label:(NSString *)label
++                                                         stageInput:(MTLStageInputOutputDescriptor *)stageInput
+                                                   localSizeOverride:(const uint32_t *)localSizeOverride
+                                                               error:(NSError **)error;
+ @end
+@@ -19666,7 +19673,8 @@
+                                           uint32_t rasterSampleCount = 1u,
+                                           const uint32_t *localSizeOverride = nullptr,
+                                           NSArray *preloadedLibraries = nil,
+-                                          uint32_t extraAirFlags = 0u) {
++                                          uint32_t extraAirFlags = 0u,
++                                          const std::vector<NmAirStageInput> *stageInputs = nullptr) {
+     if (outDeferred) *outDeferred = NO;
+     if (fn && ![fn _ensureGlirCompiled:error]) {
+         return NO;
+@@ -19778,6 +19786,10 @@
+             req.local_size_override[1] = localSizeOverride[1];
+             req.local_size_override[2] = localSizeOverride[2];
+         }
++        if (stageInputs) {
++            req.stage_inputs = stageInputs->data();
++            req.stage_input_count = (uint32_t)stageInputs->size();
++        }
+         req.func_constants = fcBuf.empty() ? nullptr : fcBuf.data();
+         req.func_constant_count = (uint32_t)fcBuf.size();
+         req.linked_functions = bundle.linkedFuncs.empty() ? nullptr : bundle.linkedFuncs.data();
+@@ -19974,8 +19986,9 @@
+             }
+         }
+ #endif
+-        if (ast == NM_AIR_ERR_MISSING_LINKED_FUNCTION && allowDeferOnMissingLinked &&
+-            resolvedLinked.count == 0) {
++        // A kernel with [[stage_in]] waits for its pipeline too: only that says where the attributes lie.
++        if (allowDeferOnMissingLinked && (ast == NM_AIR_ERR_MISSING_STAGE_INPUT ||
++                                          (ast == NM_AIR_ERR_MISSING_LINKED_FUNCTION && resolvedLinked.count == 0))) {
+             // Stage B Run #8 (#385.1): Functions referencing visible/stitched callees (e.g. RenderBox
+             // custom_*_fragment -> custom_fn.MTL_VISIBLE_FN_REF) cannot compile until pipeline creation
+             // attaches MTLLinkedFunctions. Retain FCs & defer cleanly without failing or spamming logs!
+@@ -22144,6 +22157,7 @@
+                                                        linkedFunctions:_linkedFunctionsDescriptor
+                                                     preloadedLibraries:_preloadedLibraries
+                                                                  label:_label
++                                                            stageInput:_stageInputDescriptor
+                                                      localSizeOverride:ls
+                                                                  error:&specErr];
+     NMV2ComputePipelineState *result =
+@@ -30875,10 +30889,51 @@
+         _csBindlessDirty = YES;
+     }
+ }
+-- (void)setStageInRegion:(MTLRegion)region { (void)region; }
++- (void)setStageInRegion:(MTLRegion)region {
++    const MTLStageInRegionIndirectArguments next = {{(uint32_t)region.origin.x, (uint32_t)region.origin.y, (uint32_t)region.origin.z},
++                                                    {(uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)region.size.depth}};
++    if (!_stageInRegionBuffer && memcmp(&next, &_stageInRegion, sizeof(next)) == 0) return;
++    _stageInRegion = next;
++    _stageInRegionBuffer = nil;
++    _csBindlessDirty = YES;
++}
+ - (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)offset {
+-    (void)indirectBuffer; (void)offset;
++    __unsafe_unretained NMV2Buffer *b = nm_v2_as_buffer(indirectBuffer);
++    if (!b || (offset & 3u) != 0 || offset > b->_length || b->_length - offset < sizeof(MTLStageInRegionIndirectArguments)) {
++        NMV2_LOCK(_cmdBuf) {
++            if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"setStageInRegionWithIndirectBuffer: invalid alignment or range (24 bytes, aligned to 4)");
++        }
++        return;
++    }
++    nm_v2_cb_retain_fast(_cmdBuf, b);
++    _stageInRegionBuffer = b;
++    _stageInRegionOffset = (uint64_t)offset;
++    _csBindlessDirty = YES;
+ }
++- (void)_setStageInStride:(NSUInteger)stride atIndex:(NSUInteger)index {
++    if (index >= kNMV2MaxComputeBufferSlots || stride == MTLAttributeStrideStatic || _stageInStrides[index] == (uint32_t)stride) return;
++    _stageInStrides[index] = (uint32_t)stride;
++    _csBindlessDirty = YES;
++}
++- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
++    [self setBuffer:buffer offset:offset atIndex:index];
++    [self _setStageInStride:stride atIndex:index];
++}
++- (void)setBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
++           offsets:(const NSUInteger [__nonnull])offsets
++  attributeStrides:(const NSUInteger [__nonnull])strides
++         withRange:(NSRange)range {
++    [self setBuffers:buffers offsets:offsets withRange:range];
++    for (NSUInteger i = 0; strides && i < range.length; ++i) [self _setStageInStride:strides[i] atIndex:range.location + i];
++}
++- (void)setBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
++    [self setBufferOffset:offset atIndex:index];
++    [self _setStageInStride:stride atIndex:index];
++}
++- (void)setBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
++    [self setBytes:bytes length:length atIndex:index];
++    [self _setStageInStride:stride atIndex:index];
++}
+ - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height { (void)width; (void)height; }
+ - (void)setSamplerState:(id<MTLSamplerState>)sampler
+             lodMinClamp:(float)lodMinClamp
+@@ -31657,6 +31712,9 @@
+         }
+         if (indirectBuf && indirectBuf->_physRange.byteExtent != 0ULL) {
+             nm_v2_append_buffer_subrange_access(_scratchPhysAcc, indirectBuf, (uint64_t)indirectOffset, 12ULL, NO);
++        }
++        if (_stageInRegionBuffer && _pipeline->_usesBufferVaTable && _stageInRegionBuffer->_physRange.byteExtent != 0ULL) {
++            nm_v2_append_buffer_subrange_access(_scratchPhysAcc, _stageInRegionBuffer, _stageInRegionOffset, sizeof(MTLStageInRegionIndirectArguments), NO);
+         }
+         if (_declaredSharers.count > 0) {
+             for (NMV2DeclaredResourceEntry *entry in _declaredSharers) {
+@@ -31938,11 +31996,17 @@
+         _cachedCsPushConstBytes = pushConstBytes;
+ 
+         if (_pipeline->_usesBufferVaTable) {
+-            struct {
++            // Entry 31, which no buffer has, leads to the region of the kernel's attributes: here behind the table, or the program's own buffer.
++            struct alignas(16) {
+                 uint64_t slotVAs[32];
+                 uint32_t dynTgBases[32];
++                uint32_t stageInStrides[32];
++                MTLStageInRegionIndirectArguments stageInRegion;
+             } vaTable = {};
++            static_assert(offsetof(decltype(vaTable), stageInStrides) == 384);     // the compiler's word for it (NM_AIR_STAGE_INPUT_STRIDE_DYNAMIC)
+             memcpy(vaTable.slotVAs, slotVAs, sizeof(slotVAs));
++            memcpy(vaTable.stageInStrides, _stageInStrides, sizeof(_stageInStrides));
++            vaTable.stageInRegion = _stageInRegion;
+             uint32_t tgOff = ((uint32_t)_pipeline->_sharedSizeBytes + 15u) & ~15u;
+             for (uint32_t k = 0; k < _pipeline->_dynTgSlotCount && k < 32u; ++k) {
+                 vaTable.dynTgBases[k] = tgOff;
+@@ -31960,6 +32024,10 @@
+                 }
+                 return;
+             }
++            static_cast<uint64_t *>(vaBo->_res.cpu_ptr)[31] = _stageInRegionBuffer
++                ? _stageInRegionBuffer->_res.gpu_va + _stageInRegionOffset
++                : vaBo->_res.gpu_va + offsetof(decltype(vaTable), stageInRegion);
++            if (_stageInRegionBuffer) pushRef(_stageInRegionBuffer->_res, 0u);
+             nm_v2_cb_retain_fast(_cmdBuf, vaBo);
+             if (nm_v2_pack_ubo_descriptor(vaBo->_res.gpu_va, sizeof(vaTable),
+                                           slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
+@@ -41100,6 +41168,79 @@
+     return fn;
+ }
+ 
++#if NM_V2_HAS_AIR_COMPILER
++// A kernel's stage input descriptor in the compiler's words.
++static BOOL nm_v2_stage_inputs(MTLStageInputOutputDescriptor *descriptor, std::vector<NmAirStageInput> &out, NSError **error) {
++    static constexpr struct { MTLAttributeFormat first; uint8_t type, bits, components, count; } kFormats[] = {   // count: the next ones have one component more each
++        {MTLAttributeFormatUChar2, NM_AIR_STAGE_INPUT_UINT, 8, 2, 3},
++        {MTLAttributeFormatChar2, NM_AIR_STAGE_INPUT_SINT, 8, 2, 3},
++        {MTLAttributeFormatUChar2Normalized, NM_AIR_STAGE_INPUT_UNORM, 8, 2, 3},
++        {MTLAttributeFormatChar2Normalized, NM_AIR_STAGE_INPUT_SNORM, 8, 2, 3},
++        {MTLAttributeFormatUShort2, NM_AIR_STAGE_INPUT_UINT, 16, 2, 3},
++        {MTLAttributeFormatShort2, NM_AIR_STAGE_INPUT_SINT, 16, 2, 3},
++        {MTLAttributeFormatUShort2Normalized, NM_AIR_STAGE_INPUT_UNORM, 16, 2, 3},
++        {MTLAttributeFormatShort2Normalized, NM_AIR_STAGE_INPUT_SNORM, 16, 2, 3},
++        {MTLAttributeFormatHalf2, NM_AIR_STAGE_INPUT_FLOAT, 16, 2, 3},
++        {MTLAttributeFormatFloat, NM_AIR_STAGE_INPUT_FLOAT, 32, 1, 4},
++        {MTLAttributeFormatInt, NM_AIR_STAGE_INPUT_SINT, 32, 1, 4},
++        {MTLAttributeFormatUInt, NM_AIR_STAGE_INPUT_UINT, 32, 1, 4},
++        {MTLAttributeFormatInt1010102Normalized, NM_AIR_STAGE_INPUT_SNORM_1010102, 32, 1, 1},
++        {MTLAttributeFormatUInt1010102Normalized, NM_AIR_STAGE_INPUT_UNORM_1010102, 32, 1, 1},
++        {MTLAttributeFormatUChar4Normalized_BGRA, NM_AIR_STAGE_INPUT_UNORM_BGRA8, 32, 1, 1},
++        {MTLAttributeFormatUChar, NM_AIR_STAGE_INPUT_UINT, 8, 1, 1},
++        {MTLAttributeFormatChar, NM_AIR_STAGE_INPUT_SINT, 8, 1, 1},
++        {MTLAttributeFormatUCharNormalized, NM_AIR_STAGE_INPUT_UNORM, 8, 1, 1},
++        {MTLAttributeFormatCharNormalized, NM_AIR_STAGE_INPUT_SNORM, 8, 1, 1},
++        {MTLAttributeFormatUShort, NM_AIR_STAGE_INPUT_UINT, 16, 1, 1},
++        {MTLAttributeFormatShort, NM_AIR_STAGE_INPUT_SINT, 16, 1, 1},
++        {MTLAttributeFormatUShortNormalized, NM_AIR_STAGE_INPUT_UNORM, 16, 1, 1},
++        {MTLAttributeFormatShortNormalized, NM_AIR_STAGE_INPUT_SNORM, 16, 1, 1},
++        {MTLAttributeFormatHalf, NM_AIR_STAGE_INPUT_FLOAT, 16, 1, 1},
++        {MTLAttributeFormatFloatRG11B10, NM_AIR_STAGE_INPUT_RG11B10F, 32, 1, 1},
++        {MTLAttributeFormatFloatRGB9E5, NM_AIR_STAGE_INPUT_RGB9E5, 32, 1, 1},
++    };
++    const auto refuse = [&](NSUInteger index, NSString *why) {
++        if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, [NSString stringWithFormat:@"stage input descriptor, attribute %lu: %@", (unsigned long)index, why]);
++        return NO;
++    };
++    for (NSUInteger i = 0; i < 31; ++i) {
++        MTLAttributeDescriptor *const attribute = descriptor.attributes[i];
++        if (attribute.format == MTLAttributeFormatInvalid) continue;
++        if (attribute.bufferIndex >= kNMV2MaxComputeBufferSlots) return refuse(i, @"its buffer index is out of range");
++        MTLBufferLayoutDescriptor *const layout = descriptor.layouts[attribute.bufferIndex];
++        NmAirStageInput in{};
++        in.index = (uint32_t)i;
++        in.buffer = (uint32_t)attribute.bufferIndex;
++        in.offset = (uint32_t)attribute.offset;
++        in.stride = layout.stride == kNMV2BufferLayoutStrideDynamic ? NM_AIR_STAGE_INPUT_STRIDE_DYNAMIC : (uint32_t)layout.stride;
++        in.rate = (uint32_t)layout.stepRate;
++        for (const auto &format : kFormats) {
++            if (attribute.format < format.first || attribute.format >= format.first + format.count) continue;
++            in.type = format.type;
++            in.bits = format.bits;
++            in.components = format.components + (uint32_t)(attribute.format - format.first);
++        }
++        if (!in.components) return refuse(i, @"an unknown format");
++        switch (layout.stepFunction) {
++            case MTLStepFunctionConstant: in.step = NM_AIR_STAGE_INPUT_CONSTANT; in.rate = 1u; break;
++            case MTLStepFunctionThreadPositionInGridX:
++            case MTLStepFunctionThreadPositionInGridXIndexed: in.step = NM_AIR_STAGE_INPUT_X; break;
++            case MTLStepFunctionThreadPositionInGridY:
++            case MTLStepFunctionThreadPositionInGridYIndexed: in.step = NM_AIR_STAGE_INPUT_Y; break;
++            default: return refuse(i, @"the step function of its buffer is not one for a kernel");
++        }
++        if (!in.rate) return refuse(i, @"the step rate of its buffer is 0");
++        if (layout.stepFunction == MTLStepFunctionThreadPositionInGridXIndexed || layout.stepFunction == MTLStepFunctionThreadPositionInGridYIndexed) {
++            if (descriptor.indexBufferIndex >= kNMV2MaxComputeBufferSlots) return refuse(i, @"the index buffer's own index is out of range");
++            in.index_bits = descriptor.indexType == MTLIndexTypeUInt32 ? 32u : 16u;
++            in.index_buffer = (uint32_t)descriptor.indexBufferIndex;
++        }
++        out.push_back(in);
++    }
++    return YES;
++}
++#endif
++
+ - (id<MTLComputePipelineState>)_newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+                                                     linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
+                                                  preloadedLibraries:(NSArray *)preloadedLibraries
+@@ -41109,6 +41250,7 @@
+                                       linkedFunctions:linkedFunctions
+                                    preloadedLibraries:preloadedLibraries
+                                                 label:label
++                                           stageInput:nil
+                                     localSizeOverride:nullptr
+                                                 error:error];
+ }
+@@ -41117,6 +41259,7 @@
+                                                     linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
+                                                  preloadedLibraries:(NSArray *)preloadedLibraries
+                                                               label:(NSString *)label
++                                                         stageInput:(MTLStageInputOutputDescriptor *)stageInput
+                                                   localSizeOverride:(const uint32_t *)localSizeOverride
+                                                               error:(NSError **)error {
+     NMV2DeviceState *st = nm_v2_state(self);
+@@ -41147,13 +41290,15 @@
+             (fn->_glirData && fn->_glirData.length > 0) ||
+             (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
+     }
++    std::vector<NmAirStageInput> stageInputs;
++    if (stageInput && fn.stageInputAttributes.count > 0 && !nm_v2_stage_inputs(stageInput, stageInputs, error)) return nil;
+     const BOOL needsCloneCompile =
+-        hasAirSource && (hasLocalOverride || (resolvedLinked.count > 0 && missingLinked == 0));
++        hasAirSource && (hasLocalOverride || !stageInputs.empty() || (resolvedLinked.count > 0 && missingLinked == 0));
+     if (needsCloneCompile) {
+         NMV2Function *specFn = nm_v2_clone_function_for_compile(fn);
+         if (!nm_v2_compile_air_function_ex(st, specFn, nil, linkedFunctions, NO, NO, nullptr, error, 1u,
+                                            hasLocalOverride ? localSizeOverride : nullptr,
+-                                           preloadedLibraries)) {
++                                           preloadedLibraries, 0u, &stageInputs)) {
+             nm_v2_diag_logf("newComputePipelineState -> nil (spec/linked compile failed fn=%s err=%s)",
+                             fn->_name.UTF8String ?: "",
+                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+@@ -41212,6 +41357,9 @@
+             fn->_hasBindingReflection ? 1u : 0u, fn->_pointerAccess,
+         };
+         CC_SHA256_Update(&ctx, specWords, (CC_LONG)sizeof(specWords));
++#if NM_V2_HAS_AIR_COMPILER
++        CC_SHA256_Update(&ctx, stageInputs.data(), (CC_LONG)(stageInputs.size() * sizeof(NmAirStageInput)));     // words without gaps
++#endif
+         const uint64_t rwTexMasks[2] = { fn->_rwTexSlotMaskLo, fn->_rwTexSlotMaskHi };
+         CC_SHA256_Update(&ctx, rwTexMasks, (CC_LONG)sizeof(rwTexMasks));
+         const uint32_t tgCnt = std::min(fn->_dynTgSlotCount, kNMV2MaxComputeBufferSlots);
+@@ -41373,6 +41521,7 @@
+     pso->_linkedFunctionsDescriptor = linkedFunctions ? [linkedFunctions copy] : nil;
+     pso->_preloadedLibraries = preloadedLibraries.count > 0 ? [preloadedLibraries copy] : nil;
+     pso->_isTpgSpecialized = hasLocalOverride;
++    pso->_stageInputDescriptor = [stageInput copy];
+     return nm_v2_publish_pipeline(st, cacheKey, pso);  // S18 F178: LRU single-entry eviction (nm-psolru=0 = drop all)
+ }
+ 
+@@ -41441,6 +41590,8 @@
+                                                                  linkedFunctions:descriptor.linkedFunctions
+                                                               preloadedLibraries:descriptor.preloadedLibraries
+                                                                            label:descriptor.label
++                                                                      stageInput:descriptor.stageInputDescriptor
++                                                               localSizeOverride:nullptr
+                                                                            error:error];
+     if (pso && reflection) *reflection = ((NMV2ComputePipelineState *)pso).reflection;
+     return pso;

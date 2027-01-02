@@ -28,7 +28,7 @@ Repo này mang **macOS** lên máy.
 - 🍎 **macOS thật, không phải máy ảo.** Hệ điều hành và app gốc của Apple, kernel build từ [UniXNU](https://github.com/UniXNU/UniXNU). Metal chạy thẳng trên GPU Adreno 840.
 - 🤖 **Vẫn giữ Android.** Bấm **Start macOS** trong KernelSU là vào macOS. Reboot là về lại Android.
 - 🔌 **Không cần máy tính để boot.** macOS nằm ở slot thứ hai của máy. Không phải unlock bootloader.
-- 🔋 **Mang đi được.** Bấm nút nguồn là khóa máy như gập MacBook, chỉ ăn khoảng 0,6 W.
+- 🔋 **Mang đi được.** Bấm nút nguồn là khóa máy như gập MacBook. Một phút sau máy sleep, để cả đêm chỉ hao khoảng 1 % pin.
 
 <p align="center">
   <img src="docs/images/about-this-mac.webp" alt="macOS chạy trên tablet: About This Mac hiện Snapdragon 8 Elite Gen 5, phía sau là repo này mở trong Lumide, terminal hiện macOS 27.3" width="820">
@@ -48,7 +48,7 @@ Docs hiện chỉ có tiếng Anh.
 
 ## 🚦 Cái nào chạy, cái nào chưa
 
-Cập nhật: 01/01/2027.
+Cập nhật: 02/01/2027.
 
 ✅ chạy tốt, đã dùng thật hoặc đã test trên máy
 🟡 chạy được nhưng còn hạn chế, hoặc chưa test kỹ
@@ -142,8 +142,8 @@ Cập nhật: 01/01/2027.
 | | Tính năng | Ghi chú |
 |---|---|---|
 | ✅ | Sạc, mức pin, bảo vệ quá nhiệt | |
-| ✅ | Bấm nút nguồn như gập MacBook | Khóa máy ngay, ăn khoảng 0,6 W. Hôm đầu tiên là 3,7 W |
-| 🟡 | Sleep thật | macOS tự sleep, mỗi lần 15 phút rồi wake. Ăn 0,6 W, 8 tiếng hao khoảng 14 % pin. Mục tiêu của mình là chưa tới một nửa. Mặc định đang tắt |
+| ✅ | Bấm nút nguồn như gập MacBook | Khóa máy ngay, một phút sau thì sleep. Hôm đầu tiên tắt màn hình vẫn ăn 3,7 W |
+| ✅ | Sleep thật | Cả con chip cùng sleep, bấm nút nguồn là wake. Đêm đầu tiên chỉ hao khoảng 1 % pin: sleep 7 tiếng 31 phút trong 7 tiếng 33 phút. Đo lúc cắm cáp là 0,16 W, còn Android là 0,09 W. Đang dùng USB hoặc đang phát nhạc thì máy không sleep |
 | 🟡 | Bỏ balo qua đêm | Chưa test |
 | 🟡 | Giới hạn sạc 80 % | Chưa theo dõi trọn một lần sạc |
 | 🟡 | Nhiệt độ khi dùng | Mát hơn hôm đầu nhiều. Bật màn hình để không, độ sáng thấp nhất: 2,2 W |

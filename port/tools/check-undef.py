@@ -2,7 +2,9 @@
 """check-undef.py ARCHIVE_OR_OBJECT... : list symbols that neither the kernel tree nor the given archives define.
 Also reports symbols that two archives define (strong). Exit 1 when something is missing."""
 import glob, os, subprocess, sys
-root = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../src/UniXNU/out/baldur/macos-27.3-26C5035r/baldur_macos')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import macos_build
+root = os.path.join(macos_build.ROOT, macos_build.OUT)
 def nm(path, *flags):
     return subprocess.run(['xcrun', 'nm', '-m', *flags, path], text=True, capture_output=True).stdout.splitlines()
 weakref = set()   # weak imports: the kernel link refuses them too when nobody defines them

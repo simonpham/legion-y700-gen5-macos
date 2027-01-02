@@ -5,6 +5,8 @@
 // takes a Demt that arrives while the session is still there. A frame left over hangs the caller's thread. All with baldur-video-fix=1, and
 // once without it: the hang as it was.
 // And the surface a guest names for a picture: known to the caller of the message, for as long as the message takes, and to nobody else.
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <functional>
@@ -37,6 +39,8 @@ struct Firmware {
   struct Room { uint32_t index; int slot; };
   std::vector<Room> room;
   bool used[sm8750video::stream::Raws] = {};
+  unsigned buffers = sm8750video::stream::Raws;     // as many as the film has
+  std::function<bool(uint64_t)> empty, nowhere;     // such a frame's buffer comes back without a picture, or none comes back for it
   void change(const std::function<void()> &f)
   {
     { std::lock_guard<std::mutex> l(lock); f(); ++sequence; }
@@ -281,6 +285,90 @@ void onePictureWithoutSurface(unsigned which, bool late)
   assert(!surfaces.held);
 }
 
+// A film on four buffers, in which many frames have no picture: hidden ones, which the program knows of, damaged ones, whose buffer comes back empty, and some for
+// which none comes back. The surface each of these asked for stays with the firmware, and the next frame takes it. Counted by nobody, it took one buffer out of the
+// film for good: after the fourth no frame was sent any more.
+void framesWithoutPicture(unsigned hidden, unsigned damaged, unsigned lost)
+{
+  const auto every = [](uint64_t frame, unsigned n) { return n && frame % n == 0; };
+  const uint32_t errors = baldur_video_vthost_errors;
+  firmware.pictures = true;
+  firmware.buffers = 4;
+  firmware.nowhere = [=](uint64_t f) { return every(f, lost); };
+  firmware.empty = [=](uint64_t f) { return every(f, hidden) || every(f, damaged); };
+  {
+    Guest g;
+    g.start();
+    constexpr int64_t kFrames = 60;
+    int64_t sent = 0;
+    unsigned asked = 0, shown = 0, expected = 0;
+    while (g.completed.size() < size_t(kFrames)) {
+      while (sent < kFrames && g.inFlight.size() < 4) {
+        ++sent;
+        g.decode(sent, every(uint64_t(sent), hidden) ? 3 : 1);
+        firmware.change([&] { firmware.ready.push_back(uint64_t(sent)); });
+      }
+      g.wait([&] { return !g.requests.empty(); });
+      Header h;
+      { std::lock_guard<std::mutex> l(g.lock); assert(header(g.requests.front().data(), uint32_t(g.requests.front().size()), h)); }
+      if (h.type == cc("Dbuf")) g.name(100 + ++asked, true);
+      else g.answer();
+    }
+    for (int64_t f = 1; f <= kFrames; ++f) {
+      const bool picture = !firmware.nowhere(uint64_t(f)) && !firmware.empty(uint64_t(f));
+      expected += picture;
+      assert(!g.completed[f].first);
+      shown += !(g.completed[f].second & 2);        // 2: no picture
+    }
+    assert(shown == expected && baldur_video_vthost_errors == errors);
+    g.sendInvalidate();
+    assert(g.invalidateAnswer() == 0);
+  }
+  firmware.pictures = false;
+  firmware.buffers = sm8750video::stream::Raws;
+  firmware.empty = firmware.nowhere = nullptr;
+  std::lock_guard<std::mutex> l(surfaces.lock);
+  assert(!surfaces.held);
+}
+
+// The third frame, a hidden one, comes before it has brought a buffer, in the first one's. That buffer goes back, or a later picture waits for ever.
+void hiddenFrameBeforeItsTurn()
+{
+  firmware.pictures = true;
+  firmware.buffers = 4;
+  firmware.empty = [](uint64_t f) { return f == 1 || f == 3; };
+  {
+    Guest g;
+    g.start();
+    g.decode(1, 3);
+    g.decode(2);
+    g.decode(3, 3);
+    g.waitRequests(1);                                            // the second one's Dbuf, which holds the third one up
+    {
+      std::unique_lock<std::mutex> l(firmware.lock);
+      while (firmware.submitted.size() < 3) firmware.event.wait_for(l, std::chrono::milliseconds(5));
+    }
+    firmware.change([] { firmware.ready = {3}; });
+    for (bool taken = false; !taken; std::this_thread::sleep_for(std::chrono::milliseconds(5))) { std::lock_guard<std::mutex> l(firmware.lock); taken = firmware.ready.empty(); }
+    g.decode(4);
+    firmware.change([] { firmware.ready = {1, 2, 4}; });
+    unsigned asked = 0;
+    while (g.completed.size() < 4) {
+      g.wait([&] { return !g.requests.empty(); });
+      Header h;
+      { std::lock_guard<std::mutex> l(g.lock); assert(header(g.requests.front().data(), uint32_t(g.requests.front().size()), h)); }
+      if (h.type == cc("Dbuf")) g.name(100 + ++asked, true);
+      else g.answer();
+    }
+    for (int64_t f = 1; f <= 4; ++f) assert(!g.completed[f].first && bool(g.completed[f].second & 2) == (f % 2 == 1));
+    g.sendInvalidate();
+    assert(g.invalidateAnswer() == 0);
+  }
+  firmware.pictures = false;
+  firmware.buffers = sm8750video::stream::Raws;
+  firmware.empty = nullptr;
+}
+
 // Three frames in the firmware and a Dbuf the guest has not answered.
 void framesInFirmware()
 {
@@ -436,7 +524,7 @@ OSObject *rootLookupSurface(OSObject *, uint32_t id, task_t)
   std::lock_guard<std::mutex> l(surfaces.lock);
   return id && id == surfaces.known && std::this_thread::get_id() == surfaces.caller ? new Surface() : nullptr;
 }
-IOMemoryDescriptor *surfaceMemory(const OSObject *) { static IOMemoryDescriptor memory; memory.len = 1u << 20; return &memory; }
+IOMemoryDescriptor *surfaceMemory(const OSObject *) { static uint8_t bytes[1u << 20]; static IOMemoryDescriptor memory; memory.addr = bytes; memory.len = sizeof bytes; return &memory; }
 uint64_t surfaceAllocOffset(const OSObject *) { return 0; }
 uint64_t surfaceAllocSize(const OSObject *) { return kStride * kLines * 3 / 2; }
 uint32_t surfacePixelFormat(const OSObject *) { return cc("420v"); }
@@ -452,8 +540,8 @@ IOReturn deviceUnlockSurface(OSObject *, uint32_t) { return kIOReturnSuccess; }
 
 extern "C" {
 int arm_aperture_contains_pa(unsigned long long) { return 0; }
-boolean_t pmap_valid_address(uint64_t) { return 0; }
-vm_offset_t phystokv_range(uint64_t, vm_size_t *) { return 0; }
+boolean_t pmap_valid_address(uint64_t) { return 1; }
+vm_offset_t phystokv_range(uint64_t pa, vm_size_t *) { return vm_offset_t(pa); }
 unsigned baldur_video_vtenc_inventory(Plist *, int *, unsigned) { return 0; }
 int baldur_video_vtenc_message(void **, const sm8750video::vtenc::HostCallbacks *, const uint8_t *, uint32_t, const uint32_t *,
                               unsigned) { return -1; }
@@ -486,7 +574,8 @@ int baldur_video_native_poll(uint32_t, sm8750video::native::Frame *frame)
   std::lock_guard<std::mutex> l(firmware.lock);
   if (firmware.error) return firmware.error;
   if (frame->hasFrame() || firmware.ready.empty() || firmware.submitted.empty()) return 1;
-  if (firmware.pictures) {
+  if (std::find(firmware.submitted.begin(), firmware.submitted.end(), firmware.ready.front()) == firmware.submitted.end()) return 1;
+  if (firmware.pictures && !(firmware.nowhere && firmware.nowhere(firmware.ready.front()))) {
     if (firmware.room.empty()) return 1;
     static uint8_t picture[kWidth * kHeight * 2];
     static IOMemoryDescriptor memory;
@@ -494,6 +583,7 @@ int baldur_video_native_poll(uint32_t, sm8750video::native::Frame *frame)
     frame->zeroCopySlot = firmware.room.front().slot;
     if (frame->zeroCopySlot < 0) memory.len = sizeof picture, frame->cpu = picture, frame->memory = &memory;
     frame->length = sizeof picture;
+    frame->noOutput = firmware.empty && firmware.empty(firmware.ready.front());
     firmware.room.erase(firmware.room.begin());
   } else frame->noOutput = true;
   frame->token = firmware.ready.front();
@@ -501,9 +591,10 @@ int baldur_video_native_poll(uint32_t, sm8750video::native::Frame *frame)
   return 0;
 }
 int baldur_video_native_frame_release(uint32_t, sm8750video::native::Frame *frame) { *frame = {}; return 0; }
-int baldur_video_native_frame_release_ext(uint32_t, sm8750video::native::Frame *frame, uint32_t, int, bool)
+int baldur_video_native_frame_release_ext(uint32_t, sm8750video::native::Frame *frame, uint32_t, int slot, bool requeue)
 {
-  if (firmware.pictures) { std::lock_guard<std::mutex> l(firmware.lock); firmware.used[frame->index] = false; }
+  const uint32_t index = frame->index;
+  if (firmware.pictures && index != ~0u) firmware.change([=] { if (requeue) firmware.room.push_back({index, slot}); else firmware.used[index] = false; });
   *frame = {};
   return 0;
 }
@@ -522,7 +613,7 @@ int baldur_video_native_raw_free_index(uint32_t)
 {
   std::lock_guard<std::mutex> l(firmware.lock);
   if (!firmware.pictures) return firmware.raws;
-  for (unsigned i = 0; i < sm8750video::stream::Raws; ++i) if (!firmware.used[i]) return int(i);
+  for (unsigned i = 0; i < firmware.buffers; ++i) if (!firmware.used[i]) return int(i);
   return -1;
 }
 int baldur_video_native_raw_requeue(uint32_t, uint32_t index, uint32_t, int slot)
@@ -562,6 +653,8 @@ int main()
   namedSurfaces(true);
   namedSurfaces(false);
   for (unsigned which : {1u, 2u, 7u, 12u}) { onePictureWithoutSurface(which, true); onePictureWithoutSurface(which, false); }
+  for (const auto &n : {std::array<unsigned, 3>{2, 0, 0}, {5, 0, 0}, {0, 2, 0}, {0, 3, 0}, {0, 0, 2}, {0, 0, 5}, {3, 5, 7}}) framesWithoutPicture(n[0], n[1], n[2]);
+  hiddenFrameBeforeItsTurn();
   framesInFirmware();
   completionInFlight();
   heldAdmission(false);

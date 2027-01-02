@@ -105,6 +105,7 @@ struct Endpoint {
 };
 bool pcieMap();                              // registers that are always reachable (GCC, TLMM, TCSR); nothing else is touched
 void pcieLook();                             // level 1: their values
+void pcieAside();                            // the controller beside the link no longer keeps the chip awake (LinkOff.h)
 bool pciePowerUp();                          // rails, chip enable, power domains, clocks
 bool pcieLinkUp(Endpoint &endpoint);         // PHY, link, identification, BAR 0
 void pcieBusMaster();                        // the endpoint may reach memory from now on

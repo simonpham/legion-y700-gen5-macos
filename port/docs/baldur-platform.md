@@ -16,10 +16,24 @@ confirmed one by one. The software ACM has not been tried. The rest of this page
 | `baldur-syscfg` | logs only | publishes `AppleDiagnosticDataAccessReadOnly` |
 | `baldur-thermal` | logs only | `mTPL` for thermalmonitord, `Thermal_Level_Warning` for powerd |
 | `baldur-hang` | reads what a hang leads to (only by its own word) | a hang restarts the tablet, see "After a hang" |
+| `baldur-hyplog` | the hypervisor's own log in ours (only by its own word): its last lines at the start, then what is new after the SOCCP reports a crash, ten times a second for ten seconds | the same, and once a second all the time (tests) |
 | `baldur-bell` | the sound processor and the battery's chip ring a doorbell, see "The doorbell" | the same |
 
 Extra: `baldur-poweroff-wait=<s>` (limit of the file system stage, default 120; 0: no limit is enforced in any stage). Upstream's `icesyscfg=0`,
 `icethermal=0` and `icethermal_iopm=0` still switch those parts off. `acm=1..3`: see below, **not to be set today**.
+
+**The connectors before a restart (`baldur-leave-ports=1`, live `debug.baldur_leave_ports=1`; off by default, written on 2 January 2027, not run on a tablet
+yet).** A restart resets the processor's chip, not the chips around it. MiaM1ku's port had a tablet of this model whose bottom connector was dead in Android after a
+restart from macOS with a dock in it, and only switching the tablet fully off (shipping mode, then a charger) brought it back; giving the connector back before the
+restart cured it there (its issue 91). With the switch on, this port does the same while the drivers still work (`givePortsBack` in `BaldurPowerOff.cpp`, 4 s at most):
+the monitor driver takes its link, the side wires' switch and the PHY down (`baldur_dp_leave`), the USB driver stops the controller and puts the switch of the USB 2
+lines back as found (`baldur_usb_leave`), both by the way they take before a sleep. The line in the log is `connectors: the monitor's wires given back, USB given
+back, after N ms`. With `baldur-typec=1` the power firmware is also told to send no more notices about the connectors, whatever this switch says. A restart after
+a crash gives nothing back.
+
+**The hypervisor's log (`baldur-hyplog`, `SecureLog.h`).** Gunyah notes what it refuses and what fails below the system. Android shows the same memory as
+`/proc/tzdbg/hyp_log`; after a restart it begins anew, so it says something about a stop only while the stop happens. Its place and size stand in two words
+of the shared memory at 0x14680b30 and are believed only if they point into the hypervisor's reserved memory. It is only read.
 
 **What the log of a panic holds.** The kernel's messages, the panic's own text, and since 2026-12-28 two things more:
 
@@ -57,12 +71,15 @@ to the old handler unchanged.
   there) a panic restarts right after the log is written, without XNU's debugger in between. The hold begins at XNU's first call into the platform, before `panic(cpu …)` and
   the backtrace are printed.
 
-## After a hang (`baldur-hang=2`, not run on the tablet yet)
+## After a hang (`baldur-hang=2`, in everyday use)
 
 On 28 December 2026 the tablet hung twice, and both times it ended black in Qualcomm's crash-dump mode (USB 05c6:900E), which only a long press of the power
 key leaves. Whether the chip restarts or waits there is a setting: bits 4 and 5 of the word at `0x1fd9000` (live device tree: `qcom,dload-mode`; our UEFI's
 `DloadCookieAddr`, value `0x10`, the dump of the whole memory). Linux clears them at every start and switches the watchdog's debug stop off as well; its commit
 79cb2cb8d89b says that it takes both. This port did neither.
+
+**With the word every crash of a tablet awake has come back by itself, 14 of 14 by the time it was counted** (28 December): a panic within a minute, a bus that stands still after
+two to three. It does not help a deep sleep that never ends.
 
 `HangRestart.h` does the same by the same calls to the secure world, as the first step of the early start, before any driver. It never touches the word
 directly. `debug.baldur_hang` tells the result: 3 is a restart. After one the tablet starts Android, because slot a's only try is used up.
@@ -85,10 +102,15 @@ from 34.5, 0.5 A from 41 C. `=1` only reads and logs what the SOCCP allows, `=0`
 first step; switched off, or before macOS goes, it sets that first step again. Taken over from the author's branch (2026-12-26) with the sysctl and the way back added. Host
 tests pass; it has not run on a tablet yet. Not known: whether the firmware takes up charging again by itself after a time at 0.5 A.
 
-An empty battery (`BaldurEmpty.h`): a Mac falls asleep then, which this tablet cannot, so the supply just broke off. With `baldur-empty=2` (sysctl `debug.baldur_empty`)
-the tablet shuts down in order when the firmware has said for a minute "1 % or less, no charger": the programs are ended, the disks unmounted. `=1`, the default until it
-has been tried on the tablet, only logs it. To try it: unplug, then `sysctl debug.baldur_empty_at=100 debug.baldur_empty=2`. The driver also sets `AtCriticalLevel` at 2 %;
-what macOS makes of that is not known.
+An empty battery (`BaldurEmpty.h`): a Mac writes its memory to the disk then and goes off, which this tablet cannot, so the supply just broke off. With `baldur-empty=2`
+(sysctl `debug.baldur_empty`) the tablet shuts down in order when the firmware has said for a minute "1 % or less, no charger": the programs are ended, the disks unmounted.
+`=1`, the default until it has been tried on the tablet, only logs it. To try it: unplug, then `sysctl debug.baldur_empty_at=100 debug.baldur_empty=2`. The driver also sets
+`AtCriticalLevel` at 2 %; what macOS makes of that is not known.
+
+A closed tablet sleeps half an hour at a time and is awake for two seconds in between, and the clock of its drivers stands still while it sleeps. So the sleep driver tells
+the battery's thread after each sleep (`baldur_battery_slept()`), which then reads everything anew, and asks it before the next one (`baldur_platform_stays()`): once the
+battery was read as empty no sleep begins until the minute is over, nor while macOS is going down. Before 2 January 2027 the battery was read two or three times in a whole
+night, the minute never ended, and after waking the charge was up to 20 s old.
 
 Not covered: charging
 follows macOS's own Battery > Charge Limit setting through the SMC key CHLS (`baldur-charge=2`), and `baldur-charge-limit=<percent>` (55..100, or the
@@ -127,7 +149,14 @@ in test 45). For that `tune.sh` once sets loginwindow's preference `PowerButtonS
 and an earlier release asks for sleep. `baldur-power-report=<ms>` (420 to 3000) sets how long macOS sees a press at least. Sleep stays impossible (`sleep-disabled = 1`, no
 wake source). The PMIC's own long-press reset is not touched.
 
-## The doorbell (`baldur-bell=1`, not run on the tablet yet)
+**Power and volume down together, let go within 0.9 s: a picture of the screen** (`baldur-key-picture=1`, `debug.baldur_key_picture`, off by default; in Y700.app:
+"Try Out"). `KeyPair.h` stands between the debounced keys and `PowerKey.h`: together means within 150 ms of each other, Android's number, so volume down
+alone acts that much later, or when it is let go. Both held on stay what they were: macOS's window, and after that the chip's own restart. In the dark the keys
+keep their own work. The driver only counts (`BaldurPictures` at the backlight's service, and a message to whoever listens there); the on-screen keyboard
+(`osk/baldur-osk.m`) types Shift, Command and 3, so the shortcut, the folder and the sound stay the ones of System Settings. Not on the lock screen. Without a
+finger, as root: `sudo /Applications/Y700.app/Contents/MacOS/Y700 --tell BaldurPictureKeys 300` (any other program is refused: a picture shows what others have on the screen). The idea is yzddmr6's (onepluspad-2pro-macos 99d2b9a). Tests: `BaldurPlatform/key_pair`.
+
+## The doorbell (`baldur-bell=1`, on)
 
 The chip's processors talk through shared memory and ring each other when they have put something there (the maker's name is IPCC, `qcom,ipcc@1106000`, one
 interrupt, line 278, for all of them). Our drivers rang, but nobody listened: the sound thread looked 481 times a second while a stream ran, the battery's
@@ -221,6 +250,10 @@ Screen) and stops drawing. A cover with a magnet does the same. `BaldurScreen.cp
   goes dark; macOS does not lock, and a touch brings everything back at once. Five minutes later macOS's display sleeps as well, as with the lid closed. Until
   29 December that second step was missing, and the tablet drew for nobody at 770 mW all night. A film, a call or a monitor keeps macOS's display on. Off in the
   same menu, "5 min Later Rest Like a Closed Lid". Test: `BaldurDesktop/idle_rest`.
+- **And sleep, if the owner wants it** (2 January 2027, not run on a tablet yet): "30 min Later Sleep, on Battery" in the same menu, off until chosen. Half an hour after
+  the panel went dark Y700.app says so (`BaldurLeft`), the tablet closes as by its power key (`baldur_screen_left`), and the sleep of a closed tablet follows
+  (baldur-sleep.md). Only the power key wakes it then, no touch; that is why nobody gets it unasked. On the cable, with a monitor, or while a program keeps macOS
+  awake (a download, a film, `caffeinate`; `pmset -g assertions` names it) it stays as it is, and the app's log says why. A touch that comes first wins.
 - **Why 2:** dark by the key alone, macOS goes on drawing at 120 pictures a second behind a dark panel. Measured on 29 December, quiet: 607 wake-ups a second
   (WindowServer 206), 610 mW. With macOS's own display sleep: 163 (WindowServer none), 472 mW.
 - **No sleep by it.** The same message can put the system to sleep. Before every closing the root domain hears `kIOPMDisableClamshell`; afterwards

@@ -22,6 +22,16 @@ constexpr const char *kAskCx = "{class: misc_debug, res: cx_vote}", *kAskMemory 
 // A look a second, written out after five. cxpc: what keeps CX on; rbsc: what keeps the whole chip (its crystal) up.
 constexpr const char *kWatchCx = "{class: lpm_mon, type: cxpc, dur: 1000, flush: 5, ts_adj: 1}", *kWatchChip = "{class: lpm_mon, type: rbsc, dur: 1000, flush: 5, ts_adj: 1}",
                      *kWatchOff = "{class: lpm_mon, type: cxpc, dur: 1000, flush: 1, log_once: 1}";
+// Two steps of its deep sleep can be left out (read in this tablet's own aop_a, 1 January 2027): with cx_mol it asks itself for the main supply's lowest working level, so that it does not go off;
+// with aoss_slp it does not sleep itself. They stand until they are taken back or the tablet restarts. ddr_mol is taken too, but there it only sets a flag that nothing reads.
+struct Leave {const char *what, *text;};
+constexpr Leave kLeave[] = {{"cx stays", "{class: cx_mol, res: cx, val: mol}"}, {"cx goes", "{class: cx_mol, res: cx, val: off}"},
+    {"aop stays", "{class: aoss_slp, res: sleep, val: disable}"}, {"aop goes", "{class: aoss_slp, res: sleep, val: enable}"}};
+inline const char *leave(const char *what)                               // nullptr: no such step
+{
+    for (const Leave &l : kLeave) if (!strncmp(what, l.what, strlen(l.what))) return l.text;
+    return nullptr;
+}
 
 constexpr unsigned kVoters = 28, kInside = 14;
 constexpr const char *kVoter[kVoters] = {"TZ", "L3", "WE", "HYP", "SECPROC", "AUDIO", "AUDIO-CESTA", "AOP", "DEBUG", "GPU", "DISPLAY", "DISPLAY-CESTA", "COMPUTE", "TME-HW",

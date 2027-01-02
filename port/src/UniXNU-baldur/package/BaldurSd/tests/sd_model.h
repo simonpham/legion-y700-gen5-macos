@@ -245,6 +245,7 @@ struct Machine {
     {
         smmu[0x20 / 4] = 0x60;
         smmu[0x24 / 4] = 6u << 28 | 64;
+        smmu[0x28 / 4] = 0x5211;                        // 36 bits out, as the tablet's log says
         for (unsigned i = 0; i < 20; ++i) {
             smmu[(0x800 + 4 * i) / 4] = 1u << 31 | 0x800 + i;
             smmu[(0xc00 + 4 * i) / 4] = i & 7;
@@ -952,6 +953,7 @@ struct Machine {
             if (at < 0x2000 && smmuRefuses) return;
             if (at >= 0x800 && at < 0xc00 && smmu[at / 4] >> 31 && (smmu[at / 4] & 0x7fff) != 0x540) die("somebody else's stream");
             if (at >= 0x80000 && ((at - 0x80000) / 0x1000) < 8) die("somebody else's bank");
+            if (at >= 0x80000 && (at & 0xfff) == 0x10 && v != (1u | 7u << 15)) die("a width the SMMU does not have: %x", v);
             if (at >= 0x80000 && (at & 0xfff) == 0x58) {
                 smmu[at / 4] &= ~v;
                 return;

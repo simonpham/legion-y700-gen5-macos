@@ -23,7 +23,7 @@ mu-silicium|src/Mu-Silicium|https://github.com/Project-Silicium/Mu-Silicium.git|
 shengufs|src/ShengUfs|https://github.com/UniXNU/ShengUfs.git|31f953f472bc6c06a0483585583283a7fb3ff2ce|storage driver
 ath12k|work/drivers/wifi/Ath12kWifi|https://github.com/UniXNU/Ath12kWifi.git|1846d2db2bc0adba9ce5a3de7283a958544ef94c|Wi-Fi driver core
 ionetworking|work/drivers/wifi/IONetworkingFamily-188|https://github.com/apple-oss-distributions/IONetworkingFamily.git|bb910e2b458939f6b1f53c0fa6907f258b431ea4|headers for the network interface
-metal|ref/mzakamin-hub_iceland-gpu-userland|https://github.com/mzakamin-hub/iceland-gpu-userland.git|9a11129dc5baef7d607f2d6d1e11ef2c34dcd530|Metal plug-in (tools/build-nm-bundle.sh)
+metal|ref/mzakamin-hub_iceland-gpu-userland|https://github.com/mzakamin-hub/iceland-gpu-userland.git|562ebd1550e299731605a2330e1f275c9fcf993a|Metal plug-in (tools/build-nm-bundle.sh)
 camera|ref/joonhoekim_tb323fu-linux|https://github.com/joonhoekim/tb323fu-linux.git|26d6c9172850e6606d3244f5f6ea3ac8faa09ca1|camera sensor register tables
 log|src/UniXNU-sheng|https://github.com/UniXNU/UniXNU-sheng.git|358df514adf25918951b6391954964776d215315|log decoder (tools/pull-log.sh)
 '
@@ -119,6 +119,24 @@ put() {
   did "$name"
 }
 
+# put_all REPOSITORY PATCH...: a later patch may change what an earlier one brought. So the first N are in when they can be taken back one after the other,
+# the last one first; that is tried on a copy of the files they touch.
+put_all() {
+  local repository=$1 n=$(($# - 1)) k i copy file; shift
+  for ((k = n; k > 0; k--)); do
+    copy=$(mktemp -d)
+    sed -n 's|^[-+]\{3\} [ab]/\([^[:space:]]*\).*|\1|p' "${@:1:k}" | sort -u | while read -r file; do
+      if [ -L "$repository/$file" ] || [ -f "$repository/$file" ]; then mkdir -p "$copy/$(dirname "$file")"; cp -P "$repository/$file" "$copy/$file"; fi
+    done
+    for ((i = k; i > 0; i--)); do (cd "$copy" && GIT_CEILING_DIRECTORIES=$(dirname "$copy") git apply --reverse "${!i}" 2>/dev/null) || break; done
+    rm -rf "$copy"
+    [ $i -gt 0 ] || break
+  done
+  for ((i = 1; i <= n; i++)); do
+    if [ $i -le $k ]; then ok "${!i#$ROOT/} is applied"; else put "$repository" "${!i}" || true; fi
+  done
+}
+
 # same SOURCE TARGET: TARGET is a copy of SOURCE.
 same() {
   local name=${2#$ROOT/}
@@ -147,7 +165,7 @@ if want unixnu && get unixnu; then
   for path in $(git -C "$U" config -f .gitmodules --get-regexp '^submodule\..*\.path$' | cut -d' ' -f2); do
     submodule "$U" "$path" "${REF:+$REF/src/UniXNU}" || true
   done
-  for file in "$BOARD"/patches/unixnu/*.patch; do put "$U" "$file" || true; done
+  put_all "$U" "$BOARD"/patches/unixnu/*.patch
 fi
 
 if want mu-silicium && get mu-silicium; then
@@ -255,10 +273,10 @@ hwinfo/vb_dtb_12.dtb|tools/pull-firmware.sh
 local/gpu-fw/gen80200_sqe.fw|tools/pull-firmware.sh
 local/wifi-fw/amss20.bin|tools/pull-firmware.sh
 local/unique_chip_id|a number of your own
-src/ShengUfs/PinnedExtentsTable.h|where the macOS file lies on YOUR tablet
-src/UniXNU/out/ipsw/26C5035r/kernelcache.decompressed|unixnu ipsw fetch
-work/seed/data-seed.img|scripts/make-macos-data-seed.py of UniXNU
-work/nm/out/NMAdrenoMetal.bundle|tools/build-nm-bundle.sh
+$(source "$ROOT/tools/macos-build.sh"; echo "$MACOS_DISK")/extents.txt|where the macOS file lies on YOUR tablet
+$(source "$ROOT/tools/macos-build.sh"; echo "src/UniXNU/out/ipsw/$MACOS_BUILD")/kernelcache.decompressed|unixnu ipsw fetch
+$(source "$ROOT/tools/macos-build.sh"; echo "$MACOS_DISK")/data-seed.img|scripts/make-macos-data-seed.py of UniXNU
+work/nm213/out/NMAdrenoMetal.bundle|tools/build-nm-bundle.sh
 LIST
 fi
 if [ $BAD = 0 ]; then say "sources complete"; else say "$BAD thing(s) missing or different"; exit 1; fi

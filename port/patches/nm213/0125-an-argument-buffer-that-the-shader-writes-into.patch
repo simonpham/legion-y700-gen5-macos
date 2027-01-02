@@ -1,0 +1,33 @@
+An argument buffer that the shader writes into
+
+A struct in a device buffer that holds pointers or textures beside its own numbers is an argument buffer, and ours could only be read: a program that counts in
+one, keeps a result there or fills in the next one was refused (store to read-only or untracked pointer origin, atomic RMW on non-device pointer). Now it is
+bound like any other device buffer, unless the compiler promises that the function only reads it: that one keeps the faster way of the constants.
+
+tools/argwrite: 16 cases, on the tablet and on an M1 Pro. 11 more of VFX's shaders are no longer refused. Found while reading NativeMetal's new commits.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -2951,14 +2951,18 @@
+ 
+             const uint32_t vid = fn.arg_value_ids[arg.arg_index];
+             const uint32_t tid = fn.arg_type_ids[arg.arg_index];
++            const AirArgPromise promise = arg.arg_index < fn.arg_promises.size() ? fn.arg_promises[arg.arg_index] : AirArgPromise{};
++            // An argument buffer that the program writes into is a buffer like any other: the addresses and the numbers of pictures in it are read the same way from
++            // either. One that it only reads, as the compiler promises then, keeps the faster way of the constants.
++            if (arg.kind == AirArgKind::ArgumentBuffer && opts_.tier2_argbuf && opts_.bindless && arg.address_space == 1u &&
++                (arg.access & NM_AIR_ACCESS_WRITE) && !promise.read_only) {
++                arg.kind = AirArgKind::Buffer;
++            }
+             AirVal av;
+             if (!bind_single_entry_arg(arg, tid, explicit_frag_vars, next_frag_var, next_vert_attr, av)) {
+                 return false;
+             }
+-            if (av.is_ptr && av.ptr.kind == PtrKind::DeviceBuffer && arg.arg_index < fn.arg_promises.size()) {
+-                const AirArgPromise &p = fn.arg_promises[arg.arg_index];
+-                av.ptr.only_read = p.no_alias && p.read_only;
+-            }
++            if (av.is_ptr && av.ptr.kind == PtrKind::DeviceBuffer) av.ptr.only_read = promise.no_alias && promise.read_only;
+             vals[vid] = std::move(av);
+         }
+         return true;

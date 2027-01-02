@@ -5,7 +5,7 @@
 # modem_b.img and adsp/. What is missing is skipped and said so. KEEP=DIR keeps the test programs in DIR.
 # The copies, with the tablet in Android (this only reads): adb exec-out 'su -c "cat /dev/block/by-name/modem_a"' > modem_a.img, the same
 # for modem_b, and adb exec-out 'su -c "head -c 65536 /dev/block/sde"' > gpt-lun4.bin. adsp/ holds adsp.* and adsp_dtb.* of /vendor/firmware_mnt/image.
-set -eu
+set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); package=$(dirname "$here")
 packages=${PACKAGES:-$package/..}; qcom=$packages/BaldurQcom; lab=$packages/../../..       # PACKAGES: for a copy of this package elsewhere
 private=${1:-$lab/local/audio-fw}

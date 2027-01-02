@@ -50,13 +50,13 @@ def main():
 
         comparisons = 0
         for forward in (False, True):
-            for align in (0, 1, 3, 5, 32):
+            for align in (0, 1, 3, 5, 32, 33):
                 for volatile in (0, 1):
                     kwargs = dict(forward=forward, align=align, volatile=volatile)
                     old = sample(True, "old", **kwargs)
                     new = sample(False, "new", **kwargs)
                     normal = read(new)
-                    amount = (1 << (align - 1)) if align else 0
+                    amount = min(1 << (align - 1), 1 << 30) if align else 0    # NIR says no more than 1 GiB; 33 is a store to nowhere
                     store = f"store align {amount} volatile {volatile} uses 3:2:L0 "
                     store += "15:1:L2" if forward else "3:1:L1"
                     check(normal.count(store) == 1, f"wrong operands or attributes for {kwargs}")
@@ -85,7 +85,7 @@ def main():
         if not args.before:
             read(sample(True, "short", omit_flag=True), "INST_STORE_OLD expects")
             for old in (False, True):
-                for value in (33, (1 << 32) + 1):
+                for value in (34, (1 << 32) + 1):
                     read(sample(old, "alignment", align=value), "alignment is not representable")
         print("debug record dispatch and rejection checks passed")
         if not args.apple:

@@ -29,8 +29,9 @@ void baldur_lid_tell(bool closed) __attribute__((weak_import));         // Baldu
 }
 
 namespace {
-constexpr uint32_t kMacDark = 1u << 0, kKeyDark = 1u << 1, kIdleDark = 1u << 2, kCoverDark = 1u << 3;
-constexpr uint32_t kByHand = kKeyDark | kCoverDark;                     // somebody closed the tablet; not a display sleep
+constexpr uint32_t kMacDark = 1u << 0, kKeyDark = 1u << 1, kIdleDark = 1u << 2, kCoverDark = 1u << 3, kLeftDark = 1u << 4;
+// Closed, not a display sleep: by somebody, or by itself after nobody was there for long (baldur_screen_left). Only the key or the cover opens it.
+constexpr uint32_t kByHand = kKeyDark | kCoverDark | kLeftDark;
 enum Cover : uint32_t {NoCover, CoverUnknown, CoverOff, CoverOn};       // NoCover: the switch is off, nobody asks for the sensor
 volatile uint32_t gCover;
 volatile uint32_t gDark, gWake, gAsks;
@@ -112,7 +113,7 @@ void change(uint32_t set, uint32_t clear, const char *who)
 
 bool baldur_backlight_power(bool on)
 {
-    if (on) change(0, lidsDoing() ? kMacDark : kMacDark | kKeyDark | kIdleDark, "macOS");
+    if (on) change(0, lidsDoing() ? kMacDark : kMacDark | kKeyDark | kLeftDark | kIdleDark, "macOS");
     else change(kMacDark, 0, "macOS");
     return true;
 }
@@ -133,7 +134,7 @@ bool baldur_screen_lit(void) {return !__atomic_load_n(&gDark, __ATOMIC_ACQUIRE);
 const char *baldur_screen_state(void)
 {
     const uint32_t dark = __atomic_load_n(&gDark, __ATOMIC_ACQUIRE);
-    return !dark ? "lit" : dark & kCoverDark ? "dark by the cover" : dark & kKeyDark ? "dark by the power key" : dark & kMacDark ? "dark by macOS" : "dark, nobody was there";
+    return !dark ? "lit" : dark & kCoverDark ? "dark by the cover" : dark & kKeyDark ? "dark by the power key" : dark & kLeftDark ? "closed by itself, nobody was there" : dark & kMacDark ? "dark by macOS" : "dark, nobody was there";
 }
 
 // Nobody has been there for a while, or macOS turned its displays off. The power key alone says nothing about a monitor: work goes on there.
@@ -162,7 +163,7 @@ bool baldur_screen_touch(void)
     const uint32_t dark = __atomic_load_n(&gDark, __ATOMIC_ACQUIRE);
     if (dark & kByHand) return false;
     if (dark) __atomic_store_n(&gWake, 1u, __ATOMIC_RELEASE);                // also so that macOS counts it as somebody being there
-    if (dark & kIdleDark) change(0, kIdleDark, "a touch");
+    if (dark & kIdleDark) change(0, kIdleDark | kLeftDark, "a touch");   // kLeftDark: it may close in this very moment
     return !dark;
 }
 
@@ -217,5 +218,15 @@ void baldur_screen_cover(bool near)
 extern "C" void baldur_screen_idle(bool dark)
 {
     if (dark) change(kIdleDark, 0, "Y700.app: nobody there");
-    else change(0, kIdleDark, "Y700.app");
+    else change(0, kIdleDark | kLeftDark, "Y700.app");                  // a keyboard or a mouse: somebody is there
+}
+
+// Still nobody, for so long that the tablet closes as by its key, and then sleeps like a closed one (package/BaldurIdle). False: somebody came meanwhile.
+extern "C" bool baldur_screen_left(void)
+{
+    uint32_t dark = __atomic_load_n(&gDark, __ATOMIC_ACQUIRE);
+    do if (!(dark & kIdleDark)) return false;
+    while (!__atomic_compare_exchange_n(&gDark, &dark, dark | kLeftDark, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    lid();                                                              // dark it is already
+    return true;
 }

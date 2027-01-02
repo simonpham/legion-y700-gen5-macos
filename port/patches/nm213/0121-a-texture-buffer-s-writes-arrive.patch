@@ -1,0 +1,30 @@
+A texture buffer's writes arrive
+
+What a shader wrote into a texture_buffer<...> was lost, in every format and length: nothing arrived. After the color of such a write comes the access (2 write,
+3 read_write), where a texture's write has its level. 0100 took it for a level, asked for a description of the picture from level 2 on, and the driver, which
+knows that there is none, bound nothing.
+
+tools/texbuffer writes and reads ten formats in six lengths, over a buffer and with memory of their own: 80 of 80 wrong before, 0 now. tools/shaderfarm/test.sh,
+"texels", fails without this patch.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5224,6 +5224,7 @@
+             //   cube      : (tex, coord_2d, face, color[, lod])
+             //   cube_array: (tex, coord_2d, face, array_idx, color[, lod])
+             //   2d_ms     : (tex, coord[, array_idx], color, sample_idx)
++            //   buffer    : (tex, coord, color, access)
+             const bool is_ms_write = (dim == GLSL_SAMPLER_DIM_MS) || contains(name, "2d_ms");
+             const bool is_cube_write = (dim == GLSL_SAMPLER_DIM_CUBE);
+             nir_def *coord = args[1].ssa;
+@@ -5270,7 +5271,9 @@
+                 coord = resize_vec(as_u32(coord), 4);
+                 color_arg_idx = 2u;
+                 color = args[2].ssa;
+-                if (args.size() >= 4 && args[3].ssa) {
++                // A texture buffer has no levels: what comes after the color is the access (2 write, 3 read_write). Taken for a level it named one that is not
++                // there, and the driver bound nothing.
++                if (args.size() >= 4 && args[3].ssa && dim != GLSL_SAMPLER_DIM_BUF) {
+                     if (is_ms_write) sample_idx = as_u32(args[3].ssa);
+                     else lod = as_u32(args[3].ssa);
+                 }

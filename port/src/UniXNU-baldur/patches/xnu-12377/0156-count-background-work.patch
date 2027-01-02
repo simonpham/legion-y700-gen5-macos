@@ -1,0 +1,74 @@
+Subject: [PATCH] baldur: how long each core does nothing but background work
+
+Every clock driver of ours sees only how busy a core is. One thread of Spotlight's index then takes its whole cluster to 3.6 GHz, where a
+Mac runs the same work on its small cores at a low clock. The scheduler knows the difference at every change of threads, in one
+place: processor_state_update_from_thread and processor_state_update_idle, both on the core itself. Counted there: a load and a compare at
+each change, the clock only when background work begins or ends. Read by BaldurCpuFreq.cpp (debug.baldur_cpu_background).
+
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index 3e35085..5612ce7 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -636,10 +636,54 @@ processor_state_update_running_cluster_shared_rsrc(processor_t processor, thread
+ 
+ #endif /* CONFIG_SCHED_EDGE */
+ 
++/*
++ * How long each core has done nothing but background work (DARWIN_BG: Spotlight's index, backups, the analysis of photos). Nobody waits
++ * for it, so the board's clock driver does not raise the clock for it. Each core writes its own line, at every change and only then; a
++ * reader on another core may miss the change that is just being written, once.
++ */
++static struct {
++	uint64_t since;                 /* 0: the core does something else, or nothing */
++	uint64_t total;
++} __attribute__((aligned(128))) baldur_background[MAX_CPUS];
++
++static inline void
++baldur_background_mark(processor_t processor, bool background)
++{
++	const int cpu = processor->cpu_id;
++	const uint64_t since = os_atomic_load(&baldur_background[cpu].since, relaxed);
++
++	if (background == (since != 0)) {
++		return;
++	}
++	const uint64_t now = mach_absolute_time();
++	if (background) {
++		os_atomic_store(&baldur_background[cpu].since, now ? now : 1, release);
++	} else {
++		os_atomic_store(&baldur_background[cpu].since, 0, relaxed);
++		os_atomic_store(&baldur_background[cpu].total, os_atomic_load(&baldur_background[cpu].total, relaxed) + (now - since), release);
++	}
++}
++
++/* In mach_absolute_time() units, with the time they were read at. */
++extern void baldur_background_times(uint64_t *times, unsigned int count, uint64_t *now);
++void
++baldur_background_times(uint64_t *times, unsigned int count, uint64_t *now)
++{
++	const uint64_t at = mach_absolute_time();
++
++	*now = at;
++	for (unsigned int cpu = 0; cpu < count && cpu < MAX_CPUS; cpu++) {
++		const uint64_t total = os_atomic_load(&baldur_background[cpu].total, acquire);
++		const uint64_t since = os_atomic_load(&baldur_background[cpu].since, acquire);
++		times[cpu] = total + (since && at > since ? at - since : 0);
++	}
++}
++
+ /* Must be called with processor as current_processor() */
+ void
+ processor_state_update_idle(processor_t processor)
+ {
++	baldur_background_mark(processor, false);
+ 	processor->current_pri = IDLEPRI;
+ 	processor->current_sfi_class = SFI_CLASS_KERNEL;
+ 	processor->current_recommended_pset_type = MAX_PSET_TYPES;
+@@ -669,6 +713,7 @@ processor_state_update_from_thread(processor_t processor, thread_t thread,
+     bool pset_lock_held, bool thread_is_new)
+ {
+ 	assert3p(processor, ==, current_processor());
++	baldur_background_mark(processor, !(thread->state & TH_IDLE) && thread->th_sched_bucket == TH_BUCKET_SHARE_BG);
+ 	processor->current_pri = thread->sched_pri;
+ 	processor->current_sfi_class = thread->sfi_class;
+ 	processor->current_recommended_pset_type = recommended_pset_type(thread);

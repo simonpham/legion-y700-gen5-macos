@@ -17,6 +17,7 @@ from baldur_archive_util import (  # noqa: E402
     coalesce_weak_for_fixup_chains,
     load_compile_record,
     load_helper,
+    macos_build,
     pack_archive_and_invalidate,
     resolve_context,
     surface_calls,
@@ -56,7 +57,8 @@ def firmware_source(device: Path, output: Path) -> Path:
 
 
 def main() -> None:
-    device, tree, framework, _lock = resolve_context()
+    device, tree, framework = resolve_context()
+    macos = macos_build()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
     source, output = device / "package/BaldurVideo", tree / "build/baldur-video"
     output.mkdir(parents=True, exist_ok=True)
@@ -79,7 +81,7 @@ def main() -> None:
         need(result.returncode == 0, f"{path.name} compile failed:\n{result.stdout[-8000:]}")
         target.check_object(obj.read_bytes(), path.name)
         objects.append(obj)
-    objects += surface_calls(c["arguments"], framework, output, objects)
+    objects += surface_calls(c["arguments"], macos, output, objects)
     coalesce_weak_for_fixup_chains(tree, output, objects, "baldur-video")
     pack_archive_and_invalidate(tree, output / "libBaldurVideo.a", objects, "video")
 

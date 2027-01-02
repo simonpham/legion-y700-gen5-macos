@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Extract 26C5035r IOHIDDevice vtable ABI from the pinned IPSW kernelcache at build time."""
+"""Extract the IOHIDDevice vtable ABI from the kernel file of the macOS that is being built, at build time."""
 from __future__ import annotations
 
 import hashlib
@@ -22,8 +22,8 @@ REQUIRED_SLOTS = {
 }
 
 
-def find_kernelcache(framework: Path, device: Path, lock: dict) -> Path:
-    pinned = lock["ipsw"]["kernelcache_sha256"]
+def find_kernelcache(framework: Path, device: Path, macos: dict) -> Path:
+    pinned = macos["kernelcache_sha256"]
     # Fast path: scan already-decompressed kernelcache in framework out/ipsw or .cache
     for pattern in ("kernelcache.decompressed", "*kernelcache*"):
         for candidate in framework.rglob(pattern):
@@ -38,7 +38,7 @@ def find_kernelcache(framework: Path, device: Path, lock: dict) -> Path:
     from unixnu.ipsw import Ipsw, kernelcache  # type: ignore
 
     ctx_args = ux_parser().parse_args(
-        ["build", "kernel", "-D", str(device), "--os", lock["os_profile"]]
+        ["build", "kernel", "-D", str(device), "--os", macos["profile"]]
     )
     ctx = Context(ctx_args)
     kc_path = kernelcache(ctx, Ipsw(ctx))
@@ -47,8 +47,8 @@ def find_kernelcache(framework: Path, device: Path, lock: dict) -> Path:
     return kc_path
 
 
-def emit_hid_slots(framework: Path, device: Path, lock: dict, out_header: Path) -> None:
-    kc_path = find_kernelcache(framework, device, lock)
+def emit_hid_slots(framework: Path, device: Path, macos: dict, out_header: Path) -> None:
+    kc_path = find_kernelcache(framework, device, macos)
     sys.path.insert(0, str(framework / "kits/XnuPrelink"))
     import kc_image  # type: ignore
 
@@ -159,7 +159,7 @@ def emit_hid_slots(framework: Path, device: Path, lock: dict, out_header: Path) 
     lines.append(f"static const uint16_t baldur_hid_slot_diversity[{len(divs)}] = {{ {div_str} }};")
     out_header.write_text("\n".join(lines) + "\n")
     print(
-        f"Extracted 26C5035r IOHIDDevice ABI: {len(divs)} slots, size={inst_size:#x}, "
+        f"Extracted the IOHIDDevice ABI of {macos['build']}: {len(divs)} slots, size={inst_size:#x}, "
         f"handleReport=slot {resolved['BALDUR_HID_SLOT_HANDLE_REPORT']}, "
         f"newReportDescriptor=slot {resolved['BALDUR_HID_SLOT_NEW_DESC']}"
     )

@@ -36,11 +36,14 @@ It has to say `_b`. All tools here put macOS into slot `a` and expect Android in
 
 Follow [port/docs/from-zero.md](../port/docs/from-zero.md) from step 2 to step 12. Skip its `fastboot boot`.
 
-Three things in it belong to YOUR tablet, and the ones in this repo are from mine:
+Two numbers in this repo are from MY tablet: `first_lba` and `last_lba` in `port/src/UniXNU-baldur/board.toml`. Put yours in, step 4 tells you where they come from.
 
-- `first_lba` in `port/src/UniXNU-baldur/board.toml`
-- the position of the macOS file, `port/hwinfo/extents.txt`
-- the checksum of `gen80200_zap.mbn`, which Lenovo signs for each firmware
+Lenovo also signs one file of the graphics chip anew for each firmware. The build knows 18.0.12.187 and the Chinese 2.0.12.043. With another one it stops and tells you which number to add.
+
+**The very first start needs its own image.** Step 11 adds `data-reset=1`, which makes the place for your files. With it, every start throws away what macOS has saved. So you build twice:
+
+1. With `data-reset=1`. Call this image `first`, and start it ONCE.
+2. Take `data-reset=1` out and build again. Call this one `daily`, and keep it.
 
 ## 3. 📦 Make the image for slot `a`
 
@@ -59,7 +62,7 @@ git clone https://github.com/joonhoekim/tb323fu-linux src/joonhoekim__tb323fu-li
 tools/make-slot-a-image.sh first
 ```
 
-It checks the size, Lenovo's signature block and that YOUR macOS file's position is inside.
+Do the last line again with `daily` after the second build. It checks the size, Lenovo's signature block and that YOUR macOS file's position is inside.
 
 ## 4. 📲 Install it
 
@@ -74,6 +77,8 @@ Restart Android once, open KernelSU, tap **Start macOS**.
 And ta-da! It's working. 🍎
 
 The first start takes a few minutes. Restart from the Apple menu and Android is back.
+
+Now install `daily` the same way. That's the one you use from now on.
 
 ## 🛟 When it doesn't start
 

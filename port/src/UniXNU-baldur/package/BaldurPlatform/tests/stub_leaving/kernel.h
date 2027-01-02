@@ -100,3 +100,27 @@ struct IODeviceMemory {
     static IODeviceMemory *withRange(uint64_t, uint64_t) {return nullptr;}
     IOMemoryMap *map(int) {return nullptr;}
 };
+
+// What BaldurSwitch.h needs; the test turns the switch itself.
+struct sysctl_req {bool newptr; uint32_t value;};
+struct sysctl_oid_list {int unused;};
+struct sysctl_oid {
+    sysctl_oid_list *oid_parent;
+    int oid_number, oid_kind;
+    const char *oid_name, *oid_fmt, *oid_descr;
+    int (*oid_handler)(sysctl_oid *, void *, int, sysctl_req *);
+    int oid_version;
+};
+static sysctl_oid_list sysctl__debug_children;
+static sysctl_oid *testSwitch;                              // the last one published
+static inline void sysctl_register_oid(sysctl_oid *oid) {testSwitch = oid;}
+static inline int sysctl_io_number(sysctl_req *request, uint32_t, size_t, void *value, int *changed)
+{
+    *changed = request->newptr;
+    if (request->newptr) memcpy(value, &request->value, 4);
+    return 0;
+}
+enum {OID_AUTO, CTLTYPE_INT = 0, CTLTYPE_STRING = 0, CTLFLAG_RW = 0, CTLFLAG_RD = 0, CTLFLAG_LOCKED = 0, CTLFLAG_OID2 = 0, CTLFLAG_ANYBODY = 0, SYSCTL_OID_VERSION = 0};
+#define kIOClientPrivilegeAdministrator "root"
+#define kIOClientPrivilegeConsoleUser "user"
+struct IOUserClient {static IOReturn clientHasPrivilege(task_t, const char *) {return kIOReturnSuccess;}};

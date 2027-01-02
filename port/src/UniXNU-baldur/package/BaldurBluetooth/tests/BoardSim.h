@@ -43,7 +43,7 @@ inline Bytes makeElf(uint32_t bytes)
   while (f.size() < bytes) f.push_back(uint8_t(f.size() * 5 + 1));
   return f;
 }
-inline Bytes makeNvm(uint32_t filler)
+inline Bytes makeNvm(uint32_t filler, uint8_t hci = 0x83)
 {
   Bytes tags;
   const auto tag = [&](uint16_t id, const Bytes &data) {
@@ -52,7 +52,7 @@ inline Bytes makeNvm(uint32_t filler)
   };
   tag(1, {9, 9});
   tag(kTagBdAddr, {0x11, 0x22, 0x33, 0x44, 0x55, 0x66});
-  tag(kTagHci, {0x83, 0x11, 0x00, 0x00});
+  tag(kTagHci, {hci, 0x11, 0x00, 0x00});
   tag(kTagDeepSleep, {0x01, 0x81, 0x00});
   tag(99, Bytes(filler, 0x5a));
   Bytes f;
@@ -100,6 +100,16 @@ struct Chip {
   std::deque<std::pair<uint32_t, uint8_t>> line;   // bytes to go out, each with its speed
   bool hostAwake = false;
   uint64_t wakeSentAt = 0, quietSince = 0;
+  // Its own sleep: both have said that they have nothing to say. Only 0xfd wakes its receiver then, and the first one after a sleep may be lost (losesWake).
+  bool hostRests = false, losesWake = false;
+  unsigned lostAsleep = 0, lostWakes = 0;
+  bool asleep() const { return ibsOn() && hostRests && !hostAwake && !wakeSentAt && packets.empty() && line.empty(); }
+  // What it does by itself: a report every so often while it listens, numbered.
+  bool listens = false;
+  uint8_t listening[6] = {}, classic = 0, set[16][3] = {};
+  uint16_t setsOn = 0;
+  uint64_t nextReport = 0, reportEveryUs = 20000;
+  uint32_t reports = 0;
   // What happened.
   std::vector<std::string> log;
   unsigned junk = 0, garbage = 0, wakesSent = 0, wakesAnswered = 0, unaskedAcks = 0, hostWakes = 0, resets = 0, beforeBoot = 0, periCommands = 0;
@@ -125,8 +135,9 @@ struct Chip {
     nvmLoaded = addressWritten = false;
     packets.clear();
     line.clear();
-    hostAwake = false;
+    hostAwake = hostRests = listens = false;
     wakeSentAt = 0;
+    setsOn = classic = 0;
   }
   bool ready(uint64_t now) const { return on && now >= onAt + bootUs; }
   bool rts(uint64_t now) const { return ready(now) && !ctsDead && now >= holdUntil; }   // to the host's CTS
@@ -178,10 +189,12 @@ struct Chip {
     } else if (op == 0xfff0 && sub == 6) {
       const uint8_t ssid = p[5], count = p[6];
       if (count + 3 != len) return;
-      const bool nvmNext = ssid == 0 && periPatch.size() >= files["brhperifw20.tlv"].size();
+      const auto patchFile = [&] { return files[periPatch.empty() || periPatch[0] == 0x7f ? "brhperifw20.mbn" : "brhperifw20.tlv"].size(); };
+      const bool nvmNext = ssid == 0 && !periPatch.empty() && periPatch.size() >= patchFile();
       Bytes &to = ssid == 3 ? tme : nvmNext ? periNvm : periPatch;
-      const size_t whole = files[ssid == 3 ? "tmel_peach_20.elf" : nvmNext ? "brhperinv20.bin" : "brhperifw20.tlv"].size();
       to.insert(to.end(), p + 7, p + 7 + count);
+      const size_t whole = ssid == 3 ? files["tmel_peach_20.elf"].size() : nvmNext ? files["brhperinv20.bin"].size() : patchFile();
+      if (refusesTlv && &to == &periPatch && to[0] != 0x7f) return;   // not signed: never acknowledged
       if (nvmNext || to.size() >= whole) periReply(op, 0, sub, {ssid});
       if (ssid == 3 && to.size() >= whole) periNote(3, 0, 3);
     } else if (op == 0xfff1 && sub == 3) {
@@ -260,7 +273,11 @@ struct Chip {
           if (id == kTagDeepSleep) tags.sleepAfter[1] = nvm[at + 13];
           at += 12 + len;
         }
-        nvmDecidesIbs = !(tags.hciAfter & 0x80) && !(tags.sleepAfter[1] & 1);
+        // The peripheral side speaks on the line: without the sleep in its settings as well the chip never says that it sleeps.
+        bool side = false;
+        for (size_t at = 4; at + 12 <= periNvm.size(); at += size_t(12) + le16(&periNvm[at + 2]))
+          if (le16(&periNvm[at]) == kTagHci) side = periNvm[at + 12] & 0x80;
+        nvmDecidesIbs = !side || (!(tags.hciAfter & 0x80) && !(tags.sleepAfter[1] & 1));
         std::memcpy(address, nvmAddress, 6);
       } else if (forgetsAddress && addressWritten) {
         std::memcpy(address, nvmAddress, 6);
@@ -298,10 +315,22 @@ struct Chip {
       return;
     }
     ++received;
+    if (asleep() && frame.empty()) {
+      if (b != kIbsWakeInd) {
+        ++lostAsleep;
+        return;
+      }
+      if (losesWake && !(lostWakes & 1)) {
+        ++lostWakes;
+        return;
+      }
+      if (losesWake) ++lostWakes;
+    }
     if (ctsHoldEvery && received % ctsHoldEvery == 0) holdUntil = now + ctsHoldUs;
     if (frame.empty()) {
       if (b == kIbsWakeInd) {
         ++hostWakes;
+        hostRests = false;
         line.push_back({baud, kIbsWakeAck});
         return;
       }
@@ -310,7 +339,10 @@ struct Chip {
         else ++unaskedAcks;
         return;
       }
-      if (b == kIbsSleepInd) return;
+      if (b == kIbsSleepInd) {
+        hostRests = true;
+        return;
+      }
       need = b == kH4Command ? 4 : b == kH4PeriCommand ? 5 : b == kH4Acl ? 5 : 0;
       if (!need) {
         ++junk;
@@ -331,6 +363,13 @@ struct Chip {
   // Moves waiting packets to the line; with in-band sleep only when the host has answered a 0xfd (sent again every 100 ms).
   void send(uint64_t now)
   {
+    if (listens && now >= nextReport) {
+      nextReport = now + reportEveryUs;
+      Bytes e = {kH4Event, 0x3e, 40, 0x0d, 1};
+      word32(e, ++reports);
+      e.resize(43);
+      packet(e);
+    }
     if (packets.empty()) {
       if (ibsOn() && hostAwake && line.empty() && now - quietSince > 20000) {
         line.push_back({baud, kIbsSleepInd});
@@ -392,8 +431,9 @@ struct Board {
     chip.files["brhbtfw20.tlv"] = makePatch(293904);
     chip.files["brhbtnv20.bin"] = makeNvm(13800);
     chip.files["brhbtnv20.b34"] = makeNvm(13900);
+    chip.files["brhperifw20.mbn"] = makeElf(32180);
     chip.files["brhperifw20.tlv"] = makePatch(26000);
-    chip.files["brhperinv20.bin"] = makeNvm(600);
+    chip.files["brhperinv20.bin"] = makeNvm(600, 0x15);   // as Lenovo's: its sleep is off
     chip.files["tmel_peach_20.elf"] = makeElf(68952);
     gcc[kGccRcg + kRcgCfg] = 0;
     gcc[kGccRcg + kRcgCmdUpdate] = 0;
@@ -553,6 +593,7 @@ struct Board {
       if (!moved) break;
     }
     if (ns < until) ns = until;
+    chip.send(us());                       // what came due meanwhile
     stale();
     ticking = false;
   }
@@ -757,7 +798,7 @@ inline bool loadFiles(Chip &chip, const char *folder)
 {
   bool all = true;
   static const char *const names[] = {"brhbtfw20.mbn",   "brhbtfw20.tlv",   "brhbtnv20.bin",     "brhbtnv20.b2e", "brhbtnv20.b34",
-                                      "brhperifw20.tlv", "brhperinv20.bin", "tmel_peach_20.elf"};
+                                      "brhperifw20.mbn", "brhperifw20.tlv", "brhperinv20.bin", "tmel_peach_20.elf"};
   for (const char *name : names) {
     FILE *f = std::fopen((std::string(folder) + "/" + name).c_str(), "rb");
     if (!f) {

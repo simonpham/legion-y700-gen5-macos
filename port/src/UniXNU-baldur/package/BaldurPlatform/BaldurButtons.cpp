@@ -12,15 +12,18 @@
 // Level 1 logs the presses and publishes nothing. Level 2 publishes the device (package/BaldurTouch/BaldurHidDevice.cpp), and a short press of
 // the power key switches the screen (PowerKey.h, BaldurScreen.cpp).
 // The PMIC's own long-press reset stays as the firmware set it.
-// baldur-power-report=<ms>: how long macOS sees a long press at least (PowerKey.h; 420 without it). For tests baldur_platform_press() holds the
-// power key down without a finger; the PMIC knows nothing of that, so it cannot force the power off.
+// baldur-power-report=<ms>: how long macOS sees a long press at least (PowerKey.h; 420 without it). For tests baldur_platform_press() holds keys
+// down without a finger; the PMIC knows nothing of that, so it cannot force the power off.
+// baldur-key-picture=1, debug.baldur_key_picture: power and volume down together take a picture of the screen (KeyPair.h). This driver only tells
+// (BaldurPictures at the backlight's service, which our programs listen to); the on-screen keyboard types macOS's own shortcut for it.
 //
 // Register use and the 420 ms press from iceland's package/power/IcelandButtonsProbe.cpp.
 #include "BaldurPlatform.h"
 #include "BaldurHidDevice.h"
 #include "PmicBus.h"
+#include "BaldurSwitch.h"
 #include "Patience.h"
-#include "PowerKey.h"
+#include "KeyPair.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
 namespace {
@@ -30,7 +33,7 @@ constexpr uint64_t kCore = 0x0c400000, kMap = 0x0c403000, kOwners = 0x0c42a000, 
 constexpr uint32_t kChannels = 0x2000, kPonBlock = 0x013;                      // PMIC address 0, peripheral 0x13
 constexpr uint8_t kRegType = 0x04, kRegSubtype = 0x05, kRegLevels = 0x10;
 constexpr uint8_t kPonPower = 1u << 7, kPonResin = 1u << 6;
-constexpr uint8_t kPower = 1u << 0, kVolumeUp = 1u << 1, kVolumeDown = 1u << 2;   // the report's bits
+using baldur_buttons::kPower, baldur_buttons::kVolumeUp, baldur_buttons::kVolumeDown;     // the report's bits
 
 // Consumer control: three keys, five bits of padding.
 const uint8_t kDescriptor[] = {0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x09, 0x30,
@@ -41,6 +44,9 @@ uint32_t gLevel;
 baldur::Patience gPonPatience(100, 1000, 1000);       // no other key wakes the screen
 bool gUsePon, gUsePin;
 uint64_t gPressedUntil;     // ms; by baldur_platform_press
+uint8_t gPressed;
+uint32_t gPicture;          // debug.baldur_key_picture
+sysctl_oid gPictureOid;
 
 bool readPon(uint8_t reg, uint8_t *value)
 {
@@ -94,7 +100,7 @@ uint8_t look()
 {
     uint8_t keys = gUsePin && !(gVolume.rd(4) & 1) ? kVolumeUp : 0, levels = 0;
     const uint64_t now = baldur_platform_ms();
-    if (now < __atomic_load_n(&gPressedUntil, __ATOMIC_ACQUIRE)) keys |= kPower;
+    if (now < __atomic_load_n(&gPressedUntil, __ATOMIC_ACQUIRE)) keys |= __atomic_load_n(&gPressed, __ATOMIC_RELAXED);
     if (!gUsePon || !gPonPatience.ask(now)) return keys;
     const bool answered = readPon(kRegLevels, &levels);
     if (answered && levels & kPonPower) keys |= kPower;
@@ -105,6 +111,15 @@ uint8_t look()
     default: break;
     }
     return keys;
+}
+
+int pictureSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    uint32_t wanted;
+    int changed;
+    const int error = baldur_switch::number(oid, request, __atomic_load_n(&gPicture, __ATOMIC_RELAXED), 0, 1, &wanted, &changed);
+    if (!error && changed) __atomic_store_n(&gPicture, wanted, __ATOMIC_RELAXED);
+    return error;
 }
 
 // The class is made by the touch driver as well, and making it twice at the same moment is not possible: give it the time it needs.
@@ -146,6 +161,8 @@ void keyThread(void *, wait_result_t)
     if (ignored) BP_LOG("buttons: down from the start, ignored until released: %#x", ignored);
     uint64_t usedMs = baldur_platform_ms();
     baldur_buttons::PowerKey power;
+    baldur_buttons::KeyPair pair;
+    uint32_t pictures = 0;
     (void)PE_parse_boot_argn("baldur-power-report", &power.reportMs, sizeof power.reportMs);
     if (power.reportMs < baldur_buttons::kReportMs || power.reportMs > baldur_buttons::kReportMost) power.reportMs = baldur_buttons::kReportMs;
     BP_LOG("buttons: a power key held for %u ms is macOS's, for %u ms at least", baldur_buttons::kLongPressMs, power.reportMs);
@@ -171,6 +188,13 @@ void keyThread(void *, wait_result_t)
         uint8_t keys = seen & ~ignored;
         if (gLevel >= 2) {
             using Act = baldur_buttons::PowerKey::Act;
+            const auto step = pair.update(keys, __atomic_load_n(&gPicture, __ATOMIC_RELAXED) && baldur_screen_lit(), now);
+            keys = step.keys;
+            if (step.picture) {
+                power.forget();
+                baldur_backlight_tell("BaldurPictures", ++pictures);
+                if (pictures <= 40) BP_LOG("buttons: power and volume down, picture %u", pictures);
+            }
             const Act act = power.update(keys & kPower, now);
             if (act == Act::Long) baldur_platform_screen_on();
             if ((act == Act::Short && baldur_platform_screen_key()) || baldur_platform_screen_wake_asked()) power.tap(now);
@@ -191,10 +215,13 @@ void keyThread(void *, wait_result_t)
 
 }  // namespace
 
-extern "C" bool baldur_platform_press(uint32_t ms)
+// For tests, in the context of the program that asks (setProperties() of the backlight's service; Y700 --tell). The power key may be pressed by whoever may turn a
+// switch. With volume down it is a picture of everything on the screen, and macOS gives one only to programs that its owner has allowed it: so that is root's.
+extern "C" bool baldur_platform_press(uint32_t ms, bool withVolume)
 {
-    if (gLevel < 2 || !ms || ms > 5000) return false;
-    BP_LOG("buttons: the power key as if held for %u ms", ms);
+    if (gLevel < 2 || !ms || ms > 5000 || !(withVolume ? baldur_switch::isRoot() : baldur_switch::mayTurn())) return false;
+    BP_LOG("buttons: the power key%s as if held for %u ms", withVolume ? " and volume down" : "", ms);
+    __atomic_store_n(&gPressed, withVolume ? baldur_buttons::kPictureKeys : kPower, __ATOMIC_RELAXED);
     __atomic_store_n(&gPressedUntil, baldur_platform_ms() + ms, __ATOMIC_RELEASE);
     return true;
 }
@@ -202,6 +229,11 @@ extern "C" bool baldur_platform_press(uint32_t ms)
 void baldur_platform_buttons(uint32_t level)
 {
     gLevel = level;
+    (void)PE_parse_boot_argn("baldur-key-picture", &gPicture, sizeof gPicture);
+    gPicture = gPicture == 1;
+    if (level >= 2)
+        baldur_switch::publish(gPictureOid, "baldur_key_picture", pictureSysctl, "Power and volume down together take a picture of the screen: 0 off, 1 on",
+                               baldur_switch::Who::Screen);
     findPon();
     findPin();
     if (gUsePon || gUsePin) (void)baldur_platform_thread(keyThread, "baldur-buttons");

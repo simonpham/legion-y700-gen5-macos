@@ -4,6 +4,8 @@
 //   c++ -std=c++20 -g -fsanitize=address,undefined -Wall -Wextra -Werror -I.. bringup_host.cpp -o bringup_host
 //   ./bringup_host [folder with the tablet's own firmware files]
 #include "BoardSim.h"
+#include "../BtHciShim.h"
+#include "../BtRadio.h"
 #include "../BtAddress.h"
 #include <memory>
 #include <random>
@@ -37,14 +39,6 @@ static Bytes patched(Bytes f, uint8_t baud)
   CHECK(patchNvm(f.data(), f.size(), baud).ok);
   return f;
 }
-// The file that was sent, but for the tags the driver sets: at most four bytes differ.
-static unsigned differences(const Bytes &a, const Bytes &b)
-{
-  if (a.size() != b.size()) return ~0u;
-  unsigned n = 0;
-  for (size_t i = 0; i < a.size(); ++i) n += a[i] != b[i];
-  return n;
-}
 
 static void checkUp(Board &b, Route route)
 {
@@ -52,7 +46,7 @@ static void checkUp(Board &b, Route route)
   const uint32_t speed = route == Route::peripheral ? 8000000 : route == Route::slow ? 115200 : 3200000;
   CHECK(gB.up && gB.error == 0 && gB.step == kStepLocalVersion && r.error == 0 && r.baud == speed);
   CHECK(b.hostBaud() > speed - speed / 50 && b.hostBaud() < speed + speed / 50 && b.chip.baud == speed);
-  CHECK(b.chip.rampatch == b.chip.files[route == Route::mainline ? "brhbtfw20.mbn" : "brhbtfw20.tlv"]);
+  CHECK(b.chip.rampatch == b.chip.files[route == Route::tlv ? "brhbtfw20.tlv" : "brhbtfw20.mbn"]);
   CHECK(!std::strcmp(r.nvm, "brhbtnv20.b34") && r.boardIdRead && r.boardId == 0x34 && !r.nvmFallback);
   CHECK(b.chip.nvm == patched(b.chip.files["brhbtnv20.b34"], uint8_t(baudCode(speed))));
   CHECK(r.nvmInfo.hciAfter == 0x03 || gFolder);
@@ -60,8 +54,8 @@ static void checkUp(Board &b, Route route)
   CHECK(!std::strcmp(r.build, "BTFW1") && r.local.manufacturer == 0x1d && r.addressIsNvmDefault && r.addressSet && r.addressKept);
   for (unsigned i = 0; i < 6; ++i) CHECK(b.chip.address[i] == kAddress[5 - i]);
   if (route == Route::peripheral) {
-    CHECK(b.chip.periPatch == b.chip.files["brhperifw20.tlv"] && b.chip.tme == b.chip.files["tmel_peach_20.elf"]);
-    CHECK(differences(b.chip.periNvm, b.chip.files["brhperinv20.bin"]) <= 2);
+    CHECK(b.chip.periPatch == b.chip.files["brhperifw20.mbn"] && b.chip.tme == b.chip.files["tmel_peach_20.elf"]);
+    CHECK(b.chip.periNvm == patched(b.chip.files["brhperinv20.bin"], uint8_t(baudCode(8000000))));
     CHECK(r.periNotes == 0x0e);
   }
   // Every byte reached the chip at its speed: only the core's own speed command, sent at the old one, is garbage to it.
@@ -167,6 +161,17 @@ static void testFallback()
       }
       CHECK(b->safe() && !gB.up);
     }
+  // A chip that takes signed patches only, as the tablet's: every way but iceland's starts it.
+  for (unsigned i = 0; i < kRouteCount; ++i) {
+    auto b = board();
+    b->chip.refusesTlv = true;
+    const Route route = Route(i);
+    const int rc = bringUp(gB, hwFor(*b), options(route), fwFor(*b), gNvm, sizeof gNvm);
+    std::printf("signed patches only, %-34s: %s\n", routeName(route), bringupErrorName(rc));
+    CHECK((rc == kBtOk) == (route != Route::tlv));
+    safeOff(gB, hwFor(*b));
+    CHECK(b->safe());
+  }
   // One route only; and the route that worked first the next time.
   auto b = board();
   b->chip.refusesElf = true;
@@ -177,8 +182,9 @@ static void testFallback()
   Climb next;
   next.first = Route::slow;
   Report q;
-  CHECK(climbWith(*b, next, q) == 0 && q.routes.size() == 1 && q.routes[0] == Route::slow);
-  safeOff(gB, hwFor(*b));
+  auto healthy = board();
+  CHECK(climbWith(*healthy, next, q) == 0 && q.routes.size() == 1 && q.routes[0] == Route::slow);
+  safeOff(gB, hwFor(*healthy));
 }
 
 static void testFaults()
@@ -521,6 +527,100 @@ static void testFuzz()
   }
 }
 
+// The sleeps in the settings file: with them as Linux leaves them on this tablet, whatever the file says; without, both off.
+static void testSleepTags()
+{
+  for (const bool sleep : {false, true})
+    for (const uint8_t hci : {0x15, 0x95})
+      for (const uint8_t deep : {0x00, 0x01}) {
+        Bytes f = makeNvm(200);
+        size_t hciAt = 0, deepAt = 0;
+        for (size_t at = 4; at + 12 <= f.size(); at += size_t(12) + le16(&f[at + 2])) {
+          if (le16(&f[at]) == kTagHci) hciAt = at + 12;
+          if (le16(&f[at]) == kTagDeepSleep) deepAt = at + 12;
+        }
+        f[hciAt] = hci, f[deepAt] = deep, f[deepAt + 1] = 0x01;
+        const NvmInfo r = patchNvm(f.data(), f.size(), 0x11, sleep);
+        CHECK(r.ok && f[hciAt] == (sleep ? 0x95 : 0x15) && f[deepAt] == (sleep ? 1 : 0) && f[deepAt + 1] == (sleep ? 1 : 0) && f[hciAt + 1] == 0x11);
+        CHECK(r.sleepBefore[0] == deep && r.sleepAfter[0] == f[deepAt] && r.hciAfter == f[hciAt]);
+      }
+}
+
+// What the controller does by itself, from the commands that left and their answers.
+static void testJobs()
+{
+  BtRadio r;
+  BtRadio::Command list[BtRadio::kCommands];
+  const auto tell = [&](uint16_t opcode, const Bytes &p, int status) {
+    Bytes f = {1, uint8_t(opcode), uint8_t(opcode >> 8), uint8_t(p.size())};
+    f.insert(f.end(), p.begin(), p.end());
+    CHECK(r.room == 1);
+    r.sent(f.data(), f.size());
+    CHECK(r.room == 0);
+    const Bytes ok = {0x0e, 4, 1, uint8_t(opcode), uint8_t(opcode >> 8), uint8_t(status)}, no = {0x0f, 4, uint8_t(-status), 1, uint8_t(opcode), uint8_t(opcode >> 8)};
+    const Bytes &e = status < 0 ? no : ok;
+    r.heard(e.data(), e.size());
+  };
+  const auto take = [&](unsigned n) {
+    for (unsigned i = 0; i < n; ++i) tell(list[i].opcode(), Bytes(list[i].bytes + 4, list[i].bytes + list[i].size), 0);
+  };
+  const auto is = [&](const BtRadio::Command &c, const Bytes &b) { return Bytes(c.bytes, c.bytes + c.size) == b; };
+  CHECK(r.pause(list) == 0 && r.resume(list) == 0);
+  // Every kind, and only what the controller took.
+  tell(0x200c, {1, 1}, 0);
+  tell(0x200c, {0, 0}, 0x0c);
+  tell(0x200a, {1}, 0);
+  tell(0x2042, {1, 2, 3, 4, 5, 6}, 0);
+  tell(0x2042, {0, 0, 0, 0, 0, 0}, -0x0c);
+  tell(0x2039, {1, 3, 0, 0, 0, 0, 7, 1, 2, 3, 15, 0, 0, 9}, 0);
+  tell(0x2039, {0, 1, 0, 0, 0, 0}, 0);
+  tell(0x2039, {1, 1, 0xef, 0, 0, 0}, 0);                     // a set above ours: left alone
+  tell(0x0c1a, {3}, 0);
+  CHECK(r.now.count() == 5 && r.now.sets == (1u << 7 | 1u << 15));
+  CHECK(r.pause(list) == 5);
+  CHECK(is(list[0], {1, 0x0c, 0x20, 2, 0, 0}) && is(list[1], {1, 0x42, 0x20, 6, 0, 0, 0, 0, 0, 0}) && is(list[2], {1, 0x0a, 0x20, 1, 0}));
+  CHECK(is(list[3], {1, 0x39, 0x20, 10, 0, 2, 7, 0, 0, 0, 15, 0, 0, 0}) && is(list[4], {1, 0x1a, 0x0c, 1, 0}));
+  take(5);
+  CHECK(r.now.count() == 0 && r.before.count() == 5 && r.resume(list) == 5);
+  CHECK(is(list[0], {1, 0x1a, 0x0c, 1, 3}) && is(list[1], {1, 0x39, 0x20, 10, 1, 2, 7, 1, 2, 3, 15, 0, 0, 9}) && is(list[2], {1, 0x0a, 0x20, 1, 1}));
+  CHECK(is(list[3], {1, 0x42, 0x20, 6, 1, 2, 3, 4, 5, 6}) && is(list[4], {1, 0x0c, 0x20, 2, 1, 1}));
+  take(5);
+  CHECK(r.now.count() == 5 && r.before.count() == 0 && r.resume(list) == 0);
+  // One that could not be stopped goes on, and is not started a second time.
+  CHECK(r.pause(list) == 5);
+  for (unsigned i = 0; i < 5; ++i) tell(list[i].opcode(), Bytes(list[i].bytes + 4, list[i].bytes + list[i].size), i == 3 ? 0x0c : 0);
+  CHECK(r.now.sets == (1u << 7 | 1u << 15) && r.resume(list) == 4);
+  for (unsigned i = 0; i < 4; ++i) CHECK(list[i].opcode() != 0x2039);
+  take(4);
+  // What ends by itself: a scan with a duration, a set that was called back, a set that is removed; and everything at a reset.
+  const Bytes over = {0x3e, 1, 0x11}, answered = {0x3e, 6, 0x12, 0, 7, 0x40, 0, 1}, joined = {0x3e, 19, 0x01, 0, 0x40, 0, 1};
+  r.heard(over.data(), over.size());
+  r.heard(answered.data(), answered.size());
+  r.heard(joined.data(), joined.size());
+  CHECK(!r.now.listensMore && r.now.sets == 1u << 15 && !r.now.calls && r.now.listens);
+  tell(0x203c, {15}, 0);
+  CHECK(!r.now.sets);
+  tell(0x0c03, {}, 0);
+  CHECK(r.now.count() == 0);
+  // All sixteen sets at once fit into one command, and into the shim.
+  Bytes all = {1, 16};
+  for (uint8_t h = 0; h < 16; ++h) append(all, {h, h, 0, 1});
+  tell(0x2039, all, 0);
+  CHECK(r.pause(list) == 1 && list[0].size == 70 && list[0].size <= BtHciShim::kOwnBytes && BtRadio::kCommands <= BtHciShim::kOwnMost);
+  // Nonsense changes nothing.
+  std::mt19937 random(3);
+  for (unsigned i = 0; i < 200000; ++i) {
+    uint8_t b[80];
+    const size_t n = random() % sizeof b;
+    for (uint8_t &x : b) x = uint8_t(random());
+    if (random() & 1) b[0] = 1, b[1] = uint8_t(random() & 1 ? 0x39 : 0x42), b[2] = 0x20, b[3] = uint8_t(n - 4);
+    r.sent(b, n);
+    b[0] = random() & 1 ? 0x0e : 0x3e;
+    r.heard(b, n);
+    CHECK(r.pause(list) <= BtRadio::kCommands && r.resume(list) <= BtRadio::kCommands);
+  }
+}
+
 static void testAddress()
 {
   const uint8_t seed[8] = {1, 2, 3, 4, 5, 6, 7, 8}, zeros[8] = {};
@@ -539,6 +639,8 @@ int main(int argc, char **argv)
   testRaw();
   testRest();
   testFuzz();
+  testSleepTags();
+  testJobs();
   testAddress();
   std::printf("bringup_host: %d failure(s)%s\n", failures, gFolder ? ", with the tablet's own files" : "");
   return failures != 0;

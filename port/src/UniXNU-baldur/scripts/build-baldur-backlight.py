@@ -38,7 +38,7 @@ def compile_objects(device: Path, tree: Path, framework: Path, output: Path) -> 
 
 
 def main() -> None:
-    device, tree, framework, _ = resolve_context()
+    device, tree, framework = resolve_context()
     output = tree / "build/baldur-backlight"
     output.mkdir(parents=True, exist_ok=True)
     objects = compile_objects(device, tree, framework, output)

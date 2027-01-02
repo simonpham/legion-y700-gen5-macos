@@ -11,6 +11,7 @@
 #include "LidRest.h"
 #include "PanelProfile.h"
 #include "TorchSwitch.h"
+#include "SleepChoice.h"
 #include "TrySwitches.h"
 #include "rotate/Portrait.h"
 
@@ -201,21 +202,36 @@ static BOOL somethingPlays(void) {
     return [status[(__bridge NSString *)kIOPMAssertPreventUserIdleDisplaySleep] intValue] > 0 || [status[(__bridge NSString *)kIOPMAssertionTypeNoDisplaySleep] intValue] > 0;
 }
 
+// What holds off the sleep of a Mac that nobody touches, here too: a download, a backup, `caffeinate`. nil: nothing.
+static NSString *keepsAwake(void) {
+    if ([battery()[@"ExternalConnected"] boolValue]) return @"on the cable";
+    if (monitorThere()) return @"a monitor";
+    CFDictionaryRef found = NULL;
+    if (IOPMCopyAssertionsStatus(&found) != kIOReturnSuccess || !found) return @"the power manager does not answer";
+    NSDictionary *status = CFBridgingRelease(found);
+    for (NSString *kind in @[(__bridge NSString *)kIOPMAssertPreventUserIdleSystemSleep, (__bridge NSString *)kIOPMAssertionTypePreventSystemSleep,
+                             (__bridge NSString *)kIOPMAssertPreventUserIdleDisplaySleep])
+        if ([status[kind] intValue] > 0) return kind;                       // `pmset -g assertions` names the program
+    return nil;
+}
+
 @interface BaldurMenu : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property(strong) NSStatusItem *item;
 @property(strong) NSMenu *angles;
 @property(strong) NSMenuItem *automatic, *floating, *apple, *bySensor, *portrait, *white, *torch, *tryOut;
 @property(strong) NSMenu *sounds, *clicks;
 @property(strong) NSMenuItem *charge, *chargeState, *rest;
-@property(strong) NSMenu *minutes;
-@property(strong) NSMenuItem *restsLater;
+@property(strong) NSMenu *minutes, *sleeps;
+@property(strong) NSMenuItem *restsLater, *closesLater, *sleep;
+@property(copy) NSString *keeps;
 @property(strong) NSTimer *watch;
-@property BOOL dark, told, clicksTold;
+@property BOOL dark, told, clicksTold, sleepTold;
 @property(strong) NSPanel *button;
 @end
 
 @implementation BaldurMenu {
     struct IdleRest _idleRest;
+    struct IdleClose _idleClose;
 }
 - (void)run:(NSString *)tool args:(NSArray<NSString *> *)args {
     NSTask *task = [NSTask new];
@@ -258,12 +274,32 @@ static BOOL somethingPlays(void) {
 }
 - (BOOL)restsWhenIdle { return ![NSUserDefaults.standardUserDefaults boolForKey:@"IdleKeepsDisplay"]; }
 - (void)rests:(id)sender { (void)sender; [NSUserDefaults.standardUserDefaults setBool:self.restsWhenIdle forKey:@"IdleKeepsDisplay"]; }
+- (BOOL)closesWhenIdle { return [NSUserDefaults.standardUserDefaults boolForKey:@"IdleCloses"]; }
+- (void)closes:(id)sender { (void)sender; [NSUserDefaults.standardUserDefaults setBool:!self.closesWhenIdle forKey:@"IdleCloses"]; }
 - (void)chooseMinutes:(NSMenuItem *)sender { [NSUserDefaults.standardUserDefaults setInteger:sender.tag forKey:@"DarkAfterMinutes"]; }
+- (void)chooseSleep:(NSMenuItem *)sender {
+    const int error = sleep_choose((uint32_t)sender.tag);
+    if (!error) {
+        [NSUserDefaults.standardUserDefaults setInteger:sender.tag forKey:@"SleepAfterSeconds"];
+        return;
+    }
+    NSLog(@"BaldurMenu: sleep after %ld s -> %s", (long)sender.tag, strerror(error));
+    NSBeep();
+}
+- (void)showSleep {
+    const int after = sleep_after();
+    self.sleep.hidden = after < 0;
+    for (NSMenuItem *entry in self.sleeps.itemArray) entry.state = entry.tag == after ? NSControlStateValueOn : NSControlStateValueOff;
+}
 - (void)look:(NSTimer *)timer {
     (void)timer;
     const double idle = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType);
     const NSInteger minutes = self.darkAfter;
     if (!self.clicksTold) self.clicksTold = tellKernel(@"BaldurHapticStrength", @(self.click));
+    if (!self.sleepTold) {
+        NSNumber *kept = [NSUserDefaults.standardUserDefaults objectForKey:@"SleepAfterSeconds"];
+        self.sleepTold = sleep_told([kept isKindOfClass:NSNumber.class] ? kept.longValue : -1, NSProcessInfo.processInfo.systemUptime);
+    }
     if (!self.told) {
         [self sensor:nil];
         if (self.told && !self.whiteIsD65) tellKernel(@"BaldurWhiteD65", @NO);
@@ -280,6 +316,13 @@ static BOOL somethingPlays(void) {
         NSLog(@"Y700: nobody there, display to sleep");
         displaySleeps();
     }
+    if (idle_closes(&_idleClose, NSProcessInfo.processInfo.systemUptime, self.dark, idle, minutes, self.closesWhenIdle) && sleep_after() > 0) {
+        NSString *keeps = keepsAwake();
+        const BOOL news = !self.keeps || ![self.keeps isEqual:keeps ?: @""];
+        self.keeps = keeps ?: @"";
+        if (news) NSLog(@"Y700: nobody there for long, %@", keeps ? [@"but it stays awake: " stringByAppendingString:keeps] : @"closes as by the power button");
+        if (!keeps) tellKernel(@"BaldurLeft", @YES);
+    } else if (!self.dark) self.keeps = nil;
     self.watch = [NSTimer scheduledTimerWithTimeInterval:self.dark ? 0.5 : 5 target:self selector:@selector(look:) userInfo:nil repeats:NO];
     self.watch.tolerance = self.dark ? 0.1 : 2;
 }
@@ -371,6 +414,7 @@ static BOOL somethingPlays(void) {
     [self showCharge];
     [self showTorch];
     [self showTry];
+    [self showSleep];
     self.automatic.state = self.keyboardIsAutomatic ? NSControlStateValueOn : NSControlStateValueOff;
     self.apple.state = self.keyboardIsApple ? NSControlStateValueOn : NSControlStateValueOff;
     for (NSMenuItem *entry in self.sounds.itemArray) entry.state = entry.tag == self.sound ? NSControlStateValueOn : NSControlStateValueOff;
@@ -381,6 +425,8 @@ static BOOL somethingPlays(void) {
     self.portrait.state = portraitAllowed() ? NSControlStateValueOn : NSControlStateValueOff;
     for (NSMenuItem *entry in self.minutes.itemArray) entry.state = entry.tag == self.darkAfter ? NSControlStateValueOn : NSControlStateValueOff;
     self.restsLater.state = self.restsWhenIdle ? NSControlStateValueOn : NSControlStateValueOff;
+    self.closesLater.state = self.closesWhenIdle ? NSControlStateValueOn : NSControlStateValueOff;
+    self.closesLater.hidden = sleep_after() <= 0;                               // a closed tablet does not sleep: then closing it gives nothing
     self.floating.state = self.buttonWanted ? NSControlStateValueOn : NSControlStateValueOff;
     int shown = (int)(CGDisplayRotation(CGMainDisplayID()) + 0.5) % 360;
     CGRect bounds = CGDisplayBounds(CGMainDisplayID());
@@ -393,7 +439,6 @@ static BOOL somethingPlays(void) {
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
-    (void)kernel_switch_set("baldur_return", 0);     // the desktop is there: no restart into Android (BaldurLab/ReturnTimer.h). Not there without its word
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     self.item.button.title = @"Y700";
     NSMenu *menu = [NSMenu new];
@@ -421,7 +466,20 @@ static BOOL somethingPlays(void) {
     self.restsLater = [self.minutes addItemWithTitle:say(@"5 min Later Rest Like a Closed Lid", @"再过 5 分钟如合盖般休息") action:@selector(rests:) keyEquivalent:@""];
     self.restsLater.target = self;
     self.restsLater.tag = -1;
+    self.closesLater = [self.minutes addItemWithTitle:say(@"30 min Later Sleep, on Battery (Power Button Wakes)", @"再过 30 分钟睡眠（仅用电池时，按电源键唤醒）") action:@selector(closes:) keyEquivalent:@""];
+    self.closesLater.target = self;
+    self.closesLater.tag = -1;
     [menu addItemWithTitle:say(@"Screen Off When Idle", @"闲置时熄屏") action:nil keyEquivalent:@""].submenu = self.minutes;
+    self.sleeps = [NSMenu new];
+    for (int i = 0; i < kSleepChoiceCount; ++i) {
+        const int m = (int)kSleepChoices[i] / 60;
+        NSString *title = m ? [NSString stringWithFormat:say(@"After %d min", @"%d 分钟后"), m] : say(@"Never", @"从不");
+        NSMenuItem *entry = [self.sleeps addItemWithTitle:title action:@selector(chooseSleep:) keyEquivalent:@""];
+        entry.target = self;
+        entry.tag = kSleepChoices[i];
+    }
+    self.sleep = [menu addItemWithTitle:say(@"Sleep After Closing (Power Button or Cover)", @"合上（电源键或保护盖）后睡眠") action:nil keyEquivalent:@""];
+    self.sleep.submenu = self.sleeps;
     self.white = [menu addItemWithTitle:say(@"Standard White (D65)", @"标准白色（D65，偏暖更准）") action:@selector(white:) keyEquivalent:@""];
     self.white.target = self;
     self.sounds = [NSMenu new];

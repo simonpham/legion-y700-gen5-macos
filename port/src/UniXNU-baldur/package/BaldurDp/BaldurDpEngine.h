@@ -23,7 +23,7 @@ struct Display {                                                    // who draws
 };
 
 struct Engine {
-    enum State : uint8_t {kEmpty, kNoMonitor, kShowing, kGaveUp, kRetry, kAsleep};
+    enum State : uint8_t {kEmpty, kNoMonitor, kShowing, kGaveUp, kRetry, kAsleep, kLeft};
 
     PlugLine *plug;
     Display display;
@@ -46,6 +46,7 @@ struct Engine {
     unsigned onScreen;                                              // which of the two pictures in memory is read: baldur_dp_show() notes it
     int wantedMode;                                                 // asked for by the display; -1: none
     bool plugAgain;                                                 // asked for: macOS is to see the monitor leave and come back
+    bool leaving, left;                                             // the tablet goes down: everything is to be given back; it is. See leave()
     uint64_t nextAt, tellAt, shownAt, trainedAt;                    // trainedAt: when the link was last trained for another mode; 0: long ago
     unsigned leaves;                                                // how often in a row the monitor left right after that
     uint32_t lastFrames, toldUnderruns, lastBase;
@@ -58,7 +59,16 @@ struct Engine {
     bool gone()
     {
         listen();
-        return !present() || !samePlug();
+        return !present() || !samePlug() || goesDown();          // every wait ends when the tablet goes down, as it does without a monitor
+    }
+    bool goesDown() const {return __atomic_load_n(&leaving, __ATOMIC_ACQUIRE);}
+
+    // For another thread: the tablet restarts or goes off. The switch that puts a monitor's side wires on the connector (an FSA4480, a chip of its own)
+    // goes through a restart as it is, and Android finds the connector that way; so what was taken is given back first. True: it is, or nothing was taken.
+    bool leave()
+    {
+        __atomic_store_n(&leaving, true, __ATOMIC_RELEASE);
+        return __atomic_load_n(&left, __ATOMIC_ACQUIRE);
     }
 
     void listen()
@@ -108,9 +118,9 @@ struct Engine {
     {
         if (connected) {
             connected = false;
-            display.disconnect(display.context);
+            (goesDown() ? display.hold : display.disconnect)(display.context);      // nobody is there any more to move windows
         }
-        sound.stop(link, true);
+        sound.stop(link, !goesDown());
         link.idle();
         scan.stop();
         link.stopStream();
@@ -132,6 +142,7 @@ struct Engine {
     {
         allOff();
         listen();
+        if (goesDown()) return;
         if (!present()) {
             state = kEmpty;
             dp_log("%s: the monitor has left", what);
@@ -444,8 +455,17 @@ struct Engine {
     unsigned step()
     {
         listen();
+        if (state == kLeft) return 100;
+        if (goesDown()) {
+            if (used || connected) allOff();
+            state = kLeft;
+            dp_log("the tablet goes down: nothing of the connector is taken any more");
+            __atomic_store_n(&left, true, __ATOMIC_RELEASE);
+            return 100;
+        }
         if (level < 2) return 200;
         if (used && gone()) {
+            if (goesDown()) return 0;                           // this moment
             dp_log("the monitor has left");
             allOff();
             state = kEmpty;
@@ -482,6 +502,8 @@ struct Engine {
                 state = kEmpty;
             }
             pulse = false;
+            break;
+        case kLeft:
             break;
         }
         return state == kShowing || state == kNoMonitor ? 50 : 100;

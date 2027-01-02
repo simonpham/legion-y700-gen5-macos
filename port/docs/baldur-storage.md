@@ -67,7 +67,7 @@ and caches, in four kinds of coherence, with and without the pinned file.
 
 # The kernel's part
 
-Three patches in `src/UniXNU-baldur/patches/xnu-12377/`, compiled, not yet run here:
+Three patches in `src/UniXNU-baldur/patches/xnu-12377/`, in every image since December 2026:
 
 | patch | what it does |
 |---|---|

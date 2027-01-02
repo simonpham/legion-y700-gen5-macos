@@ -16,6 +16,7 @@
 //                       baldur-typec=1); a connector no source reports on is looked at in turn with the other every 2 s until a device
 //                       answers, as the first versions did.
 //   baldur-usb-rails=0  no supply votes
+//   baldur-usb-rails=2  and the two that only the PHYs and the repeater live on go off while the port rests (default 1: they stay)
 //   baldur-usb-role=1   not a host but a device of the computer at the bottom connector: a network to it, and the kernel's log on a serial port
 //                       (BaldurUsbDevice.cpp; live: debug.baldur_usb_role; default 0). Nothing plugged into the tablet works meanwhile.
 //   baldur-usb-role=2   a host, until 5 V come in and nothing answers: then it looks for a computer, at both connectors (BaldurUsbRole.h)
@@ -119,6 +120,7 @@ void stop(const char *why, bool everything = false)
 
 bool start()
 {
+    gSupplies.back();
     next("power domain and clocks");
     if (!gController.powerUp()) return false;
     next("the controller's registers");
@@ -161,16 +163,19 @@ bool start()
 volatile uint32_t gRest;            // macOS sleeps, or is about to
 void *volatile gOwed;               // the answer power management waits for
 volatile bool gTending;             // the host is up or being started: a sleep has to wait for it
+volatile bool gLeaving, gLeft;      // the tablet restarts or goes off: the port is to be given back; it is (baldur_usb_leave, below)
+
+bool leaving() {return __atomic_load_n(&gLeaving, __ATOMIC_SEQ_CST);}
 
 IOReturn sleepMessage(void *, void *, UInt32 message, IOService *, void *argument, vm_size_t size)
 {
     if (message == kIOMessageSystemWillSleep) {
+        __atomic_store_n(&gRest, 1u, __ATOMIC_SEQ_CST);     // before the debt: the thread that pays it starts nothing afterwards
         IOPowerStateChangeNotification *note = static_cast<IOPowerStateChangeNotification *>(argument);
         if (note && size >= sizeof *note && gTending && !gOwed) {
-            gOwed = note->powerRef;
+            __atomic_store_n(&gOwed, note->powerRef, __ATOMIC_RELEASE);     // whoever sees it sees gRest as well
             note->returnValue = 10 * 1000 * 1000;       // us, at most; it goes on without the answer then
         }
-        __atomic_store_n(&gRest, 1u, __ATOMIC_RELEASE);
     } else if (message == kIOMessageSystemWillNotSleep || message == kIOMessageSystemHasPoweredOn) {
         __atomic_store_n(&gRest, 0u, __ATOMIC_RELEASE);
     } else {
@@ -179,9 +184,18 @@ IOReturn sleepMessage(void *, void *, UInt32 message, IOService *, void *argumen
     return kIOReturnSuccess;
 }
 
+// Only while neither a host nor a device runs: whoever waits for that hears of it. A sleep only once nothing feeds the port any more (baldur-usb-rails=2): it can
+// come just when the host went for another reason, and start() takes the supplies back.
 void answer()
 {
-    if (void *owed = __atomic_exchange_n(&gOwed, nullptr, __ATOMIC_ACQ_REL)) (void)acknowledgeSleepWakeNotification(owed);
+    if (leaving()) {
+        gSupplies.back();               // as they were found, for whoever starts next
+        __atomic_store_n(&gLeft, true, __ATOMIC_RELEASE);
+    }
+    void *const owed = __atomic_exchange_n(&gOwed, nullptr, __ATOMIC_ACQ_REL);
+    if (!owed) return;
+    if (gVotes >= 2 && !leaving()) gSupplies.leave();
+    (void)acknowledgeSleepWakeNotification(owed);
 }
 
 // Without the two that know, everything counts as lit.
@@ -191,7 +205,8 @@ bool lit()
 }
 bool mayRest() {return __atomic_load_n(&gMayRest, __ATOMIC_ACQUIRE) != 0;}
 uint32_t role() {return __atomic_load_n(&gRole, __ATOMIC_ACQUIRE);}
-bool resting() {return __atomic_load_n(&gRest, __ATOMIC_ACQUIRE) != 0;}
+bool resting() {return __atomic_load_n(&gRest, __ATOMIC_ACQUIRE) != 0 || leaving();}
+const char *whyResting() {return leaving() ? "the tablet goes down" : "macOS goes to sleep";}
 
 // This thread's: the rule for role 2, and whether it wants the port to be a device now.
 RoleChooser gChooser;
@@ -222,6 +237,13 @@ bool gRepair;                       // the host goes because the controller brok
 uint32_t gRests;
 uint64_t gBack;                     // ms, when the host was wanted again
 
+// Nobody needs the port: with baldur-usb-rails=2 what only feeds it goes off as well. Whoever waits for this driver before a sleep hears of it after that.
+void leavePort()
+{
+    if (gVotes >= 2 && !leaving()) gSupplies.leave();
+    answer();
+}
+
 // After watch(): macOS goes to sleep, or nobody needs the host in the dark. Comes back when it is wanted again.
 void rest()
 {
@@ -230,16 +252,14 @@ void rest()
     if (gRepair) {
         gRepair = false;
         stop("the controller broke", true);
-        answer();
-        while (resting()) IOSleep(100), answer();
         usb_log("starting the host again, repair %u", gBroken.tries());
         return;
     }
     const bool dark = !resting();
     gUsbQuiet = dark && gRests >= toldInFull;
     const uint64_t from = milliseconds();
-    stop(dark ? "no display is lit and nothing is plugged in" : "macOS goes to sleep", true);       // its clocks as well: the boot loader had left them on
-    answer();
+    stop(dark ? "no display is lit and nothing is plugged in" : whyResting(), true);       // its clocks as well: the boot loader had left them on
+    leavePort();
     while (resting() || (dark && mayRest() && !lit() && role() != kDevice)) {
         IOSleep(100);
         answer();                   // macOS can go to sleep in the dark
@@ -269,6 +289,7 @@ bool stillDevice(const DeviceLook &now)
 // The port as a device, until the switch, the rule or a sleep of macOS ends it.
 const char *serveComputer()
 {
+    gSupplies.back();
     next("power domain and clocks");
     if (!gController.powerUp()) return "power and clocks";
     next("the controller's registers");
@@ -287,7 +308,6 @@ const char *serveComputer()
 
 void device()
 {
-    while (resting()) IOSleep(100), answer();
     gTry = true;                                                // told to choose from now on, it goes on as it is
     const char *failed = serveComputer();
     gTry = false;
@@ -298,8 +318,8 @@ void device()
         usb_log("no device: %s; the port is a host again", failed);
         if (role() == kDevice) __atomic_store_n(&gRole, uint32_t(kHost), __ATOMIC_RELEASE);
     }
-    stop(failed ? "the device role failed" : resting() ? "macOS goes to sleep" : role() == kHost ? "the port is wanted as a host" : "no computer there", true);
-    answer();
+    stop(failed ? "the device role failed" : resting() ? whyResting() : role() == kHost ? "the port is wanted as a host" : "no computer there", true);
+    if (resting()) leavePort();
 }
 
 // ---------------------------------------------------------------- while the host runs
@@ -465,8 +485,11 @@ void work(void *, wait_result_t)
             uint32_t sleep = 0;     // only then: without it macOS never sleeps
             if (PE_parse_boot_argn("baldur-sleep", &sleep, sizeof sleep) && sleep >= 2 && !registerSleepWakeInterest(sleepMessage, nullptr))
                 usb_log("not told about sleep");
-            gTending = true;
+            __atomic_store_n(&gTending, true, __ATOMIC_SEQ_CST);
             for (;;) {
+                // macOS sleeps, or the tablet goes down: nothing is started now. The answer before the look: who is told that the port is given back
+                // has asked before, and so the look sees it.
+                for (answer(); resting(); answer()) IOSleep(100);
                 if (asDevice()) {
                     device();
                 } else if (start()) {
@@ -493,6 +516,13 @@ void work(void *, wait_result_t)
 
 // For package/BaldurIdle (BaldurSleep.cpp): this driver takes its host down before macOS sleeps.
 extern "C" _Bool baldur_usb_sleeps(void) {return true;}
+// For a restart (BaldurPowerOff.cpp), asked again until it is true: the controller is stopped, and the switch of the USB 2 lines, the PHYs and the clocks are
+// as they were found, as before a sleep. Android's driver does not expect a side connector that has the lines, nor a controller that still runs.
+extern "C" _Bool baldur_usb_leave(void)
+{
+    __atomic_store_n(&gLeaving, true, __ATOMIC_SEQ_CST);
+    return !__atomic_load_n(&gTending, __ATOMIC_SEQ_CST) || __atomic_load_n(&gLeft, __ATOMIC_ACQUIRE);
+}
 // Also for it: something is connected that a sleep nobody told it about would cut off.
 extern "C" _Bool baldur_usb_used(void) {return __atomic_load_n(&gUsed, __ATOMIC_ACQUIRE);}
 

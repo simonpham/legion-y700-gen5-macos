@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Store the tablet's macOS account password for automatic login, on this Mac only (local/autologin.json, mode 600).
 
-The password is typed in, checked against the account in work/seed/data-seed.img and never printed. usage: set-autologin.py
+The password is typed in, checked against the account in the disk's data-seed.img (tools/macos-build.sh) and never printed. usage: set-autologin.py
 """
 import getpass, hashlib, json, os, plistlib, sys
 from pathlib import Path
@@ -9,10 +9,12 @@ from pathlib import Path
 LAB = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(LAB / 'src/UniXNU/drivers/DarwinBoot/Test'))
 import packed_ramdisk
+sys.path.insert(0, str(LAB / 'tools'))
+import macos_build
 
 
 def accounts():
-    _, extents = packed_ramdisk.regions((LAB / 'work/seed/data-seed.img').read_bytes())
+    _, extents = packed_ramdisk.regions((LAB / macos_build.DISK / 'data-seed.img').read_bytes())
     for _, data in extents:
         data, at = bytes(data), 0
         while (at := data.find(b'bplist00', at)) >= 0:

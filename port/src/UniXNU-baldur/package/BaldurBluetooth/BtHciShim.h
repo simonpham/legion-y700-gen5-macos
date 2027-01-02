@@ -11,7 +11,8 @@
 //     never reach WCN7860, full-MTU A2DP L2CAP/ACL frames stay intact, and unknown H4
 //     indicators or oversized frames are drained and dropped without losing frame sync.
 //   - Local Command Complete replies for Broadcom/Apple/SRS vendor commands (OGF 0x3f:
-//     0xfc79/0xfc5a identify BCM4388C2 0xb8, 0xfdd0 sub (0x01, 0x17) returns 0x79b8 (matching BCM4388C2 0xb8 / SRS_7932)
+//     0xfc79/0xfc5a identify BCM4388C2 0xb8, 0xfdd0 sub (0x01, 0x17) returns 0x79b8 (matching BCM4388C2 0xb8 / SRS_7932),
+//     or BCM4377 0x92 (BtVoice.h)
 //     while echoing 2-byte sub-opcodes for other 0xfdd0 VSCs so bluetoothd's _SRS_SubOpcodeChecker
 //     completes immediately instead of timing out, 0xfc01/0xfc1a acknowledge BD_ADDR, 0xfc1c/0xfc1e/0xfc7e
 //     acknowledge Broadcom SCO/PCM/WBS setup so HFP proceeds to standard HCI SCO, remaining
@@ -21,7 +22,7 @@
 //     has been programmed yet (Bluetooth Core Spec Vol 4 Part E 7.8.10/7.8.53/7.8.64; Linux
 //     include/net/bluetooth/hci.h), clamps LE_Set_Scan_Enable booleans, and normalizes
 //     Enhanced_Setup/Accept_Synchronous_Connection (0x043d/0x043e) Input/Output_Data_Path to
-//     0x00 (HCI-over-UART) while preserving CVSD/mSBC coding formats.
+//     0x00 (HCI-over-UART) while preserving CVSD/mSBC coding formats. What bluetoothd really sends, 0x0428/0x0429: BtVoice.h.
 //   - Continuous H4 RX stream framer across client sessions: sets Read_Local_Supported_Commands
 //     (0x1002) byte 18 bits 2..3 (Linux net/bluetooth/hci_sync.c commands[18] & 0x0c) for
 //     0x0c5a/0x0c5b, learns Read_Buffer_Size (0x1005) SCO MTU and LE_Read_Local_Supported_Features
@@ -31,6 +32,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "BtVoice.h"
 
 namespace baldurbt {
 
@@ -40,13 +42,13 @@ struct BtHciShim {
   // H4 wire frame bound: 1-byte H4 indicator + 4-byte ACL/ISO header + 2064-byte payload (1 + H4Decoder::kMax).
   static constexpr size_t kMaxRxFrameBytes = 5u + kTxBufBytes;
   static constexpr size_t kMaxLeHandles = 32;
-  // macOS 27.3 bluetoothd Broadcom/SRS vendor parser accepts 0xb8 (BCM_4388C2) in 0xfc79/0xfc5a/0xfdd0 replies.
-  static constexpr uint8_t kBcm4388C2ChipId = 0xb8;
 
   // Nothing is answered, corrected or held back; only whole frames are passed on (baldur-bt-raw=1: a host stack that speaks Qualcomm).
   bool passThrough = false;
   // baldur-bt-fix=1: the corrections of yzddmr6/onepluspad-2pro-macos of 27 December 2026 (UPSTREAM). Off: as before.
   bool fix = false;
+  // baldur-bt-voice: a headset's microphone, and the radio that bluetoothd is told of.
+  BtVoice voice;
 
   uint8_t txBuf[kTxBufBytes] = {};
   size_t txHave = 0;
@@ -68,6 +70,7 @@ struct BtHciShim {
     bool watchLeFeat = false;
     bool watchLeMeta = false;
     bool stopAfterFrame = false;
+    uint8_t voiceOwed = 0;      // commands that voice.name() replaced and the controller has not answered
   } rxFramer;
 
   bool sawLeMaskThisFrame = false;
@@ -128,7 +131,7 @@ struct BtHciShim {
   // Sequenced translation for SRS _SRS_LESetScanEnable (0xfdd0 sub 0x04 0x01) into standard
   // BT 5.0 Extended Scan commands (0x2041 + 0x2042) so WCN7860 never sees legacy scan commands
   // after Extended Advertising is active and respects Num_HCI_Command_Packets == 1.
-  enum class ScanTrans : uint8_t { Idle = 0, WaitDisable, WaitParams, WaitFinalEnable };
+  enum class ScanTrans : uint8_t { Idle = 0, WaitDisable, WaitParams, WaitFinalEnable, WaitOwn };
   ScanTrans scanTrans = ScanTrans::Idle;
   bool leScanActive = false;
   uint16_t scanReplyOpcode = 0xfdd0u;
@@ -148,6 +151,28 @@ struct BtHciShim {
   uint64_t transSinceUs = 0;   // when the running transaction last made progress (0: not noted yet)
   uint32_t transStalls = 0;
 
+  // Commands of the driver's own (BtRadio.h), one after the other, each between two whole packets of the client's and only while the controller takes one
+  // (ownMay). The client sees neither them nor their answers, and what it sends waits until they are through.
+  static constexpr size_t kOwnBytes = 70, kOwnMost = 5;
+  uint8_t own[kOwnMost][kOwnBytes] = {};
+  uint8_t ownSize[kOwnMost] = {}, ownCount = 0, ownNext = 0, ownRefused = 0, ownStatus = 0;
+  uint16_t ownOpcode = 0;
+  bool ownMay = false;
+
+  bool ownAdd(const uint8_t *cmd, size_t n)
+  {
+    if (passThrough || ownCount >= kOwnMost || n < 4u || n > kOwnBytes) return false;
+    for (size_t i = 0; i < n; ++i) own[ownCount][i] = cmd[i];
+    ownSize[ownCount++] = uint8_t(n);
+    return true;
+  }
+  bool ownBusy() const { return ownCount != 0; }
+  // Those that have not left yet are forgotten; the answer to one that has is still kept from the client.
+  void ownForget()
+  {
+    ownCount = ownNext = 0;
+  }
+
   // Discards client-scoped TX partial state and queued synthetic replies on /dev/cu.BLTH close
   // while keeping rxFramer synchronized with the controller's continuous UART byte stream.
   void resetSession()
@@ -164,7 +189,7 @@ struct BtHciShim {
     txReady = false;
     rxHead = 0;
     rxLen = 0;
-    scanTrans = ScanTrans::Idle;
+    if (scanTrans != ScanTrans::WaitOwn) scanTrans = ScanTrans::Idle;   // the next client must not get that answer either
     transSinceUs = 0;
     synthTxLen = 0;
     scanHoldLen = 0;
@@ -188,6 +213,7 @@ struct BtHciShim {
     hasLeFeatures = false;
     for (size_t i = 0; i < sizeof(leFeatures); ++i) leFeatures[i] = 0;
     scoMtu = 0;
+    voice.reset();
     advSetRandomMask = 0;
     advSetCreatedMask = 0;
     advSetRandCachedMask = 0;
@@ -205,6 +231,8 @@ struct BtHciShim {
     advRandFlushPos = 0;
     advRandFlushLen = 0;
     leHandleCount = 0;
+    ownForget();
+    ownMay = false;
     scanTrans = ScanTrans::Idle;
     transSinceUs = 0;
     leScanActive = false;
@@ -449,11 +477,18 @@ struct BtHciShim {
     }
   }
 
+  // The low byte of the opcode in a Command Status, where a command that voice.name() replaced may be answered. It comes before the high one, and only both say so.
+  static bool voiceOpcode(const RxFramer &f, uint8_t b)
+  {
+    return f.voiceOwed && f.hdr[0] == 0x04u && f.hdr[1] == 0x0fu && f.pos == 5u && (b == 0x3du || b == 0x3eu);
+  }
+
   // Tracks active LE handles, local LE features (0x2003), SCO MTU (0x1005), and LE link-ready events
   // across trial/commit passes (state mutates only when self != nullptr; trial sets stopAfterFrame at 0x3e/0x04).
   // When a corrupt ACL/ISO RX header exceeds kMaxRxFrameBytes, immediately reset RxFramer rather than
   // swallowing up to 65 KiB so subsequent connection/disconnection events stay framed.
-  static uint8_t filterRxByte(RxFramer &f, uint8_t b, BtHciShim *self = nullptr)
+  // `next` is the byte after this one, -1 if it has not come yet; it is only asked for where voiceOpcode() says so.
+  static uint8_t filterRxByte(RxFramer &f, uint8_t b, BtHciShim *self = nullptr, int next = -1)
   {
     if (f.pos == 0) {
       f.hdr[0] = b;
@@ -472,7 +507,10 @@ struct BtHciShim {
       return b;
     }
     if (f.pos < sizeof(f.hdr)) f.hdr[f.pos] = b;
-    if (f.hdr[0] == 0x04u && f.pos == 2) {
+    if (self && f.hdr[0] == 0x04u && f.hdr[1] == 0x2cu && f.pos == 3u) self->voice.answered(b);
+    if (voiceOpcode(f, b)) {    // the host gets the answer to the command it sent
+      if (next == 0x04) b = b == 0x3du ? 0x28u : 0x29u;
+    } else if (f.hdr[0] == 0x04u && f.pos == 2) {
       f.total = 3u + size_t(b);
     } else if (f.hdr[0] == 0x03u && f.pos == 3) {
       f.total = 4u + size_t(b);
@@ -494,8 +532,10 @@ struct BtHciShim {
       if (f.hdr[1] == 0x05u || f.hdr[1] == 0x03u || f.hdr[1] == 0x2cu) {
         const uint16_t handle = uint16_t(f.hdr[4]) | (uint16_t(b & 0x0fu) << 8);
         self->removeLeHandle(handle);
+        if (f.hdr[1] == 0x05u) self->voice.gone(handle);
       }
     } else if (f.hdr[0] == 0x04u && f.pos == 6) {
+      if (f.voiceOwed && f.hdr[1] == 0x0fu && b == 0x04u && (f.hdr[5] == 0x3du || f.hdr[5] == 0x3eu)) --f.voiceOwed;
       if (self && f.hdr[1] == 0x0eu && f.total >= 7u) {
         const uint16_t ccOp = uint16_t(f.hdr[4]) | (uint16_t(f.hdr[5]) << 8);
         if (ccOp == 0x2035u) {
@@ -616,7 +656,14 @@ struct BtHciShim {
 
   uint16_t expectedScanOpcode() const
   {
-    return scanTrans == ScanTrans::WaitParams ? 0x2041u : 0x2042u;
+    return scanTrans == ScanTrans::WaitOwn ? ownOpcode : scanTrans == ScanTrans::WaitParams ? 0x2041u : 0x2042u;
+  }
+
+  void endOwn(uint8_t status)
+  {
+    scanTrans = ScanTrans::Idle;
+    if (status) ++ownRefused, ownStatus = status;
+    if (ownNext >= ownCount) ownForget();
   }
 
   void stageSynthTx(const uint8_t *cmd, size_t len)
@@ -644,7 +691,9 @@ struct BtHciShim {
   void onScanTransComplete(uint8_t ncmd, uint8_t status)
   {
     transSinceUs = 0;
-    if (scanTrans == ScanTrans::WaitDisable) {
+    if (scanTrans == ScanTrans::WaitOwn) {
+      endOwn(status);
+    } else if (scanTrans == ScanTrans::WaitDisable) {
       if (fix && status != 0x00u) {   // still scanning, with the old parameters
         completeSrsScanReply(ncmd, status);
         return;
@@ -784,7 +833,8 @@ struct BtHciShim {
       const size_t rem = scanFlushLen - scanFlushPos;
       RxFramer trial = rxFramer;
       trial.stopAfterFrame = false;
-      for (size_t i = 0; i < rem; ++i) tmp[i] = filterRxByte(trial, scanFlush[scanFlushPos + i]);
+      for (size_t i = 0; i < rem; ++i)
+        tmp[i] = filterRxByte(trial, scanFlush[scanFlushPos + i], nullptr, i + 1u < rem ? scanFlush[scanFlushPos + i + 1u] : -1);
       const size_t took = deliver(tmp, rem);
       for (size_t i = 0; i < took; ++i)
         (void)filterRxByte(rxFramer, scanFlush[scanFlushPos + i], this);
@@ -804,7 +854,8 @@ struct BtHciShim {
       const size_t rem = advRandFlushLen - advRandFlushPos;
       RxFramer trial = rxFramer;
       trial.stopAfterFrame = false;
-      for (size_t i = 0; i < rem; ++i) tmp[i] = filterRxByte(trial, advRandFlush[advRandFlushPos + i]);
+      for (size_t i = 0; i < rem; ++i)
+        tmp[i] = filterRxByte(trial, advRandFlush[advRandFlushPos + i], nullptr, i + 1u < rem ? advRandFlush[advRandFlushPos + i + 1u] : -1);
       const size_t took = deliver(tmp, rem);
       for (size_t i = 0; i < took; ++i)
         (void)filterRxByte(rxFramer, advRandFlush[advRandFlushPos + i], this);
@@ -975,7 +1026,13 @@ struct BtHciShim {
       RxFramer trial = rxFramer;
       trial.stopAfterFrame = false;
       for (size_t i = 0; i < limit; ++i) {
-        tmp[i] = filterRxByte(trial, p[totalAccepted + i]);
+        const uint8_t b = p[totalAccepted + i];
+        const int next = i + 1u < rem ? p[totalAccepted + i + 1u] : -1;
+        if (next < 0 && voiceOpcode(trial, b)) {
+          chunk = i;            // both bytes together, with the next call
+          break;
+        }
+        tmp[i] = filterRxByte(trial, b, nullptr, next);
         if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0) ||
             (scanTrans != ScanTrans::Idle && trial.pos == 0) ||
             (advRandTrans != AdvRandTrans::Idle && trial.pos == 0)) {
@@ -983,6 +1040,7 @@ struct BtHciShim {
           break;
         }
       }
+      if (!chunk) break;
       const size_t took = deliver(tmp, chunk);
       for (size_t i = 0; i < took; ++i)
         (void)filterRxByte(rxFramer, p[totalAccepted + i], this);
@@ -1053,7 +1111,7 @@ struct BtHciShim {
       break;
     case 0xfc79u:
       ev[2] = 10u;
-      ev[7] = kBcm4388C2ChipId;
+      ev[7] = voice.chip();
       ev[8] = 0x01u;
       ev[9] = 0x00u;
       ev[10] = 0x01u;
@@ -1063,22 +1121,39 @@ struct BtHciShim {
       break;
     case 0xfc5au:
       ev[2] = 12u;
-      ev[7] = kBcm4388C2ChipId;
+      ev[7] = voice.chip();
       ev[8] = 0x01u;
       evLen = 15u;
       break;
+    case 0xfd02u:  // _BCM_WriteWBSEnable: on, codec (2 B), connection
+      if (!(voice.mode & BtVoice::kLinks) || plen != 5u) {
+        ev[6] = 0x01u;
+        ev[2] = 4u;
+        evLen = 7u;
+        break;
+      }
+      voice.wideBand(params[0] != 0u, params + 3);
+      ev[2] = 4u;
+      evLen = 7u;
+      break;
     case 0xfdd0u:  // SRS multiplexed VSC: _SRS_SubOpcodeChecker requires echoing [sub1, sub2] after status.
       if (plen >= 2u && params[0] == 0x01u && params[1] == 0x17u) {
-        // _SRS_ReadVerboseConfigVersionInfo: ev[9] = kBcm4388C2ChipId (0xb8) satisfies the
-        // Broadcom callback (w1 -> chipset 0x18 BCM_4388C2 when customization falls back on UART)
-        // while w3 = 0x79b8 satisfies the SRS callback (keeps SRS_7932 0x1389).
+        // _SRS_ReadVerboseConfigVersionInfo: ev[9] satisfies the Broadcom callback (w1 -> chipset 0x18
+        // BCM_4388C2 or 0x13 BCM_4377 when customization falls back on UART) while ev[10] = 0x79
+        // satisfies the SRS callback (keeps SRS_7932 0x1389).
         ev[2] = 9u;
         ev[7] = 0x01u;
         ev[8] = 0x17u;
-        ev[9] = kBcm4388C2ChipId;
+        ev[9] = voice.chip();
         ev[10] = 0x79u;
         ev[11] = 0x01u;
         evLen = 12u;
+      } else if ((voice.mode & BtVoice::kLinks) && plen == 5u && params[0] == 0x07u && params[1] == 0x04u) {
+        voice.wideBand(params[2] != 0u, params + 3);   // _SRS_WriteWBSEnable: on, connection
+        ev[2] = 6u;
+        ev[7] = 0x07u;
+        ev[8] = 0x04u;
+        evLen = 9u;
       } else if (plen >= 2u) {
         ev[6] = 0x01u;  // Unknown HCI Command with echoed sub-opcodes so _SRS_SubOpcodeChecker matches
         ev[2] = 6u;
@@ -1147,6 +1222,7 @@ struct BtHciShim {
   {
     ++transStalls;
     transSinceUs = 0;
+    if (scanTrans == ScanTrans::WaitOwn) endOwn(0xffu);
     if (scanTrans != ScanTrans::Idle) completeSrsScanReply(1u, 0x0cu);
     if (advRandTrans == AdvRandTrans::WaitSetRand && advRandFlushLen == 0) {
       for (size_t i = 0; i < sizeof(advRandReply); ++i) advRandFlush[i] = advRandReply[i];
@@ -1201,6 +1277,15 @@ struct BtHciShim {
       abandonTransactions();
     } else {
       transSinceUs = 0;
+    }
+    if (ownCount && txHave == 0 && txDiscard == 0) {
+      if (!ownMay) return 0;
+      for (size_t i = 0; i < ownSize[ownNext]; ++i) txBuf[i] = own[ownNext][i];
+      txHave = txNeed = ownSize[ownNext++];
+      ownOpcode = uint16_t(txBuf[1] | txBuf[2] << 8);
+      scanTrans = ScanTrans::WaitOwn;
+      txReady = true;
+      return 1;
     }
     for (;;) {
       while (txDiscard > 0) {
@@ -1278,6 +1363,10 @@ struct BtHciShim {
           return 2;
         }
         sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
+        if (const size_t named = voice.name(txBuf, sizeof txBuf)) {
+          txHave = txNeed = named;
+          ++rxFramer.voiceOwed;
+        }
       } else if (txBuf[0] == 0x02u && txNeed >= 5u) {
         // Bluetooth Core Spec Vol 4 Part E 5.4.2: Host-to-Controller ACL on an LE-U logical link
         // allows only PB = 0b00 (start non-auto-flushable) and 0b01 (continuation), never PB = 0b10.

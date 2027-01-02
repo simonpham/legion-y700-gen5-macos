@@ -1141,6 +1141,7 @@ void baldurKeysToTop(void) {
     arrange();
     slideIn();
 }
+void baldurKeysPicture(void) { stroke(0x14, 1u << OskShift | 1u << OskCommand, NULL, 0); }
 void baldurKeysDigits(void) { if (gShown && gMode.page == OskLetters && !gReading) page(OskNumbers); }
 void baldurKeysHide(void) {
     if (!gShown) return;

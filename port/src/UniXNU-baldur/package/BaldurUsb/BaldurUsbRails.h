@@ -20,8 +20,10 @@ struct Supply {
     const char *resource;       // qcom,resource-name
     uint16_t millivolts;        // within the device tree's limits: L4F 880..912, L15B 1800, L5B 3100..3148
     uint16_t peripheral;        // PMIC address << 8 | peripheral
+    bool rests;                 // off while the port rests, as in Android
 };
-constexpr Supply kSupplies[] = {{"L4F_E0", 880, 0x5c4}, {"L15B_E0", 1800, 0x1cf}, {"L5B_E0", 3104, 0x1c5}};     // PHYs, repeater, repeater
+// For the PHYs, the repeater, the repeater. Its 1.8 V stay, so it keeps its settings; the other two took 15 mW in a sleep (measured at the cable, 1 January 2027).
+constexpr Supply kSupplies[] = {{"L4F_E0", 880, 0x5c4, true}, {"L15B_E0", 1800, 0x1cf, false}, {"L5B_E0", 3104, 0x1c5, true}};
 constexpr unsigned kSupplyCount = sizeof kSupplies / sizeof kSupplies[0];
 constexpr uint32_t kRepeaterReset = 0x595;      // PMIC address << 8 | peripheral, as above
 
@@ -135,6 +137,8 @@ class SupplyVotes {
     Window rsc_ = {}, database_ = {};
     QcomRscLayout layout_ = {};
     static constexpr uint32_t kBlock = 0xd00;                   // qcom,tcs-offset
+    uint32_t address_[kSupplyCount] = {};                       // of those that have answered
+    bool away_ = false;
 
     uint32_t slot(uint32_t reg) const {return rsc_.get(kBlock + layout_.tcs_stride * kSlot + reg);}
     void apply(const QcomRpmhWrite *writes, unsigned count) const
@@ -198,18 +202,40 @@ public:
         }
         layout_ = qcom_rsc_layout(rsc_.get(0));
         unsigned good = 0;
-        for (const Supply &supply : kSupplies) {
+        for (unsigned i = 0; i < kSupplyCount; ++i) {
+            const Supply &supply = kSupplies[i];
             QcomRpmhResource resource = {};
             const bool known = qcom_cmd_db_find(copy, kDatabaseBytes, supply.resource, &resource) == QcomRpmhOk;
             // The voltage before the switch, so that a supply that was off comes up right. Mode 7: high power, as the device tree starts them.
             const bool ok = known && send(resource.address + 8, 7) && send(resource.address, supply.millivolts) && send(resource.address + 4, 1);
             usb_log("supply %s (%08x): %u mV, on: %s", supply.resource, resource.address, supply.millivolts,
                     ok ? "acknowledged" : known ? "NO ANSWER" : "unknown to the database");
+            address_[i] = ok ? resource.address : 0;
             good += ok;
         }
         IOFreeData(copy, kDatabaseBytes);
         usb_pause(2000);
         return good;
+    }
+
+    // The port rests, its controller and PHYs are off: what only feeds them goes too. back() before anything of them is touched again.
+    void leave()
+    {
+        if (!away_) away_ = true, each(0, "off");
+    }
+    void back()
+    {
+        if (!away_) return;
+        away_ = false;
+        each(1, "on");
+        usb_pause(2000);
+    }
+
+private:
+    void each(uint32_t enable, const char *state) const
+    {
+        for (unsigned i = 0; i < kSupplyCount; ++i)
+            if (kSupplies[i].rests && address_[i] && !send(address_[i] + 4, enable)) usb_log("supply %s does NOT go %s", kSupplies[i].resource, state);
     }
 };
 

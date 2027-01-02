@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build the BALDUR macOS 27 GopFramebuffer display archive (pl21).
 
-The macOS 27 (26C5035r) `IOMobileFramebufferLegacy` is a prelinked kext class, so
+The macOS 27 `IOMobileFramebufferLegacy` is a prelinked kext class, so
 this board cannot bind it the way the iPadOS recipe does (fixed collection
 addresses plus a slide): XnuPrelink re-lays Apple kext text in this fileset, and
 none of the 483 vtable targets in the reviewed fixture sit at their fixture
@@ -35,12 +35,16 @@ from baldur_archive_util import (  # noqa: E402
     build_compile_cmd,
     coalesce_weak_for_fixup_chains,
     defer_constructor,
+    layout,
+    layout_path,
+    macos_build,
     pack_archive_and_invalidate,
     resolve_context,
     sha256_file,
 )
+from baldur_places import DISPLAY, write_places  # noqa: E402
 
-FIXTURE = 'legacy-display-26C5035r.json'
+LAYOUT = 'legacy-display'               # scripts/legacy-display-BUILD.json
 DISPLAY_SOURCE = 'NativeLegacyDisplay.cpp'
 
 # Four macOS-gated family slots (setNotifyTagMaskGated 318, supportedFrameInfo 320,
@@ -139,7 +143,7 @@ def generate_traits(path, abi, owned_slots, ioservice_slots):
                ('SURFACE_FORMAT', 0x80, 4), ('SURFACE_PLANES', 0x98, 4))
     lines = [
         '// SPDX-License-Identifier: BSD-2-Clause-Patent',
-        f'// Generated from {FIXTURE} by scripts/build-baldur-gop-display.py. Do not edit.',
+        f'// Generated from {LAYOUT}-{abi["build"]}.json by scripts/build-baldur-gop-display.py. Do not edit.',
         '#pragma once',
         f'#define BALDUR_GOP_INSTANCE_SIZE 0x{int(abi["instance_size"], 16):x}u',
         f'#define BALDUR_GOP_BASE_SLOTS {abi["base_slots"]}u',
@@ -162,7 +166,7 @@ def generate_traits(path, abi, owned_slots, ioservice_slots):
 
     source = [
         '// SPDX-License-Identifier: BSD-2-Clause-Patent',
-        f'// Generated from {FIXTURE} by scripts/build-baldur-gop-display.py. Do not edit.',
+        f'// Generated from {LAYOUT}-{abi["build"]}.json by scripts/build-baldur-gop-display.py. Do not edit.',
         '#include "GopDisplayTraits.h"',
         f'extern "C" const unsigned baldur_gop_owned_slots[{len(owned_slots)}] = {{',
         '    ' + ', '.join(str(slot) for slot in owned_slots),
@@ -192,8 +196,8 @@ def generate_abi_header(path, abi):
             renames.append((int(base[len('opaque'):]), base))
     renames.sort()
     header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
-// Opaque ABI storage for the original macOS 27 (26C5035r) IOMobileFramebufferLegacy,
-// generated from {FIXTURE}. Every original slot is declared under a name whose
+// Opaque ABI storage for the original macOS 27 IOMobileFramebufferLegacy,
+// generated from {LAYOUT}-{abi["build"]}.json. Every original slot is declared under a name whose
 // pointer-authentication discriminator is the original slot's diversity, and every
 // slot is pure here: the owned subclass answers all {count - first} legacy slots itself, so no
 // original vtable entry or method symbol can be inherited or linked by accident.
@@ -432,7 +436,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '// 1 setDigitalOutMode, 2 setDisplayDevice, 3 setGammaTable, 4 setColorRemapMode,\n'
          '// 5 getColorRemapMode, 6 swapSetColorMatrix; first call of each is logged once.\n'
          'extern "C" void native_legacy_mode_observed(unsigned,uint32_t,uint32_t,IOReturn);\n'),
-        # pl52: IODisplay is OSDefineMetaClassAndAbstractStructors in 26C5035r
+        # pl52: IODisplay is OSDefineMetaClassAndAbstractStructors in macOS 27
         # (__ZNK9IODisplay9MetaClass5allocEv = movz x0,#0; ret), so pl51's
         # allocClassWithName("IODisplay") could only answer null and the worker always
         # logged "not attached". IODisplayConnect is the concrete IOGraphics nub whose
@@ -1444,13 +1448,15 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
 
 
 def main():
-    device, tree, framework, lock = resolve_context()
-    if revision(framework) != lock['unixnu']['commit']:
+    device, tree, framework = resolve_context()
+    macos = macos_build()
+    pinned = json.loads((device / 'upstream.lock.json').read_text())['unixnu']['commit']
+    if revision(framework) != pinned:
         raise SystemExit('Framework revision differs from upstream.lock.json')
 
     gop_dir = framework / 'drivers/GopFramebuffer'
     expected_gop = subprocess.check_output(
-        ['git', '-C', str(framework), 'rev-parse', lock['unixnu']['commit'] + ':drivers/GopFramebuffer'],
+        ['git', '-C', str(framework), 'rev-parse', pinned + ':drivers/GopFramebuffer'],
         text=True).strip()
     if revision(gop_dir) != expected_gop:
         raise SystemExit('Initialize the pinned drivers/GopFramebuffer submodule before native build')
@@ -1463,12 +1469,10 @@ def main():
 
     target = helper('baldur_gop_target', framework / 'scripts/kernel_target.py')
 
-    fixture_path = device / 'scripts' / FIXTURE
-    abi = json.loads(fixture_path.read_text())
-    if abi['kernelcache_sha256'] != lock['ipsw']['kernelcache_sha256']:
-        raise SystemExit('Fixture is not the pinned 26C5035r kernelcache')
+    fixture_path = layout_path(LAYOUT, macos)
+    abi = layout(LAYOUT, macos)
     if len(abi['slots']) != 483 or abi['base_slots'] != 272 or int(abi['instance_size'], 16) != 0x23A0:
-        raise SystemExit('Fixture shape does not match 26C5035r IOMobileFramebufferLegacy ABI')
+        raise SystemExit('The layout has another shape than the one this driver was written for')
     report = {
         'fixture_sha256': sha(fixture_path),
         'instance_size': abi['instance_size'],
@@ -1483,6 +1487,7 @@ def main():
     archive.unlink(missing_ok=True)
 
     generate_abi_header(output / 'OriginalLegacyFramebufferABI.h', abi)
+    write_places(output / 'ApplePlaces.h', framework, device, macos, DISPLAY)
     # This tablet's own colours, when its factory table was copied off it (private; PanelColor.h has typical ones).
     unit = output / 'PanelUnit.h'
     unit.unlink(missing_ok=True)

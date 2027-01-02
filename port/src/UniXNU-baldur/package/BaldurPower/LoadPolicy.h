@@ -10,6 +10,7 @@ namespace baldur_load {
 constexpr uint32_t kFull = 900;         // per mille: nobody knows how much more a core this busy could use
 constexpr uint32_t kComfort = 700;      // a core is given a clock at which it is this busy
 constexpr uint32_t kPatience = 5;       // looks (100 ms)
+constexpr uint32_t kBackground = 1420;  // MHz: what background work gets at most, when nobody waits for anything else (small cores: level 9, 1440 measured)
 
 struct Shape {                          // the levels' clocks lie close to a line: MHz = base + step * level
     uint32_t base, step;
@@ -27,6 +28,7 @@ struct Look {
     bool boost = false;                 // baldur-cpu-boost: a finger or pictures take the highest level allowed, at once
     uint8_t floors = 0;                 // debug.baldur_cpu_floors: 0 as always, 1 lower floors, 2 hardly any (by the work alone)
     uint8_t chase = 0;                  // PictureChase.h: percent of the top level that made more pictures; 0: none
+    uint32_t waited = ~0u;              // as busy, but without the work nobody waits for (kernel patch 0156); more than busy: it all counts
 };
 constexpr uint8_t kFloors[3][4] = {{20, 78, 58, 30}, {20, 50, 30, 15}, {4, 4, 4, 4}};   // percent of the top level: dark, touched, moving, still
 
@@ -46,7 +48,9 @@ class Governor {
 public:
     uint32_t next(const Shape &shape, uint32_t now, const Look &l)
     {
-        uint32_t want = l.busy >= kFull ? l.top : shape.level(uint32_t(uint64_t(shape.mhz(now)) * l.busy / kComfort));
+        const auto needs = [&](uint32_t busy) { return busy >= kFull ? l.top : shape.level(uint32_t(uint64_t(shape.mhz(now)) * busy / kComfort)); };
+        uint32_t want = needs(l.busy);
+        if (const uint32_t slow = shape.level(kBackground); l.waited < l.busy && want > slow) want = needs(l.waited) > slow ? needs(l.waited) : slow;
         if (const uint32_t floor = least(l); want < floor) want = floor;
         if (want >= now) calm = most = 0;
         else {
@@ -117,6 +121,14 @@ inline uint32_t busyOf(uint64_t idleBefore, uint64_t idleNow, uint64_t span)
     const uint64_t idle = idleNow > idleBefore ? idleNow - idleBefore : 0;
     return !span ? 0 : idle >= span ? 0 : uint32_t((span - idle) * 1000 / span);
 }
+
+// Per mille of the last look that a core spent on background work, and what is left of its busy time. Both are measured apart, a little of one may be in the other.
+inline uint32_t shareOf(uint64_t before, uint64_t now, uint64_t span)
+{
+    const uint64_t d = now > before ? now - before : 0;
+    return !span ? 0 : d >= span ? 1000 : uint32_t(d * 1000 / span);
+}
+constexpr uint32_t waitedOf(uint32_t busy, uint32_t background) { return busy > background ? busy - background : 0; }
 
 // Whether the two big cores have the night off: while no display is lit there is little to do, and every little thing that wakes one of them wakes its
 // whole cluster (50 mW for a cluster 1 % busy, measured 2026-12-28; Android leaves it asleep). They go once it has been dark and quiet for a while, and are

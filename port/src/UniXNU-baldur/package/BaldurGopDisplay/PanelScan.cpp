@@ -1006,6 +1006,10 @@ extern "C" bool baldur_panel_lit(bool on)
     return !asleep;
 }
 
+// Whether the display's supply may go off: its own domain is down already and everything the controller was set to is kept (PanelDomain.h). For the last core of a sleep
+// (BaldurSleep.cpp), when nobody else runs.
+extern "C" bool baldur_panel_saved(void) { return gSleep.depth == kDomain && gSleep.power().isOff; }
+
 // How deep the panel sleeps while it is dark, asked or told (debug.baldur_panelsleep, GopDisplaySupport.cpp). false: it cannot.
 extern "C" bool baldur_panel_depth(uint32_t *depth, bool tell)
 {

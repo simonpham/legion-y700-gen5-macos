@@ -1,0 +1,438 @@
+A vertex buffer that moves on once for every n instances
+
+MTLVertexStepFunctionPerInstance with a stepRate above 1 was refused, and with it the whole pipeline: a game that gives four instances one colour drew nothing. The chip
+has a word for it at each attribute (VFD_FETCH_INSTR_STEP_RATE), which always got a 1. The number goes all the way down now instead of a yes or no: per_instance and
+step_function are instance_step, 0 for an element for each vertex, n for one for every n instances.
+
+Tests: a8xx_perf_rules_test steps; tools/instancesteps of the notes, 60 cases, 0 wrong on an M1 Pro: element = base instance + (instance - base instance) / rate.
+
+--- a/rust/harness-host/src/smoke_frame2.rs
++++ b/rust/harness-host/src/smoke_frame2.rs
+@@ -1322,7 +1322,7 @@
+             buffer: bos.vtx_tok,
+             offset: vtx_offset,
+             stride: 40,
+-            per_instance: false,
++            instance_step: 0,
+         }],
+         vec![
+             VertexAttributeSpec {
+@@ -1470,7 +1470,7 @@
+                 buffer: bos.vtx_tok,
+                 offset: 17 * 40,
+                 stride: 40,
+-                per_instance: false,
++                instance_step: 0,
+             }],
+             vec![
+                 VertexAttributeSpec {
+--- a/rust/metal-plan/examples/emit_oq_batch.rs
++++ b/rust/metal-plan/examples/emit_oq_batch.rs
+@@ -180,7 +180,7 @@
+         )
+         .unwrap();
+         plan.set_vertex_buffers(
+-            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, per_instance: false }],
++            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, instance_step: 0 }],
+             vec![VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float4, dst_regid: 0 }],
+         )
+         .unwrap();
+--- a/rust/metal-plan/examples/emit_ubwc4_batch.rs
++++ b/rust/metal-plan/examples/emit_ubwc4_batch.rs
+@@ -290,7 +290,7 @@
+             buffer: vb,
+             offset: 0,
+             stride: 16,
+-            per_instance: false,
++            instance_step: 0,
+         }],
+         vec![VertexAttributeSpec {
+             buffer_index: 0,
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -5290,7 +5290,7 @@
+     pub token_flags: u16,
+     pub offset: u64,
+     pub stride: u32,
+-    pub per_instance: u32,
++    pub instance_step: u32,
+ }
+ 
+ #[repr(C)]
+@@ -6258,7 +6258,7 @@
+                 buffer: token_from_raw(0, 0, 0, 0),
+                 offset: 0,
+                 stride: 0,
+-                per_instance: false,
++                instance_step: 0,
+             }; 16],
+             sizes: [0; 16],
+             attrs: [VertexAttributeSpec {
+@@ -6280,7 +6280,7 @@
+                 buffer: token_from_raw(v.token_id, v.token_generation, v.token_kind, v.token_flags),
+                 offset: v.offset,
+                 stride: v.stride,
+-                per_instance: v.per_instance != 0,
++                instance_step: v.instance_step,
+             };
+             if vi.has_sizes {
+                 vi.sizes[i] = unsafe { *binding_sizes.add(i) };
+@@ -13024,7 +13024,7 @@
+             token_flags: vb.token_flags,
+             offset: 0,
+             stride: 16,
+-            per_instance: 0,
++            instance_step: 0,
+         }];
+         let vas = [NmV2VertexAttrDesc {
+             buffer_index: 0,
+@@ -17916,7 +17916,7 @@
+             token_flags: vb_bo.token_flags,
+             offset: 0,
+             stride: 16,
+-            per_instance: 0,
++            instance_step: 0,
+         };
+         let vb_sizes = [4096u64];
+         let vattr = NmV2VertexAttrDesc {
+@@ -18333,7 +18333,7 @@
+                 token_flags: vb.token_flags,
+                 offset: 0,
+                 stride: 16,
+-                per_instance: 0,
++                instance_step: 0,
+             };
+             let va = NmV2VertexAttrDesc { buffer_index: 0, offset: 0, vertex_format: VertexFormat::Float4 as u32, dst_regid: 0 };
+             let ids = [vb.token_id];
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -5564,7 +5564,7 @@
+                             va,
+                             size_bytes: clamped_sz,
+                             stride: b.stride,
+-                            step_function: u32::from(b.per_instance),
++                            instance_step: b.instance_step,
+                         };
+                         vb_relocs.push((ridx, b.offset, va));
+                     }
+@@ -10673,7 +10673,7 @@
+     /// only through the slice / iterator entry points.
+     fn record(plan: &mut CommandPlan, t: &Toks, draws: u32) {
+         let pso = pso(t);
+-        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, per_instance: false }];
++        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, instance_step: 0 }];
+         let attrs = [
+             VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float2, dst_regid: 0 },
+             VertexAttributeSpec { buffer_index: 0, offset: 8, format: VertexFormat::Float2, dst_regid: 4 },
+@@ -10803,7 +10803,7 @@
+ 
+     /// What one thread draws in a pass; `seed` makes every part's arguments its own, so that a range pointing into another part's store shows.
+     fn record_part(plan: &mut CommandPlan, t: &Toks, seed: u32) {
+-        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: u64::from(seed) * 256, stride: 16, per_instance: false }];
++        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: u64::from(seed) * 256, stride: 16, instance_step: 0 }];
+         let attrs = [VertexAttributeSpec { buffer_index: 0, offset: seed * 4, format: VertexFormat::Float2, dst_regid: 0 }];
+         // Before the pass: a copy of constants another command wrote.
+         plan.blit_copy_buffer_before_active_pass(t.ubo, u64::from(seed) * 512 + 4, t.vb, 32768 + u64::from(seed) * 256, 256);
+@@ -10929,7 +10929,7 @@
+             .unwrap();
+         let ops_before = plan.ops.len();
+         let mark = plan.arenas.mark();
+-        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, per_instance: false }];
++        let vb = [VertexBufferBindingSpec { buffer: t.vb, offset: 0, stride: 16, instance_step: 0 }];
+         let res: Result<(), PlanError> = plan.run_transactional(|p| {
+             p.bind_render_pipeline_sds_slice(pso(&t), None, None, None, &[], 0, 0, 0, None)?;
+             p.set_vertex_buffers_slice(&vb, &[], &[])?;
+--- a/rust/metal-plan/examples/emit_gmem_3d_batch.rs
++++ b/rust/metal-plan/examples/emit_gmem_3d_batch.rs
+@@ -184,7 +184,7 @@
+     )
+     .unwrap();
+     plan.set_vertex_buffers(
+-        vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, per_instance: false }],
++        vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, instance_step: 0 }],
+         vec![VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float4, dst_regid: 0 }],
+     )
+     .unwrap();
+--- a/rust/metal-plan/src/render_pass.rs
++++ b/rust/metal-plan/src/render_pass.rs
+@@ -332,7 +332,8 @@
+     pub buffer: NmResourceToken,
+     pub offset: u64,
+     pub stride: u32,
+-    pub per_instance: bool,
++    /// 0: an element for each vertex; n: one for every n instances
++    pub instance_step: u32,
+ }
+ 
+ #[derive(Debug, Clone, Copy)]
+--- a/rust/metal-plan/examples/emit_sysmem_3d_batch.rs
++++ b/rust/metal-plan/examples/emit_sysmem_3d_batch.rs
+@@ -171,7 +171,7 @@
+         0,
+     ).unwrap();
+     plan.set_vertex_buffers(
+-        vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 28, per_instance: false }],
++        vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 28, instance_step: 0 }],
+         vec![
+             VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float3, dst_regid: 0 },
+             VertexAttributeSpec { buffer_index: 0, offset: 12, format: VertexFormat::Float4, dst_regid: 4 },
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -964,7 +964,7 @@
+             0,
+         ).unwrap();
+         plan.set_vertex_buffers(
+-            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 28, per_instance: false }],
++            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 28, instance_step: 0 }],
+             vec![
+                 VertexAttributeSpec { buffer_index: 0, offset: 0, format: VertexFormat::Float3, dst_regid: 0 },
+                 VertexAttributeSpec { buffer_index: 0, offset: 12, format: VertexFormat::Float4, dst_regid: 4 },
+@@ -4806,7 +4806,7 @@
+                 buffer: data_arena,
+                 offset: 64,
+                 stride: 16,
+-                per_instance: false,
++                instance_step: 0,
+             }],
+             vec![128],
+             vec![VertexAttributeSpec {
+@@ -4912,7 +4912,7 @@
+                     buffer: data_arena,
+                     offset: 64,
+                     stride: 16,
+-                    per_instance: false,
++                    instance_step: 0,
+                 }],
+                 vec![0],
+                 vec![VertexAttributeSpec {
+@@ -4935,7 +4935,7 @@
+                     buffer: data_arena,
+                     offset: 64,
+                     stride: 16,
+-                    per_instance: false,
++                    instance_step: 0,
+                 }],
+                 vec![256 * 1024],
+                 vec![VertexAttributeSpec {
+@@ -5845,7 +5845,7 @@
+         };
+         plan.begin_render_pass_with_desc(rp, true).unwrap();
+         plan.set_vertex_buffers(
+-            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, per_instance: false }],
++            vec![VertexBufferBindingSpec { buffer: vb, offset: 0, stride: 16, instance_step: 0 }],
+             vec![VertexAttributeSpec { buffer_index: 0, offset: 0, format: native_metal_schema::VertexFormat::Float4, dst_regid: 0 }],
+         ).unwrap();
+         plan.set_shader_ubo(0, 0, ubo, 0, 256).unwrap();
+@@ -6639,7 +6639,7 @@
+                     buffer: vbo,
+                     offset: 0,
+                     stride: 16,
+-                    per_instance: false,
++                    instance_step: 0,
+                 }],
+                 vec![VertexAttributeSpec {
+                     buffer_index: 0,
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -480,7 +480,7 @@
+     uint16_t token_flags;
+     uint64_t offset;
+     uint32_t stride;
+-    uint32_t per_instance;
++    uint32_t instance_step;   // 0: an element for each vertex; n: one for every n instances
+ } NmV2VertexBindingDesc;
+ 
+ typedef struct NmV2VertexAttrDesc {
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12167,7 +12167,7 @@
+     uint32_t _fsInlineSamplerCount;
+     uint32_t _vertexBindingSlotMap[kNMV2MaxVertexBindings];
+     uint32_t _vertexBindingStrides[kNMV2MaxVertexBindings];
+-    uint32_t _vertexBindingPerInstance[kNMV2MaxVertexBindings];
++    uint32_t _vertexBindingInstanceStep[kNMV2MaxVertexBindings];
+     uint32_t _vertexBindingDynamicStrideMask; // bit i: binding i uses MTLBufferLayoutStrideDynamic
+     uint32_t _vertexBindingCount;
+     NmV2VertexAttrDesc _vertexAttrs[kNMV2MaxVertexAttrs];
+@@ -34425,7 +34425,7 @@
+                 vbBindings[i].token_flags = zeroBo->_res.token_flags;
+                 vbBindings[i].offset = 0u;
+                 vbBindings[i].stride = 0u;
+-                vbBindings[i].per_instance = _pipeline->_vertexBindingPerInstance[i];
++                vbBindings[i].instance_step = _pipeline->_vertexBindingInstanceStep[i];
+                 vbSizes[i] = 64u;
+                 continue;
+             }
+@@ -34444,7 +34444,7 @@
+             vbBindings[i].stride = ((_pipeline->_vertexBindingDynamicStrideMask >> i) & 1u) != 0u
+                                      ? _slots->vertexAttributeStrides[slot]
+                                      : _pipeline->_vertexBindingStrides[i];
+-            vbBindings[i].per_instance = _pipeline->_vertexBindingPerInstance[i];
++            vbBindings[i].instance_step = _pipeline->_vertexBindingInstanceStep[i];
+             vbSizes[i] = _slots->vertexSizes[slot];
+         }
+         bnd.flags |= NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS;
+@@ -41807,7 +41807,7 @@
+     uint32_t bindingSlotMap[kNMV2MaxVertexBindings]{};
+     uint32_t bindingStrides[kNMV2MaxVertexBindings]{};
+     uint32_t bindingDynamicStrideMask = 0u;
+-    uint32_t bindingPerInstance[kNMV2MaxVertexBindings]{};
++    uint32_t bindingInstanceStep[kNMV2MaxVertexBindings]{};
+     uint32_t bindingCount = 0;
+     NmV2VertexAttrDesc parsedAttrs[kNMV2MaxVertexAttrs]{};
+     uint32_t attrCount = 0;
+@@ -41865,12 +41865,12 @@
+                 }
+                 MTLVertexBufferLayoutDescriptor *ld = vdesc.layouts[bufIdx];
+                 if (ld) {
+-                    // Support PerVertex, PerInstance (stepRate==1), and Constant (stride=0, stepRate==0).
++                    // Support PerVertex, PerInstance (an element for every stepRate instances), and Constant (stride=0, stepRate==0).
+                     if ((ld.stepFunction != MTLVertexStepFunctionPerVertex &&
+                          ld.stepFunction != MTLVertexStepFunctionPerInstance &&
+                          ld.stepFunction != MTLVertexStepFunctionConstant) ||
+                         (ld.stepFunction == MTLVertexStepFunctionConstant && ld.stepRate != 0) ||
+-                        (ld.stepFunction == MTLVertexStepFunctionPerInstance && ld.stepRate != 1)) {
++                        (ld.stepFunction == MTLVertexStepFunctionPerInstance && (ld.stepRate == 0 || ld.stepRate > UINT32_MAX))) {
+                         if (error) {
+                             *error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                                    @"unsupported MTLVertexStepFunction or stepRate");
+@@ -41894,8 +41894,8 @@
+                                         (unsigned long)bufIdx);
+                     }
+                 }
+-                bindingPerInstance[bindingCount] =
+-                    (ld && ld.stepFunction == MTLVertexStepFunctionPerInstance) ? 1u : 0u;
++                bindingInstanceStep[bindingCount] =
++                    (ld && ld.stepFunction == MTLVertexStepFunctionPerInstance) ? (uint32_t)ld.stepRate : 0u;
+                 bindingCount += 1;
+             }
+             parsedAttrs[attrCount].buffer_index = (uint32_t)packedBinding;
+@@ -42010,7 +42010,7 @@
+         CC_SHA256_Update(&ctx, &bindingCount, sizeof(bindingCount));
+         CC_SHA256_Update(&ctx, bindingSlotMap, sizeof(bindingSlotMap));
+         CC_SHA256_Update(&ctx, bindingStrides, sizeof(bindingStrides));
+-        CC_SHA256_Update(&ctx, bindingPerInstance, sizeof(bindingPerInstance));
++        CC_SHA256_Update(&ctx, bindingInstanceStep, sizeof(bindingInstanceStep));
+         CC_SHA256_Update(&ctx, &attrCount, sizeof(attrCount));
+         CC_SHA256_Update(&ctx, parsedAttrs, sizeof(parsedAttrs));
+         // Only hashed when set, so the layout hash (and every cached pipeline key) of static layouts is unchanged.
+@@ -42637,7 +42637,7 @@
+     for (uint32_t i = 0; i < bindingCount; ++i) {
+         pso->_vertexBindingSlotMap[i] = bindingSlotMap[i];
+         pso->_vertexBindingStrides[i] = bindingStrides[i];
+-        pso->_vertexBindingPerInstance[i] = bindingPerInstance[i];
++        pso->_vertexBindingInstanceStep[i] = bindingInstanceStep[i];
+     }
+     pso->_vertexAttrCount = attrCount;
+     for (uint32_t i = 0; i < attrCount; ++i) {
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -442,7 +442,7 @@
+     uint64_t va;
+     uint64_t size_bytes;
+     uint32_t stride;
+-    uint32_t step_function;
++    uint32_t instance_step;  /* 0: an element for each vertex; n: one for every n instances */
+ } NmVertexBufferBinding;
+ 
+ /* dst_regid: register in bits 0..7, components the shader reads in 8..11 (0: those of the format), and this bit when the
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -514,7 +514,7 @@
+     pub va: u64,
+     pub size_bytes: u64,
+     pub stride: u32,
+-    pub step_function: u32,
++    pub instance_step: u32,
+ }
+ 
+ #[repr(C)]
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -3767,20 +3767,20 @@
+         }
+         // FLOAT with an integer format is Mesa's *_USCALED / *_SSCALED (fd6_format_table.c): the fetch converts the number.
+         if ((a.dst_regid & NM_VTX_DST_FLOAT_INPUT) != 0u) is_float = true;
+-        const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
++        const uint32_t instance_step = pl.bindings[a.buffer_index].instance_step;
+         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches
+         // (Mesa tu_pipeline.cc:1985) and emits all VFD regs via PKT4 (never CRB).
+         const auto finstr = A6XX_VFD_FETCH_INSTR_INSTR(
+             i,
+             .idx = a.buffer_index,
+             .offset = a.offset,
+-            .instanced = instanced,
++            .instanced = instance_step != 0u,
+             .format = hw_vfmt,
+             .swap = vswap,
+             .unk30 = true,
+             ._float = is_float,
+         );
+-        const auto fstep = A6XX_VFD_FETCH_INSTR_STEP_RATE(i, .dword = 1u);
++        const auto fstep = A6XX_VFD_FETCH_INSTR_STEP_RATE(i, .dword = std::max(instance_step, 1u));
+         // Match Mesa Turnip tu_shader.cc:2294: VFD_DEST_CNTL_INSTR.WRITEMASK must be the VS
+         // shader input's compmask so VFD writes hardware-expanded default (0,0,0,1) components
+         // when the vertex format has fewer channels than the shader input (e.g. Float2 -> float4
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -142,6 +142,7 @@
+ 
+ #include "native_metal/command_batch.h"
+ #include "native_metal/resource_contract.h"
++#include "pm4_a740/ib_writer.hpp"
+ #include "pm4_a740/mesa_a740_regs.hpp"  // packet and event numbers (adreno_pm4.xml.h)
+ #include "pm4_a740/pm4_a740_cabi.h"
+ #include "pm4_a740/ubwc_a740.h"
+@@ -5656,6 +5657,30 @@
+     }
+ }
+ 
++// What an attribute's buffer does from one instance to the next: nothing (an element for each vertex), or on by one element for every n instances.
++void test_instance_steps() {
++    NmVertexInputPayload vi{};
++    const uint32_t steps[] = {0u, 1u, 3u, 100000u};
++    vi.binding_count = vi.attr_count = 4;
++    for (uint32_t i = 0; i < 4u; ++i) {
++        vi.bindings[i] = {0x0000000110000000ULL + i * 4096u, 4096u, 16u, steps[i]};
++        vi.attrs[i] = {i, 0u, NM_VTX_FMT_FLOAT4, 0xFu << 8u | i * 4u};
++    }
++    nm::pm4::IbWriter w(nm::pm4::IbLimits{});
++    nm::pm4::SegmentedBatch batch{};
++    CHECK(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK && w.begin_pass(1, true) == NM_EMIT_OK &&
++              nm::pm4::emit_vertex_input_state(w, vi) == NM_EMIT_OK && w.end_pass(1) == NM_EMIT_OK && w.finish(batch) == NM_EMIT_OK, "steps: the vertex input is refused");
++    const auto regs = reg_writes(batch.words);
++    for (uint32_t i = 0; i < 4u; ++i) {
++        uint32_t instr = 0, rate = 0;
++        for (const auto &[reg, val] : regs) {
++            if (reg == REG_A6XX_VFD_FETCH_INSTR_INSTR(i)) instr = val;
++            if (reg == REG_A6XX_VFD_FETCH_INSTR_STEP_RATE(i)) rate = val;
++        }
++        CHECK(((instr & A6XX_VFD_FETCH_INSTR_INSTR_INSTANCED) != 0u) == (steps[i] != 0u) && rate == std::max(steps[i], 1u), "steps: %u instances an element: word %08x, rate %u", steps[i], instr, rate);
++    }
++}
++
+ // A copy takes the bits, whatever the format's numbers mean: the 2D engine gets a colour format, a format between and an output type that keep them. RGB9E5 as its own
+ // target with 32-bit floats between stops the chip, and whole numbers that are not announced as such are written as zeros. Averages of samples need a format between that is
+ // at least as fine as the picture.
+@@ -5752,7 +5777,7 @@
+                                          "present-on", "present-off", "profext-on", "profext-off",
+                                          "passdraws-on", "passdraws-off", "ccukeep-on", "ccukeep-off",
+                                          "ccuguard-on", "ccuguard-off", "genclear-on", "genclear-off",
+-                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips", "raster", "rows", "copies", "bits", "views"};
++                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips", "raster", "rows", "copies", "bits", "views", "steps"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+@@ -5830,6 +5855,12 @@
+         test_copies_take_the_bits();
+         if (g_fail) { std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail); return 1; }
+         std::printf("PASS: copies take the bits: RGB9E5 as whole numbers, whole formats announced as such, signed ones as unsigned; averages lose nothing between\n");
++        return 0;
++    }
++    if (std::strcmp(argv[1], "steps") == 0) {
++        test_instance_steps();
++        if (g_fail) { std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail); return 1; }
++        std::printf("PASS: steps: a vertex buffer moves on for each vertex, or once for every n instances\n");
+         return 0;
+     }
+     if (std::strcmp(argv[1], "views") == 0) {

@@ -67,6 +67,27 @@ int main()
                     CHECK(level >= 1 && level <= (limit ? limit : 1));
                 }
             }
+    {   // work nobody waits for: a core full of it gets the low clock, however long it lasts; the same work for somebody gets the top
+        const auto level = [](unsigned c, uint32_t busy, uint32_t waited, uint32_t from, int looks = 12) {
+            Governor g;
+            uint32_t l = from;
+            for (int n = 0; n < looks; ++n) l = g.next(kShape[c], l, {27, 27, busy, true, false, false, false, 0, 0, waited});
+            return l;
+        };
+        CHECK(level(0, 1000, 0, 8) == 9 && level(0, 1000, 0, 27) == 9 && level(1, 1000, 0, 8) == 8);      // big cores: the floor of a lit screen is above it
+        CHECK(level(0, 1000, 1000, 8) == 27 && level(0, 1000, ~0u, 8) == 27);
+        CHECK(level(0, 1000, 950, 9) == 27);                                                // somebody waits for nearly all of it
+        CHECK(level(0, 1000, 300, 9) == 9);                                                 // a little in front of it: the low clock is enough for that
+        uint32_t l = 9;                                                                     // half a small core at 2.9 GHz for somebody, the rest is background
+        Governor g;
+        for (int n = 0; n < 40; ++n) { const uint32_t waited = 1450 * 1000 / kShape[0].mhz(l); l = g.next(kShape[0], l, {27, 27, 1000, true, false, false, false, 0, 0, waited > 1000 ? 1000 : waited}); }
+        CHECK(kShape[0].mhz(l) * kComfort / 1000 >= 1400 && l < 20);
+        CHECK(level(0, 200, 100, 8) == 8 && level(0, 200, 300, 8) == 8);                    // little to do: as always
+        Governor hot;
+        CHECK(hot.next(kShape[0], 27, {27, 5, 1000, true, false, false, false, 0, 0, 0}) == 5);   // the temperature comes first
+        CHECK(shareOf(10, 40, 60) == 500 && shareOf(40, 10, 60) == 0 && shareOf(0, 90, 60) == 1000 && shareOf(0, 5, 0) == 0);
+        CHECK(waitedOf(900, 300) == 600 && waitedOf(300, 320) == 0);
+    }
     {   // the floors: 1 keeps less, 2 hardly anything; a busy core is still served
         Look still{27, 27, 50, true, false, false};
         CHECK(baldur_load::least(still) == 27 * 30 / 100);

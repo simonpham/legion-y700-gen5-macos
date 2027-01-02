@@ -5,3 +5,6 @@ GpuTurnPackets.h, GpuTurnPreamble.h, BaldurGpuTurn.inc (MIT): the 2D engine's co
 and Mesa's register names; the static state is what NativeMetal's own command writer puts in front of every command buffer (printed by it, MIT).
 BaldurGpuHang.h: from juniorWee/y700-gen5-macos 074ea44 (BSD-2-Clause-Patent), after counhopig/xiaomipad-8pro-macos-linux ffa618c. Changed: only the queue
 that hung loses its waiting jobs, the rule can be changed in a running system.
+BaldurMirror.inc, MirrorRequest.h: the layout of IOSurfaceAccelerator's requests and how the service for WindowServer behaves are from the OnePlus Pad 2 Pro
+port, yzddmr6/onepluspad-2pro-macos f446e34, 4f80465 and 644f9fa, by percyHu1997 (Adreno830Mirror.h MIT, Sm8750Mirror.h and ScalerStandIn.cpp
+BSD-2-Clause-Patent). Written new for this driver, with requests recorded on a Mac; the GPU's copy, its caches and the line of requests are our own.

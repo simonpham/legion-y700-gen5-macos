@@ -225,11 +225,41 @@ int main()
     // when it wakes by itself: as asked; a key that cannot be read, or not any more, never leaves it asleep
     CHECK(sleepLimit(120, true, 0, 200) == 120 && sleepLimit(0, true, 200, 200) == 0 && sleepLimit(0, true, 201, 200) == 1);
     CHECK(sleepLimit(0, false, 0, 200) == 60 && sleepLimit(30, false, 0, 200) == 30 && sleepLimit(600, false, 0, 200) == 60);
+    // The alarm: in time for the hypervisor's watchdog as long as it runs, rare without it, and always there for the limit.
+    for (const bool watched : {true, false}) for (const uint32_t limit : {0u, 1u, 18u, 60u, 1800u, 7200u}) {
+        uint32_t slept = 0, rang = 0;
+        while (limit ? slept < limit : slept < 20000) {
+            const uint32_t in = alarmIn(limit, slept, watched);
+            CHECK(in && (!watched || in + kReserve < 30) && (!limit || slept + in <= limit));
+            slept += in, ++rang;
+        }
+        CHECK(!limit || slept == limit);
+        if (limit == 1800) CHECK(rang == (watched ? 225 : 3));
+        if (limit == 18) CHECK(rang == (watched ? 3 : 1));
+    }
+    CHECK(alarmIn(18, 8, false) == 10 && alarmIn(60, 61, false) == 1 && alarmIn(60, 60, true) == 1);
+    CHECK(alarmIn(sleepLimit(7200, false, 0, 200), 0, false) == 60);                        // a key that cannot be read: not ten minutes
     // For as long as asked only with the audio DSP at rest and no cover to watch; under its minute otherwise. One that only proves the clock is short.
     CHECK(sleepMost(1800, false, true, false) == 1800 && !sleepMost(0, false, true, false));
     CHECK(sleepMost(1800, false, false, false) == 45 && sleepMost(0, false, false, false) == 45 && sleepMost(0, false, true, true) == 45);
     CHECK(sleepMost(30, false, false, true) == 30 && sleepMost(0, true, false, true) == kProvingSeconds && sleepMost(10, true, true, false) == 10);
     CHECK(kProvingSeconds > 2 * 8 && kUnserved < 55);
+    {   // macOS's own sleeps after a start, as the log of 1 January has them: short until the real one, which is the fifth
+        const TestWishes all = {true, true, true};
+        uint32_t proofs = 0, tries = 0, real = 0;
+        bool granted = false, sent = false;
+        for (uint32_t n = 1; n <= 6; ++n) {
+            const bool deep = proofs >= kProofs, lists = deep && granted, proving = stillProving(all, proofs, granted, sent, tries);
+            CHECK(sleepMost(1800, proving, true, false) == (n < 5 ? kProvingSeconds : 1800));
+            if (!proving && !real) real = n;
+            tries += proving, ++proofs, sent = sent || lists, granted = granted || deep;
+        }
+        CHECK(real == 5 && tries == 4);
+        for (proofs = 0, tries = 0; stillProving(all, proofs, false, false, tries);) ++tries;      // its clock never rings: no night of 18 s sleeps
+        CHECK(tries == kMostProving);
+        CHECK(!stillProving({false, true, true}, 0, false, false, 0) && !stillProving({true, false, true}, 0, false, false, 0));     // nothing to prove
+        CHECK(!stillProving({true, true, false}, 2, true, false, 3) && stillProving(all, 2, true, false, 3));                  // without lists it is done earlier
+    }
 
     // the interrupt distributor: never the cores' own word, never the kernel's calls (1004 and up)
     CHECK(lineWords(0x037a041f) == 32 && lineWords(0x1e) == 31 && lineWords(0) == 0 && lineWords(0xffffffff) == 0);

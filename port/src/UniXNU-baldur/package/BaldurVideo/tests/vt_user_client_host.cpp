@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // vt/Sm8750VideoVTParavirt.cpp itself with eight programs that send at the same time: every message arrives with its own program's IOSurface numbers.
 // They were once read back from the list of the last messages, which all programs write: one film of eight then named another program's picture (28 December).
+// And messages the framework left in the queue are announced again.
 #include <atomic>
 #include <cassert>
 #include <cstdio>
@@ -48,7 +49,7 @@ static thread_local unsigned refuseMappings;                  // the next so man
 class IOMemoryDescriptor : public OSObject {
 public:
   std::vector<uint8_t> bytes;
-  IOMemoryMap *createMappingInTask(task_t, uint64_t, IOOptionBits) { if (refuseMappings) return --refuseMappings, nullptr; auto *m = new IOMemoryMap; m->at = uint64_t(reinterpret_cast<uintptr_t>(bytes.data())); return m; }
+  virtual IOMemoryMap *createMappingInTask(task_t, uint64_t, IOOptionBits) { if (refuseMappings) return --refuseMappings, nullptr; auto *m = new IOMemoryMap; m->at = uint64_t(reinterpret_cast<uintptr_t>(bytes.data())); return m; }
 };
 struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
   static IOBufferMemoryDescriptor *inTaskWithOptions(task_t, IOOptionBits, size_t n, size_t) { auto *b = new IOBufferMemoryDescriptor; b->bytes.resize(n); return b; }
@@ -56,10 +57,40 @@ struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
   void *getBytesNoCopy() { return bytes.data(); }
   addr64_t getPhysicalSegment(uint64_t, uint64_t *, IOOptionBits) { return 0; }
 };
-struct IOSharedDataQueue : OSObject {
-  static IOSharedDataQueue *withCapacity(uint32_t) { return new IOSharedDataQueue; }
-  IOMemoryDescriptor *getMemoryDescriptor() { auto *d = new IOMemoryDescriptor; d->bytes.resize(16); return d; }
-  bool enqueue(void *, uint32_t) { return true; }
+// An entry is its size and its bytes. This queue does not go round: it is as long as the test needs.
+struct IODataQueueMemory { uint32_t queueSize, head, tail; uint8_t queue[]; };
+class IOSharedDataQueue : public OSObject {
+  std::vector<uint8_t> bytes;
+protected:
+  IODataQueueMemory *dataQueue = nullptr;
+  virtual void sendDataAvailableNotification() { ++notifications; }
+public:
+  static inline thread_local unsigned notifications;
+  static IOSharedDataQueue *withCapacity(uint32_t size) { auto *q = new IOSharedDataQueue; q->initWithCapacity(size); return q; }
+  bool initWithCapacity(uint32_t size) {
+    bytes.assign(sizeof(IODataQueueMemory) + size, 0);
+    dataQueue = reinterpret_cast<IODataQueueMemory *>(bytes.data());
+    dataQueue->queueSize = size;
+    return true;
+  }
+  IOMemoryDescriptor *getMemoryDescriptor() {
+    struct Shared : IOMemoryDescriptor {
+      uint64_t at;
+      IOMemoryMap *createMappingInTask(task_t t, uint64_t a, IOOptionBits o) override { auto *m = IOMemoryDescriptor::createMappingInTask(t, a, o); if (m) m->at = at; return m; }
+    };
+    auto *d = new Shared; d->at = uint64_t(reinterpret_cast<uintptr_t>(dataQueue)); return d;
+  }
+  bool enqueue(void *data, uint32_t size) {
+    IODataQueueMemory &q = *dataQueue;
+    if (size > q.queueSize - q.tail || sizeof size > q.queueSize - q.tail - size) return false;
+    memcpy(q.queue + q.tail, &size, sizeof size);
+    memcpy(q.queue + q.tail + sizeof size, data, size);
+    const bool empty = q.head == q.tail;
+    q.tail += sizeof size + size;
+    if (empty) sendDataAvailableNotification();   // IOSharedDataQueue.cpp: silent while anything is left
+    return true;
+  }
+  void *peek() { return dataQueue->head == dataQueue->tail ? nullptr : dataQueue->queue + dataQueue->head; }
   void setNotificationPort(mach_port_t) {}
 };
 struct IOService : OSObject {
@@ -99,8 +130,15 @@ extern "C" void baldur_video_log(const char *, ...) {}
 // The host's side: a program of its own for each client, named by its pid.
 struct Program { int pid; };
 static std::atomic<uint64_t> arrived, foreign;
+static thread_local bool (*sendMessage)(void *, const uint8_t *, uint32_t);
+static thread_local void *sendTransport;
 extern "C" {
-void *baldur_video_vthost_client_open(void *, bool (*)(void *, const uint8_t *, uint32_t), task_t, int pid) { return new Program{pid}; }
+void *baldur_video_vthost_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t, int pid)
+{
+  sendTransport = transport;
+  sendMessage = send;
+  return new Program{pid};
+}
 bool baldur_video_vthost_available(void) { return true; }
 void baldur_video_vthost_client_close(void *host) { delete static_cast<Program *>(host); }
 int baldur_video_vthost_message(void *host, const uint8_t *, uint32_t, const uint32_t *ids, unsigned count)
@@ -134,9 +172,59 @@ static void aRefusedMapping()
   puts("a refused mapping: the next call makes the queue anew");
 }
 
+// The framework's reader (VTParavirtualizationSupport 27.3.1): one notification, then messages until the queue is empty or a handler refuses one, then selector 4.
+static void aRefusedMessage()
+{
+  IOService provider;
+  auto *client = new AppleVideoToolboxParavirtualizationUserClient();
+  assert(client->initWithTask(reinterpret_cast<task_t>(uintptr_t(78)), nullptr, 0, nullptr) && client->start(&provider));
+  uint64_t in[1] = {FirstSendBytes}, out[3] = {};
+  IOExternalMethodArguments a = {in, 1, nullptr, 0, out, 3};
+  assert(!client->externalMethod(0, &a, nullptr, nullptr, nullptr) && out[2]);
+  auto &queue = *reinterpret_cast<IODataQueueMemory *>(uintptr_t(out[2]));
+  unsigned &posted = IOSharedDataQueue::notifications, taken = 0, placed = 0;
+  posted = 0;
+  const auto ready = [&] {
+    IOExternalMethodArguments none = {};
+    assert(!client->externalMethod(4, &none, nullptr, nullptr, nullptr));
+  };
+  const auto read = [&] {
+    for (bool refused = false; !refused && queue.head != queue.tail;) {
+      uint32_t size;
+      memcpy(&size, queue.queue + queue.head, sizeof size);
+      refused = queue.queue[queue.head + sizeof size] == 'x';
+      queue.head += sizeof size + size;
+      placed += !refused;
+    }
+    ready();
+  };
+  const uint8_t message[] = {'a'}, refused[] = {'x'};
+  for (const uint8_t *m : {refused, refused, message, message}) assert(sendMessage(sendTransport, m, 1));
+  while (taken != posted) { ++taken; read(); }
+  assert(placed == 2 && posted == 3);
+  assert(sendMessage(sendTransport, message, 1));   // into an empty queue: its own notification
+  while (taken != posted) { ++taken; read(); }
+  assert(placed == 3 && posted == 4);
+
+  // A reader without memory for the next message leaves it there. It is told once more, and once for each message sent after that: never without end.
+  assert(sendMessage(sendTransport, message, 1) && posted == 5);
+  while (taken != posted) { assert(++taken < 20); ready(); }
+  assert(posted == 6);
+  assert(sendMessage(sendTransport, message, 1) && posted == 6);
+  ready();
+  ready();
+  assert(posted == 7);
+  while (taken != posted) { ++taken; read(); }
+  assert(placed == 5 && posted == 7);
+  client->clientClose();
+  client->release();
+  puts("a refused message: what lies behind it is announced again");
+}
+
 int main()
 {
   aRefusedMapping();
+  aRefusedMessage();
   constexpr unsigned kPrograms = 8, kMessages = 40000;
   std::vector<std::thread> programs;
   for (unsigned n = 1; n <= kPrograms; ++n) programs.emplace_back([n] {

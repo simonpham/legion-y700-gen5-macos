@@ -23,14 +23,60 @@ its repository does not have. Its UART and firmware findings are in here.
 |---|---|
 | `baldur-bt` | 0/absent: nothing at all. 1: look (clocks, pins, UART registers if clocked, rails). 2: everything. 3: like 2, but goes on after a refused rail vote |
 | `vmm-hide=bluetoothd,BlueTool` | **required with 2.** Without it bluetoothd takes the tablet for a virtual machine and leaves the controller alone |
-| `baldur-bt-try=1..4` | one way of starting the chip only: 1 as Linux, 2 iceland's, 3 the Gen 4's (8 Mbit/s), 4 slow (115200, 30 s). Default: 1, then the others |
+| `baldur-bt-try=1..4` | one way of starting the chip only: 1 as Linux, 2 iceland's, 3 as Android, its serial half first (8 Mbit/s), 4 slow (115200, 30 s). Default: 1, then the others; with `baldur-bt-sleep=1` 3 comes first |
 | `baldur-bt-nvm=<id>` | this board id's NVM file instead of the reported one, if the range is bad: 0 = `brhbtnv20.bin` (what Linux uses here), 0x2e, 0x34 ... |
 | `baldur-bt-raw=1` | no shim, for the patched bluetoothd (last section) |
 | `baldur-bt-fix=1` | three corrections from yzddmr6's tree (kernel 124, not run yet; absent: as before): a scan's filter for repeated devices is read from its own byte (the byte beside it was the scan's priority), "connection updated" always stays among the events the chip reports when it reports connections (after a sleep macOS left it out, and a mouse that came back stayed at its slow interval), a refused scan stop leaves the scan on. Details: `UPSTREAM` |
+| `baldur-bt-sleep=<bits>` | 1: the chip sleeps whenever nobody has anything to say, as in Android and Linux. 2: before the tablet sleeps it stops listening for devices and calling, and goes on afterwards. Live: `debug.baldur_bt_sleep`; `debug.baldur_bt_sleeps` says how it goes. 3 in everyday use since 1 January 2027; absent: as before, which is never ("The chip's own sleep") |
+| `baldur-bt-voice=<bits>` | 1: a headset's microphone. 2: AirPods' too. Live: `debug.baldur_bt_voice`; bit 2 counts from the next time Bluetooth is turned on. Not run on the tablet yet; absent: as before ("A headset's microphone") |
 | `baldur-bt-delay=<s>` | wait before the hardware is touched (at most 120) |
 | `icebt_le_fast=0` | leave the connection intervals macOS asks for (default: 7.5 to 8.75 ms, for less lag of keyboards and mice) |
 
 The start function returns at once. The log is flushed to storage before each step that can hang ("step 201" to "step 303").
+
+## The chip's own sleep (`baldur-bt-sleep`)
+
+Until 1 January 2027 the chip never slept, neither under a sleeping tablet nor under a busy one. Two reasons, both ours:
+
+- **We told it not to.** Lenovo's settings file has the chip's sleep on (tag 27: `01 01`). Our first bring-up had no use for it and wrote `00 00`; the log of every
+  start says so ("sleep 01 01 -> 00 00"), and in 11,391 packets the chip never once said that it sleeps ("in-band 0"). Linux on this very tablet leaves it on
+  (joonhoekim's patch 0030).
+- **It had work.** macOS lets it listen for devices all the time (two to four reports a second). Before a sleep only the serial line was parked, so it went on
+  listening for nobody until morning.
+
+With bit 1 the settings are as Linux leaves them, and both sides say on the line when they have nothing more to say (`0xfe`); who wants to speak then says `0xfd` and waits
+for `0xfc`. The chip sleeps when both have said it. We say it two seconds after our last packet, as Linux does, and right before the tablet sleeps. The byte that
+wakes the chip may be lost, so it is asked again every 100 ms; one that is silent for a second is started anew. Not at 115200 baud: this ROM stops answering there.
+
+With bit 2 the driver keeps a list of what the controller does by itself, from the commands that leave and the answers to them (`BtRadio.h`): scans, advertising sets,
+answering classic devices. Before a sleep it stops these, and gives back exactly the same afterwards, before anything that macOS sent meanwhile. Linux does this in
+`hci_suspend_sync`. Connections stay. macOS sees none of it: the commands and their answers pass it by in the shim (`BtHciShim::ownAdd`).
+
+**Bit 1 alone was not enough (`deep34`, 1 January 2027, 22:05).** Both halves of our side rested, and the chip never said `0xfe`: awake after 250 ms of silence, twice. Android's own
+service on this tablet, watched the same evening (`tools/live/android-bt.sh`), gets its `0xfe` 40 ms after the last word. The difference is the chip's other half, the one that owns
+the serial line. Android gives it a program and a settings file of its own before it starts Bluetooth (`brhperifw20`, `brhperinv20.bin`), and turns the sleep on in that file as
+well: Lenovo's has `15` in tag 17, what is sent has `95`. Every patch it sends is the signed form (`.mbn`, `.elf`); under Linux the other one (`.tlv`) was never
+acknowledged by this tablet's chip, so only way 2 sends it. We started the chip as Linux does, which never speaks to that half but for the speed. So with bit 1 the chip is
+started the third way (`baldur-bt-try=3`, 8 Mbit/s), which does all of this; the other ways follow only when it fails.
+
+Tests: `BaldurBluetooth/tests`, the four `nights` scenarios of `driver_host` (a chip that loses everything but a wake-up while it sleeps, and every first wake-up too)
+and `testJobs`, `testSleepTags` of `bringup_host`. With either bit alone the simulated chip sleeps in 0 of 40 sleeps, with both in all 40.
+
+## A headset's microphone (`baldur-bt-voice`)
+
+Listening to music and speaking go different ways. Speech has a link of its own, the voice link, and macOS sets it up for the Apple radio it believes in. Two things
+were wrong for the WCN7860 (2 January 2027, both found by others on the same radio, see `UPSTREAM`; nobody has tried a headset's microphone on this tablet yet):
+
+- **Bit 1: the words.** An Apple radio codes the speech by itself: macOS hands it plain samples and says with a vendor command which headset wants the better codec
+  (mSBC). The shim refused that command, and the order for the link went on unchanged, which names no codec. Now the command is taken, and the order becomes the
+  enhanced one that says everything: the codec on the air, plain samples on our side, over the serial line (`BtVoice.h`; values as in Linux).
+- **Bit 2: the radio's name.** macOS picks the link for AirPods by the radio's generation. From 0x14 on a Mac asks for two channels in packets that take three slots,
+  which this radio doesn't have: it refused 14 of 14 on the OnePlus tablet, and there is no second try, so neither side heard anything. Told of a BCM4377 (0x13) instead of
+  a BCM4388C2 (0x18), macOS asks for one channel in packets it has: 6 of 6. Both numbers and both branches are in macOS's own `bluetoothd`. Given up for it: the 48 kHz
+  way for games, which starts at 0x17 and could not work either.
+
+The log has a line for each link: "voice link 1 asked for: mSBC", then "voice link, air mode 5: status 00". Status 11 is a refusal. To try: choose the headset under
+System Settings, Sound, Input, and record something in Voice Memos. Tests: `testVoiceLinks` in `tests/shim_host.cpp`.
 
 ## Differences to iceland (OnePlus Pad 3 Pro, same SoC)
 
@@ -41,7 +87,7 @@ The start function returns at once. The log is flushed to storage before each st
 | pulls of CTS, RTS, TX, RX (gpio24-27) | down, down, up, up | none, down, up, none | live.dts 1362 on, pinctrl-1 |
 | BT_EN | pmh0104@9 gpio5 | the same, by `BaldurWcnPower.cpp` | live.dts 40219 |
 | antenna rail | - | L6K_E1 1800 mV, by `BaldurWcnPower.cpp` | live.dts 40207, 40215 |
-| patch | `brhbtfw20.tlv` | `brhbtfw20.mbn`, then the TLV (it timed out under Linux here) | tb323fu-linux patch 0030 |
+| patch | `brhbtfw20.tlv`, `brhperifw20.tlv` | `brhbtfw20.mbn`, `brhperifw20.mbn` as Android; the TLV only in way 2 (it timed out under Linux here) | tb323fu-linux patch 0030 |
 | NVM | always `.bin` | by board id as Android: `.b2e`, `.b34` ..., else `.bin` | Linux btqca.c |
 | firmware from | files in `/private/var/ngpu` | the partition `bluetooth_a/_b`, then `modem_a/_b`, then that folder | GPT |
 | address | the NVM's default, the same on every unit | locally administered, from `/chosen unique-chip-id` | - |
@@ -110,4 +156,4 @@ not come: look at `vmm-hide` and at the daemons in `baldur-bt-status`.
 
 ## Not verified
 
-The assistant, the range, how long the first connection takes, pairing across restarts, sleep.
+The assistant, the range, how long the first connection takes, pairing across restarts, sleep, a headset's microphone.

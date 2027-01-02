@@ -114,12 +114,12 @@ which of them fell into the longest gap, and whose. For images made to measure: 
 
 So it was the fades of the brightness that made small animations stutter. Two more things were tried and changed nothing we can measure, so they are off:
 `baldur-turn-async=1` (a thread of its own turns the pictures; `2` alternates every 512 pictures for a comparison) and `iceland-gpu-burst-busy=<percent>`
-(pictures in a row raise the GPU's clock only when it is that busy). `patches/nm/0003-windowserver-texture-pool.patch` keeps WindowServer's blur textures for
+(pictures in a row raise the GPU's clock only when it is that busy). `patches/nm213/0003-windowserver-texture-pool.patch` keeps WindowServer's blur textures for
 30 s instead of 1.5 s, so a second tap finds them; it is on.
 
 **A second refresh for heavy pictures** is on. WindowServer has one refresh, 6 ms at 165 Hz, from the start of the drawing to the panel. With Core Animation's own
 option CA_FORCE_TRIPLE_BUFFERED_LATENCY it has two. UniXNU's Metal plug-in switches it on for every tablet since 5a3b1bf;
-`patches/nm/0006-windowserver-triple-buffering.patch` makes it a switch for a running system: `notifyutil -s org.baldur.triple 2 -p org.baldur.triple` for off,
+`patches/nm213/0006-windowserver-triple-buffering.patch` makes it a switch for a running system: `notifyutil -s org.baldur.triple 2 -p org.baldur.triple` for off,
 1 for on. Log 55 measured both ways: pictures of a small button animation that came later than 1/120 s went from 5.1 % to 0.1 %, and the first picture after a tap
 came no later than before. For the change to full screen the two runs are not comparable (macOS drew different animations), so there is no result.
 
@@ -156,7 +156,7 @@ and `has-round-cornered-mac-display` (now 0). macOS keeps no copy of these answe
 ## Recovery after a hang
 
 `baldur-gpurecover=1` writes the registers to the log, 2 restarts the GPU, 3 also its controller. The program that hung it gets an error for that one
-piece of work, everything else goes on (`patches/nm/0002-lost-fence.patch` in the Metal plug-in). `baldur-gpuhang=<s>` makes one hang on purpose:
+piece of work, everything else goes on (`patches/nm213/0002-lost-fence.patch` in the Metal plug-in). `baldur-gpuhang=<s>` makes one hang on purpose:
 `BALDUR GpuRecover: restart done ...`, then `hang test verdict: ... PASS`.
 
 Test 40 with level 2: the hang was noticed after 1.4 s and the GPU ran again 22 ms after that. WindowServer, the programs and the video decoder went on.
@@ -277,6 +277,26 @@ the jobs that only read the surface, a lock for reading doesn't, as with Apple's
 If the kernel refuses a surface, the Metal driver waits for that job as before, so a picture is never half drawn. `sysctl -n debug.baldur_surface_locks` counts jobs, surfaces, refusals
 with the last reason, and how long locks waited. Tests: `adreno840/surface_writes`; on the tablet `tools/live/surfacelock.sh` in the notes, which also shows what an
 unfinished picture looks like.
+
+## Displays that only exist in memory (`baldur-mirror`)
+
+Screen Mirroring to a TV, Sidecar and every program that makes a virtual display (`CGVirtualDisplay`) show what another display shows. For each of their
+pictures WindowServer has a surface copied by Apple's scaling chip, and where that chip's driver is missing QuartzCore logs "Failed to create
+IOSurfaceAccelerator" and calls `abort()`: WindowServer ends, and the session with everything open goes with it. Real displays are not affected: for them
+QuartzCore asks first and uses Metal instead.
+
+With `baldur-mirror=1`, or `sysctl debug.baldur_mirror=1` while macOS runs (Y700.app: Try Out), the graphics driver brings a service of that class, and the GPU
+does the copies, at any size: 8 and 10 bits a colour, half floats, and our compressed screen pictures (`MirrorRequest.h`). Turned and video pictures are
+refused: the log then says `BALDUR Mirror: not copied because of ...`. It stays on until the next restart. `sysctl debug.baldur_mirrors` counts the pictures.
+Not run on the tablet yet, so it is off.
+
+* Only WindowServer may open the service.
+* `BaldurGpuCopy.inc`: up to eight copies stand in the GPU's line at once, in an address space of their own. What a program reads afterwards waits for
+  them ("Locking a picture the GPU still draws").
+* Apple's own driver of that name is left out of the kernel, since two classes of one name stop it. Three functions of it that IOMobileGraphicsFamily
+  needs are at the end of `BaldurMirror.inc`; the joining tool fails if one is missing (`patches/unixnu/0014`, `=bundle.id` in `board.toml`).
+
+After the OnePlus Pad 2 Pro port, which had such a service first (percyHu1997). Tests: `adreno840/mirror_request`, `mirror_line`, `gpu_copy_driver`, `gpu_turn_packets`.
 
 ## The status page
 

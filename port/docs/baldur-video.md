@@ -28,7 +28,7 @@ BSD-2-Clause-Patent, the TrustZone client MIT, and **`VideoGeometry.h` is GPL-2.
 | `baldur-video-enc=1` | offers the encoders too (in the everyday words since 30 December) |
 | `baldur-video-plugin=0` | leaves out the plug-in for programs in a sandbox (kernel 121; shown when absent, and in the everyday words since 29 December) |
 | `baldur-video-watch=1` | a thread held on core 5 looks on: when a core waits over 20 ms for a register, it leaves the state of the decoder's clocks, PLLs and power switches in the trail of the panic that follows. `debug.baldur_video_watch` |
-| `baldur-video-fix=1` | the corrections of 26 and 27 December from yzddmr6's tree (kernel 124, not run yet; absent: as before): last section |
+| `baldur-video-fix=1` | the corrections of 26 and 27 December from yzddmr6's tree, in everyday use; absent: as before: last section |
 | `baldur-lab-video=1` | with `baldur-lab=900`: the test round for all of this, `video_round` in `lab.sh` |
 | `baldur-video-delay=<s>`, `-cycles`, `-hold-ms`, `-resumes`, `-stop`, `-mmcx-floor`, `-cc`, `-smmu`, `-carveout`, `-repeat`, `-samples` | upstream's; also as `sm8750-video-...` |
 
@@ -292,7 +292,7 @@ round therefore starts from H.264 and from 4K, and `--compare` calls a copied fi
 
 ## Corrections of 27 December, `baldur-video-fix=1`
 
-Status 2026-12-27: **built (kernel 124) and tested on the Mac, never run on the tablet.** From yzddmr6/onepluspad-2pro-macos, whose driver this one comes from; the patch is
+In everyday use since 28 December 2026. From yzddmr6/onepluspad-2pro-macos, whose driver this one comes from; the patch is
 `work/drivers/video/patches/0001-baldur-video-fix.patch`, the commits stand in `UPSTREAM`. Without the word every path is the old one.
 
 | What went wrong | What the word does |

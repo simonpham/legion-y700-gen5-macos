@@ -1,0 +1,537 @@
+A single byte is stored in one step
+
+A buffer is described to the chip in elements of two bytes, and the chip's store of one byte counts through such a description in the wrong unit. So every store of a
+single byte became two atomics on the word around it: one clears the byte, one puts the new one in.
+
+The Adreno 800s take a second description of the same memory in elements of one byte, as Turnip gives them. The compiler leaves a store of one byte as it is, sends it
+through that description, 200 places behind the buffer's first, and names it in the bindings (NM_AIR_BIND_BUFFER_BYTES); the driver writes it for such a shader only.
+The places 200 to 230 of the table were free. Only for buffers bound by a fixed number: a shader that also stores bytes through another description keeps the two atomics
+for all of them. Reads stay: they are single steps already.
+
+Mesa merged a store of two bytes with the one byte after it into one of three, which the chip does not have (patches/0018). A uchar3 is stored that way.
+
+Measured beforehand on the tablet with the chip's own store, through a texture buffer over the same memory, 16 million bytes: in order 5.1 ms, 0.66 so; scattered 68, 51.
+
+Apple's own shader libraries, 192 files, 13,135 programs: 188 come out different, none fails that did not before.
+
+Tests: test_single_bytes_have_a_description_of_their_own; a8xx_perf_rules_test bytes; tools/bytewrites of the notes, 0 wrong on an M1 Pro.
+
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -130,6 +130,7 @@
+     NM_AIR_BIND_ARGUMENT_BUFFER    = 8, /* Metal [[buffer(B)]] argument buffer (POD UBO at slot B; resource fields at 256+B*32+id) */
+     NM_AIR_BIND_VISIBLE_FN_TABLE   = 9, /* Metal visible_function_table at [[buffer(N)]] */
+     NM_AIR_BIND_TEXEL_LEVEL        = 10, /* desc_slot: a second description of [[texture(N)]], which starts at level type_size; of a cube as an array of its faces */
++    NM_AIR_BIND_BUFFER_BYTES       = 11, /* desc_slot: a second description of [[buffer(N)]], in single bytes, for a shader that stores such */
+ } NmAirBindingKind;
+ 
+ typedef enum NmAirAccessFlags {
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -671,11 +671,85 @@
+     return true;
+ }
+ 
+-// NativeMetal packs a single FMT6_16_UINT SSBO descriptor (kElemSize=2, 2B-aligned gpu_va,
+-// no dedicated FMT6_8_UINT slot+1 descriptor). Mesa ir3_a6xx.c emits ldib/stib.b.typed.1d.u16
+-// (shift=0) for any 8-bit SSBO, which indexes 2-byte elements by byte offset (2x wrong offset,
+-// OOB zero for the second half of the buffer). Lower all 8-bit and sub-2B-aligned SSBO accesses
+-// before ir3_finalize_nir so every SSBO intrinsic reaching ir3 has bit_size >= 16 and align >= 2.
++// NativeMetal describes a buffer in elements of two bytes (FMT6_16_UINT, 2B-aligned gpu_va). Mesa ir3_a6xx.c
++// emits ldib/stib.b.typed.1d.u16 (shift=0) for any 8-bit SSBO, which needs a description in single bytes: through
++// the one of two bytes it takes the byte offset for an element (2x wrong offset, OOB zero for the second half of
++// the buffer). So every load and, but for the stores of single bytes named below, every store is lowered before
++// ir3_finalize_nir to bit_size >= 16 and align >= 2.
++//
++// Stores of single bytes: gen8 has the second description, for the buffers bound by a fixed number, in the slots from
++// kBufferBytesBase on. They stay stores of 8 bits here and get their description after ir3_finalize_nir. A shader
++// that also stores single bytes into a buffer without one keeps the two atomics for all of them.
++constexpr uint32_t kBoundBuffers = 31u;          // slot 31 is the table of their addresses
++constexpr uint32_t kBufferBytesBase = 200u;      // NM_A740_SLOT_BUFFER_BYTES_BASE
++
++// The number of the bound buffer that a description stands for, kBoundBuffers: none or not a fixed one.
++uint32_t bound_buffer_of(const nir_src &description) {
++    const nir_intrinsic_instr *r = nir_src_as_intrinsic(description);
++    if (!r || r->intrinsic != nir_intrinsic_bindless_resource_ir3 || !nir_src_is_const(r->src[0])) return kBoundBuffers;
++    return static_cast<uint32_t>(std::min<uint64_t>(nir_src_as_uint(r->src[0]), kBoundBuffers));
++}
++
++bool stores_single_bytes(const nir_intrinsic_instr *intr) {
++    if (intr->intrinsic != nir_intrinsic_store_ssbo) return false;
++    if (nir_intrinsic_align(intr) < 2u) return true;
++    return intr->src[0].ssa->bit_size == 8u && ((intr->num_components & 1u) != 0u || nir_intrinsic_write_mask(intr) != nir_component_mask(intr->num_components));
++}
++
++bool single_bytes_have_a_description(const nir_shader *nir, const struct ir3_compiler *compiler) {
++    if (compiler->gen < 8 || !compiler->info->props.storage_8bit) return false;
++    nir_foreach_function_impl (impl, nir) {
++        nir_foreach_block (block, impl) {
++            nir_foreach_instr (instr, block) {
++                if (instr->type != nir_instr_type_intrinsic) continue;
++                const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                if (stores_single_bytes(intr) && bound_buffer_of(intr->src[1]) == kBoundBuffers) return false;
++            }
++        }
++    }
++    return true;
++}
++
++// The stores of 8 bits that are left: each through its buffer's description in single bytes, and the driver is told to make one.
++void single_bytes_through_their_description(nir_shader *nir, std::vector<NmAirBinding> &bindings) {
++    uint32_t described[2] = {0u, 0u};   // by descriptor set
++    nir_foreach_function_impl (impl, nir) {
++        nir_builder b = nir_builder_create(impl);
++        bool changed = false;
++        nir_foreach_block (block, impl) {
++            nir_foreach_instr_safe (instr, block) {
++                if (instr->type != nir_instr_type_intrinsic) continue;
++                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                if (intr->intrinsic != nir_intrinsic_store_ssbo || intr->src[0].ssa->bit_size != 8u) continue;
++                const uint32_t buffer = bound_buffer_of(intr->src[1]);
++                const nir_intrinsic_instr *old = nir_src_as_intrinsic(intr->src[1]);
++                if (buffer == kBoundBuffers || nir_intrinsic_desc_set(old) > 1u) continue;   // has_illegal_8bit_or_unaligned_ssbo refuses it
++                b.cursor = nir_before_instr(instr);
++                struct _nir_bindless_resource_ir3_indices idx{};
++                idx.desc_set = nir_intrinsic_desc_set(old);
++                idx.access = nir_intrinsic_access(old);
++                nir_src_rewrite(&intr->src[1], _nir_build_bindless_resource_ir3(&b, 32, nir_imm_int(&b, static_cast<int>(kBufferBytesBase + buffer)), idx));
++                described[idx.desc_set] |= 1u << buffer;
++                changed = true;
++            }
++        }
++        nir_progress(changed, impl, nir_metadata_control_flow);
++    }
++    for (uint32_t set = 0u; set < 2u; ++set) {
++        for (uint32_t rest = described[set]; rest != 0u; rest &= rest - 1u) {
++            NmAirBinding bytes{};
++            bytes.kind = NM_AIR_BIND_BUFFER_BYTES;
++            bytes.access = NM_AIR_ACCESS_WRITE;
++            bytes.metal_index = static_cast<uint32_t>(__builtin_ctz(rest));
++            bytes.desc_set = set;
++            bytes.desc_slot = kBufferBytesBase + bytes.metal_index;
++            bytes.address_space = 1u;
++            bytes.type_size = 1u;
++            bindings.push_back(bytes);
++        }
++    }
++}
++
+ nir_mem_access_size_align nm_ssbo_no8bit_size_align(nir_intrinsic_op intrin,
+                                                     uint8_t bytes,
+                                                     uint8_t bit_size,
+@@ -686,7 +760,7 @@
+                                                     const void *cb_data) {
+     (void)offset_is_const;
+     (void)access;
+-    (void)cb_data;
++    const bool single_bytes = *static_cast<const bool *>(cb_data);
+     const uint32_t combined = nir_combined_align(align_mul, align_offset);
+ 
+     if (bit_size == 16u && combined >= 2u && (bytes & 1u) == 0u) {
+@@ -711,17 +785,20 @@
+         return nir_mem_access_size_align{1u, 16u, 2u, nir_mem_access_shift_method_scalar};
+     }
+ 
+-    // Sub-16-bit (1B) or align==1 store: lower via 32-bit ssbo_atomic AND+OR so adjacent bytes
+-    // are preserved atomically and no stib.b.typed.1d.u16 is ever emitted.
++    // One byte by itself.
++    if (single_bytes) return nir_mem_access_size_align{1u, 8u, 1u, nir_mem_access_shift_method_scalar};
++
++    // Without a description in bytes: 32-bit ssbo_atomic AND+OR, so that the bytes beside it stay.
+     return nir_mem_access_size_align{1u, 32u, 4u, nir_mem_access_shift_method_scalar};
+ }
+ 
+-void lower_ssbo_sub16_and_unaligned(nir_shader *nir) {
++void lower_ssbo_sub16_and_unaligned(nir_shader *nir, const struct ir3_compiler *compiler) {
++    bool single_bytes = single_bytes_have_a_description(nir, compiler);
+     nir_lower_mem_access_bit_sizes_options opts{};
+     opts.callback = nm_ssbo_no8bit_size_align;
+     opts.modes = nir_var_mem_ssbo;
+     opts.may_lower_unaligned_stores_to_atomics = true;
+-    opts.cb_data = nullptr;
++    opts.cb_data = &single_bytes;
+     if (nir_lower_mem_access_bit_sizes(nir, &opts)) {
+         nir_opt_copy_prop(nir);
+         nir_opt_constant_folding(nir);
+@@ -749,6 +826,11 @@
+                     }
+                 } else if (intr->intrinsic == nir_intrinsic_store_ssbo) {
+                     const uint32_t bs = intr->src[0].ssa->bit_size;
++                    if (bs == 8u && intr->num_components == 1u) {
++                        const nir_intrinsic_instr *r = nir_src_as_intrinsic(intr->src[1]);
++                        if (r && r->intrinsic == nir_intrinsic_bindless_resource_ir3 && nir_src_is_const(r->src[0]) && nir_src_as_uint(r->src[0]) >= kBufferBytesBase &&
++                            nir_src_as_uint(r->src[0]) < kBufferBytesBase + kBoundBuffers) continue;
++                    }
+                     const uint32_t bytes = intr->num_components * (bs / 8u);
+                     const uint32_t al = nir_intrinsic_align(intr);
+                     if (bs < 16u || (bytes & 1u) != 0u || al < 2u) {
+@@ -1101,7 +1183,7 @@
+         return res;
+     }
+     if (needs_place(kLargeOptimizedInstrs)) return res;
+-    lower_ssbo_sub16_and_unaligned(nir);
++    lower_ssbo_sub16_and_unaligned(nir, compiler);
+     mark_nonuniform_bindless_accesses(nir);
+ #ifndef NDEBUG
+     nir_validate_shader(nir, "air-to-nir post-frontend");
+@@ -1118,6 +1200,7 @@
+ 
+     struct ir3_shader_nir_options ir3_nir_opts{};
+     ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
++    single_bytes_through_their_description(nir, res.meta.bindings);
+     mark_nonuniform_bindless_accesses(nir);
+ 
+     // W4 G22: LICM after ir3_finalize_nir (fdiv is already split into fmul + frcp, so an invariant
+@@ -1140,7 +1223,7 @@
+ 
+     // Hard compile-time safety invariant (v9): ensure no 8-bit or align-1 SSBO intrinsic reaches
+     // ir3_shader_from_nir / ir3_mem_access_size_align (which would emit ldib/stib.b.typed.1d.u16
+-    // expecting a dedicated FMT6_8_UINT descriptor that NativeMetal does not pack).
++    // expecting a dedicated FMT6_8_UINT descriptor), but for the stores that have one.
+     std::string ssbo_err;
+     if (has_illegal_8bit_or_unaligned_ssbo(nir, ssbo_err)) {
+         ralloc_free(nir);
+--- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+@@ -22,8 +22,8 @@
+ 
+ #define NM_A740_BINDLESS_DESC_DWORDS         UINT32_C(16)
+ #define NM_A740_BINDLESS_DESC_BYTES          UINT32_C(64)
+-#define NM_A740_BINDLESS_SLOT_COUNT          UINT32_C(200)
+-#define NM_A740_BINDLESS_TABLE_BYTES         UINT32_C(16384) /* 4 pages >= 200 * 64B (12,800B) */
++#define NM_A740_BINDLESS_SLOT_COUNT          UINT32_C(232)
++#define NM_A740_BINDLESS_TABLE_BYTES         UINT32_C(16384) /* 4 pages >= 232 * 64B (14,848B) */
+ /* Stage 2 Wave B (#204/#206): Argument buffer fields map to desc_slot = 256 + B*32 + field_id. */
+ #define NM_A740_SLOT_ARGBUF_BASE             UINT32_C(256)
+ #define NM_A740_SLOT_ARGBUF_STRIDE           UINT32_C(32)
+@@ -41,6 +41,7 @@
+ #define NM_A740_SLOT_INLINE_SAMP_MAX     UINT32_C(16)
+ #define NM_A740_SLOT_FB_FETCH_BASE       UINT32_C(192)
+ #define NM_A740_SLOT_FB_FETCH_MAX        UINT32_C(8)
++#define NM_A740_SLOT_BUFFER_BYTES_BASE   UINT32_C(200) /* gen8: the buffers' second descriptions, in single bytes */
+ 
+ enum NmA740TexType {
+     NM_A740_TEX_1D       = 0,
+--- a/cpp/pm4-a830/include/pm4_a830/descriptors_a830.h
++++ b/cpp/pm4-a830/include/pm4_a830/descriptors_a830.h
+@@ -170,6 +170,10 @@
+ NmEmitStatus nm_a830_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                             uint32_t out_dwords[16]);
+ 
++/* The same bytes of memory again, in elements of one byte (FMT6_8_UINT): what a store of a single byte goes through. */
++NmEmitStatus nm_a830_pack_buffer_bytes_descriptor(uint64_t gpu_va, uint64_t size_bytes,
++                                                  uint32_t out_dwords[16]);
++
+ /* Pack a 64B A830 UBO descriptor (A6XX_UBO_0/1 in words 0..1, words 2..15 zeroed). */
+ NmEmitStatus nm_a830_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
+                                          uint32_t out_dwords[16]);
+--- a/cpp/pm4-a830/src/descriptors_a830.cpp
++++ b/cpp/pm4-a830/src/descriptors_a830.cpp
+@@ -380,6 +380,16 @@
+                     A8XX_TEX_MEMOBJ_3_SWIZ_Z(A8XX_SWIZ_ZERO) |
+                     A8XX_TEX_MEMOBJ_3_SWIZ_W(A8XX_SWIZ_ONE);
+     out_dwords[4] = A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_LINEAR);
++    return NM_EMIT_OK;
++}
++
++NmEmitStatus nm_a830_pack_buffer_bytes_descriptor(uint64_t gpu_va, uint64_t size_bytes,
++                                                  uint32_t out_dwords[16]) {
++    const NmEmitStatus status = nm_a830_pack_buffer_descriptor(gpu_va, size_bytes, out_dwords);
++    if (status != NM_EMIT_OK) return status;
++    const uint64_t elements = ((out_dwords[2] & A8XX_TEX_MEMOBJ_2_NUM_ELEMENTS__MASK) >> A8XX_TEX_MEMOBJ_2_NUM_ELEMENTS__SHIFT) * 2ULL;
++    out_dwords[2] = A8XX_TEX_MEMOBJ_2_NUM_ELEMENTS(static_cast<uint32_t>(std::min<uint64_t>(elements, UINT32_MAX)));
++    out_dwords[3] = (out_dwords[3] & ~A8XX_TEX_MEMOBJ_3_FMT__MASK) | A8XX_TEX_MEMOBJ_3_FMT(FMT6_8_UINT);
+     return NM_EMIT_OK;
+ }
+ 
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
+@@ -81,6 +81,7 @@
+ NmEmitStatus nm_a8xx_pack_border_color_entry(const float rgba[4], uint32_t out_dwords[32]);
+ NmEmitStatus nm_a8xx_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes, uint32_t out_dwords[16]);
+ NmEmitStatus nm_a8xx_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes, uint32_t out_dwords[16]);
++NmEmitStatus nm_a8xx_pack_buffer_bytes_descriptor(uint64_t gpu_va, uint64_t size_bytes, uint32_t out_dwords[16]);
+ 
+ /* Turn an A8XX texture descriptor into a GMEM (TILE6_2) read of one tile, as Turnip patches input
+  * attachments / A2D GMEM sources for CHIP >= A8XX (tu_cmd_buffer.cc tu_emit_input_attachments,
+--- a/cpp/pm4-a8xx/src/descriptors_a8xx.cpp
++++ b/cpp/pm4-a8xx/src/descriptors_a8xx.cpp
+@@ -245,6 +245,10 @@
+ 
+ NmEmitStatus nm_a8xx_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes, uint32_t out_dwords[16]) {
+     return nm_a830_pack_buffer_descriptor(gpu_va, size_bytes, out_dwords);
++}
++
++NmEmitStatus nm_a8xx_pack_buffer_bytes_descriptor(uint64_t gpu_va, uint64_t size_bytes, uint32_t out_dwords[16]) {
++    return nm_a830_pack_buffer_bytes_descriptor(gpu_va, size_bytes, out_dwords);
+ }
+ 
+ void nm_a8xx_texture_descriptor_patch_gmem_read(uint32_t d[16], uint32_t gmem_offset, uint32_t tile_pitch_bytes) {
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -5761,8 +5761,25 @@
+             if (blits) is(mode == NM_RENDER_MODE_GMEM ? "averaged out of the tiles" : "averaged in memory", chip, words, r);
+             // Without the 2D engine the tiles' own store does it, in the target's format; it has no format between.
+             else CHECK(mode == NM_RENDER_MODE_GMEM, "bits: %s: nothing averages in memory", r.name);
++        }
++    }
++}
++
++// The second description of a buffer, for stores of single bytes: the same memory in elements of one byte instead of two, also where the length is rounded up.
++static void test_single_byte_descriptions() {
++    for (const uint64_t size : {1ULL, 2ULL, 1023ULL, 1024ULL, 0xfffffffcULL}) {
++        for (const uint64_t va : {0x120001000ULL, 0x120001002ULL}) {
++            uint32_t pairs[16]{}, bytes[16]{};
++            CHECK(nm_a8xx_pack_buffer_descriptor(va, size, pairs) == NM_EMIT_OK && nm_a8xx_pack_buffer_bytes_descriptor(va, size, bytes) == NM_EMIT_OK, "bytes: not packed");
++            CHECK(bytes[2] == std::min<uint64_t>(uint64_t(pairs[2]) * 2u, UINT32_MAX) && bytes[2] >= size, "bytes: %u elements for %llu bytes", bytes[2], (unsigned long long)size);
++            CHECK((pairs[3] ^ bytes[3]) == (uint32_t(FMT6_16_UINT) ^ uint32_t(FMT6_8_UINT)) && (bytes[3] & 0xffu) == uint32_t(FMT6_8_UINT), "bytes: format word %08x against %08x", bytes[3], pairs[3]);
++            bytes[2] = pairs[2];
++            bytes[3] = pairs[3];
++            CHECK(std::memcmp(pairs, bytes, sizeof(pairs)) == 0, "bytes: another word differs");
+         }
+     }
++    uint32_t d[16]{};
++    CHECK(nm_a8xx_pack_buffer_bytes_descriptor(0x120001001ULL, 64u, d) == NM_EMIT_ERR_INVALID_ALIGNMENT, "bytes: an odd address is refused like for pairs");
+ }
+ 
+ int main(int argc, char **argv) {
+@@ -5777,7 +5794,7 @@
+                                          "present-on", "present-off", "profext-on", "profext-off",
+                                          "passdraws-on", "passdraws-off", "ccukeep-on", "ccukeep-off",
+                                          "ccuguard-on", "ccuguard-off", "genclear-on", "genclear-off",
+-                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips", "raster", "rows", "copies", "bits", "views", "steps"};
++                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips", "raster", "rows", "copies", "bits", "views", "steps", "bytes"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+@@ -5857,6 +5874,11 @@
+         std::printf("PASS: copies take the bits: RGB9E5 as whole numbers, whole formats announced as such, signed ones as unsigned; averages lose nothing between\n");
+         return 0;
+     }
++    if (std::strcmp(argv[1], "bytes") == 0) {
++        test_single_byte_descriptions();
++        std::printf("%s\n", g_fail ? "bytes: FAILED" : "bytes: a buffer's description in single bytes covers what the one in pairs does");
++        return g_fail ? 1 : 0;
++    }
+     if (std::strcmp(argv[1], "steps") == 0) {
+         test_instance_steps();
+         if (g_fail) { std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail); return 1; }
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -91,6 +91,11 @@
+ }
+ static inline NmEmitStatus nm_v2_pack_buffer_descriptor(uint64_t va, uint64_t size, uint32_t out[16]) {
+     return nm_chip_pack_buffer_descriptor(nm_v2_desc_chip(), va, size, out);
++}
++// The buffers that a shader stores single bytes into, by its mask of the slots it reads: each has a second description (NM_AIR_BIND_BUFFER_BYTES, gen8 only).
++static inline uint32_t nm_v2_buffers_in_bytes(const uint64_t slots[4]) {
++    static_assert(NM_A740_SLOT_BUFFER_BYTES_BASE >= 192u && NM_A740_SLOT_BUFFER_BYTES_BASE + NM_A740_SLOT_BUFFER_MAX <= NM_A740_BINDLESS_SLOT_COUNT && NM_A740_BINDLESS_SLOT_COUNT <= 256u);
++    return slots ? (uint32_t)(slots[3] >> (NM_A740_SLOT_BUFFER_BYTES_BASE - 192u)) : 0u;
+ }
+ 
+ struct NMV2Lock {
+@@ -31074,6 +31079,7 @@
+         _lastCsBindlessPso->_usedBufSlotMask != pso->_usedBufSlotMask ||
+         _lastCsBindlessPso->_uboSlotMask != pso->_uboSlotMask ||
+         _lastCsBindlessPso->_rwBufSlotMask != pso->_rwBufSlotMask ||
++        nm_v2_buffers_in_bytes(_lastCsBindlessPso->_reflectedSlotMask) != nm_v2_buffers_in_bytes(pso->_reflectedSlotMask) ||
+         _lastCsBindlessPso->_rwTexSlotMaskLo != pso->_rwTexSlotMaskLo ||
+         _lastCsBindlessPso->_rwTexSlotMaskHi != pso->_rwTexSlotMaskHi ||
+         !nm_v2_same_texel_slots(_lastCsBindlessPso->_texelSlots, pso->_texelSlots) ||
+@@ -31862,6 +31868,12 @@
+             heapWrites.push_back(isWrite);
+         };
+ 
++        const uint32_t inBytes = nm_v2_buffers_in_bytes(_pipeline->_reflectedSlotMask);
++        auto packBuffer = [&](uint64_t va, uint64_t size, uint32_t slot) -> NmEmitStatus {
++            const NmEmitStatus status = nm_v2_pack_buffer_descriptor(va, size, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
++            if (status != NM_EMIT_OK || (inBytes & (1u << slot)) == 0u) return status;
++            return nm_a8xx_pack_buffer_bytes_descriptor(va, size, slotPtr(NM_A740_SLOT_BUFFER_BYTES_BASE + slot));
++        };
+         uint32_t bm = activeBufMask;
+         while (bm != 0u) {
+             const uint32_t slot = (uint32_t)__builtin_ctz(bm);
+@@ -31892,7 +31904,7 @@
+                     const NmEmitStatus pst = isUbo
+                         ? nm_v2_pack_ubo_or_stage(_cmdBuf->_device, _cmdBuf, b, _boundOffsets[slot], sz,
+                                                   slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &boundRes, &boundOff)
+-                        : nm_v2_pack_buffer_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
++                        : packBuffer(va, sz, slot);
+                     if (pst != NM_EMIT_OK) {
+                         NMV2_LOCK(_cmdBuf) {
+                             _cmdBuf->_error = nm_make_error(
+@@ -31956,8 +31968,7 @@
+                     const NmEmitStatus pst = isUbo
+                         ? nm_v2_pack_ubo_descriptor(tbVa, sz,
+                                                     slotPtr(NM_A740_SLOT_BUFFER_BASE + slot))
+-                        : nm_v2_pack_buffer_descriptor(tbVa, sz,
+-                                                       slotPtr(NM_A740_SLOT_BUFFER_BASE + slot));
++                        : packBuffer(tbVa, sz, slot);
+                     if (pst != NM_EMIT_OK) {
+                         NMV2_LOCK(_cmdBuf) {
+                             _cmdBuf->_error = nm_make_error(
+@@ -34003,6 +34014,7 @@
+             // A shader that turns a buffer's pointer into a number asks for the table of the buffers' addresses, as in a compute pass.
+             const BOOL wantsBufferVaTable = hasReflSlotMask && reflSlotMask && (reflSlotMask[0] & (1ULL << NM_A740_SLOT_BUF_VA_TABLE)) != 0ULL;
+             uint64_t slotVAs[32] = {};
++            const uint32_t inBytes = hasReflSlotMask ? nm_v2_buffers_in_bytes(reflSlotMask) : 0u;
+             uint32_t bm = activeBufMask;
+             while (bm != 0u) {
+                 const uint32_t slot = (uint32_t)__builtin_ctz(bm);
+@@ -34115,6 +34127,10 @@
+                         return NO;
+                     }
+                     markWritten(NM_A740_SLOT_BUFFER_BASE + slot);
++                    if (!isUbo && (inBytes & (1u << slot)) != 0u &&
++                        nm_a8xx_pack_buffer_bytes_descriptor(va, sz, slotPtr(NM_A740_SLOT_BUFFER_BYTES_BASE + slot)) == NM_EMIT_OK) {
++                        markWritten(NM_A740_SLOT_BUFFER_BYTES_BASE + slot);
++                    }
+                     slotVAs[slot] = va;
+                     if (hasChosenRes) {
+                         if (chosenBuf && chosenBuf->_physRange.byteExtent != 0ULL) {
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -37,6 +37,7 @@
+ 
+ #include "NativeMetalV2FFI.h"
+ #include "pm4_a740/descriptors_a740.h"
++#include "pm4_a8xx/descriptors_a8xx.h"
+ #include "pm4_a740/mesa_a740_regs.hpp"
+ #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
+ 
+@@ -223,6 +224,9 @@
+ extern "C" const void *nm_v2_host_test_shared_desc_arena_ptr(id<MTLDevice> device);
+ extern "C" uint64_t nm_v2_host_test_table_pieces(id<MTLDevice> device, NSUInteger pieces);
+ extern "C" BOOL nm_v2_host_test_texel_desc(id<MTLTexture> tex, uint32_t level, uint32_t outDwords[16]);
++extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> device, const char *name, NSUInteger fnType, const uint64_t slotMask[4],
++                                                             uint32_t maxSlot, BOOL fsUsesDescSet1);
++extern "C" uint8_t *nm_v2_host_test_poison_shared_desc_arena(id<MTLDevice> device, uint8_t fillByte, uint64_t *outCurOffset);
+ extern "C" BOOL nm_v2_host_test_heap_texture(id<MTLDevice> device, uint64_t slot, uint32_t outDwords[16]);
+ extern "C" int32_t nm_v2_host_test_poll_device_status(id<MTLDevice> device, NmV2DeviceStatus *outStatus);
+ extern "C" int32_t nm_v2_host_test_set_kernel_status(id<MTLDevice> device, uint64_t faults, uint64_t suspends);
+@@ -6407,6 +6411,86 @@
+     fprintf(stdout, "PASS: a level alone and a cube's faces have descriptions of their own, behind the texture's in the heap\n");
+ }
+ 
++// A shader that stores single bytes reads a second description of the buffer, 200 places behind its first (NM_AIR_BIND_BUFFER_BYTES). The driver writes it for
++// such a shader only, in kernels and in drawings, with the offset the buffer is bound at, and also when only the program changes.
++static void test_single_bytes_have_a_description_of_their_own(id<MTLDevice> dev) {
++    // Words only; single bytes into the first buffer; single bytes into the second one, which is not bound.
++    const uint64_t slots[3][4] = {{1u, 0u, 0u, 0u}, {1u, 0u, 0u, 1u << (200u - 192u)}, {1u, 0u, 0u, 1u << (201u - 192u)}};
++    const uint32_t highest[3] = {0u, 200u, 201u};
++    id<MTLBuffer> b = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    NSError *err = nil;
++    id<MTLComputePipelineState> k[3];
++    id<MTLRenderPipelineState> d[3];
++    for (uint32_t i = 0; i < 3u; ++i) {
++        k[i] = [dev newComputePipelineStateWithFunction:nm_v2_host_test_make_reflected_fn(dev, [NSString stringWithFormat:@"bytes_cs%u", i].UTF8String, MTLFunctionTypeKernel, slots[i], highest[i], NO)
++                                                       error:&err];
++        MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
++        rd.vertexFunction = nm_v2_host_test_make_reflected_fn(dev, "words_vs", MTLFunctionTypeVertex, slots[0], 0u, NO);
++        rd.fragmentFunction = nm_v2_host_test_make_reflected_fn(dev, [NSString stringWithFormat:@"bytes_fs%u", i].UTF8String, MTLFunctionTypeFragment, slots[i], highest[i], YES);
++        rd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
++        d[i] = [dev newRenderPipelineStateWithDescriptor:rd error:&err];
++        assert(k[i] != nil && d[i] != nil);
++    }
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
++    td.usage = MTLTextureUsageRenderTarget;
++    td.storageMode = MTLStorageModePrivate;
++    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
++    pass.colorAttachments[0].texture = [dev newTextureWithDescriptor:td];
++    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
++    // The tables with a description in bytes, by where it points, in the memory that a command buffer with these programs filled.
++    const auto described = [&](bool drawing, std::vector<uint32_t> programs) {
++        std::vector<uint32_t> offsets;
++        uint64_t before = 0;
++        uint8_t *base = nm_v2_host_test_poison_shared_desc_arena(dev, 0xa5u, &before);
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLComputeCommandEncoder> ce = drawing ? nil : [cb computeCommandEncoder];
++        id<MTLRenderCommandEncoder> re = drawing ? [cb renderCommandEncoderWithDescriptor:pass] : nil;
++        [ce setBuffer:b offset:256 atIndex:0];
++        [re setVertexBuffer:b offset:0 atIndex:0];
++        [re setFragmentBuffer:b offset:256 atIndex:0];
++        for (const uint32_t p : programs) {
++            if (ce) {
++                [ce setComputePipelineState:k[p]];
++                [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
++            } else {
++                [re setRenderPipelineState:d[p]];
++                [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++            }
++        }
++        [ce endEncoding];
++        [re endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++        if (base == nullptr) return offsets;   // the first one makes the memory for tables
++        uint32_t want[16];
++        uint64_t after = 0;
++        uint8_t *still = nm_v2_host_test_poison_shared_desc_arena(dev, 0xa5u, &after);
++        assert(still == base);
++        for (uint64_t at = before + 200u * 64u; at + 64u <= after; at += 64u) {
++            for (const uint32_t off : {0u, 256u}) {
++                assert(nm_a8xx_pack_buffer_bytes_descriptor(b.gpuAddress + off, 4096u - off, want) == NM_EMIT_OK);
++                if (memcmp(base + at, want, 64) != 0) continue;
++                uint32_t first[16];
++                assert(nm_chip_pack_buffer_descriptor(nmv2_mock_is_a840() ? 0x44050a31u : 0x43050a01u, b.gpuAddress + off, 4096u - off, first) == NM_EMIT_OK);
++                assert(memcmp(base + at - 200u * 64u, first, 64) == 0);
++                offsets.push_back(off);
++            }
++        }
++        return offsets;
++    };
++    using Found = std::vector<uint32_t>;
++    for (const bool drawing : {false, true}) {
++        (void)described(drawing, {0u});
++        assert(described(drawing, {0u}) == Found{});
++        assert(described(drawing, {1u}) == Found{256u});
++        assert(described(drawing, {0u, 1u}) == Found{256u});
++        assert(described(drawing, {2u, 1u}) == Found{256u});   // the same buffers bound, a lower highest slot: the table of the one before won't do
++    }
++    fprintf(stdout, "PASS: a buffer that a shader stores single bytes into has a description in bytes as well\n");
++}
++
+ // A copy between slices and levels of two linear textures is GPU work of the command buffer it is in: done by the CPU it
+ // would split the command buffer and have the submission wait for all GPU work before it.
+ static void test_linear_level_copies_stay_on_the_gpu(id<MTLDevice> dev) {
+@@ -7902,6 +7986,7 @@
+         NMV2_RUN_TEST(test_copies_past_an_edge, dev);
+     NMV2_RUN_TEST(test_mipmaps_of_a_view_land_in_its_texture, dev);
+     NMV2_RUN_TEST(test_texels_have_descriptions_of_their_own, dev);
++    NMV2_RUN_TEST(test_single_bytes_have_a_description_of_their_own, dev);
+         NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
+         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
+         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
+--- /dev/null
++++ b/patches/0018-ir3-a-byte-is-not-merged-with-what-is-before-it.patch
+@@ -0,0 +1,28 @@
++From: Simon Pham <8846657+simonpham@users.noreply.github.com>
++Subject: [PATCH] ir3: don't merge a wider SSBO access with the byte after it
++
++Two 8-bit accesses are never merged, as they can't be vectorized. But only the
++width of the first one was looked at: a 16-bit store and the 8-bit store behind
++it became one store of three bytes, which nothing splits again and the chip
++doesn't have (emit_intrinsic_store_ssbo: "assert(ncomp == 1)"). In Metal a
++uchar3 is stored that way.
++
++SPDX-License-Identifier: MIT
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++--- a/src/freedreno/ir3/ir3_nir.c
+++++ b/src/freedreno/ir3/ir3_nir.c
++@@ -192,6 +192,13 @@
++       return false;
++    }
++ 
+++   /* An 8-bit access stays one component. bit_size is the width of the merged
+++    * access: it is 8 when a 16-bit or 32-bit one meets the single byte after it.
+++    */
+++   if (bit_size == 8 && (low->intrinsic == nir_intrinsic_load_ssbo ||
+++                         low->intrinsic == nir_intrinsic_store_ssbo))
+++      return false;
+++
++    if ((low->intrinsic == nir_intrinsic_load_ssbo && low->def.bit_size == 8) ||
++        (low->intrinsic == nir_intrinsic_store_ssbo &&
++         low->src[0].ssa->bit_size == 8)) {

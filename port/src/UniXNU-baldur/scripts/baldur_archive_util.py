@@ -9,6 +9,7 @@ import json
 import os
 import struct
 import subprocess
+import tomllib
 from pathlib import Path
 
 
@@ -24,15 +25,23 @@ def load_helper(name: str, path: Path):
     return module
 
 
-def resolve_context() -> tuple[Path, Path, Path, dict]:
+def macos_build() -> dict:
+    """The macOS that is being built: its profile's name, its build number and the sum of its kernel file, from the profile the build tool names. Only in
+    the kernel step: what is packed with the system (helper programs) belongs to no build."""
+    path = Path(os.environ["UNIXNU_OS_PROFILE"])
+    profile = tomllib.loads(path.read_text())
+    return {"profile": profile["os"]["name"], "build": profile["ipsw"]["build"],
+            "kernelcache_sha256": profile["kernel"]["prelink"]["kernelcache_sha256"]}
+
+
+def resolve_context() -> tuple[Path, Path, Path]:
     device = Path(os.environ["UNIXNU_DEVICE"]).resolve()
     tree = Path.cwd().resolve()
     catalog = tree / "components.toml"
     if not catalog.is_symlink():
         raise SystemExit("Expected framework components.toml symlink in resolved UniXNU tree")
     framework = catalog.resolve().parent
-    lock = json.loads((device / "upstream.lock.json").read_text())
-    return device, tree, framework, lock
+    return device, tree, framework
 
 
 def load_compile_record(tree: Path, rel: str) -> dict:
@@ -153,15 +162,27 @@ def scan_external_strong_symbols(tree: Path, self_dir: Path) -> set[str]:
     return strong
 
 
-def surface_calls(arguments: list, framework: Path, output: Path, objects: list, prefix: str = "") -> list[Path]:
+def layout_path(name: str, macos: dict) -> Path:
+    """Where the layout NAME (legacy-display, net-ether, iosurface) of the macOS build that is being built lies. tools/move-layout.py makes one for another build."""
+    return Path(__file__).parent / f"{name}-{macos['build']}.json"
+
+
+def layout(name: str, macos: dict) -> dict:
+    path = layout_path(name, macos)
+    if not path.is_file():
+        raise SystemExit(f"{path.name} is missing: tools/move-layout.py makes it from another build's")
+    table = json.loads(path.read_text())
+    if table["kernelcache_sha256"] != macos["kernelcache_sha256"]:
+        raise SystemExit(f"{path.name} belongs to another kernel file")
+    return table
+
+
+def surface_calls(arguments: list, macos: dict, output: Path, objects: list, prefix: str = "") -> list[Path]:
     """The kernel link does not see Apple's IOSurface extension. Its functions stand at fixed places (the prelinked extensions keep theirs, moved by one
     distance), so each one the objects call gets a two-instruction jump. Two archives cannot both define the same symbol: the second gives its calls a
     prefix (GPU_SURFACE in BaldurSurfaceWrites.inc) and gets jumps under that name."""
-    table = json.loads((Path(__file__).parent / "iosurface-26C5035r.json").read_text())
+    table = layout("iosurface", macos)
     functions, slide = table["functions"], int(table["collection_slide"], 16)
-    cache = framework / "out/ipsw/26C5035r/kernelcache.decompressed"
-    if cache.is_file() and sha256_file(cache) != table["kernelcache_sha256"]:
-        raise SystemExit("iosurface-26C5035r.json belongs to another kernelcache")
     wanted = set()
     for obj in objects:
         lines = subprocess.run(["xcrun", "nm", "-u", "-j", str(obj)], check=True, capture_output=True, text=True).stdout.split()

@@ -115,6 +115,7 @@ unixnu = "../UniXNU-27"
 "ipados-27.0.1-24A446" = "wuji_ipados27_defconfig"
 "ipados-17.7.11-21H461" = "wuji_defconfig"
 "macos-27.3-26C5035r" = "baldur_macos_defconfig"
+"macos-27.3.1-26C91" = "baldur_macos_defconfig"
 
 [payload.adt]
 # iPad17,3 (J820AP, M5 / T8142) matching profiles/os/ipados-27.0.1-24A446.
@@ -286,10 +287,13 @@ no-effaceable-storage = 1
 
 # More of Apple's own kernel extensions, on top of the profile's list: network volumes (Finder > Connect to Server) and USB network adapters
 # (NCM: RTL8156, AX88179; ECM; the RTL8153). nfs cannot be linked this way: it uses kernel data without a symbol.
+# The last one goes: our graphics driver brings a class under that name (package/adreno840/BaldurMirror.inc), since WindowServer ends itself when a display
+# that only exists in memory (Screen Mirroring, AirPlay) finds no such service, and two classes of one name stop the kernel.
 [os_overrides."macos-27.3-26C5035r".kernel.prelink]
 extra_args = [
   "--root", "com.apple.filesystems.smbfs", "--root", "com.apple.filesystems.autofs",
   "--root", "com.apple.driver.usb.cdc.ncm", "--root", "com.apple.driver.usb.cdc.ecm", "--root", "com.apple.driver.usb.realtek8153patcher",
+  "--root", "=com.apple.driver.AppleM2ScalerCSCDriver",
 ]
 
 [os_overrides."macos-27.3-26C5035r".kernel]
@@ -422,7 +426,13 @@ kernel_args = [
 # baldur-gpu-order=2: programs' jobs wait their turn, the desktop's do not. baldur-surface-lock=1: IOSurfaceLock waits for the GPU. baldur-gpuhang-mode=3: a job may take 10 s while the chip works, 2 s when it only says so and its counters stand still.
 # baldur-sgx=1: the graphics chip where Unreal Engine looks for it. baldur-gl=1: OpenGL on the graphics chip. baldur-video-enc=1: the video chip encodes, too.
 # baldur-shots=<s>: pictures of the panel every so often for tools/pull-lab.py; baldur-lab=<s>: restart (into Android) after that time.
-# baldur-return=<s>: restart into Android then unless the desktop came up: for images nobody has seen run, when nobody can hold the power key.
+# baldur-return=<s>: restart into Android then unless the desktop came up, so that an image that hangs at its start needs no finger on the power key.
+# The sleep (docs/baldur-sleep.md), in everyday use since 1 January 2027: baldur-sleep-dark=60 a minute after the power button or a closed cover, unless
+# sound plays, a monitor is on or something uses USB; 0: never. What it needs, each proven on the tablet: baldur-sleep=3 with -deep, -line, -lists=5,
+# -votes=15 and -watchdog (the chip's deepest state), -max=1800 (half an hour at a time), -storage=4 (the storage's chip sleeps too), baldur-wifi-sleep=2
+# (the radio is off, macOS joins anew), baldur-bt-sleep=3, baldur-audio-rest=1, baldur-panelsleep=7, baldur-llcc=4 and baldur-llcc-island=1.
+# baldur-usb-port=2, -role=2, -rails=2: the bottom connector works too, chooses between host and device, and its supplies go off when nothing is in it.
+# baldur-depth=1, baldur-hyplog=1, baldur-heat-sensors=1: only say something (how deep the chip slept, the hypervisor's log, the temperatures for programs).
 # native-ufs-coherent=0: cache maintenance around every transfer; 1 or absent: the controller uses the processors' caches, once it has proved at the
 # start that it does (tests/ufs). native-ufs-wb=0: the flash's fast write buffer stays as Android left it; 1 or absent: on.
 [os_overrides."macos-27.3-26C5035r".adt.chosen.string]
@@ -431,7 +441,7 @@ kernel_args = [
 # gpu-timeline=1: programs get the chip's own times for their jobs (GPUStartTime, GPUEndTime), not the moments when the processor heard of them.
 # FIRST START on this tablet: the careful line of docs/from-zero.md, step 11. The author's own line, to go back to one driver at a time:
 # baldur-boot-args = "baldur-gpu=2 iceland-gpu-perf=14 iceland-gpu-dcvs-min=5 iceland-gpu-dcvs-max=18 baldur-clock=2 baldur-backlight=2 baldur-battery=2 baldur-buttons=2 baldur-poweroff=2 baldur-syscfg=2 baldur-thermal=2 baldur-usb=2 baldur-bt=2 vmm-hide=adid,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,bluetoothd,BlueTool,AppleIDSettings,accountsd,appleaccountd,cdpd baldur-wifi=2 baldur-awdl=1 awdl=1 baldur-audio=2 baldur-sensors=2 baldur-dp=2 baldur-haptics=2 baldur-charge=2 baldur-sd=1 baldur-light=2 baldur-portrait=1 baldur-video=2 baldur-mic=2 baldur-gpurecover=2 baldur-drivers=8 baldur-drivers-gap=2 baldur-camera=2 baldur-shots=0"
-baldur-boot-args = "baldur-gpu=2 iceland-gpu-perf=14 iceland-gpu-dcvs-min=5 baldur-clock=2 baldur-backlight=2 vmm-hide=adid,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,bluetoothd,BlueTool,AppleIDSettings,accountsd,appleaccountd,cdpd baldur-battery=2 baldur-buttons=2 baldur-poweroff=2 baldur-syscfg=2 baldur-thermal=2 baldur-cpuidle=3 baldur-gpuidle=1 baldur-cpu-load=2 baldur-usb=2 baldur-bt=2 baldur-wifi=2 baldur-wifi-ps=1 baldur-awdl=1 baldur-awdl-xfer=2 awdl=1 baldur-audio=2 baldur-sensors=2 baldur-dp=2 baldur-haptics=2 baldur-charge=2 baldur-sd=1 baldur-light=2 baldur-portrait=1 baldur-video=2 baldur-video-step=5 baldur-mic=2 baldur-gpurecover=2 baldur-drivers=8 baldur-drivers-gap=2 baldur-camera=2 baldur-shots=0 baldur-gpu-turn=2 baldur-cpu-floors=1 baldur-cpu-chase=1 baldur-modes=1 baldur-fbc=3 baldur-gpupower=2 baldur-panelsleep=6 baldur-panel-start=1 baldur-mem=2 baldur-mem-base=1 baldur-gpu-dark=1 native-ufs-ah8=10 baldur-hang=2 baldur-video-fix=1 baldur-gpu-floors=1 baldur-gpu-limits=1 baldur-gpu-guard=7 baldur-more-memory=3 baldur-touch-chunk=4096 baldur-lid=2 baldur-sgx=1 baldur-gl=1 baldur-video-enc=1 baldur-gpu-order=2 baldur-surface-lock=1 baldur-gpuhang-mode=3 gpu-timeline=1"
+baldur-boot-args = "baldur-gpu=2 iceland-gpu-perf=14 iceland-gpu-dcvs-min=5 baldur-clock=2 baldur-backlight=2 vmm-hide=adid,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,bluetoothd,BlueTool,AppleIDSettings,accountsd,appleaccountd,cdpd baldur-battery=2 baldur-buttons=2 baldur-poweroff=2 baldur-syscfg=2 baldur-thermal=2 baldur-cpuidle=3 baldur-gpuidle=1 baldur-cpu-load=2 baldur-usb=2 baldur-bt=2 baldur-wifi=2 baldur-wifi-ps=1 baldur-awdl=1 baldur-awdl-xfer=2 awdl=1 baldur-audio=2 baldur-sensors=2 baldur-dp=2 baldur-haptics=2 baldur-charge=2 baldur-sd=1 baldur-light=2 baldur-portrait=1 baldur-video=2 baldur-video-step=5 baldur-mic=2 baldur-gpurecover=2 baldur-drivers=8 baldur-drivers-gap=2 baldur-camera=2 baldur-shots=0 baldur-gpu-turn=2 baldur-cpu-floors=1 baldur-cpu-chase=1 baldur-modes=1 baldur-fbc=3 baldur-gpupower=2 baldur-panelsleep=7 baldur-panel-start=1 baldur-mem=2 baldur-mem-base=1 baldur-gpu-dark=1 native-ufs-ah8=10 baldur-hang=2 baldur-video-fix=1 baldur-gpu-floors=1 baldur-gpu-limits=1 baldur-gpu-guard=7 baldur-more-memory=3 baldur-touch-chunk=4096 baldur-lid=2 baldur-sgx=1 baldur-gl=1 baldur-video-enc=1 baldur-gpu-order=2 baldur-surface-lock=1 baldur-gpuhang-mode=3 gpu-timeline=1 baldur-usb-port=2 baldur-usb-role=2 baldur-usb-rails=2 baldur-depth=1 baldur-heat-sensors=1 baldur-bell=1 baldur-bt-sleep=3 baldur-sleep=3 baldur-sleep-dark=60 baldur-sleep-deep=1 baldur-sleep-line=1 baldur-sleep-max=1800 baldur-spotlight=1 baldur-return=600 baldur-hyplog=1 baldur-sleep-lists=5 baldur-sleep-votes=15 baldur-sleep-storage=4 baldur-wifi-sleep=2 baldur-sleep-watchdog=1 baldur-audio-rest=1 baldur-llcc-island=1 baldur-llcc=4"
 
 [os_overrides."macos-27.3-26C5035r".payload.adt]
 chip_id = "6050"
@@ -450,3 +460,21 @@ ramdisk_max_bytes = 100000000
 # fastboot boot on TB323FU hands XNU the init_boot ramdisk (vendor 8,871,982 + 3,286,602 bytes, seen 2026-12-21),
 # never the boot.img one, so the payload rides after BootShim + FD; BootShim publishes it at 0xC6800010.
 embed_ramdisk_in_kernel = true
+
+# macOS 27.3.1, the final release: everything as for the beta above, except what belongs to the build. Not run on the tablet yet (BACKLOG 244).
+# The layouts of Apple's classes: scripts/NAME-26C91.json, made and checked by tools/move-layout.py.
+[os_overrides."macos-27.3.1-26C91"]
+like = "macos-27.3-26C5035r"
+
+[os_overrides."macos-27.3.1-26C91".payload]
+# The same four places as above, found again by tools/move-fixups.py and looked at one by one.
+text_fixups = [
+  "dyld_shared_cache_arm64e.03,5e8a68c,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.03,5c15e10,8a782036,2a062036",
+  "dyld_shared_cache_arm64e.03,5ba3ac8,a0000034,1f2003d5",
+  "dyld_shared_cache_arm64e.03,5eac12c,08290037,1f2003d5",
+]
+
+[os_overrides."macos-27.3.1-26C91".payload.runtime]
+build = "26C91"
+data_gib = 256                 # the user's volume; the beta's has 32 (docs/from-zero.md, "another macOS", and tools/new-disk.sh)

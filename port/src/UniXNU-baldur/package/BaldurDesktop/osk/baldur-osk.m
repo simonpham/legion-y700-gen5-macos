@@ -643,6 +643,34 @@ static bool follow(void) {
     return touch;
 }
 
+// Power and volume down together: the kernel's button driver only counts it (package/BaldurPlatform/KeyPair.h, debug.baldur_key_picture) and tells whoever
+// listens at the backlight's service, as it does with the turning of the tablet. The same message comes for that too, so the number decides.
+static int picturesAsked(io_service_t service) {
+    id count = CFBridgingRelease(IORegistryEntryCreateCFProperty(service, CFSTR("BaldurPictures"), kCFAllocatorDefault, 0));
+    return [count isKindOfClass:NSNumber.class] ? [count intValue] : 0;
+}
+static int gPictures;
+static void kernelSpoke(void *unused, io_service_t service, natural_t message, void *argument) {
+    (void)unused; (void)message; (void)argument;
+    const int asked = picturesAsked(service);
+    if (asked == gPictures) return;
+    gPictures = asked;
+    note("picture %d of the screen%s", asked, baldurLocked() ? ": not on the lock screen" : "");
+    if (!baldurLocked()) baldurKeysPicture();
+}
+static bool listenToButtons(void) {
+    static io_object_t interest;
+    if (interest || !gPort) return interest;
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleARMBacklight"));
+    if (!service) service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("BaldurBacklight"));
+    if (!service) return false;
+    const kern_return_t result = IOServiceAddInterestNotification(gPort, service, kIOGeneralInterest, kernelSpoke, NULL, &interest);
+    gPictures = picturesAsked(service);         // what was asked for before is over
+    IOObjectRelease(service);
+    if (result) note("no messages from the buttons: %#x", result);
+    return interest;
+}
+
 static void onNotify(const char *name, dispatch_block_t then) {
     int token = 0;
     notify_register_dispatch(name, &token, dispatch_get_main_queue(), ^(int t) { (void)t; then(); });
@@ -808,10 +836,12 @@ int main(int argc, char **argv) {
         });
 
         gFollow = follow();
+        (void)listenToButtons();
         // Else once, after the desktop has been turned (baldur-rotated, 15 s).
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             gRunning = true;
             if (!gFollow) gFollow = follow();
+            if (!listenToButtons()) note("the buttons of the tablet are not there");
             putAppleAway("25 s later");     // the session may have opened it after our start
             reconcile("startup");
         });

@@ -5,11 +5,13 @@ A switch that nothing reads is worse than none: a test with it measures the unch
 driver, which never looked at it (found 29 December 2026). KERNEL is the unstripped one of the newest build, METAL_DRIVER the one that goes
 into the image. Words that macOS reads itself, or that a program puts together from parts, are in ELSEWHERE with their reader."""
 import glob, os, re, sys, tomllib
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import macos_build
 
 ELSEWHERE = {
     'gpu-ifpc': "MiaM1ku's port", 'bt_pcie_srs': 'bluetoothd', 'bt-transport-override': 'bluetoothd', '-v': 'macOS', 'window-auto': 'the loader',
     'ml-timeout-sched-preemption': "XNU's MACHINE_TIMEOUT", 'ml-timeout-interrupt-masked': "XNU's MACHINE_TIMEOUT",
-    'fb-bgra': 'the Metal plug-in for the picture of the loader', 'baldur-lab-video': 'lab.sh', 'baldur-s2idle-state': 'only planned (BACKLOG)',
+    'fb-bgra': 'the Metal plug-in for the picture of the loader', 'baldur-lab-video': 'lab.sh', 'baldur-spotlight': 'tune.sh', 'baldur-s2idle-state': 'only planned (BACKLOG)',
     'boot-progress': 'upstream, no reader left', 'offline-legacy-unit-scale': 'upstream, no reader left', 'acm_fastsim': 'upstream, no reader left',
 }
 VIDEO = 'baldur-video-'     # BaldurVideo.cpp looks for the rest of the name behind two prefixes
@@ -22,7 +24,7 @@ def words_of(docs, board):
             for number, line in enumerate(file, 1):
                 for m in re.finditer(r'`((?:baldur|nm|gpu|iceland-gpu|native|log|wuji|apfs|aks|gop|sheng)-[a-z0-9-]+)=', line):
                     seen.setdefault(m[1], f'{os.path.basename(path)}:{number}')
-    target = board['os_overrides']['macos-27.3-26C5035r']
+    target = macos_build.target(board)
     for word in target['payload']['kernel_args'] + target['adt']['chosen']['string']['baldur-boot-args'].split():
         seen.setdefault(word.split('=')[0], 'board.toml')
     return seen
@@ -38,7 +40,7 @@ def is_read(word, kernel, metal):
 def listens(board):
     """serial=: bit 0 is output, which our kernel log goes through; bit 1 is input. With that XNU looks for a typed character 60 times a second for as long as
     macOS runs (serial_keyboard_poll), on a port that ends inside of the tablet."""
-    for word in board['os_overrides']['macos-27.3-26C5035r']['payload']['kernel_args']:
+    for word in macos_build.target(board)['payload']['kernel_args']:
         name, _, value = word.partition('=')
         if name == 'serial' and int(value or '0', 0) & 2:
             return f'{word}: bit 1 waits for a keyboard on a port nobody can reach, 60 times a second'
@@ -47,7 +49,7 @@ def listens(board):
 
 def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    newest = 'src/UniXNU/out/baldur/macos-27.3-26C5035r/baldur_macos/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped'
+    newest = macos_build.OUT + '/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped'
     kernel = open(sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, newest), 'rb').read()
     metal = open(sys.argv[2] if len(sys.argv) > 2 else os.path.join(root, 'work/nm213/out/NMAdrenoMetal.bundle/Contents/MacOS/NMAdrenoMetal'), 'rb').read()
     with open(os.path.join(root, 'src/UniXNU-baldur/board.toml'), 'rb') as file:

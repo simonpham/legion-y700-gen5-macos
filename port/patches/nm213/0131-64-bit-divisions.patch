@@ -1,0 +1,264 @@
+64-bit divisions in shaders: compiled 30 times as fast, and 29 steps instead of 774
+
+Apple's own machine-learning kernels (GESS's mlx.metallib, the same as in MLX) took up to 3 s each to compile. They divide 64-bit sizes and strides, and each
+division was written out as 32 or 64 steps of shift, compare and subtract: about 1000 instructions, all of them carried out even for 5 / 3.
+
+Patch 0020 for Mesa: two numbers that fit in 32 bits are divided as 32-bit ones. The others take a loop, one turn for each bit that the quotient has. A division
+by a number that the shader knows was a multiplication before and still is. Of two values that are the same for the whole draw, the division still runs once.
+
+col_reduce_small_large_5_reduce_prodint8: 2805 ms -> 95 ms, 21249 -> 4080 instructions, 1024 -> 0 bytes of memory for want of registers.
+One kernel of thirty in mlx.metallib (428): 45.7 s -> 22.7 s; 51 of them changed, 261090 -> 66763 instructions, memory for registers in 20 -> 0 of them.
+
+Test: tools/int64test of the notes carries out the compiler's steps on the Mac and compares with its processor: 814000 divisions, signed and not, quotient and
+rest, one and two at a time, with the chip's reciprocal one step too low and too high. Sixteen planted mistakes, all found.
+
+--- /dev/null
++++ b/patches/0020-nir-divide-64-bit-numbers-in-32-bits-or-in-a-loop.patch
+@@ -0,0 +1,247 @@
++From: Simon Pham <8846657+simonpham@users.noreply.github.com>
++Subject: [PATCH] nir: divide 64-bit numbers in 32 bits, or in a loop
++
++nir_lower_int64 wrote a 64-bit division out as 32 or 64 steps of shift, compare
++and subtract, 900 to 1200 instructions for each one, and all of them ran even
++for 5 / 3. A kernel with twenty divisions had 21000 instructions, ran out of
++registers and took seconds to compile.
++
++Two numbers that fit in 32 bits, as sizes and indices nearly always do, are
++divided as such. The others take a loop with one turn for each bit that the
++quotient has. nir_lower_idiv has to run afterwards.
++
++SPDX-License-Identifier: MIT
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++--- a/src/compiler/nir/nir_lower_int64.c
+++++ b/src/compiler/nir/nir_lower_int64.c
++@@ -494,95 +494,95 @@
++    return nir_pack_64_2x32_split(b, res_lo, res_hi);
++ }
++ 
+++static nir_phi_instr *
+++phi_from_before_loop(nir_builder *b, nir_loop *loop, nir_def *first)
+++{
+++   nir_phi_instr *phi = nir_phi_instr_create(b->shader);
+++   nir_def_init(&phi->instr, &phi->def, first->num_components, first->bit_size);
+++   nir_phi_instr_add_src(phi, nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node)), first);
+++   return phi;
+++}
+++
+++/* One bit of the quotient after the other, from its highest one down, and only
+++ * as many as it has. Ends for d == 0, too.
+++ */
++ static void
+++lower_udiv64_mod64_loop(nir_builder *b, nir_def *n, nir_def *d,
+++                        nir_def **q, nir_def **r)
+++{
+++   nir_def *first_bit = nir_isub(b, nir_ufind_msb(b, n), nir_ufind_msb(b, d));
+++   nir_def *first_part = nir_ishl(b, d, first_bit);
+++   nir_def *zero = nir_imm_int64(b, 0);
+++
+++   nir_loop *loop = nir_push_loop(b);
+++   loop->control = nir_loop_control_dont_unroll;
+++
+++   nir_phi_instr *bit = phi_from_before_loop(b, loop, first_bit);
+++   nir_phi_instr *part = phi_from_before_loop(b, loop, first_part);
+++   nir_phi_instr *rest = phi_from_before_loop(b, loop, n);
+++   nir_phi_instr *quot = phi_from_before_loop(b, loop, zero);
+++
+++   nir_break_if(b, nir_ilt_imm(b, &bit->def, 0));
+++
+++   nir_def *fits = nir_uge(b, &rest->def, &part->def);
+++   nir_def *next_rest = nir_bcsel(b, fits, nir_isub(b, &rest->def, &part->def), &rest->def);
+++   nir_def *next_quot = nir_ior(b, nir_ishl_imm(b, &quot->def, 1), nir_b2i64(b, fits));
+++   nir_def *next_part = nir_ushr_imm(b, &part->def, 1);
+++   nir_def *next_bit = nir_iadd_imm(b, &bit->def, -1);
+++
+++   nir_block *last = nir_loop_last_block(loop);
+++   nir_phi_instr_add_src(bit, last, next_bit);
+++   nir_phi_instr_add_src(part, last, next_part);
+++   nir_phi_instr_add_src(rest, last, next_rest);
+++   nir_phi_instr_add_src(quot, last, next_quot);
+++
+++   b->cursor = nir_before_block(nir_loop_first_block(loop));
+++   nir_builder_instr_insert(b, &bit->instr);
+++   nir_builder_instr_insert(b, &part->instr);
+++   nir_builder_instr_insert(b, &rest->instr);
+++   nir_builder_instr_insert(b, &quot->instr);
+++   nir_pop_loop(b, loop);
+++
+++   *q = &quot->def;
+++   *r = &rest->def;
+++}
+++
+++/* Needs nir_lower_idiv afterwards: two numbers that fit in 32 bits, as sizes
+++ * and indices nearly always do, are divided as such.
+++ */
+++static void
++ lower_udiv64_mod64(nir_builder *b, nir_def *n, nir_def *d,
++                    nir_def **q, nir_def **r)
++ {
++-   /* TODO: We should specially handle the case where the denominator is a
++-    * constant.  In that case, we should be able to reduce it to a multiply by
++-    * a constant, some shifts, and an add.
++-    */
+++   if (n->num_components > 1) {
+++      nir_def *qs[NIR_MAX_VEC_COMPONENTS], *rs[NIR_MAX_VEC_COMPONENTS];
+++      for (unsigned c = 0; c < n->num_components; c++)
+++         lower_udiv64_mod64(b, nir_channel(b, n, c), nir_channel(b, d, c), &qs[c], &rs[c]);
+++      *q = nir_vec(b, qs, n->num_components);
+++      *r = nir_vec(b, rs, n->num_components);
+++      return;
+++   }
+++
++    nir_def *n_lo = nir_unpack_64_2x32_split_x(b, n);
++    nir_def *n_hi = nir_unpack_64_2x32_split_y(b, n);
++    nir_def *d_lo = nir_unpack_64_2x32_split_x(b, d);
++    nir_def *d_hi = nir_unpack_64_2x32_split_y(b, d);
+++   nir_def *q_short, *r_short, *q_long, *r_long;
++ 
++-   nir_def *q_lo = nir_imm_zero(b, n->num_components, 32);
++-   nir_def *q_hi = nir_imm_zero(b, n->num_components, 32);
++-
++-   nir_def *n_hi_before_if = n_hi;
++-   nir_def *q_hi_before_if = q_hi;
++-
++-   /* If the upper 32 bits of denom are non-zero, it is impossible for shifts
++-    * greater than 32 bits to occur.  If the upper 32 bits of the numerator
++-    * are zero, it is impossible for (denom << [63, 32]) <= numer unless
++-    * denom == 0.
++-    */
++-   nir_def *need_high_div =
++-      nir_iand(b, nir_ieq_imm(b, d_hi, 0), nir_uge(b, n_hi, d_lo));
++-   nir_push_if(b, nir_bany(b, need_high_div));
+++   nir_push_if(b, nir_ieq_imm(b, nir_ior(b, n_hi, d_hi), 0));
+++   {
+++      nir_def *q32 = nir_udiv(b, n_lo, d_lo);
+++      q_short = nir_u2u64(b, q32);
+++      r_short = nir_u2u64(b, nir_isub(b, n_lo, nir_imul(b, q32, d_lo)));
+++   }
+++   nir_push_else(b, NULL);
++    {
++-      /* If we only have one component, then the bany above goes away and
++-       * this is always true within the if statement.
++-       */
++-      if (n->num_components == 1)
++-         need_high_div = nir_imm_true(b);
++-
++-      nir_def *log2_d_lo = nir_ufind_msb(b, d_lo);
++-
++-      for (int i = 31; i >= 0; i--) {
++-         /* if ((d.x << i) <= n.y) {
++-          *    n.y -= d.x << i;
++-          *    quot.y |= 1U << i;
++-          * }
++-          */
++-         nir_def *d_shift = nir_ishl_imm(b, d_lo, i);
++-         nir_def *new_n_hi = nir_isub(b, n_hi, d_shift);
++-         nir_def *new_q_hi = nir_ior_imm(b, q_hi, 1ull << i);
++-         nir_def *cond = nir_iand(b, need_high_div,
++-                                  nir_uge(b, n_hi, d_shift));
++-         if (i != 0) {
++-            /* log2_d_lo is always <= 31, so we don't need to bother with it
++-             * in the last iteration.
++-             */
++-            cond = nir_iand(b, cond,
++-                            nir_ile_imm(b, log2_d_lo, 31 - i));
++-         }
++-         n_hi = nir_bcsel(b, cond, new_n_hi, n_hi);
++-         q_hi = nir_bcsel(b, cond, new_q_hi, q_hi);
++-      }
+++      lower_udiv64_mod64_loop(b, n, d, &q_long, &r_long);
++    }
++    nir_pop_if(b, NULL);
++-   n_hi = nir_if_phi(b, n_hi, n_hi_before_if);
++-   q_hi = nir_if_phi(b, q_hi, q_hi_before_if);
++ 
++-   nir_def *log2_denom = nir_ufind_msb(b, d_hi);
++-
++-   n = nir_pack_64_2x32_split(b, n_lo, n_hi);
++-   d = nir_pack_64_2x32_split(b, d_lo, d_hi);
++-   for (int i = 31; i >= 0; i--) {
++-      /* if ((d64 << i) <= n64) {
++-       *    n64 -= d64 << i;
++-       *    quot.x |= 1U << i;
++-       * }
++-       */
++-      nir_def *d_shift = nir_ishl_imm(b, d, i);
++-      nir_def *new_n = nir_isub(b, n, d_shift);
++-      nir_def *new_q_lo = nir_ior_imm(b, q_lo, 1ull << i);
++-      nir_def *cond = nir_uge(b, n, d_shift);
++-      if (i != 0) {
++-         /* log2_denom is always <= 31, so we don't need to bother with it
++-          * in the last iteration.
++-          */
++-         cond = nir_iand(b, cond,
++-                         nir_ile_imm(b, log2_denom, 31 - i));
++-      }
++-      n = nir_bcsel(b, cond, new_n, n);
++-      q_lo = nir_bcsel(b, cond, new_q_lo, q_lo);
++-   }
++-
++-   *q = nir_pack_64_2x32_split(b, q_lo, q_hi);
++-   *r = n;
+++   *q = nir_if_phi(b, q_short, q_long);
+++   *r = nir_if_phi(b, r_short, r_long);
++ }
++ 
++ static nir_def *
++--- a/src/freedreno/ir3/ir3_nir.c
+++++ b/src/freedreno/ir3/ir3_nir.c
++@@ -302,6 +302,14 @@
++ 
++    return 0;
++ }
+++
+++static const nir_lower_idiv_options idiv_options = {
+++   .allow_fp16 = true,
+++   /* a8xx umul_high is 5 instructions (mull.u + 3x mad32.u16 +
+++    * addh.u32).  rcp was +1 ulp on a690, x2-90 and a830.
+++    */
+++   .fp32_udiv_correction = true,
+++};
++ 
++ #define OPT(nir, pass, ...)                                                    \
++    ({                                                                          \
++@@ -845,13 +853,6 @@
++    /* do idiv lowering after first opt loop to get a chance to propagate
++     * constants for divide by immed power-of-two:
++     */
++-   nir_lower_idiv_options idiv_options = {
++-      .allow_fp16 = true,
++-      /* a8xx umul_high is 5 instructions (mull.u + 3x mad32.u16 +
++-       * addh.u32).  rcp was +1 ulp on a690, x2-90 and a830.
++-       */
++-      .fp32_udiv_correction = true,
++-   };
++    bool progress = OPT(s, nir_opt_idiv_const, 8);
++    progress |= OPT(s, nir_lower_idiv, &idiv_options);
++ 
++@@ -1161,12 +1162,8 @@
++    };
++    NIR_PASS(_, s, nir_lower_image, &lower_image_opts);
++ 
++-   const nir_lower_idiv_options lower_idiv_options = {
++-      .allow_fp16 = true,
++-      .fp32_udiv_correction = true,
++-   };
++-   NIR_PASS(_, s, nir_lower_idiv,
++-            &lower_idiv_options); /* idiv generated by cube lowering */
+++   NIR_PASS(_, s, nir_lower_idiv,
+++            &idiv_options); /* idiv generated by cube lowering */
++ 
++    /* The resinfo opcode returns the size in dwords on a4xx and a5xx, which is
++     * what the SSBO descriptor's size is (and what loads and stores are
++@@ -1670,7 +1667,10 @@
++    progress |= OPT(s, nir_lower_mem_access_bit_sizes, &mem_bit_size_options);
++    progress |= OPT(s, ir3_nir_lower_64b_undef);
++    progress |= OPT(s, ir3_nir_lower_64b_image);
++-   progress |= OPT(s, nir_lower_int64);
+++   if (OPT(s, nir_lower_int64)) {
+++      progress = true;
+++      OPT(s, nir_lower_idiv, &idiv_options); /* of 64-bit ones that fit in 32 */
+++   }
++    progress |= OPT(s, nir_lower_64bit_phis);
++ 
++    progress |= OPT(s, ir3_nir_opt_subgroups, so);

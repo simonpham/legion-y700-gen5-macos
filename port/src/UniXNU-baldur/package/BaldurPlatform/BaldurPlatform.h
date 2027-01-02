@@ -96,6 +96,7 @@ bool baldur_platform_late_classes(const char *const *names, unsigned count, void
 void baldur_platform_poweroff(uint32_t level);
 bool baldur_platform_halt(void);          // shut down in order from the kernel: end the programs, unmount, power off
 bool baldur_platform_leaving(void);       // a restart or power off has begun: seconds are left
+bool baldur_platform_ending(void);        // the same from its first word on, while the programs are still being ended
 bool baldur_battery_talks(void);          // the SOCCP has not been told goodbye yet
 void baldur_battery_news(void);           // its thread looks at once
 // BaldurBell.cpp, baldur-bell=1: *NEWS counts up and whoever rests on it (Nap.h) wakes when the processor CLIENT rings one of SIGNALS, a bit each. False: there is no
@@ -111,7 +112,7 @@ void baldur_platform_buttons(uint32_t level);
 void baldur_platform_syscfg(uint32_t level);
 void baldur_platform_thermal(uint32_t level);
 bool baldur_platform_screen_key(void);                  // BaldurScreen.cpp: a short press; true: macOS's display is asleep, tell it
-bool baldur_screen_closed(void);                         // by the key or a cover
+bool baldur_screen_closed(void);                         // by the key, a cover, or by itself when nobody was there for long
 void baldur_screen_open(const char *who);
 void baldur_platform_screen_on(void);
 void baldur_screen_lid(uint32_t level);                 // is dark by the key a closed lid? 0 no, 1 with a monitor, 2 always
@@ -121,6 +122,8 @@ bool baldur_platform_screen_wake_asked(void);           // a touch on a display 
 void baldur_platform_hang(uint32_t level);               // BaldurHang.cpp: a hang restarts the tablet
 void baldur_platform_start_counter(uint32_t level);      // BaldurStartCounter.cpp: tells stage0 that this start was fine
 void baldur_platform_power_lab(uint32_t level);         // BaldurPowerLab.cpp: requests and registers by hand, for tests
+void baldur_platform_secure_log(uint32_t level);        // BaldurSecureLog.cpp: the hypervisor's own log in ours
+void baldur_secure_log_crash(void);                     // something has stopped: watch it closely; nothing without the word
 void baldur_platform_acm(uint32_t mode);                // acm/: the software Apple Credential Manager, boot argument acm only
 
 extern "C" {
@@ -138,7 +141,9 @@ bool baldur_screen_touch(void);
 bool baldur_screen_cover_wanted(void);
 void baldur_screen_cover(bool near);
 // For tests: the power key as if held for so long (BaldurButtons.cpp); false: not with this boot argument, or longer than 5 s.
-bool baldur_platform_press(uint32_t ms);
+bool baldur_platform_press(uint32_t ms, bool withVolume);
+// package/BaldurBacklight: WHAT has happened TIMES times since the start; the programs that listen at its service are told at once.
+void baldur_backlight_tell(const char *what, uint32_t times);
 // Called by reboot_kernel() at its start when the kernel has the optional patch 0114-baldur-shutdown; halt: 1 power off, 0 restart.
 void baldur_platform_shutdown_begin(int halt);
 }

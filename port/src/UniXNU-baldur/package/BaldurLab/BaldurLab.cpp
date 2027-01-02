@@ -10,6 +10,7 @@
 // 0 ends that and keeps it as the report film.bin (tools/film.py finds pictures that differ from the one before and the one after). For faults
 // that show for one picture only, which a picture every 10 s never catches.
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOKitKeysPrivate.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/clock.h>
@@ -242,11 +243,36 @@ void orderlyRestart(void *, wait_result_t)
 }
 
 ReturnTimer gReturn;
+IOLock *gReturnLock;                                                    // for whoever changes it, and for the thread to sleep on
 struct sysctl_oid gReturnOid;
+
+// Somebody's desktop is on the screen. WindowServer tells the kernel of its sessions, and when the login of one is done.
+bool desktopIsUp()
+{
+    OSObject *property = IORegistryEntry::getRegistryRoot()->copyProperty(kIOConsoleUsersKey);
+    const OSArray *sessions = OSDynamicCast(OSArray, property);
+    bool up = false;
+    for (unsigned i = 0; sessions && i < sessions->getCount() && !up; ++i) {
+        const OSDictionary *session = OSDynamicCast(OSDictionary, sessions->getObject(i));
+        up = session && session->getObject(kIOConsoleSessionOnConsoleKey) == kOSBooleanTrue && session->getObject(kIOConsoleSessionLoginDoneKey) == kOSBooleanTrue;
+    }
+    OSSafeReleaseNULL(property);
+    return up;
+}
 
 void returnThread(void *, wait_result_t)
 {
-    while (!gReturn.over(seconds())) IOSleep(1000);
+    for (;; IOSleep(1000)) {
+        IOLockLock(gReturnLock);
+        if (gReturn.waitsForDesktop() && desktopIsUp()) {
+            gReturn.desktopIsUp(seconds());
+            IOLog("BALDUR Return: the desktop is up, no restart\n");
+        }
+        while (!gReturn.left(seconds())) (void)IOLockSleep(gReturnLock, &gReturn, THREAD_UNINT);      // off: nothing to look at until somebody sets it
+        const bool over = gReturn.over(seconds());
+        IOLockUnlock(gReturnLock);
+        if (over) break;
+    }
     IOLog("BALDUR Return: the time is over and nobody called it off, restarting into Android\n");
     restartNow();
 }
@@ -256,14 +282,20 @@ int returnSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request
     uint32_t wanted = 0;
     int changed = 0;
     const int error = baldur_switch::number(oid, request, gReturn.left(seconds()), 0, ReturnTimer::kLongest, &wanted, &changed);
-    return error || !changed ? error : gReturn.set(seconds(), wanted) ? 0 : EINVAL;
+    if (error || !changed) return error;
+    IOLockLock(gReturnLock);
+    const bool taken = gReturn.set(seconds(), wanted);
+    IOLockWakeup(gReturnLock, &gReturn, true);
+    IOLockUnlock(gReturnLock);
+    return taken ? 0 : EINVAL;
 }
 
 void startReturn()
 {
     uint32_t after = 0;
     if (!PE_parse_boot_argn("baldur-return", &after, sizeof after) || !after) return;
-    (void)gReturn.set(seconds(), ReturnTimer::fromWord(after));
+    if (!(gReturnLock = IOLockAlloc())) return;
+    gReturn.start(seconds(), after);
     thread_t thread = nullptr;
     if (kernel_thread_start(returnThread, nullptr, &thread) != KERN_SUCCESS) return;
     thread_deallocate(thread);

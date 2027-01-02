@@ -1,12 +1,14 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Every package's host tests on this Mac: no tablet, no kernel.   scripts/run-host-tests.sh [PART OF A NAME]
-# One line per test, the end of its output where it fails; exit code 1 if any did. All of it takes about nine minutes.
+# One line per test, the end of its output where it fails; exit code 1 if any did. All of it takes some ten minutes.
 # Tests that need files of the tablet (local/, see tools/pull-firmware.sh) leave out that part and say so.
 set -u
 cd "$(dirname "$0")/.." || exit 1
 only=${1:-}; lab=$PWD/../..; out=$(mktemp -d "${TMPDIR:-/tmp}/baldur-tests.XXXXXX"); trap 'rm -rf "$out"' EXIT
 export TMPDIR=$out; bad=0; good=0; left=0
+if [ -x "$lab/venv/bin/python3" ]; then PATH=$(cd "$lab" && pwd)/venv/bin:$PATH; fi          # tools/setup-sources.sh makes it; Apple's own Python is too old for some
+python3 -c 'import tomllib' 2>/dev/null || { echo "Python 3.11 or newer is missing: run tools/setup-sources.sh, or brew install python@3.12"; exit 1; }
 desk=package/BaldurDesktop; panel=package/BaldurGopDisplay
 c="xcrun clang -Wall -Wextra -fsanitize=address,undefined"; cpp="xcrun clang++ -std=c++20 -O1 -Wall -Wextra -fsanitize=address,undefined"
 
@@ -37,9 +39,23 @@ if [ -d "${BALDUR_ATH12K_DIR:-$lab/work/drivers/wifi/Ath12kWifi}" ]; then runner
 if [ -f "${BALDUR_UFS_DIR:-$lab/src/ShengUfs}/PinnedMap.h" ]; then
     if wanted ufs/run.sh; then from=$SECONDS; bash tests/ufs/run.sh >"$out/log" 2>&1; result ufs/run.sh $? $((SECONDS - from)); fi
 else skip ufs/run.sh "needs tools/setup-sources.sh"; fi
+if [ -f ../UniXNU/drivers/RamBlock/PersistOverlay.h ]; then
+    one storemove "$cpp -O2 -I../UniXNU/drivers/RamBlock ../../tools/storemove/test.cpp"                    # with a real disk: tools/storemove/rehearse.py
+    # The same programs as on the tablet and the script that uses them, on a pretended flash.
+    for t in pinned new-disk; do if wanted $t; then from=$SECONDS; python3 -I ../../tools/$t-test.py >"$out/log" 2>&1; result $t $? $((SECONDS - from)); fi; done
+else skip storemove "needs tools/setup-sources.sh"; fi
+if wanted check-build; then from=$SECONDS; python3 -I ../../tools/check-build-test.py >"$out/log" 2>&1; result check-build $? $((SECONDS - from)); fi
 one log_stall "$cpp tests/log_stall.cpp"
 one panic_end "$c tests/panic_end.c"
 one panic_record "$c tests/panic_record.c"
+if [ -f ../UniXNU/drivers/AppleKeyStoreState/NativeKeyStorePassword.h ]; then
+    for t in app_password securetoken; do
+        if wanted $t; then from=$SECONDS; python3 -I ../../experiments/securetoken-tests/test_$t.py >"$out/log" 2>&1; result $t $? $((SECONDS - from)); fi
+    done
+else skip app_password "needs tools/setup-sources.sh"; fi
+if wanted program_pages; then from=$SECONDS; python3 -I tests/program_pages.py >"$out/log" 2>&1; result program_pages $? $((SECONDS - from)); fi
+if wanted pinned_extents; then from=$SECONDS; python3 -I tests/pinned_extents.py >"$out/log" 2>&1; result pinned_extents $? $((SECONDS - from)); fi
+if wanted apple_places; then from=$SECONDS; python3 -I tests/apple_places.py >"$out/log" 2>&1; result apple_places $? $((SECONDS - from)); fi
 if wanted shared_cache_peek; then
     from=$SECONDS; python3 -I tests/shared_cache_peek.py >"$out/log" 2>&1; result shared_cache_peek $? $((SECONDS - from))
 fi
@@ -66,6 +82,7 @@ one BaldurIdle/sleep_steps "$cpp -Ipackage/BaldurIdle -Ipackage/BaldurQcom packa
 one BaldurIdle/sleep_lists "$cpp -Ipackage/BaldurIdle -Ipackage/BaldurQcom package/BaldurIdle/tests/sleep_lists.cpp -x c++ package/BaldurQcom/QcomRpmh.c"
 one BaldurIdle/sleep_daily "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/sleep_daily.cpp"
 one BaldurIdle/sleep_weight "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/sleep_weight.cpp"
+one BaldurIdle/wake_date "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/wake_date.cpp"
 one BaldurIdle/wakers "$cpp -pthread -Ipackage/BaldurIdle package/BaldurIdle/tests/wakers.cpp"
 one BaldurIdle/overslept "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/overslept.cpp"
 one BaldurIdle/woke "$cpp -Ipackage/BaldurIdle package/BaldurIdle/tests/woke.cpp"
@@ -76,9 +93,11 @@ if wanted BaldurIdle/sleep_wait; then
     from=$SECONDS; python3 -I package/BaldurIdle/tests/sleep_wait.py >"$out/log" 2>&1; result BaldurIdle/sleep_wait $? $((SECONDS - from))
 fi
 one BaldurPlatform/bells "$cpp package/BaldurPlatform/tests/bells.cpp"
+one BaldurPlatform/secure_log "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/secure_log.cpp"
 one BaldurPlatform/last_words "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/last_words.cpp"
 one BaldurPlatform/away "$cpp package/BaldurPlatform/tests/away.cpp"
 one BaldurPlatform/power_key "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/power_key.cpp"
+one BaldurPlatform/key_pair "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/key_pair.cpp"
 one BaldurPlatform/hang_restart "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/hang_restart.cpp"
 one BaldurPlatform/patience "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/patience.cpp"
 one BaldurPlatform/screen "$cpp -Ipackage/BaldurPlatform/tests/stub_screen -Ipackage/BaldurPlatform package/BaldurPlatform/tests/screen.cpp package/BaldurPlatform/BaldurScreen.cpp $panel/MacDisplayPower.cpp"
@@ -90,6 +109,7 @@ one BaldurPlatform/warmth "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/
 one BaldurPlatform/on_battery "$cpp -Ipackage/BaldurPlatform package/BaldurPlatform/tests/on_battery.cpp"
 one BaldurPlatform/power_meter "$cpp package/BaldurPlatform/tests/power_meter.cpp"
 one BaldurPlatform/supply_voters "$cpp package/BaldurPlatform/tests/supply_voters.cpp"
+one BaldurPlatform/typec_look "$cpp -DBALDUR_TYPEC_MODEL -Ipackage/BaldurPlatform package/BaldurPlatform/tests/typec_look.cpp"
 one BaldurPlatform/goodbye "$c -std=gnu11 -Ipackage/BaldurQcom package/BaldurPlatform/tests/goodbye.c package/BaldurQcom/QcomGlink.c"
 for t in heat_limit load_policy picture_chase memory_policy bandwidth_counter llcc_slices more_pages; do one BaldurPower/$t "$cpp -Ipackage/BaldurPower package/BaldurPower/tests/$t.cpp"; done
 # baldur-more-memory's ranges and owners: the header that the kernel patch makes
@@ -109,6 +129,9 @@ for t in usb_gadget_host ncm_host usb_idle_host log_cursor_host; do
     one BaldurUsb/$t "$cpp -Ipackage/BaldurUsb/gadget package/BaldurUsb/gadget/tests/$t.cpp"
 done
 one BaldurUsb/usb_role_host "$cpp package/BaldurUsb/tests/usb_role_host.cpp"
+if wanted BaldurUsb/turns; then
+    from=$SECONDS; bash package/BaldurUsb/tests/turns.sh >"$out/log" 2>&1; result BaldurUsb/turns $? $((SECONDS - from))
+fi
 one BaldurQcom/shared_requests "$c -std=c11 -Ipackage/BaldurQcom package/BaldurQcom/tests/shared_requests.c package/BaldurQcom/RpmhTurn.c"
 one BaldurQcom/scmi "$cpp -Ipackage/BaldurQcom package/BaldurQcom/tests/scmi.cpp"
 one BaldurQcom/aop "$cpp -Ipackage/BaldurQcom package/BaldurQcom/tests/aop.cpp -x c++ -Wno-missing-field-initializers package/BaldurQcom/QcomAop.c package/BaldurQcom/QcomQmp.c"
@@ -134,7 +157,9 @@ one adreno840/gpu_progress "$cpp package/adreno840/tests/gpu_progress.cpp"
 one adreno840/surface_writes "$cpp package/adreno840/tests/surface_writes.cpp"
 one adreno840/job_order "$cpp package/adreno840/tests/job_order.cpp"
 one adreno840/job_order_wait "$cpp package/adreno840/tests/job_order_wait.cpp"
-for t in gpu_turn_driver gpu_hang_driver; do
+one adreno840/mirror_request "$cpp -Wno-multichar package/adreno840/tests/mirror_request.cpp"
+one adreno840/mirror_line "xcrun clang++ -std=c++20 -O1 -Wall -Wextra -fsanitize=thread package/adreno840/tests/mirror_line.cpp"
+for t in gpu_turn_driver gpu_copy_driver gpu_hang_driver gpu_program_pages; do
     wanted "adreno840/$t" || continue
     from=$SECONDS; code=0; bash package/adreno840/tests/driver.sh $t >"$out/log" 2>&1 || code=$?
     result "adreno840/$t" $code $((SECONDS - from))
@@ -149,6 +174,7 @@ fi
 one BaldurDesktop/panel_profile "$c -fobjc-arc -I$desk/menu $desk/tests/panel_profile.m -framework AppKit -framework ColorSync"
 one BaldurDesktop/torch_switch "$c -I$desk/menu $desk/tests/torch_switch.c"
 one BaldurDesktop/try_switches "$c -I$desk/menu $desk/tests/try_switches.c"
+one BaldurDesktop/sleep_choice "$c -I$desk/menu $desk/tests/sleep_choice.c"
 one BaldurDesktop/lid_rest "$c -I$desk/menu $desk/tests/lid_rest.c"
 one BaldurDesktop/idle_rest "$c -I$desk/menu $desk/tests/idle_rest.c"
 one BaldurMacos27Services/key_store_record "$cpp -Ipackage/BaldurMacos27Services/tests/stub package/BaldurMacos27Services/tests/key_store_record.cpp package/BaldurMacos27Services/AppleKeyStoreHooks.cpp"

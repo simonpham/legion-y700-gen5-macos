@@ -10,12 +10,14 @@
 //   - a thread watches the stages. Each has a limit; past it the thread goes on by itself: processes that do not end -> reboot_kernel(),
 //     file systems or devices that do not finish -> flash cache, log, PSCI. baldur-poweroff-wait=<s> sets the limit of the file system
 //     stage, 0 switches all these limits off.
+//   - baldur-leave-ports=1, debug.baldur_leave_ports: the connectors are given back first (givePortsBack). Off until it has been tried.
 // Level 1 changes nothing: it only logs the stages and how long they took.
 #include "BaldurPlatform.h"
 #include <IOKit/IOMessage.h>
 #include <IOKit/IONotifier.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include "BaldurSwitch.h"
 
 extern "C" {
 unsigned panic_active(void);
@@ -28,6 +30,8 @@ void boot_reset_watchdog_stop(void);     // BootReset.c: no more pings, the hype
 }
 
 extern "C" bool baldur_sd_shutdown(void);      // package/BaldurSd, or its stand-in
+extern "C" bool baldur_dp_leave(void);         // package/BaldurDp, package/BaldurUsb, or their stand-ins: give back what you took of the connectors. Asked
+extern "C" bool baldur_usb_leave(void);        // again until it is true: it is done, or nothing was taken
 
 namespace {
 
@@ -38,9 +42,10 @@ enum Stage : uint32_t {Running, Processes, FileSystems, Devices, Final, Stages};
 const char *const kStage[Stages] = {"running", "ending the processes", "writing the file systems", "stopping the devices", "last step"};
 // launchd gives a job that will not end 20 s, twice at most (iceland cuts it off after 10 s); reboot_kernel() alone may take 10 + 26 + 30
 // + 26 s in its own worst case; XNU panics 30 s after the device stage began.
-constexpr uint32_t kProcessesMs = 60000, kFileSystemsMs = 120000, kDevicesMs = 10000, kFinalMs = 15000, kFlushMs = 12000, kGoodbyeMs = 1500;
+constexpr uint32_t kProcessesMs = 60000, kFileSystemsMs = 120000, kDevicesMs = 10000, kFinalMs = 15000, kFlushMs = 12000, kGoodbyeMs = 1500, kPortsMs = 4000;
 
-uint32_t gLevel, gStage, gFlushed;
+uint32_t gLevel, gStage, gFlushed, gLeavePorts, gPortsAsked;
+struct sysctl_oid gLeavePortsOid;
 uint64_t gStageMs;
 int32_t gHalt = -1;                       // 1 power off, 0 restart, -1 not known yet
 int (*gPrevious)(unsigned int);
@@ -108,9 +113,37 @@ void waitForGoodbye()
     if (waited) BP_LOG("waited %u ms for the goodbye to the SOCCP%s", waited, baldur_battery_talks() ? ", in vain" : "");
 }
 
+// A restart resets the processor's chip, not the chips around it: the switch for a monitor's side wires (FSA4480) goes on with what it was told, and so does the
+// program that charges the battery. On a tablet of this model a restart with a dock in the bottom connector left that connector dead in Android, until the
+// tablet had been off (MiaM1ku's port, its issue 91; giving everything back first cured it there).
+// XNU asks the drivers' clients one after the other and waits for each: no file is open any more, and every driver still works, as before a sleep.
+void givePortsBack()
+{
+    if (gLevel < 2 || !get(gLeavePorts) || __atomic_exchange_n(&gPortsAsked, 1u, __ATOMIC_ACQ_REL)) return;
+    const uint64_t from = baldur_platform_ms();
+    for (;;) {
+        const bool monitor = baldur_dp_leave(), usb = baldur_usb_leave();       // both at once
+        const uint64_t took = baldur_platform_ms() - from;
+        if ((monitor && usb) || took >= kPortsMs)
+            return (void)BP_LOG("connectors: the monitor's wires %s, USB %s, after %llu ms", monitor ? "given back" : "NOT given back",
+                                usb ? "given back" : "NOT given back", took);
+        IOSleep(5);
+    }
+}
+
+int leavePortsSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    uint32_t wanted;
+    int changed;
+    const int error = baldur_switch::number(oid, request, get(gLeavePorts), 0, 1, &wanted, &changed);
+    if (!error && changed) set(gLeavePorts, wanted);
+    return error;
+}
+
 // Returns only if the firmware refused.
 void transition(bool off)
 {
+    givePortsBack();                     // where a stage before took too long
     waitForGoodbye();
     baldur_bell_off();
     BP_LOG("PSCI %s now", off ? "SYSTEM_OFF" : "SYSTEM_RESET");
@@ -139,6 +172,7 @@ IOReturn powerMessage(void *, void *, UInt32 message, IOService *, void *, vm_si
     } else if (message == kIOMessageSystemWillPowerOff || message == kIOMessageSystemWillRestart) {
         set(gHalt, message == kIOMessageSystemWillPowerOff ? 1 : 0);
         enter(Devices);
+        givePortsBack();
     }
     return kIOReturnSuccess;
 }
@@ -239,11 +273,19 @@ bool baldur_platform_halt(void)
 }
 
 bool baldur_platform_leaving(void) { return get(gStage) >= FileSystems; }
+// From the first word about a restart or power-off on, when the programs are still being ended; the guard's stage follows up to two seconds later.
+bool baldur_platform_ending(void) { return get(gStage) != Running || get_system_inshutdown() || IOPMRootDomainGetWillShutdown(); }
 
 void baldur_platform_poweroff(uint32_t level)
 {
     gLevel = level;
     set(gStageMs, baldur_platform_ms());
+    uint32_t leaves = 0;
+    (void)PE_parse_boot_argn("baldur-leave-ports", &leaves, sizeof leaves);
+    set(gLeavePorts, leaves == 1 ? 1u : 0u);
+    if (level >= 2)
+        baldur_switch::publish(gLeavePortsOid, "baldur_leave_ports", leavePortsSysctl, "Before a restart the USB-C connectors: 0 stay as they are, 1 are given back",
+                               baldur_switch::Who::Screen);
     IONotifier *notifier = IOService::getPMRootDomain() ? registerPrioritySleepWakeInterest(powerMessage, nullptr) : nullptr;
     if (level >= 2) gPrevious = __atomic_exchange_n(&PE_halt_restart, haltRestart, __ATOMIC_ACQ_REL);
     BP_LOG("poweroff: level %u, handler %s, power messages %s", level,

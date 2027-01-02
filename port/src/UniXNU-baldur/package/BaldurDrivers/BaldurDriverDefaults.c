@@ -24,6 +24,8 @@ STAND_IN(torch)
 __attribute__((weak, visibility("hidden"))) bool baldur_sd_shutdown(void) { return true; }
 __attribute__((weak, visibility("hidden"))) _Bool baldur_haptics_click(unsigned kind) { (void)kind; return 0; }
 __attribute__((weak, visibility("hidden"))) _Bool baldur_audio_effect(unsigned which) { (void)which; return 0; }
+__attribute__((weak, visibility("hidden"))) bool baldur_dp_leave(void) { return true; }
+__attribute__((weak, visibility("hidden"))) bool baldur_usb_leave(void) { return true; }
 __attribute__((weak, visibility("hidden"))) void baldur_dp_early(void) { }
 __attribute__((weak, visibility("hidden"))) void baldur_charge_early(void) { }
 __attribute__((weak, visibility("hidden"))) void baldur_dp_pan_state(int up) { (void)up; }

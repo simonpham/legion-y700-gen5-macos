@@ -1,0 +1,67 @@
+Subject: [PATCH] baldur: the kernel's loads may pass stores whose address is not known yet
+
+The processor can guess that a load does not depend on the stores before it. Programs already ran that way
+(arm64-user-ssbs-default.patch), the kernel waited for every address: this board's configuration did not say that the processor has
+the control bit (FEAT_SSBS2). Now it does, and Apple's own defaults for the kernel, its threads and a context switch apply.
+
+The context switch then uses the instructions for that bit, so the processor must really have them (ID_AA64PFR1_EL1.SSBS = 2): a program
+can try them. Two more feature registers can be read with sysctl machdep.cpu.
+
+Found by yzddmr6 (onepluspad-2pro-macos, a0d40b8), who measured page faults at -11.5 %, starting a program -11 %, open/stat/close -8 %.
+
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -390,8 +390,10 @@ SYSCTL_PROC_MACHDEP_CPU_SYSREG(SCTLR_EL1);
+ SYSCTL_PROC_MACHDEP_CPU_SYSREG(TCR_EL1);
+ // ARM64: AArch64 Memory Model Feature Register 0
+ SYSCTL_PROC_MACHDEP_CPU_SYSREG(ID_AA64MMFR0_EL1);
+-// ARM64: AArch64 Instruction Set Attribute Register 1
++// ARM64: AArch64 Instruction Set Attribute Registers 0 and 1, Processor Feature Register 1
++SYSCTL_PROC_MACHDEP_CPU_SYSREG(ID_AA64ISAR0_EL1);
+ SYSCTL_PROC_MACHDEP_CPU_SYSREG(ID_AA64ISAR1_EL1);
++SYSCTL_PROC_MACHDEP_CPU_SYSREG(ID_AA64PFR1_EL1);
+ #if APPLE_ARM64_ARCH_FAMILY
+ // Apple ID Register
+ SYSCTL_PROC_MACHDEP_CPU_SYSREG(AIDR_EL1);
+--- a/osfmk/arm64/cswitch.s
++++ b/osfmk/arm64/cswitch.s
+@@ -32,6 +32,11 @@
+ #include <arm64/proc_reg.h>
+ #include "assym.s"
+ 
++#if HAS_ARM_FEAT_SSBS2
++/* arm64e alone is Armv8.3 for the assembler, which has no SSBS. */
++.arch_extension ssbs
++#endif
++
+ /*
+  * save_general_registers
+  *
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -729,8 +729,13 @@
+ #define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
+ #else
+ #define SCTLR_EIS_DEFAULT         (SCTLR_EIS)
++/* The value on an exception: with Armv8.5 on Apple's cores, here with the feature alone. */
++#if HAS_ARM_FEAT_SSBS2
++#define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
++#else
+ #define SCTLR_DSSBS_DEFAULT       (0)
+ #endif
++#endif
+ 
+ #if ERET_IS_NOT_CONTEXT_SYNCHRONIZING
+ #define SCTLR_EOS_DEFAULT         (0)
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -44,6 +44,9 @@
+ #define CPMU_PMC_COUNT 10
+ #endif /* ! ASSEMBLER */
+ 
++/* FEAT_SSBS2, as Apple's own cores: threads and the kernel start with PSTATE.SSBS set, and a context switch keeps it. */
++#define HAS_ARM_FEAT_SSBS2        1
++
+ #if defined(XNU_ARM64_16K_PAGES) && XNU_ARM64_16K_PAGES
+ /* Optional native 16 KiB CPU granule with independent 47-bit user / 39-bit kernel L1. */
+ #undef __ARM64_PMAP_SUBPAGE_L1__

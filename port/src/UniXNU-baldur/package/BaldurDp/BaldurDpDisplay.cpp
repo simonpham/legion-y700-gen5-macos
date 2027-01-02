@@ -22,6 +22,7 @@
 #include "BaldurDpDisplay.h"
 #include "BaldurDpModes.h"
 #include "BaldurDpWait.h"
+#include "ApplePlaces.h"  // kHotPlugNotify (IOMobileFramebufferLegacy::hotPlug_notify): scripts/baldur_places.py, from the kernel file at build time
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -86,7 +87,6 @@ namespace {
 constexpr uint64_t kMostSource = 5120 * 2880;                       // the largest picture macOS may draw for the monitor: 2560x1440 with two pixels a point
 constexpr uint64_t kColorId = 100, kTimingId = 2000;
 constexpr unsigned kElementId = 16, kElementScore = 24, kHotPlugGate = 0x2108, kHotPlugState = 0x2380;
-constexpr uintptr_t kHotPlugNotify = 0xfffffe000ac2e954ull;         // IOMobileFramebufferLegacy::hotPlug_notify(unsigned long long), 26C5035r
 constexpr uint32_t kDpi = 92;
 
 uintptr_t gSlide;

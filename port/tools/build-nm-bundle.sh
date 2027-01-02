@@ -5,17 +5,17 @@
 #
 # The steps are those of that repository's .github/workflows/nm.yml, run locally: NativeMetal at its pinned commit plus the
 # repository's patch series, Mesa's compiler libraries at the pinned commit and tree, the Rust core, the C++ parts, the link, the
-# PAC rewrite and the 4 KiB ad-hoc signature. No prebuilt binary is used. Everything is written under work/nm.
-# Default REF: the bundle of mzakamin's installed system 7.16r5e (16 Dec 2026).
+# PAC rewrite and the 4 KiB ad-hoc signature. No prebuilt binary is used. Everything is written under work/nm213.
+# Without REF: the commit that patches/nm213 fits and every image uses (tools/setup-sources.sh fetches it).
 #
 # NM_TRY=1: a driver to try, from the tree under work/ just as it is, with whatever was changed in it. Only what changed is compiled; the result lies in
 # out-try, and out, which images take, stays. Before an image: put the change into a patch and build without NM_TRY, which makes the tree new from the patches.
 set -euo pipefail
 L=$(cd "$(dirname "$0")/.." && pwd)
-REF=${1:-9a11129dc5baef7d607f2d6d1e11ef2c34dcd530}
+REF=${1:-562ebd1550e299731605a2330e1f275c9fcf993a}
 SRC=$L/ref/mzakamin-hub_iceland-gpu-userland
-W=${NM_WORK:-$L/work/nm}          # another folder and patch set, to try a newer series beside the one in use
-P=${NM_PATCHES:-$L/patches/nm}
+W=${NM_WORK:-$L/work/nm213}       # another folder and patch set, to try a newer series beside the one in use
+P=${NM_PATCHES:-$L/patches/nm213}
 source "$L/venv/bin/activate"
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
 

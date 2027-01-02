@@ -3,8 +3,7 @@
 // the opposite order when it is back. The controller's own two lists (SleepLists.h) are for what the last core lives on: the memory and the way to it.
 //
 // Why both: Android asks for no level of the main supply, the memories' or the crystal and not for the system's second way to the memory while this tablet still
-// runs in the dark, and its lists hold about ten small bus requests. Ours had all of it in the lists: on the way back the controller had to bring up the crystal,
-// four supplies and eight buses at once, in no order, before any core ran, and with SN2 among them no core ever did (BACKLOG 44, 31 December 2026).
+// runs in the dark, and its lists hold about ten small bus requests. Which request goes which way: kMayGo in SleepLists.h.
 //
 // Only the last core comes here, all others stopped and no driver's request under way: SleepLists.h's fill() has just looked. It uses a slot for the running state
 // and leaves it empty. The requests are not remembered as anybody's (qcom_rpmh_passing_request), because they stand again before anybody asks.
@@ -16,7 +15,7 @@ namespace baldur_steps {
 
 constexpr uint32_t kSlotsAt = 0xd00, kSlot = 2;                         // qcom,tcs-offset; the last of the three for the running state
 constexpr uint32_t kIssuedAndDone = 1u << 8 | 1u << 16;                 // a command's status
-constexpr unsigned kMost = 20, kWaits = 2000, kAgain = 3;               // waits of 10 us each
+constexpr unsigned kMost = 48, kWaits = 2000, kAgain = 3;               // waits of 10 us each
 struct Step {uint32_t address, asleep, awake;};
 struct Steps {Step all[kMost]; unsigned count, down, silent;};          // down: how many were asked for, the last one maybe without an answer; silent: no answer on the way up
 

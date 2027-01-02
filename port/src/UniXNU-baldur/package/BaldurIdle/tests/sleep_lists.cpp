@@ -113,8 +113,8 @@ static void theLab()
     const Found none[kGoing] = {};
     Lists l;
     baldur_steps::Steps steps;
-    compose(asked, 3, none, 1, l);
-    CHECK(l.count == 1 && l.taken == 0);
+    compose(asked, 3, none, 1, l, steps);
+    CHECK(l.count == 1 && l.taken == 0 && !steps.count);
     CHECK(!parse("a:0 b:0 c:0 d:0 e:0 f:0", t));
     t.all[0].address = kOurs, t.all[1].address = kSupply, t.all[2].address = kNobody, t.all[3].address = kBoot, t.all[3].given = true, t.all[3].awake = 0x60488001;
     t.all[4].address = 0x30090;                                                                 // f: no such name
@@ -130,11 +130,17 @@ static void theLab()
     CHECK(steps.all[0].address == kSupply && !steps.all[0].asleep && steps.all[0].awake == 3);
     CHECK(steps.all[1].address == kOurs && steps.all[1].asleep == (kCommit | 1) && steps.all[1].awake == 0x60000001);
     CHECK(steps.all[2].address == kBoot && steps.all[2].asleep == 0x60000001 && steps.all[2].awake == 0x60004001);
-    compose(asked, 3, none, 1, l);
+    compose(asked, 3, none, 1, l, steps);
     CHECK(!parse("d:0:20000001 b:0 a=0", t));                                                   // what is left of the lists keeps its place on both sides
     t.all[0].address = kBoot, t.all[1].address = kSupply, t.all[2].address = kOurs;
     CHECK(apply(t, asked, 3, l, steps) == 3 && steps.count == 1 && l.count == 2);
     for (unsigned i = 0; i < 2; ++i) CHECK(l.asleep[i].address == l.waking[i].address && l.waking[i].value == (l.waking[i].address == kSupply ? 3u : 0x60000001u));
+    // Over steps that are there already: another value in the same place, or into the lists, and the rest keep their order.
+    steps.count = 3, steps.all[0] = {kBoot, kCommit, 0x60488001}, steps.all[1] = {kSupply, 0, 3}, steps.all[2] = {kOurs, kCommit, 0x60000001};
+    l.count = l.taken = 0;
+    CHECK(!parse("b=1 d:0", t) && (t.all[0].address = kSupply, t.all[1].address = kBoot, apply(t, asked, 3, l, steps) == 2));
+    CHECK(steps.count == 2 && steps.all[0].address == kSupply && steps.all[0].asleep == 1 && steps.all[0].awake == 3 && steps.all[1].address == kOurs);
+    CHECK(l.count == 1 && l.asleep[0].address == kBoot && l.asleep[0].value == kCommit && l.waking[0].value == 0x60488001);
     l.count = kMost;
     CHECK(!parse("a:0:1", t) && (t.all[0].address = 0x50099, !apply(t, asked, 3, l, steps)) && l.count == kMost);
 }
@@ -145,32 +151,60 @@ static unsigned going(const char *name)
     std::exit(1);
 }
 
-// Everything goes that may, and comes back as it stood: our memory's words, the boot program's, and the crystal, which nobody may have asked for.
+// Everything goes that may, and comes back as it stood: our drivers' words, the boot program's, and the table's where nobody has asked.
 static void theLastStage()
 {
-    CHECK(!last({true, true, true, true, true, true, true}));
-    for (unsigned n = 0; n < 7; ++n) CHECK(last({n != 0, n != 1, n != 2, n != 3, n != 4, n != 5, n != 6}));      // one that does not rest is enough
+    CHECK(!last({true, true, true, true, true, true, true, true, true}));
+    for (unsigned n = 0; n < 9; ++n) CHECK(last({n != 0, n != 1, n != 2, n != 3, n != 4, n != 5, n != 6, n != 7, n != 8}));      // one that does not rest is enough
     Found found[kGoing] = {};
-    for (unsigned g = 0; g < kGoing; ++g) found[g].address = (kMayGo[g].awake ? 0x30000 : 0x50000) + 4 * g;
-    const unsigned mc0 = going("MC0"), sh0 = going("SH0"), sn0 = going("SN0"), xo = going("xo.lvl");
-    found[sn0].left = 0x60488001, found[mc0].left = 0x60000001;
-    const QcomRpmhAsked ours[] = {{found[mc0].address, 0x61000400, 1}, {found[sh0].address, 0x61000400, 1}, {0x30099, 8, 1}};
+    for (unsigned g = 0; g < kGoing; ++g) found[g].address = (kMayGo[g].part ? 0x40000 : std::string(kMayGo[g].name).find('.') == std::string::npos ? 0x50000 : 0x30000) + 4 * g;
+    const auto at = [&](const char *name) { return found[going(name)].address; };
+    found[going("SN0")].left = 0x60488001, found[going("MC0")].left = 0x60000001, found[going("MM0")].left = 0x626b109f;
+    const QcomRpmhAsked ours[] = {{at("MC0"), 0x61000400, 1}, {at("SH0"), 0x61000400, 1}, {at("SN2"), 0x60004123, 1}, {at("mmcx.lvl"), 5, 1}, {0x30099, 8, 1}, {0x50099, 0x60000002, 1}};
     Lists l;
-    compose(ours, 3, found, 3, l);
-    CHECK(l.count == 2 && !l.taken);                                    // not a stage too early
-    compose(ours, 3, found, kLast, l);
-    CHECK(l.count == 4 && l.taken == 4);
+    baldur_steps::Steps steps;
     std::map<uint32_t, uint32_t> down, up;
-    for (unsigned n = 0; n < l.count; ++n) down[l.asleep[n].address] = l.asleep[n].value, up[l.waking[n].address] = l.waking[n].value;
-    CHECK(down[found[mc0].address] == kCommit && down[found[sh0].address] == kCommit && down[found[sn0].address] == kCommit && down.at(found[xo].address) == 0);
-    CHECK(up[found[mc0].address] == 0x61000400 && up[found[sh0].address] == 0x61000400 && up[found[sn0].address] == 0x60488001 && up[found[xo].address] == 3);
-    CHECK(!down.count(0x30099));                                        // the display's supply stays
-    const QcomRpmhAsked crystal[] = {{found[xo].address, 2, 1}};
-    compose(crystal, 1, found, kLast, l);
-    CHECK(l.count == 3 && l.waking[l.count - 1].value == 2);            // as we asked for it
-    const QcomRpmhAsked silent[] = {{found[xo].address, 2, 0}};
-    compose(silent, 1, found, kLast, l);
-    CHECK(l.count == 2);                                                // no answer yet: nobody knows how it stands
+    const auto look = [&](const QcomRpmhAsked *asked, unsigned count, uint32_t stage) {
+        compose(asked, count, found, stage, l, steps);
+        down.clear(), up.clear();
+        for (unsigned n = 0; n < l.count; ++n) {
+            down[l.asleep[n].address] = l.asleep[n].value, up[l.waking[n].address] = l.waking[n].value;
+            CHECK(l.asleep[n].address == l.waking[n].address);
+        }
+        CHECK(down.size() == l.count);
+    };
+    look(ours, 6, 3);                                                   // not a stage too early: the picture's way is in the lists still, and the last core takes nothing back
+    CHECK(l.count == 5 && l.taken == 1 && !steps.count && down[at("MM0")] == kCommit && down[at("MC0")] == 0x61000400 && down[at("SN2")] == 0x60004123 && down[0x50099] == 0x60000002);
+    look(ours, 6, kLast);
+    CHECK(down[at("MC0")] == kCommit && down[at("SH0")] == kCommit && down[at("SN0")] == kCommit && down[at("SH1")] == kCommit && down[at("QPC0")] == kCommit);
+    CHECK(down.count(at("mmcx.lvl")) && down[at("mmcx.lvl")] == 0 && up[at("mmcx.lvl")] == 5 && down.count(at("mxc.lvl")) && down[at("mxc.lvl")] == 0 && up[at("mxc.lvl")] == 8);
+    CHECK(up[at("MC0")] == 0x61000400 && up[at("SH0")] == 0x61000400 && up[at("SN0")] == 0x60488001 && up[at("SH1")] == (kCommit | 0x20000001));
+    CHECK(down[0x50099] == 0x60000002 && up[0x50099] == 0x60000002 && !down.count(0x30099));      // a bus that is not named stays; a supply of somebody else's is none of ours
+    CHECK(!down.count(at("CN0")) && !down.count(at("LP0")) && l.taken == 7 && l.count == 8);      // CN0 and LP0: nobody asked and the table does not know it
+    // The last core's own: Android's order, the supplies last of all, the crystal behind them.
+    std::string order;
+    for (unsigned n = 0; n < steps.count; ++n) for (unsigned g = 0; g < kGoing; ++g) if (found[g].address == steps.all[n].address) {
+        order += std::string(kMayGo[g].name) + " ";
+        CHECK(!down.count(steps.all[n].address));                       // never in both
+        const bool bus = steps.all[n].address >> 16 == 5;
+        CHECK((steps.all[n].asleep & kCommit) == (bus ? kCommit : 0) && (steps.all[n].awake & ~kCommit));
+    }
+    CHECK(order == "MM0 SN2 SN3 lcx.lvl lmx.lvl cx.lvl mx.lvl xo.lvl ");
+    CHECK(steps.all[1].asleep == kCommit && steps.all[1].awake == 0x60004123 && steps.all[2].awake == (kCommit | 0x2017812d));
+    CHECK(steps.all[5].asleep == 0 && steps.all[5].awake == 6 && steps.all[6].asleep == 1 && steps.all[7].awake == 3);      // mx.lvl keeps the memories
+    const QcomRpmhAsked crystal[] = {{at("xo.lvl"), 2, 1}, {at("cx.lvl"), 4, 0}, {at("SN3"), kCommit, 1}};
+    look(crystal, 3, kLast);
+    CHECK(steps.all[steps.count - 1].address == at("xo.lvl") && steps.all[steps.count - 1].awake == 2);                     // as we asked for it
+    for (unsigned n = 0; n < steps.count; ++n) CHECK(steps.all[n].address != at("cx.lvl") && steps.all[n].address != at("SN3"));      // no answer yet; given back already
+    // The storage's supplies: only when its chip sleeps, behind everything else, off and on again. One that its driver has switched off itself stays off.
+    CHECK(reach(kSupplies, true) == kSupplies && reach(kSupplies, false) == kLast && reach(kLast, true) == kLast && reach(3, false) == 3);
+    look(ours, 6, kSupplies);
+    const unsigned before = steps.count - 3;
+    CHECK(before == 8 && l.taken == 7 && steps.all[before - 1].address == at("xo.lvl"));
+    for (unsigned n = 0; n < 3; ++n) CHECK(steps.all[before + n].address == at(n == 0 ? "C8A_E0" : n == 1 ? "L4G_E0" : "L3I_E0") && !steps.all[before + n].asleep && steps.all[before + n].awake == 1);
+    const QcomRpmhAsked cameras[] = {{at("L3I_E0"), 0, 1}};
+    look(cameras, 1, kSupplies);
+    for (unsigned n = 0; n < steps.count; ++n) CHECK(steps.all[n].address != at("L3I_E0"));
 }
 
 // The buses in their domains' order, each domain committed once and by its last one, the supplies behind them, and both sides alike.
@@ -224,11 +258,13 @@ int main()
     theLab();
     theOrder();
     theDomains();
-    for (const Going &g : kMayGo) {                                                             // never: the main supply's, the serial buses', the charger's processor's
+    for (const Going &g : kMayGo) {                                                             // never Wi-Fi's way; a supply's level only in the last stage
         const std::string name = g.name;
-        CHECK(name != "SN4" && name != "mmcx.lvl" && name != "cx.lvl" && g.stage >= 2 && g.stage <= kStages);
+        CHECK(name != "SN4" && g.stage >= 2 && g.stage <= kStages && (name.find(".lvl") == std::string::npos || g.stage == kLast));
         if (name == "SN0" || name == "SH0" || name == "MC0" || name == "ACV" || name == "xo.lvl" || name.substr(0, 3) == "QUP") CHECK(g.stage == kLast);
-        CHECK((g.awake != 0) == (name.find(".lvl") != std::string::npos));
+        CHECK(g.awake || name.find(".lvl") == std::string::npos);                                // a level can always be given back
+        CHECK((name.find("_E0") != std::string::npos) == (g.stage == kSupplies) && (g.stage == kSupplies ? g.part == kSwitch && g.byCore && g.awake == 1 : !g.part));
+        CHECK(!g.asleep || name == "mx.lvl");
     }
     theLastStage();
     const QcomRpmhAsked asked[] = {
@@ -239,25 +275,26 @@ int main()
     Found found[kGoing] = {};
     found[lp0] = {0x50020, 0x20001111}, found[mm0] = {0x50040, 0x226b109f}, found[cn0] = {0x50034, 0x60000001};
     Lists l;
-    compose(asked, 5, found, 1, l);                                             // stage 1: what we asked for, the same in both
+    baldur_steps::Steps steps;
+    compose(asked, 5, found, 1, l, steps);                                             // stage 1: what we asked for, the same in both
     CHECK(l.count == 2 && !l.taken && l.asleep[0].address == 0x50010 && l.asleep[0].value == 0x63a10e84 && l.waking[1].address == 0x50020);
     CHECK(l.asleep[1].value == 0x60003fff && l.waking[1].value == 0x60003fff);
-    compose(asked, 5, found, 2, l);                                             // stage 2: the sound block's goes, and comes back as WE asked for it
+    compose(asked, 5, found, 2, l, steps);                                             // stage 2: the sound block's goes, and comes back as WE asked for it
     CHECK(l.count == 2 && l.taken == 1 && l.asleep[0].value == 0x63a10e84 && l.asleep[1].value == kCommit && l.waking[1].value == 0x60003fff);
-    compose(asked, 5, found, 3, l);                                             // stage 3: the boot program's too; not the one that we have asked for since
+    compose(asked, 5, found, 3, l, steps);                                             // stage 3: the boot program's too; not the one that we have asked for since
     CHECK(l.count == 3 && l.taken == 2 && l.asleep[2].address == 0x50040 && l.asleep[2].value == kCommit && l.waking[2].value == (0x226b109f | kCommit));
     found[mm0].left = 0x40000000;                                               // nothing stands there: nothing to take, and nothing to give
-    compose(asked, 5, found, 3, l);
+    compose(asked, 5, found, 3, l, steps);
     CHECK(l.count == 2);
-    compose(asked, 0, found, 1, l);
+    compose(asked, 0, found, 1, l, steps);
     CHECK(!l.count);
     const Found nowhere[kGoing] = {};
-    compose(asked, 5, nowhere, 3, l);                                           // what is not found takes nothing away
+    compose(asked, 5, nowhere, 3, l, steps);                                           // what is not found takes nothing away
     CHECK(l.count == 2 && !l.taken);
     QcomRpmhAsked many[40];
     for (uint32_t i = 0; i < 40; ++i) many[i] = {0x50000 + 4 * i, 0x60000001, 1};
     found[mm0].left = 0x226b109f, found[mm0].address = 0x5f000;
-    compose(many, 40, found, 3, l);
+    compose(many, 40, found, 3, l, steps);
     CHECK(l.count == kMost);
     for (const unsigned count : {16u, 17u, 32u}) {                              // a list that needs its second slot, or just not
         Controller c;
@@ -286,7 +323,7 @@ int main()
     }
 
     Lists r;
-    compose(asked, 5, found, 1, r);
+    compose(asked, 5, found, 1, r, steps);
     {   // the chip goes down and comes back, twice: both lists are sent each time, and the marks say so
         Controller c;
         c.supply = {{0x50010, 0x63a10e84}, {0x50020, 0x60003fff}};

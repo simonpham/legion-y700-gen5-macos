@@ -1,9 +1,10 @@
 #!/system/bin/sh
 # Start macOS from slot a for ONE try; Android stays in slot b. The only place that switches slots: action.sh (KernelSU's button) and the
 # Mac's tools/slot-a.sh both call it. usage: start.sh check | start
-# Beside it: slot-a-once and pinfile. In $REC, written by the Mac together with the image: boot_a.sha256 and extents.txt (where macos-root.img lies).
+# Beside it: slot-a-once and pinfile. In $REC, written by the Mac together with the image: boot_a.sha256, file (the
+# one with this image's macOS) and extents.txt (where it lies).
 HERE=${0%/*} REC=${REC:-/data/adb/start_macos}
-BLK=${BLK:-/dev/block/by-name} ROOT=${ROOT:-/data/local/tmp/macos-root.img}
+BLK=${BLK:-/dev/block/by-name}
 SYSRQ=${SYSRQ:-/proc/sysrq-trigger} MOUNTS=${MOUNTS:-/proc/mounts}
 BC=android.hardware.boot.IBootControl/default
 stop() { echo "STOP: $*"; exit 1; }
@@ -31,8 +32,9 @@ check() {
   same $BLK/vbmeta_system_a $BLK/vbmeta_system_b && same $BLK/pvmfw_a $BLK/pvmfw_b || stop "slot a does not fit slot b any more (was Android updated?)"
   want=$(cut -c1-64 "$REC/boot_a.sha256" 2>/dev/null); [ ${#want} = 64 ] || stop "no macOS image was installed"
   [ "$(sum $BLK/boot_a)" = "$want" ] || stop "boot_a does not hold the macOS image"
-  now=$("$HERE/pinfile" extents "$ROOT" 2>/dev/null | tr -d '\r' | grep -v total)
-  [ -n "$now" ] && [ "$now" = "$(grep -v total "$REC/extents.txt")" ] || stop "macos-root.img is gone or has moved. Do not start macOS: it would write over other files"
+  file=$(cat "$REC/file" 2>/dev/null); [ -n "$file" ] || stop "it is not written down which file the installed macOS lies in"
+  now=$("$HERE/pinfile" extents "$file" 2>/dev/null | tr -d '\r' | grep -v total)
+  [ -n "$now" ] && [ "$now" = "$(grep -v total "$REC/extents.txt")" ] || stop "${file##*/} is gone or has moved. Do not start macOS: it would write over other files"
   echo "All checks passed"
 }
 back() {

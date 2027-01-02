@@ -3,8 +3,35 @@
 #include <cstdio>
 #include <cstdlib>
 #include "../BaldurEmpty.h"
+#include "../../BaldurIdle/SleepDaily.h"
 #define CHECK(...) do if (!(__VA_ARGS__)) {std::printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); std::exit(1);} while (0)
 using namespace baldur_empty;
+
+// The last hours of a closed tablet, second by second, with the real rules of the sleep (SleepDaily.h) and of this file. Asleep the drivers' clock stands still and
+// nothing is read. SLEPT: after a sleep the battery is read at once. STAYS: no sleep while it is being decided on. Milliwatt-hours left when it shuts down in
+// order; 0: it ran dry.
+struct Night { double left; unsigned sleeps, awake; };
+static Night night(bool slept, bool stays, uint32_t level, uint32_t sleep = 1800)
+{
+    constexpr double kFull = 9000 * 3.9, kAsleep = 160, kAwake = 770;       // mWh, mW as measured
+    Empty e;
+    baldur_idle::Daily d;
+    Night n = {kFull * 0.03, 0, 0};
+    int32_t readAgo = 0;
+    bool deciding = false;
+    for (uint64_t ms = 0; n.left > 0; ms += 1000, ++n.awake, n.left -= kAwake / 3600) {
+        if (++readAgo >= 20) {
+            readAgo = 0;
+            if (e.reading(true, false, int32_t(n.left * 100 / kFull), -200, kAt, ms, level) && level >= 2) return n;
+            deciding = e.deciding(level);
+        }
+        if (!d.due(60, true, stays && deciding)) continue;
+        d.slept(true);
+        ++n.sleeps, n.left -= kAsleep * sleep / 3600;
+        if (slept) readAgo = 20;
+    }
+    return n.left = 0, n;
+}
 
 int main()
 {
@@ -51,5 +78,20 @@ int main()
     for (uint64_t ms = 0; ms <= 600000; ms += 20000)
         if (stuck.reading(true, false, 1, -350, kAt, ms, 2)) ++tries, stuck.refused(ms);
     CHECK(tries == 10);
+    // In a bag. As it was: read twenty times too seldom, and the minute never ends. Either half alone is not enough.
+    CHECK(night(false, false, 2).left == 0 && night(true, false, 2).left == 0);
+    const Night now = night(true, true, 2), shorter = night(true, true, 2, 60), only = night(true, true, 1);
+    CHECK(now.left > 9000 * 3.9 * 0.01 && now.left < 9000 * 3.9 * 0.02);    // within the first of its last two percent, not below
+    CHECK(shorter.left > 9000 * 3.9 * 0.01 && now.awake < 300);
+    CHECK(only.left == 0 && only.sleeps > now.sleeps);                      // it only says so: and sleeps on, as before
+    // Nothing is being decided: a full battery, nobody asked, or it is done. Something is: read as empty, or the shut-down did not begin.
+    Empty d;
+    CHECK(!d.deciding(2) && !d.reading(true, false, 50, -350, kAt, 0, 2) && !d.deciding(2));
+    CHECK(!d.reading(true, false, 1, -350, kAt, 1000, 2) && d.deciding(2) && d.deciding(1) && !d.deciding(0));
+    CHECK(!d.reading(true, true, 1, 900, kAt, 2000, 2) && !d.deciding(2));
+    for (uint64_t ms = 10000; ms < 70000; ms += 20000) CHECK(!d.reading(true, false, 1, -350, kAt, ms, 2) && d.deciding(2));
+    CHECK(d.reading(true, false, 1, -350, kAt, 70000, 2) && !d.deciding(2));
+    d.refused(70000);
+    CHECK(d.deciding(2) && !d.deciding(1));
     std::puts("empty battery: all passed");
 }

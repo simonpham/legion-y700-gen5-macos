@@ -39,8 +39,10 @@ from baldur_archive_util import (
     build_compile_cmd,
     coalesce_weak_for_fixup_chains,
     defer_constructor,
+    layout,
     load_compile_record,
     load_helper,
+    macos_build,
     pack_archive_and_invalidate,
     resolve_context,
 )
@@ -390,7 +392,7 @@ def build_userspace(module: Path, out: Path, target: str) -> None:
 
 
 def main() -> None:
-    device, tree, framework, lock = resolve_context()
+    device, tree, framework = resolve_context()
     lab = device.parents[1]
     words = [w for w in sys.argv[1:] if not w.startswith("-")]
     if words:
@@ -410,8 +412,7 @@ def main() -> None:
         return
 
     cxx = load_compile_record(tree, "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
-    abi = json.loads((device / "scripts/net-ether-26C5035r.json").read_text())
-    need(abi["kernelcache_sha256"] == lock["ipsw"]["kernelcache_sha256"], "net-ether-26C5035r.json is for another kernelcache")
+    abi = layout("net-ether", macos_build())
     need((family / "IONetworkController.h").is_file(), f"{family}: Apple's IONetworkingFamily-188 headers missing")
     include = output / "include/IOKit"
     include.mkdir(parents=True, exist_ok=True)

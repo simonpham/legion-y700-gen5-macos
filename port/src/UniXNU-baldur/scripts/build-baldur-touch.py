@@ -19,6 +19,7 @@ from baldur_archive_util import (
     coalesce_weak_for_fixup_chains,
     load_compile_record,
     load_helper,
+    macos_build,
     pack_archive_and_invalidate,
     resolve_context,
 )
@@ -26,7 +27,8 @@ from baldur_hid_abi import emit_hid_slots
 
 
 def main() -> None:
-    device, tree, framework, lock = resolve_context()
+    device, tree, framework = resolve_context()
+    macos = macos_build()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
     cxx = load_compile_record(tree, "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
     c = load_compile_record(tree, "bsd/DEVELOPMENT/bsd_init.o.json")
@@ -38,7 +40,7 @@ def main() -> None:
 
     output = tree / "build/baldur-touch"
     output.mkdir(parents=True, exist_ok=True)
-    emit_hid_slots(framework, device, lock, output / "BaldurHidSlots.h")
+    emit_hid_slots(framework, device, macos, output / "BaldurHidSlots.h")
     rows = "\n".join(",".join(str(b) for b in data[i:i + 32]) + "," for i in range(0, len(data), 32))
     (output / "BaldurTouchFirmware.c").write_text(
         "#include <stdint.h>\n"

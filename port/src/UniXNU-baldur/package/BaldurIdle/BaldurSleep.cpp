@@ -28,15 +28,20 @@
 //                           changes, and the log says whether it sent them (the memory's clock is the witness). After a sleep in which that state was granted
 //                     =2, 3 the same, and once it has sent them, the sleeping one takes away what kMayGo names, up to that stage.
 //                           `sysctl debug.baldur_sleep_lists` changes it while macOS runs
-//                     =4    and the last: no bus and not the crystal, so the chip's main supply goes. Only with the storage at rest, the radio off
-//                           (baldur-wifi-sleep=2) and baldur-llcc-island=1; else it is stage 3, and the log says why
+//                     =4    and the last: no bus, no supply's level and not the crystal, so the chip's main supply goes off. Only with the storage at rest, the radio
+//                           off (baldur-wifi-sleep=2), baldur-llcc-island=1, the display's settings saved (baldur-panelsleep=7) and baldur-sleep-line=1; else it
+//                           is stage 3, and the log says why
+//                     =5    and then the storage's clock and two of its supplies, if its chip sleeps (baldur-sleep-storage=4); else it is stage 4
 //   baldur-sleep-storage=1  the last core puts the storage's link into Hibern8 and stops its clocks, and the same core brings them back and looks whether the
 //                           controller and the SMMU still know what they knew (ShengUfs, RootRest.h). If not, the machine stops there: a controller without its
 //                           list would write anywhere
 //                       =2  and lets its two power domains go. `sysctl debug.baldur_sleep_storage` changes it while macOS runs
 //                       =3  and switches off the crystal's clock for its PHY (TCSR), as Linux and Android do
+//                       =4  and tells the storage's chip itself to sleep, before all that, and to wake up after it (START STOP UNIT), as Linux and Android do
 //   baldur-sleep-votes=15   in the last stage of the lists the last core takes back clock votes of whoever rests, and gives them again before anybody runs: 1 the
 //                           serial blocks', 2 the radio's link's, 4 the graphics block's, 8 the boot program's (SleepKept.h; live: debug.baldur_sleep_votes; default 0)
+//   baldur-sleep-watchdog=1 the hypervisor's watchdog is off while the chip is in its deepest state, as Linux has it. Otherwise it stays armed and every look serves it.
+//                           Live: debug.baldur_sleep_watchdog; default 0
 //   baldur-sleep-lab=1      for tests: `sysctl debug.baldur_sleep_try="SN0:0 xo.lvl:0:3"` puts these requests into the lists as well, once they are proven, to
 //                           find out what holds the memory and the main supply. A supply that a driver needs while all cores rest is lost to it: with
 //                           somebody beside the tablet, or with that driver left out. `sysctl debug.baldur_sleep_radio=1` lets the radio rest as in a sleep
@@ -69,6 +74,7 @@
 #include "../BaldurPower/MemoryPolicy.h"
 #include "RpmhTurn.h"
 #include "SleepDaily.h"
+#include "WakeDate.h"
 #include "SleepLists.h"
 #include "BaldurDepth.h"
 #include "SleepRequests.h"
@@ -102,17 +108,22 @@ void baldur_sleep_force(bool on);
 extern volatile uint32_t sm8750_mm_votes[SM8750_MM_WORDS];                                  // package/BaldurQcom/RpmhTurn.c
 void clock_wakeup_calendar(void);
 void boot_reset_watchdog_ping(void);                                                        // package/BootReset.c
+int boot_reset_watchdog_sleep_suspend(void);                                                // 0: off, or nobody serves it
+void boot_reset_watchdog_sleep_resume(void);
 void iceland_gpu_sleep(bool entering);                                                      // package/adreno840
 void boot_log_flush_now(void) __attribute__((weak_import));                                 // package/BootLog.c: the log so far, to flash
+void baldur_battery_slept(void) __attribute__((weak_import));                               // package/BaldurPlatform: its readings are old
+const char *baldur_platform_stays(void) __attribute__((weak_import));                       // why no sleep may begin: an empty battery, the system goes
 void baldur_screen_idle(bool dark) __attribute__((weak_import));                            // package/BaldurPlatform
 extern volatile int32_t native_audio_stats[16] __attribute__((weak_import));                // package/BaldurAudio: [4] periods sent
 _Bool baldur_sensors_rest(_Bool rest, uint32_t ms) __attribute__((weak_import));            // package/BaldurSensors
 _Bool baldur_sensors_dead(void) __attribute__((weak_import));
 _Bool baldur_memory_rest(_Bool rest, uint32_t *address, uint32_t *word) __attribute__((weak_import));       // package/BaldurPower
 uint32_t baldur_memory_mhz(void) __attribute__((weak_import));
+_Bool baldur_panel_saved(void) __attribute__((weak_import));                                // package/BaldurGopDisplay: the display's supply may go off
 int baldur_wifi_rest(_Bool rest) __attribute__((weak_import));                              // package/BaldurWifi: 1 rests, 0 works, -1 still on its way
 void baldur_power_lab_sleep(_Bool over) __attribute__((weak_import));                       // package/BaldurPlatform: only with baldur-powerlab
-_Bool native_ufs_rest_open(void) __attribute__((weak_import));                              // ShengUfs, the storage: a thread, once
+unsigned native_ufs_rest_open(unsigned depth) __attribute__((weak_import));                 // ShengUfs, the storage: a thread. How deep it can rest
 const char *native_ufs_rest(unsigned depth, uint32_t *code) __attribute__((weak_import));    // the last core
 const char *native_ufs_wake(uint32_t *code) __attribute__((weak_import));
 _Bool native_ufs_resting(void) __attribute__((weak_import));
@@ -133,7 +144,7 @@ namespace {
 
 using baldur_wake::counter;
 constexpr uint32_t kLookMs = 50, kPatience = 3000 / kLookMs, kPingSeconds = 5;
-constexpr uint32_t kAlarmSeconds = 8, kReserveMs = 10000;   // Gunyah's watchdog barks after 30 s
+constexpr uint32_t kUnreadMost = 10000;                 // ms in which the power key could not be read: then it wakes up
 constexpr uint64_t kDistributor = 0x17000000;           // hwinfo/live.dts, interrupt-controller@17000000
 enum Why : int { kStillAsleep = 0, kByKey = 1, kByLimit = 2 };
 
@@ -164,8 +175,11 @@ struct {
 baldur_steps::Steps gSteps;                             // what the last core takes back itself
 struct {uint32_t downUs, upUs; bool taken, refused;} gStepped;                          // this sleep's; refused: one was not answered on the way down, so all stand
 volatile uint32_t gVotesRest;                           // baldur-sleep-votes, debug.baldur_sleep_votes: groups of SleepKept.h
+volatile uint32_t gWatchdogRests;                       // baldur-sleep-watchdog, debug.baldur_sleep_watchdog
+struct { bool off; int refused; } gWatchdog;            // this sleep
 volatile uint32_t gStoreWanted;                         // baldur-sleep-storage, debug.baldur_sleep_storage
 struct {uint32_t level, code, downUs, upUs; const char *wrong; bool rests;} gStore;    // this sleep's
+uint32_t gChipSlept;                                    // since the start: sleeps in which the storage's own chip said that it sleeps
 const char *gHeldBack;                                  // why the lists are not at the last stage although it is wanted
 uint32_t gRadioWay;                                     // SN4's address
 BaldurPlatformWindow gWordsWindow;
@@ -176,10 +190,12 @@ uint32_t gLevel, gTest, gCount = 1, gGap = 60, gLines, gWeigh;
 volatile uint32_t gDark;                                // baldur-sleep-dark, debug.baldur_sleep_after
 volatile uint32_t gMax = 120, gUse;                     // baldur-sleep-max, debug.baldur_sleep_most; the level in use, gLevel at most
 uint32_t gLimit;                                        // this sleep's
+uint32_t gProving;                                      // macOS's own sleeps that were only to prove something
 bool gQuiet, gDeadBefore;                               // this sleep: the audio DSP waits for nothing; it had crashed before
 uint32_t gKilled;                                       // sleeps in which it crashed
 constexpr uint32_t kQuietMs = 800;                      // for the DSP to say that its sensors are off
 uint64_t gHz, gBegan, gPinged, gLooked;
+uint32_t gAlarm;                                        // seconds, as it was last set
 uint32_t gLooks;                                        // this sleep's, after the first
 baldur_idle::SleepKey gSleepKey;
 uint32_t gUnread, gUnreadMs;
@@ -375,6 +391,7 @@ void storeOut()
     const uint64_t from = counter();
     uint32_t code = 0;
     if (const char *wrong = native_ufs_wake(&code)) storeLost("after its rest", wrong, code);
+    if (gStore.code & 16) ++gChipSlept;
     gStore.upUs = uint32_t((counter() - from) * 1000000 / gHz);
 }
 
@@ -411,8 +428,9 @@ uint32_t stageNow(const QcomRpmhAsked *asked, unsigned count)
     // The charger's processor asks for its own way to the memory only when it wakes up from a sleep of its own. It does that every few seconds for some 20 ms.
     bool charger = baldur_depth::chargerSleeps();
     for (unsigned n = 0; !charger && n < 1000; ++n) IODelay(100), charger = baldur_depth::chargerSleeps();
-    gHeldBack = baldur_lists::last({gStore.rests && gStore.level > 1, !way, &baldur_llcc_island && baldur_llcc_island(), gGraphics.rests, gSerial.rests, charger, gVotes.known});
-    return gHeldBack ? baldur_lists::kLast - 1 : wanted;
+    gHeldBack = baldur_lists::last({gStore.rests && gStore.level > 1, !way, &baldur_llcc_island && baldur_llcc_island(), gGraphics.rests, gSerial.rests, charger, gVotes.known,
+                                    &baldur_panel_saved && baldur_panel_saved(), gLine});
+    return gHeldBack ? baldur_lists::kLast - 1 : baldur_lists::reach(wanted, gStore.code & 16);
 }
 
 // The last core, all others stopped, interrupts masked. A driver that was stopped in the middle of a request still has the turn: then there are no lists.
@@ -428,7 +446,7 @@ void listsIn()
     else if (__atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE)) gSent.wrong = "a driver was stopped while it had the turn";
     else {
         const unsigned count = qcom_rpmh_asked(asked, QCOM_RPMH_ASKED);
-        baldur_lists::compose(asked, count, gFound, stageNow(asked, count), lists);
+        baldur_lists::compose(asked, count, gFound, stageNow(asked, count), lists, gSteps);
         gWitness.in = !gListsProven && baldur_lists::witness(gWitness.address, gWitness.word, baldur_memory::kLeftMemory, lists);
         gTried = gListsProven && gLine ? baldur_lists::apply(gTries, asked, count, lists, gSteps) : 0;
         gSent.wrong = baldur_lists::fill(gSent.rsc, lists, gDomains);
@@ -494,8 +512,9 @@ void openLists()            // a thread
         for (unsigned n = 0; n < baldur_lists::kGoing; ++n) {
             QcomRpmhResource found = {};
             if (qcom_cmd_db_find(names, bytes, baldur_lists::kMayGo[n].name, &found) != QcomRpmhOk) continue;
-            const baldur_requests::Standing s = leftAt(found.address);
-            gFound[n] = {found.address, s.from == baldur_requests::From::Boot ? s.value : 0};
+            const uint32_t address = found.address + baldur_lists::kMayGo[n].part;
+            const baldur_requests::Standing s = leftAt(address);
+            gFound[n] = {address, s.from == baldur_requests::From::Boot ? s.value : 0};
             LOG("the lists: %s at %05x, the boot program asked for %08x", baldur_lists::kMayGo[n].name, gFound[n].address, gFound[n].left);
         }
         QcomRpmhResource way = {};
@@ -541,7 +560,7 @@ void before()               // a thread; the last chance to say something
     if (gDeep && !baldur_idle_coordinate(true)) gDeep = false, LOG("not that deep this time: which core takes the chip along is not left to us");
     gStore = {};
     gStore.level = __atomic_load_n(&gStoreWanted, __ATOMIC_ACQUIRE);
-    if (gStore.level && !(&native_ufs_rest_open && native_ufs_rest_open())) gStore.level = 0, LOG("the storage cannot rest: its driver does not know how, or its registers cannot be reached");
+    if (gStore.level && !(gStore.level = &native_ufs_rest_open ? native_ufs_rest_open(gStore.level) : 0)) LOG("the storage cannot rest: its driver does not know how, or its registers cannot be reached");
     if (gWordsWindow.va) {
         char text[160];
         (void)snprintf(text, sizeof text, "a sleep in %s, storage %u, lists %u%s; the cores stop", gDeep ? "the deepest state" : gRetain ? "retention" : "WFI",
@@ -627,12 +646,9 @@ void wait(int cpu)
     __asm__ volatile("wfi\n\tisb" ::: "memory");
 }
 
-// Seconds until the alarm: before the watchdog, and not after the time limit.
-uint32_t alarmIn(uint64_t now)
-{
-    const uint64_t slept = (now - gBegan) / gHz;
-    return !gLimit || gLimit > slept + kAlarmSeconds ? kAlarmSeconds : gLimit > slept ? uint32_t(gLimit - slept) : 1;
-}
+uint32_t limitNow() { return baldur_idle::sleepLimit(gLimit, gKey, gUnreadMs, kUnreadMost); }
+uint32_t alarmIn(uint64_t now) { return gAlarm = baldur_idle::alarmIn(limitNow(), (now - gBegan) / gHz, !gWatchdog.off); }
+uint32_t reserveMs() { return (gAlarm + baldur_idle::kReserve) * 1000; }
 
 void lineOff()
 {
@@ -646,7 +662,7 @@ void lineRang(uint64_t now)
 {
     uint32_t rang = baldur_wake::came();
     if (!rang && !baldur_wake::up(gGic)) {
-        gRang.reserve += now - gLooked >= uint64_t(kReserveMs - kLookMs) * gHz / 1000;
+        gRang.reserve += now - gLooked >= uint64_t(reserveMs() - kLookMs) * gHz / 1000;
         return;
     }
     if (!rang) {
@@ -672,6 +688,7 @@ int look(bool first, uint32_t *wait)
         gLooks = 0;
         gSleepKey.begin();
         gUnread = gUnreadMs = 0;
+        gWatchdog = {};                                 // it runs until it is switched off below
         if (gLine) {
             gLineWrong = baldur_wake::arm(alarmIn(now), gKey);
             if (gLineWrong) gLine = gDeep = false;      // the deepest state only with both alarms
@@ -700,18 +717,25 @@ int look(bool first, uint32_t *wait)
         boot_reset_watchdog_ping();
         gPinged = now;
     }
+    // Only where the wake controller rings by itself: whoever waits for the core's own timer needs the watchdog's help should it not come.
+    if (first && gDeep && gLine && __atomic_load_n(&gWatchdogRests, __ATOMIC_ACQUIRE)) {
+        gWatchdog.refused = boot_reset_watchdog_sleep_suspend();
+        gWatchdog.off = !gWatchdog.refused;
+        words(gWatchdog.off ? "the watchdog is off" : "the watchdog could NOT be switched off");
+    }
     uint8_t levels = 0;
     if (gKey && !readPon(0x10, &levels)) ++gUnread, gUnreadMs += *wait;
     else if (gKey && gSleepKey.look(levels & 0x80, kPatience)) return kByKey;
-    const uint32_t limit = baldur_idle::sleepLimit(gLimit, gKey, gUnreadMs, 10000);
+    const uint32_t limit = limitNow();
     if (limit && now - gBegan >= limit * gHz) return kByLimit;
-    *wait = gLine && !(gKey && gSleepKey.watching()) ? kReserveMs : kLookMs;
+    *wait = gLine && !(gKey && gSleepKey.watching()) ? reserveMs() : kLookMs;
     return kStillAsleep;
 }
 
 void awake(int)
 {
     words("somebody woke it");
+    if (gWatchdog.off) boot_reset_watchdog_sleep_resume();      // from here on a hang ends by itself again
     stepsOut();                                         // before anything that lives on them is touched
     // The other cores still stand: whatever the memory's clock is now, nobody but the controller has asked for it.
     for (unsigned n = 0; n < 200 && &baldur_memory_mhz; ++n) {
@@ -749,6 +773,7 @@ int report(const baldur_depth::Look &before)
 {
     baldur_sleep_told t = {};
     baldur_sleep_last(&t, sizeof t);
+    if (t.why >= 0 && &baldur_battery_slept) baldur_battery_slept();
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(t.slept, &ns);
     if (&baldur_power_lab_sleep) baldur_power_lab_sleep(true);
@@ -773,6 +798,7 @@ int report(const baldur_depth::Look &before)
             "stopped in %u + %u us, back in %u us%s", t.runs, ns / 1000000, t.why == kByKey ? "the power key" : "the time limit", t.looks, gUnread,
             t.early, t.taken, t.line, t.stray, t.woken, gRefused, t.park_us, t.stop_us, t.back_us, t.missing ? ", NOT all of them" : "");
     if (t.why >= 0 && t.missing) LOG("cores %#x did not come back", t.missing);
+    if (gWatchdog.off || gWatchdog.refused) LOG("the hypervisor's watchdog %s (%d)", gWatchdog.off ? "was off in this sleep and is armed again" : "could NOT be switched off", gWatchdog.refused);
     if (gLine || gLineWrong)
         LOG("wake line: %u alarms, %u presses, the core's own timer had to come %u times%s%s", gRang.alarms, gRang.presses, gRang.reserve, gLineWrong ? "; " : "",
             gLineWrong ? gLineWrong : "");
@@ -786,9 +812,10 @@ int report(const baldur_depth::Look &before)
     if (gVotesTaken) LOG("%u clock votes were taken back for the sleep; the serial blocks' clocks ran again after %u us", gVotesTaken, gClocksUs);
     if (gLists && gHeldBack) LOG("the lists: stage %u at most this time, %s", baldur_lists::kLast - 1, gHeldBack);
     if (gStore.rests && (!gQuietly || gStore.downUs + gStore.upUs > 20000))
-        LOG("the storage rested: its link %s, %u of its power domains gone%s; down in %u us, up in %u us", gStore.code & 1 ? "had gone to sleep by itself" : "sent to sleep",
-            gStore.code >> 1 & 3, gStore.code & 8 ? ", its reference clock too" : "", gStore.downUs, gStore.upUs);
+        LOG("the storage rested: its link %s, %u of its power domains gone%s%s; down in %u us, up in %u us", gStore.code & 1 ? "had gone to sleep by itself" : "sent to sleep",
+            gStore.code >> 1 & 3, gStore.code & 8 ? ", its reference clock too" : "", gStore.code & 16 ? ", its chip asleep" : "", gStore.downUs, gStore.upUs);
     else if (gStore.wrong) LOG("the storage did NOT rest: %s (%#x)", gStore.wrong, gStore.code);
+    if (gStore.rests && gStore.code >> 8) LOG("the storage's chip would NOT sleep: it said %#x (sense key, code, qualifier; 0xf....: its status)", gStore.code >> 8);
     if (gGraphics.rests && (!gQuietly || !gGraphics.off))
         LOG("the graphics block rested, its domain %s; %u of its settings had to be written again", gGraphics.off ? "off" : "STILL ON", gGraphics.lost);
     else if (gGraphics.asked && !gGraphics.rests) LOG("the graphics block did NOT rest: %s", gGraphics.why);
@@ -809,6 +836,29 @@ int report(const baldur_depth::Look &before)
     return t.why;
 }
 
+// A time at which macOS wants to be awake (WakeDate.h). It hands it over whenever that changes, on a thread of its own.
+int64_t gWanted;                                        // seconds since 1970, 0: none
+IOReturn wanted(OSObject *, const OSSymbol *, OSObject *value, uintptr_t)
+{
+    const OSData *data = OSDynamicCast(OSData, value);
+    if (!data || data->getLength() != sizeof(IOPMCalendarStruct)) return kIOReturnBadArgument;
+    const auto *at = static_cast<const IOPMCalendarStruct *>(data->getBytesNoCopy());
+    const int64_t seconds = baldur_idle::secondsOf({at->year, at->month, at->day, at->hour, at->minute, at->second});
+    if (seconds != __atomic_exchange_n(&gWanted, seconds, __ATOMIC_ACQ_REL))
+        LOG("macOS wants to be awake %s (%04u-%02u-%02u %02u:%02u:%02u UTC)", seconds ? "at a certain time" : "at no certain time any more", at->year, at->month, at->day,
+            at->hour, at->minute, at->second);
+    return kIOReturnSuccess;
+}
+void hearDates()
+{
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    const OSSymbol *settings[] = {OSSymbol::withCString(kIOPMSettingAutoWakeCalendarKey), nullptr};
+    static OSObject *handle;
+    const IOReturn said = root && settings[0] ? root->registerPMSettingController(settings, wanted, root, 0, &handle) : kIOReturnNotReady;
+    if (said) LOG("macOS cannot say when it wants to be awake (%#x)", said);
+    OSSafeReleaseNULL(settings[0]);
+}
+
 // Around every sleep, whoever begins it: the audio DSP's sensors, and with them how long it may last.
 void rest(bool proving)
 {
@@ -816,6 +866,12 @@ void rest(bool proving)
     gQuiet = !&baldur_sensors_rest || baldur_sensors_rest(true, kQuietMs);
     gLimit = baldur_idle::sleepMost(__atomic_load_n(&gMax, __ATOMIC_ACQUIRE), proving, gQuiet, baldur_screen_cover_wanted());
     if (!gQuiet) LOG("the audio DSP's sensors do not come to rest: %u s at most", gLimit);
+    clock_sec_t now = 0;
+    clock_usec_t rest = 0;
+    clock_get_calendar_microtime(&now, &rest);
+    const uint32_t until = baldur_idle::untilDate(__atomic_load_n(&gWanted, __ATOMIC_ACQUIRE), int64_t(now));
+    if (until && baldur_idle::atMost(gLimit, until) != gLimit) LOG("macOS wants to be awake at a certain time: %u s at most", until);
+    gLimit = baldur_idle::atMost(gLimit, until);
 }
 void rested()
 {
@@ -903,7 +959,11 @@ IOReturn changed(void *, void *, UInt32 message, IOService *, void *, vm_size_t)
         gRetain = gUse >= 3;
         gDeep = gRetain && gDeepWanted && proven();
         gLists = gDeep && gListsWanted && gDescent.chip;
-        rest(false);
+        {
+            const bool proving = gUse >= 3 && baldur_idle::stillProving({gDeepWanted, gLineWanted, gListsWanted != 0}, gProofs, gDescent.chip != 0, gListsProven, gProving);
+            gProving += proving;
+            rest(proving);
+        }
         flush();
         break;
     case kIOMessageSystemWillNotSleep:
@@ -1037,6 +1097,7 @@ const char *whyNot()                                    // what a sleep would br
     const int32_t sent = &native_audio_stats ? native_audio_stats[4] : 0;
     const bool sound = sent != before;                  // a hundred periods a second
     before = sent;
+    if (const char *stays = &baldur_platform_stays ? baldur_platform_stays() : nullptr) return stays;
     return baldur_dp_live() ? "a monitor is on" : baldur_usb_used() ? "something uses the USB port" : sound ? "sound plays" : nullptr;
 }
 
@@ -1095,8 +1156,8 @@ int sleepsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
 {
     char text[384];
     snprintf(text, sizeof text, "%u sleeps, %llu s, %u did not happen, %u never got down, the deepest state granted %u times, %u proofs; %u rests; %s; macOS's own %u; "
-             "the audio DSP %s, crashed in %u", gDaily.sleeps, gDaily.slept / gHz, gDaily.failed, gStayedUp, gDaily.deep, gProofs, gDaily.rests,
-             gDaily.rests ? gDaily.last : "none is over yet", gSlept, &baldur_sensors_dead && baldur_sensors_dead() ? "is DEAD" : "lives", gKilled);
+             "the storage's chip slept in %u; the audio DSP %s, crashed in %u", gDaily.sleeps, gDaily.slept / gHz, gDaily.failed, gStayedUp, gDaily.deep, gProofs, gDaily.rests,
+             gDaily.rests ? gDaily.last : "none is over yet", gSlept, gChipSlept, &baldur_sensors_dead && baldur_sensors_dead() ? "is DEAD" : "lives", gKilled);
     return SYSCTL_OUT(request, text, strlen(text) + 1);
 }
 int afterSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
@@ -1127,8 +1188,16 @@ int storageSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *reques
 {
     uint32_t wanted;
     int changed;
-    const int error = baldur_switch::number(oid, request, gStoreWanted, 0, 3, &wanted, &changed);
+    const int error = baldur_switch::number(oid, request, gStoreWanted, 0, 4, &wanted, &changed);
     if (!error && changed) __atomic_store_n(&gStoreWanted, wanted, __ATOMIC_RELEASE);
+    return error;
+}
+int watchdogSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
+{
+    uint32_t wanted;
+    int changed;
+    const int error = baldur_switch::number(oid, request, gWatchdogRests, 0, 1, &wanted, &changed);
+    if (!error && changed) __atomic_store_n(&gWatchdogRests, wanted, __ATOMIC_RELEASE);
     return error;
 }
 int votesSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
@@ -1185,7 +1254,7 @@ int levelSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request)
     if (!error && changed) __atomic_store_n(&gUse, wanted, __ATOMIC_RELEASE);
     return error;
 }
-struct sysctl_oid gSleepsOid, gAfterOid, gMostOid, gLevelOid, gListsOid, gTryOid, gRadioOid, gStoreOid, gVotesOid, gProbeOid;
+struct sysctl_oid gSleepsOid, gAfterOid, gMostOid, gLevelOid, gListsOid, gTryOid, gRadioOid, gStoreOid, gVotesOid, gProbeOid, gWatchdogOid;
 
 void sleepThread(void *, wait_result_t)
 {
@@ -1196,6 +1265,7 @@ void sleepThread(void *, wait_result_t)
     IONotifier *notifier = answer || gLevel < 2 ? nullptr : registerSleepWakeInterest(changed, nullptr, nullptr);
     LOG("level %u: kernel %d (0 is good), %s; limit %u s, %u tests, after %u s of dark (0: never)", gLevel, answer,
         gLevel < 2 ? "macOS is not told" : notifier ? "macOS may sleep" : "no notifications", gMax, gTest ? gCount : 0, gDark);
+    if (notifier) hearDates();
     if (!answer && gTest) test();
     if (!answer) {
         baldur_switch::publish(gAfterOid, "baldur_sleep_after", afterSysctl, "seconds after which a tablet closed by its key or a cover sleeps, 0 never",
@@ -1204,11 +1274,13 @@ void sleepThread(void *, wait_result_t)
                                baldur_switch::Who::Screen);
         baldur_switch::publish(gLevelOid, "baldur_sleep_level", levelSysctl, "1 the board alone, 2 macOS sleeps, 3 the same with its cores in retention or deeper",
                                baldur_switch::Who::Screen);
-        baldur_switch::publish(gListsOid, "baldur_sleep_lists", listsSysctl, "what the power controller takes away in the deepest sleep: 0 nothing, 1 the same with a witness, 2 sound's bus, 3 pictures' and settings' too, 4 every bus and the crystal",
+        baldur_switch::publish(gListsOid, "baldur_sleep_lists", listsSysctl, "what the power controller takes away in the deepest sleep: 0 nothing, 1 the same with a witness, 2 sound's bus, 3 pictures' and settings' too, 4 every bus and the crystal, 5 the storage's supplies too",
                                baldur_switch::Who::Screen);
-        baldur_switch::publish(gStoreOid, "baldur_sleep_storage", storageSysctl, "the storage while all cores stand still: 0 as always, 1 its link and clocks rest, 2 its power domains too, 3 and its reference clock",
+        baldur_switch::publish(gStoreOid, "baldur_sleep_storage", storageSysctl, "the storage while all cores stand still: 0 as always, 1 its link and clocks rest, 2 its power domains too, 3 and its reference clock, 4 and its chip sleeps",
                                baldur_switch::Who::Screen);
         baldur_switch::publish(gVotesOid, "baldur_sleep_votes", votesSysctl, "clock votes the last core takes back in the last stage: 1 the serial blocks', 2 the radio's link's, 4 the graphics block's, 8 the boot program's",
+                               baldur_switch::Who::Screen);
+        baldur_switch::publish(gWatchdogOid, "baldur_sleep_watchdog", watchdogSysctl, "the hypervisor's watchdog in the chip's deepest state: 0 stays armed and is served, 1 off, as Linux has it",
                                baldur_switch::Who::Screen);
         if (gLab) baldur_switch::publish(gRadioOid, "baldur_sleep_radio", radioSysctl, "the lab: 1 the radio rests as in a sleep, 0 it is back", baldur_switch::Who::Screen);
         if (gLab) baldur_switch::publish(gProbeOid, "baldur_sleep_probe", probeSysctl, "the lab: after the chip's deepest state the tablet RESTARTS as soon as the core 1 is back, 2 looks who woke it, 3 has set the next alarm; 0 never", baldur_switch::Who::Screen);
@@ -1251,8 +1323,9 @@ extern "C" void baldur_sleep_start(void)
     if (uint32_t line = 0; PE_parse_boot_argn("baldur-sleep-line", &line, sizeof line)) gLineWanted = line != 0;
     if (uint32_t lab = 0; PE_parse_boot_argn("baldur-sleep-lab", &lab, sizeof lab)) gLab = lab == 1;
     if (uint32_t lists = 0; PE_parse_boot_argn("baldur-sleep-lists", &lists, sizeof lists)) gListsWanted = lists < baldur_lists::kStages ? lists : baldur_lists::kStages;
-    if (uint32_t store = 0; PE_parse_boot_argn("baldur-sleep-storage", &store, sizeof store)) gStoreWanted = store < 3 ? store : 3;
+    if (uint32_t store = 0; PE_parse_boot_argn("baldur-sleep-storage", &store, sizeof store)) gStoreWanted = store < 4 ? store : 4;
     if (uint32_t votes = 0; PE_parse_boot_argn("baldur-sleep-votes", &votes, sizeof votes)) gVotesRest = votes & baldur_kept::kAllGroups;
+    if (uint32_t off = 0; PE_parse_boot_argn("baldur-sleep-watchdog", &off, sizeof off)) gWatchdogRests = off == 1;
     if (gTest && !gMax) gMax = 30;
     if (gTest > 3600) gTest = 3600;
     if (gGap > 3600) gGap = 3600;

@@ -1,0 +1,64 @@
+A texture chosen by a texture chosen by a texture
+
+A lookup whose texture, sampler or buffer differs between the threads of a group has to be marked, or the chip takes one thread's for all of them. What such a lookup
+gives differs as well, which the analysis sees by the mark, and may choose the next texture. So the marking asks the analysis again after each round, up to four times.
+
+But Mesa keeps an analysis until somebody gives it up, and the marking didn't: every round after the first saw the old answer. Each of the three places that mark got one
+lookup of a chain further at best, and the third in a row stayed unmarked: wrong colours without a word.
+
+Now a round that marked something gives the analysis up, and the rounds end when nothing new is found. tools/shaderfarm/test.sh has the case; tools/chaintest compares up
+to six in a row with the processor. The cause was named by Weverse in NativeMetal (33e3513).
+
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -852,12 +852,14 @@
+ // or `ACCESS_NON_UNIFORM` is set in NIR. Without it, Adreno A7xx executes `.uniform.base2`
+ // fetches using a single lane's descriptor index (including stale GPR contents from inactive lanes
+ // inside divergent control flow), causing out-of-bounds descriptor table reads / SMMU faults.
++// What such a lookup returns differs between the threads as well and may choose the next one: the analysis runs again until it finds nothing new.
+ void mark_nonuniform_bindless_accesses(nir_shader *nir) {
+-    for (int iter = 0; iter < 4; ++iter) {
++    for (bool changed = true; changed;) {
+         nir_divergence_analysis(nir);
+-        bool changed = false;
++        changed = false;
+ 
+         nir_foreach_function_impl (impl, nir) {
++            bool marked = false;
+             nir_foreach_block (block, impl) {
+                 nir_foreach_instr (instr, block) {
+                     if (instr->type == nir_instr_type_tex) {
+@@ -870,13 +872,13 @@
+                                  s.src_type == nir_tex_src_texture_offset) &&
+                                 !tex->texture_non_uniform) {
+                                 tex->texture_non_uniform = true;
+-                                changed = true;
++                                marked = true;
+                             } else if ((s.src_type == nir_tex_src_sampler_handle ||
+                                         s.src_type == nir_tex_src_sampler_2_handle ||
+                                         s.src_type == nir_tex_src_sampler_offset) &&
+                                        !tex->sampler_non_uniform) {
+                                 tex->sampler_non_uniform = true;
+-                                changed = true;
++                                marked = true;
+                             }
+                         }
+                     } else if (instr->type == nir_instr_type_intrinsic) {
+@@ -915,13 +917,15 @@
+                             nir_intrinsic_set_access(
+                                 intr,
+                                 static_cast<enum gl_access_qualifier>(acc | ACCESS_NON_UNIFORM));
+-                            changed = true;
++                            marked = true;
+                         }
+                     }
+                 }
+             }
++            // Mesa keeps the analysis until somebody gives it up, and nothing else of the function has changed.
++            if (marked) nir_progress(true, impl, static_cast<nir_metadata>(nir_metadata_all & ~nir_metadata_divergence));
++            changed = changed || marked;
+         }
+-        if (!changed) break;
+     }
+ }
+ 

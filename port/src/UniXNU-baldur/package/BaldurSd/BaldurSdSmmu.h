@@ -6,6 +6,7 @@
 // Only one stream match entry and one context bank are written: ones that nobody uses. Taken from the top, other drivers search from 0.
 #include "BaldurSdBoard.h"
 #include "BaldurSdIo.h"
+#include "SmmuWidth.h"
 
 namespace {
 
@@ -111,7 +112,7 @@ class Stream {
             sd_log("SMMU: bank %u is not given to us (%08x %08x)", bank, attribute(bank), smmu_.get(page_ + Cba2r + 4 * bank));
             return false;
         }
-        smmu_.put(context(bank, Tcr2), 2u | 7u << 15);  // 40-bit physical addresses
+        smmu_.put(context(bank, Tcr2), baldur_smmu::tcr2(smmu_.get(baldur_smmu::kIdr2)));
         smmu_.put(context(bank, Ttbr0), uint32_t(tablePa));
         smmu_.put(context(bank, Ttbr0High), uint32_t(tablePa >> 32) | asid << 16);
         smmu_.put(context(bank, Ttbr1), 0);
@@ -195,6 +196,10 @@ public:
     {
         if (on_) return true;
         if (!look()) return false;
+        if (const uint32_t idr2 = smmu_.get(baldur_smmu::kIdr2); !baldur_smmu::reaches(idr2, tablePa)) {
+            sd_log("SMMU: a table at %08x%08x is out of its reach (%08x)", uint32_t(tablePa >> 32), uint32_t(tablePa), idr2);
+            return false;
+        }
         const bool found = match_ < matches_;
         bool ready = false;
         if (found) {

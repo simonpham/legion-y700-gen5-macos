@@ -1419,24 +1419,45 @@ static const std::vector<Scenario> scenarios = {
     }, [](const Result &r) -> const char * {EXPECT(sim_dp().runs == 2 && sim_dp().running && r.monitor > 2 * 48000 * 25 && !sim_dp().faults); return nullptr;}},
 };
 
-static pid_t begin(const std::function<int()> &f, unsigned seconds)
+// Every case is a process of its own, as many at a time as this Mac has cores: their time is the simulation's, so none can be late because of another.
+// What a case says is kept until its turn, a crash's last words too, so the whole reads as if they had run one after the other.
+struct Case {pid_t process; FILE *said;};
+static Case begin(const std::function<int()> &f, unsigned seconds)
 {
     fflush(stdout);
-    const pid_t p = fork();
+    FILE *said = tmpfile();
+    const pid_t p = said ? fork() : -1;
+    if (p < 0) {perror("a case cannot start"); exit(2);}
     if (!p) {
+        dup2(fileno(said), STDOUT_FILENO); dup2(fileno(said), STDERR_FILENO);
+        setvbuf(stdout, nullptr, _IOLBF, 0);
         alarm(seconds);
         const int r = f();
         fflush(stdout);
         _exit(r);
     }
-    return p;
+    return {p, said};
 }
-static int finish(pid_t p)
+static int finish(Case c)
 {
     int s = 0;
-    waitpid(p, &s, 0);
+    waitpid(c.process, &s, 0);
+    rewind(c.said);
+    char part[4096];
+    for (size_t n; (n = fread(part, 1, sizeof part, c.said)) > 0;) fwrite(part, 1, n, stdout);
+    fclose(c.said);
     if (WIFSIGNALED(s)) printf("    died of signal %d%s\n", WTERMSIG(s), WTERMSIG(s) == SIGALRM ? " (hangs)" : "");
     return WIFEXITED(s) ? WEXITSTATUS(s) : 99;
+}
+static void each(uint32_t count, unsigned seconds, const std::function<int(uint32_t)> &run, const std::function<void(int)> &done)
+{
+    const size_t wide = static_cast<size_t>(std::max(1L, sysconf(_SC_NPROCESSORS_ONLN)));
+    std::deque<Case> open;
+    for (uint32_t next = 0; next < count || !open.empty();) {
+        for (; next < count && open.size() < wide; ++next) open.push_back(begin([&run, next] {return run(next);}, seconds));
+        done(finish(open.front()));
+        open.pop_front();
+    }
 }
 
 // Random trouble. Whatever happens, the rules hold; and if nothing was done to the amplifiers and the DSP is fine at the end, sound plays.
@@ -1569,10 +1590,11 @@ int main(int argc, char **argv)
     int failed = 0;
     if (argc > 3) {gVerbose = true; return fuzzMonitor(static_cast<uint32_t>(atoi(argv[3])));}          // stream_host FILE monitor SEED
     if (argc > 2 && atoi(argv[2])) {gVerbose = true; return fuzz(static_cast<uint32_t>(atoi(argv[2])));}
-    for (const Scenario &s : scenarios) {
-        if (argc > 2 && strcmp(argv[2], s.name)) continue;
-        printf("%-8s %s\n", s.name, s.what);
-        failed += finish(begin([&] {
+    std::vector<const Scenario *> chosen;
+    for (const Scenario &s : scenarios) if (argc < 3 || !strcmp(argv[2], s.name)) chosen.push_back(&s);
+    each(static_cast<uint32_t>(chosen.size()), 300, [&](uint32_t i) {
+            const Scenario &s = *chosen[i];
+            printf("%-8s %s\n", s.name, s.what);
             gVerbose = argc > 2;
             s.prepare();
             const Result r = simulate(s.seconds);
@@ -1587,30 +1609,15 @@ int main(int argc, char **argv)
                 printf("    monitor: %llu samples compared, %d runs, a frame plays %.1f to %.1f ms after its time\n", r.monitor, sim_dp().runs, r.monitor ? screen.least / 48 : 0, r.monitor ? screen.most / 48 : 0);
             printf("    %s: %llu samples compared, %llu silent ones, %ld rules broken, %ld log lines\n", missing || gBroken ? "FAILED" : "ok", r.compared, r.silent, gBroken, gLines);
             return missing || gBroken ? 1 : 0;
-        }, 120)) != 0;
-    }
-    if (argc > 2) return failed;
+        }, [&](int r) {failed += r != 0;});
+    if (argc > 2) return failed || chosen.empty();
     int sound = 0, bad = 0;
     const char *asked = getenv("RUNS");
     const uint32_t runs = asked ? static_cast<uint32_t>(atoi(asked)) : 600;
-    for (uint32_t seed = 1; seed <= runs;) {
-        pid_t p[8];
-        unsigned n = 0;
-        for (; n < 8 && seed <= runs; ++n, ++seed) p[n] = begin([seed] {return fuzz(seed);}, 300);
-        while (n) {
-            const int r = finish(p[--n]);
-            sound += r == 0;
-            bad += r != 0 && r != 2;
-        }
-    }
+    each(runs, 300, [](uint32_t i) {return fuzz(i + 1);}, [&](int r) {sound += r == 0; bad += r != 0 && r != 2;});
     printf("random   %u runs: sound in %d, wrong %d\n", runs, sound, bad);
     int wrongs = 0;
-    for (uint32_t seed = 1; seed <= runs;) {
-        pid_t p[8];
-        unsigned n = 0;
-        for (; n < 8 && seed <= runs; ++n, ++seed) p[n] = begin([seed] {return fuzzMonitor(seed);}, 300);
-        while (n) wrongs += finish(p[--n]) != 0;
-    }
+    each(runs, 300, [](uint32_t i) {return fuzzMonitor(i + 1);}, [&](int r) {wrongs += r != 0;});
     printf("random   %u runs with a monitor: wrong %d\n", runs, wrongs);
     bad += wrongs;
     printf(failed || bad ? "FAILED\n" : "ok\n");

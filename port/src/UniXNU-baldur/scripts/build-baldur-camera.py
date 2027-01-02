@@ -88,7 +88,7 @@ def kernel() -> None:
         resolve_context,
     )
 
-    device, tree, framework, _ = resolve_context()
+    device, tree, framework = resolve_context()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
     record = load_compile_record(tree, "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
     output = tree / "build/baldur-camera"

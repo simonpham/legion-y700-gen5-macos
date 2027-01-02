@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <vector>
 #include "../GpuTurnPackets.h"
@@ -26,6 +27,26 @@ static const Register kPackedTurn[] = {{0x8c00, 0x00f03003}, {0xb2c0, 0x00501330
     {0xb2ca, 0}, {0xb2cb, 1}, {0xb2cc, 0x0005c003}, {0x8c17, 0x00000430}, {0x8c18, 0x10000000}, {0x8c19, 1}, {0x8c1a, 0x77}, {0x8506, 0x0bdf076f}};
 static const Register kPackedCopy[] = {{0x8c00, 0x00f03000}, {0xb2c0, 0x00501330}, {0xb2c1, 0x04380f00}, {0xb2c2, 0x00022000}, {0xb2c3, 1}, {0xb2c4, 0x0001e000},
     {0xb2ca, 0}, {0xb2cb, 1}, {0xb2cc, 0x00088004}, {0x8c17, 0x00000430}, {0x8c18, 0x10000000}, {0x8c19, 1}, {0x8c1a, 0xf0}, {0x8506, 0x086f0eff}};
+
+// Copies of two sizes ("reference copies").
+static const Register kShrunk[] = {     // the screen, packed, onto plain rows of another shape
+    {0x8c00, 0xf03000}, {0xa9bf, 0xf180}, {0xb2c0, 0x511330}, {0xb2c1, 0x3b80be0}, {0xb2c2, 0x17000}, {0xb2c3, 0x1}, {0xb2c4, 0x18000}, {0xb2ca, 0x0}, {0xb2cb, 0x1},
+    {0xb2cc, 0x5c003}, {0x8501, 0x0}, {0x8502, 0xbdf00}, {0x8503, 0x0}, {0x8504, 0x76f00}, {0x8c17, 0x430}, {0x8c18, 0x10000000}, {0x8c19, 0x1}, {0x8c1a, 0x78},
+    {0x8c20, 0x0}, {0x8c21, 0x0}, {0x8c22, 0x0}, {0x8505, 0x62}, {0x8506, 0x437071d}, {0x8507, 0x62}, {0x8508, 0x437071d}};
+static const Register kPart[] = {     // a part with ten bits onto a packed picture
+    {0x8c00, 0xf03000}, {0xa9bf, 0xf180}, {0xb2c0, 0x510436}, {0xb2c1, 0x1800556}, {0xb2c2, 0x0}, {0xb2c3, 0x1}, {0xb2c4, 0xac00}, {0xb2ca, 0x0}, {0xb2cb, 0x0},
+    {0xb2cc, 0x0}, {0x8501, 0xa00}, {0x8502, 0x3f100}, {0x8503, 0x1400}, {0x8504, 0x2cf00}, {0x8c17, 0x1330}, {0x8c18, 0x10006000}, {0x8c19, 0x1}, {0x8c1a, 0x50},
+    {0x8c20, 0x10000000}, {0x8c21, 0x1}, {0x8c22, 0x18002}, {0x8505, 0x0}, {0x8506, 0x2cf04ff}, {0x8507, 0x0}, {0x8508, 0x2cf04ff}};
+static const Register kHalves[] = {     // half floats onto ten bits
+    {0x8c00, 0x3f03700}, {0xa9bf, 0xf310}, {0xb2c0, 0x510062}, {0xb2c1, 0x1800556}, {0xb2c2, 0x0}, {0xb2c3, 0x1}, {0xb2c4, 0x15600}, {0xb2ca, 0x0}, {0xb2cb, 0x0},
+    {0xb2cc, 0x0}, {0x8501, 0x0}, {0x8502, 0x55500}, {0x8503, 0x0}, {0x8504, 0x2ff00}, {0x8c17, 0x437}, {0x8c18, 0x10000000}, {0x8c19, 0x1}, {0x8c1a, 0x78},
+    {0x8c20, 0x0}, {0x8c21, 0x0}, {0x8c22, 0x0}, {0x8505, 0x0}, {0x8506, 0x437077f}, {0x8507, 0x0}, {0x8508, 0x437077f}};
+static const Register kBorderHalf[] = {     // a black border, half floats
+    {0x8c00, 0x3f06280}, {0xa9bf, 0xf310}, {0x8c2c, 0x0}, {0x8c2d, 0x0}, {0x8c2e, 0x0}, {0x8c2f, 0x3c00}, {0x8c17, 0x62}, {0x8c18, 0x10000000}, {0x8c19, 0x1},
+    {0x8c1a, 0xf0}, {0x8c20, 0x0}, {0x8c21, 0x0}, {0x8c22, 0x0}, {0x8505, 0x71e}, {0x8506, 0x437077f}, {0x8507, 0x71e}, {0x8508, 0x437077f}};
+static const Register kBorder[] = {     // a black border, eight bits
+    {0x8c00, 0xf03080}, {0xa9bf, 0xf180}, {0x8c2c, 0x0}, {0x8c2d, 0x0}, {0x8c2e, 0x0}, {0x8c2f, 0xff}, {0x8c17, 0x430}, {0x8c18, 0x10000000}, {0x8c19, 0x1},
+    {0x8c1a, 0x78}, {0x8c20, 0x0}, {0x8c21, 0x0}, {0x8c22, 0x0}, {0x8505, 0x0}, {0x8506, 0x4370061}, {0x8507, 0x0}, {0x8508, 0x4370061}};
 
 // Takes the commands apart again as the CP does and says what the 2D engine was told.
 static std::map<uint32_t, uint32_t> registers;
@@ -166,6 +187,55 @@ int main(int count, char **names)
             if (i == 3) bad.pictureStride += 64;
             if (i == 4) bad.width = 15;
             CHECK((build(bad, words.data()) == 0) == (i != 5));
+        }
+    }
+    // Two sizes, other formats, a part, a border: every register as Mesa's headers make it, and no other one that says something.
+    {
+        const uint64_t a = 0x100000000, b = 0x110000000, times = 0x120004000;
+        baldur_packed::Picture screen, small;
+        CHECK(baldur_packed::find(baldur_packed::kBgra, 3040, 1904, 1u << 25, screen) && screen.compressed && baldur_packed::find(baldur_packed::kBgra, 1280, 720, 1u << 23, small) && small.compressed);
+        const Side packed = {a + screen.pixels, screen.stride, 3040, 1904, Kind::eight, false, a, screen.flagPitch}, rows = {b, 7680, 1920, 1080, Kind::eight, true};
+        const Side ten = {a, 5504, 1366, 768, Kind::ten, true}, half = {a, 10944, 1366, 768, Kind::half, false}, wide = {b, 15360, 1920, 1080, Kind::half, false};
+        const Side tiles = {b + small.pixels, small.stride, 1280, 720, Kind::eight, false, b, small.flagPitch}, tenRows = {b, 7680, 1920, 1080, Kind::ten, true};
+        const auto as = [&](const Copy &c, const Register *want, size_t count) {
+            const uint32_t n = build(c, words.data());
+            CHECK(n && n <= kWords && words[n] == 0xeeeeeeee);
+            parse(words.data(), n);
+            for (size_t i = 0; i < count; ++i) if (!registers.count(want[i].at) || registers[want[i].at] != want[i].value)
+                return printf("FAILED: register %#x is %08x, not %08x\n", want[i].at, registers[want[i].at], want[i].value), false;
+            unsigned others = 0;                                        // the same word for the rasteriser, the texture's type, nothing blended
+            CHECK(registers[0x8500] == registers[0x8c00] && registers[0xb2d2] == 1u << 29 && !registers[0x8c01]);
+            for (const auto &[at, value] : registers) others += at == 0x8500 || at == 0xb2d2 || at == 0x8c01;
+            std::vector<uint32_t> preamble(kPreamble, kPreamble + sizeof kPreamble / 4);
+            size_t first = 0;
+            for (uint32_t i = 0; i < preamble.size();) { const uint32_t h = preamble[i++]; if (h >> 28 == 4) first += h & 0x7f, i += h & 0x7f; else i += h & 0x3fff; }
+            CHECK(registers.size() <= first + count + others && blits == 1 && gEvents == 4);
+            for (auto &w : words) w = 0xeeeeeeee;
+            return true;
+        };
+        const Copy shrunk = {packed, rows, {0, 0, 3040, 1904}, {98, 0, 1724, 1080}, true, false, 0, times}, border = {{}, wide, {}, {1822, 0, 98, 1080}, false, true, 0, times};
+        if (!as(shrunk, kShrunk, std::size(kShrunk)) || !as({ten, tiles, {10, 20, 1000, 700}, {0, 0, 1280, 720}, true, false, 0, times}, kPart, std::size(kPart)) ||
+            !as({half, tenRows, {0, 0, 1366, 768}, {0, 0, 1920, 1080}, true, false, 0, times}, kHalves, std::size(kHalves)) || !as(border, kBorderHalf, std::size(kBorderHalf)) ||
+            !as({{}, rows, {}, {0, 0, 98, 1080}, false, true, 0, times}, kBorder, std::size(kBorder))) return 1;
+        CHECK(!registers.count(0xb2c0) && !registers.count(0x8501));    // a border reads nothing
+        for (int i = 0; i < 17; ++i) {
+            Copy c = i < 13 ? shrunk : border;
+            if (i == 0) c.target.width = 1823;
+            if (i == 1) c.target.x = 1920;
+            if (i == 2) c.target.height = 0;
+            if (i == 3) c.source.width = 3041;
+            if (i == 4) c.source.y = 1;
+            if (i == 5) c.source.height = ~0u;
+            if (i == 6) c.to.stride = 7616;
+            if (i == 7) c.to.pixels += 32;
+            if (i == 8) c.from.blueFirst = true;
+            if (i == 9) c.from.kind = Kind::ten;
+            if (i == 10) c.turn = 180;
+            if (i == 11) c.times += 4;
+            if (i == 13) c.turn = 90;
+            if (i == 14) c.to.stride = 7680;
+            if (i == 15) c.to.pixels = 0;
+            CHECK((build(c, words.data()) == 0) == (i != 12 && i != 16));
         }
     }
     puts("ok");

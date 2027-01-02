@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test of what must still be said before a restart (BaldurPowerOff.cpp, Nap.h): the battery's link rests for a second at a time while the tablet is
 // dark, and between "writing the file systems" and the reset there are 145 to 380 ms (m3-log*). Its rest ends at once, whenever the news comes.
+// And that the connectors are given back (baldur-leave-ports): while the devices still work, both drivers at once, waited for, once, and not for ever.
 #include <cstdio>
 #include <cstdlib>
 #include "../BaldurPowerOff.cpp"
@@ -18,7 +19,17 @@ int native_ufs_store_sync(void) {return 1;}
 void boot_log_flush_now(void) {}
 void boot_reset_watchdog_stop(void) {}
 bool baldur_sd_shutdown(void) {return true;}
+bool baldur_dp_leave(void);
+bool baldur_usb_leave(void);
 }
+struct Driver {
+    uint64_t needs = 0, askedAt = 0;                            // ms from the first question until it is done
+    unsigned asked = 0;
+    bool leave() {if (!asked++) askedAt = baldur_platform_ms(); return baldur_platform_ms() - askedAt >= needs;}
+};
+static Driver monitor, usb;
+bool baldur_dp_leave(void) {return monitor.leave();}
+bool baldur_usb_leave(void) {return usb.leave();}
 static bool gSpeaks;
 bool baldur_battery_talks(void) {return __atomic_load_n(&gSpeaks, __ATOMIC_ACQUIRE);}
 static volatile uint32_t gNews;
@@ -59,5 +70,28 @@ int main()
     CHECK(goodbye >= 90 && goodbye < 1400);
     gSpeaks = true;
     CHECK(took(waitForGoodbye) >= 1490);
+
+    // The connectors: nothing with the switch off, which is how it starts.
+    baldur_platform_poweroff(2);
+    CHECK(testSwitch && !strcmp(testSwitch->oid_name, "baldur_leave_ports"));
+    const auto turn = [](uint32_t to) {sysctl_req r = {true, to}; return testSwitch->oid_handler(testSwitch, nullptr, 0, &r);};
+    gSpeaks = false;
+    const auto restarts = [](uint64_t monitorNeeds, uint64_t usbNeeds) {                            // XNU's message, which it waits for
+        monitor = {monitorNeeds}, usb = {usbNeeds};
+        set(gStage, uint32_t(FileSystems));
+        set(gPortsAsked, 0u);
+        return took([] {powerMessage(nullptr, nullptr, kIOMessageSystemWillRestart, nullptr, nullptr, 0);});
+    };
+    CHECK(restarts(300, 300) < 50 && !monitor.asked && !usb.asked && get(gStage) == Devices);
+    CHECK(turn(2) == EINVAL && turn(1) == 0);
+    const uint64_t both = restarts(200, 300);
+    CHECK(both >= 295 && both < 450 && monitor.asked && usb.askedAt - monitor.askedAt < 50);        // not one after the other
+    const unsigned questions = usb.asked;
+    CHECK(took(givePortsBack) < 50 && usb.asked == questions);                                      // the last step asks only if nobody has yet
+    CHECK(restarts(0, 0) < 50 && monitor.asked == 1 && usb.asked == 1);                             // nothing was taken
+    const uint64_t stuck = restarts(0, 1000000);
+    CHECK(stuck >= kPortsMs - 5 && stuck < kPortsMs + 500 && stuck < kDevicesMs);                   // before the guard loses its patience
+    set(gPortsAsked, 0u), powerMessage(nullptr, nullptr, kIOMessageSystemPagingOff, nullptr, nullptr, 0);
+    CHECK(!get(gPortsAsked));                                                                       // the file systems are still being written
     std::puts("leaving: all passed");
 }

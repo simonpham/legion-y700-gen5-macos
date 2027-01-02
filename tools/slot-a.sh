@@ -1,15 +1,16 @@
 #!/bin/bash
 # macOS in slot a, Android stays in slot b. Every step refuses when the tablet is not as expected.
-#   slot-a.sh check               read only: slots, partitions, the pinned file
+#   slot-a.sh check               read only: slots, partitions, the files that hold a macOS
 #   slot-a.sh install IMAGE       write IMAGE to boot_a, and slot b's Lenovo-signed vbmeta_system + pvmfw to slot a; read back
 #   slot-a.sh module              put the KernelSU module "Start macOS" on the tablet (works after the next Android start)
 #   slot-a.sh start               let that module start macOS: slot a for ONE try, then restart
 #   slot-a.sh undo                put Lenovo's own boot_a, vbmeta_system_a and pvmfw_a back; read back
+# An image belongs to one file with one macOS in it: images/DISKS, written by make-slot-a-image.sh. The files: local/disks in the port's folder.
 set -euo pipefail
 export ADB_LIBUSB=0
 cd "$(dirname "$0")/.."
 T=/data/local/tmp BC=android.hardware.boot.IBootControl/default
-PORT=port
+DISKS=port/local/disks
 MODULE=/data/adb/modules/start_macos REC=/data/adb/start_macos   # the module's record of the image that is in boot_a
 die() { echo "STOP: $*" >&2; exit 1; }
 # Always the tablet, whatever else is connected (a phone over wireless debugging was, 2026-12-26).
@@ -35,8 +36,19 @@ check() {
   [ -z "$asked" ] || [ "$asked" = 0000000 ] || die "Android has asked for \"$asked\" at its next start (misc): from macOS there would be no way back. Restart Android first"
   [ "$(hash_part vbmeta_system_b)" = "$(hash_mac images/slot-b-vbmeta_system.img)" ] || die "vbmeta_system_b changed since the backup"
   [ "$(hash_part pvmfw_b)" = "$(hash_mac images/slot-b-pvmfw.img)" ] || die "pvmfw_b changed since the backup"
-  root "$T/pinfile extents $T/macos-root.img" 2>/dev/null | grep -v total | cmp -s - <(grep -v total $PORT/hwinfo/extents.txt) || die "macos-root.img has moved: do not start macOS"
+  local d n=0
+  for d in $DISKS/*/; do [ -f "$d/path" ] || continue; lies_at "$(cat "$d/path")" "$d/extents.txt" || die "$(cat "$d/path") is gone or has moved: do not start macOS"; n=$((n + 1)); done
+  [ $n -gt 0 ] || die "no macOS file is known here"
   echo "check ok: Android in slot b, slot b good, macOS file in place"
+}
+lies_at() {  # FILE EXTENTS.txt
+  local now; now=$(root "$T/pinfile extents $1" 2>/dev/null | grep -v total)
+  [ -n "$now" ] && [ "$now" = "$(grep -v total "$2")" ]
+}
+disk_of() {  # IMAGE: the folder of the file that it belongs to
+  local d; d=$(awk -v i="$(basename "$1")" '$1 == i {print $2}' images/DISKS)
+  [ -n "$d" ] && [ -f "$DISKS/$d/extents.txt" ] || die "$1: images/DISKS does not say which macOS file it belongs to"
+  echo "$DISKS/$d"
 }
 lim() { local t=$1; shift; perl -e 'alarm shift; exec @ARGV' "$t" "$@"; }
 send() {  # FILE SHA256: the USB link stalls now and then, so with a time limit and a fresh connection for each new try
@@ -62,20 +74,22 @@ unpack() {  # IMAGE: older ones lie there as IMAGE.zst; the sum of what is insid
   [ -n "$1" ] && [ -f "$1.zst" ] || die "which image?"
   zstd -q -d "$1.zst" -o "$1" && (cd images && grep "  $(basename "$1")\$" PACKED-CONTENT | shasum -a 256 -c --quiet) || { rm -f "$1"; die "$1.zst does not unpack to what it was"; }
 }
-record() {  # IMAGE: what the module compares boot_a and the macOS file with
-  { hash_mac "$1"; } | root "mkdir -p $REC; cat > $REC/boot_a.sha256"
-  grep -v total $PORT/hwinfo/extents.txt | root "cat > $REC/extents.txt"
+record() {  # IMAGE DISK: what the module compares boot_a and the macOS file with
+  root "mkdir -p $REC"; grep -v total "$2/extents.txt" | root "cat > $REC/extents.txt"; root "cat > $REC/file" < "$2/path"; hash_mac "$1" | root "cat > $REC/boot_a.sha256"
   [ "$(root "cat $REC/boot_a.sha256")" = "$(hash_mac "$1")" ] || die "the module's record could not be written"
 }
 case ${1:-} in check|install|module|start|undo) ready ;; esac
 case ${1:-} in
   check) check ;;
   install)
-    [ -f "${2:-}" ] || unpack "${2:-}"; check
+    [ -f "${2:-}" ] || unpack "${2:-}"; disk=$(disk_of "$2"); check
     root "rm -rf $REC"
-    put images/slot-b-pvmfw.img pvmfw_a; put images/slot-b-vbmeta_system.img vbmeta_system_a; put "$2" boot_a; record "$2" ;;
+    put images/slot-b-pvmfw.img pvmfw_a; put images/slot-b-vbmeta_system.img vbmeta_system_a; put "$2" boot_a; record "$2" "$disk" ;;
   module)
     check; start-macos/build.sh >/dev/null; adb push start-macos/start-macos.zip $T/start-macos.zip >/dev/null
+    for d in $DISKS/*/; do            # a record from before 1.2 does not name the file
+      [ "$(root "cat $REC/extents.txt 2>/dev/null")" != "$(grep -v total "$d/extents.txt")" ] || root "cat > $REC/file" < "$d/path"
+    done
     root "/data/adb/ksud module install $T/start-macos.zip; rm -f $T/start-macos.zip"; echo "restart Android once, then: slot-a.sh start, or the button in KernelSU" ;;
   undo)
     check; root "rm -rf $REC"; put images/stock-boot_a.img boot_a; put images/stock-vbmeta_system_a.img vbmeta_system_a; put images/stock-pvmfw_a.img pvmfw_a ;;

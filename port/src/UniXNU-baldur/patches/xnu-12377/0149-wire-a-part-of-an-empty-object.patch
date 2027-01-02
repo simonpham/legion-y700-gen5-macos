@@ -1,0 +1,48 @@
+Subject: [PATCH] baldur: wire a part of an empty object in one pass
+
+A new buffer is wired in one pass when it fills its object. With 16 KiB program pages over 4 KiB kernel pages the object is often longer than
+the buffer, and every page took the long way.
+
+By yzddmr6 (onepluspad-2pro-macos, 9d2f0d2).
+
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -9190,17 +9190,29 @@ vm_object_iopl_request(
+ 	    object->purgable != VM_PURGABLE_VOLATILE &&
+ 	    object->purgable != VM_PURGABLE_EMPTY &&
+ 	    object->vo_copy == NULL &&
+-	    size == object->vo_size &&
+-	    offset == 0 &&
+ 	    object->shadow == NULL &&
+ 	    object->pager == NULL) {
+-		if (object->resident_page_count == size_in_pages) {
+-			assert(object != compressor_object);
+-			assert(!is_kernel_object(object));
+-			fast_path_full_req = TRUE;
+-		} else if (object->resident_page_count == 0) {
+-			assert(object != compressor_object);
+-			assert(!is_kernel_object(object));
++		if (size == object->vo_size && offset == 0) {
++			if (object->resident_page_count == size_in_pages) {
++				assert(object != compressor_object);
++				assert(!is_kernel_object(object));
++				fast_path_full_req = TRUE;
++			} else if (object->resident_page_count == 0) {
++				assert(object != compressor_object);
++				assert(!is_kernel_object(object));
++				fast_path_empty_req = TRUE;
++				set_cache_attr_needed = TRUE;
++			}
++		} else if (object->resident_page_count == 0 &&
++		    offset <= object->vo_size && size <= object->vo_size - offset &&
++		    user_page_list != NULL && !no_zero_fill &&
++		    object->internal && object->paging_offset == 0 &&
++		    !object->code_signed && !object->volatile_fault &&
++		    !is_kernel_object(object) && object != compressor_object) {
++			/*
++			 * An object made for 16 KiB pages can be longer than the
++			 * buffer in it, which is then wired as part of the object.
++			 */
+ 			fast_path_empty_req = TRUE;
+ 			set_cache_attr_needed = TRUE;
+ 		}

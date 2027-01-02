@@ -1,0 +1,371 @@
+Keep a pass that fits into tile memory whole in tile memory
+
+The Adreno 840 has 18 MB of its own for a picture being drawn. A pass is drawn there, tile by tile, or straight into main memory. Three rules send passes to main
+memory: a compositor's colour, few draws on a small picture, and everything that sets no viewport and cannot be binned. They were made against one cost, every draw
+being replayed for each tile. A picture that fits into ONE tile has no replay, but no use for binning either, so the last rule always took it.
+
+Now such a pass stays in tile memory where that is faster: one store at the end, and every layer after the first is written to the chip's own memory. Which
+passes, was measured on the tablet (tools/tilespots, 726 kinds of passes; time against main memory, middle of a group):
+
+    a depth buffer that is not loaded, 512 or 1024 a side     0.40 to 0.75
+    the same, 256 a side                                      0.69 to 0.76, 0.86 to 1.00 when the colour is loaded
+    8-bit colour, not loaded, 512 or 1024 a side              0.77 to 0.92
+    8-bit colour, not loaded, 256 a side                      1.10: left alone
+    half floats, not loaded, blended                          0.78 to 0.80
+    half floats, not loaded, not blended                      up to 1.5: left alone
+    colour loaded without depth, or depth loaded              no difference: left alone
+
+A shader that writes its own depth on a 1024 x 1024 picture: 5.32 -> 2.35 ms. Passes that set a viewport or a scissor stay in tile memory anyway.
+
+Same pictures: passbench's 16, 400 random depth scenes with the rule, without it and without the early depth check, picturetest, edgetest, msaatest, pixelgroups.
+The unit test "onetile-on" has 18 passes, 10 checks fail without the rule. NM_A840_ONE_TILE=0 or the boot word nm-one-tile=0 turns it off; the log's nmv2-vsc line
+counts them (one_tile=).
+
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -253,9 +253,23 @@
+     static const bool on = []() {
+         const char *e = std::getenv("NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM");
+         return !(e && e[0] == '1');
++    }();
++    return on;
++}
++
++// baldur: Adreno 840 one-tile rule (see the early pass-mode block in emit_batch_impl): passes it kept in GMEM.
++// NM_A840_ONE_TILE=0 turns it off (the boot word nm-one-tile=0 sets it).
++std::atomic<uint64_t> g_pm4_a840_one_tile{0};
++bool a840_one_tile_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NM_A840_ONE_TILE");
++        return !(e && e[0] == '0');
+     }();
+     return on;
+ }
++// The smallest pass it takes. Colour only: below, starting and storing a tile costs more than it saves. With depth: nothing
++// smaller was measured.
++constexpr uint64_t kA840OneTilePixels = 512ULL * 512ULL, kA840OneTileDepthPixels = 256ULL * 256ULL;
+ 
+ // FPSPROG-2 (DESKFPS lever #2, deskfps REPORT §2.1/§4#2; stage-combined SHEET-wcomp1):
+ // UBWC-compositor VSC exception. The compositor rule above is checked before the
+@@ -1484,7 +1498,7 @@
+     uint64_t batch_a740_high_tile_demoted = 0ULL;
+     uint64_t batch_msaa_gmem_emitted = 0ULL;
+ #if NM_PM4_GEN8
+-    uint64_t batch_a840_small_sysmem = 0ULL;
++    uint64_t batch_a840_small_sysmem = 0ULL, batch_a840_one_tile = 0ULL;
+     uint64_t batch_a840_compositor_sysmem = 0ULL;
+     uint64_t batch_a840_ubwc_passes = 0ULL;
+     uint64_t batch_a840_lrz_passes = 0ULL;
+@@ -1577,6 +1591,24 @@
+         std::memcpy(&p, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(p));
+         return (p.fs_flags >> 8u) & 0xFFu;
+     };
++#if NM_PM4_GEN8
++    // baldur: does a draw of the pass blend, in any of its colours?
++    auto scan_pass_blends = [&](uint32_t b_ci, uint32_t e_ci) -> bool {
++        for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
++            const NmCommandRecord &c = commands[j];
++            if (c.opcode != NM_CMD_BIND_RENDER_PIPELINE || c.payload_bytes < sizeof(NmRenderPipelinePayload)) continue;
++            const uint8_t *at = batch_bytes + hdr.payload_offset + c.payload_offset;
++            NmRenderPipelinePayload p{};
++            std::memcpy(&p, at, sizeof(p));
++            if (p.blend_enable != 0u) return true;
++            if (c.payload_bytes < sizeof(p) + sizeof(NmRenderPipelineMrtExtPayload)) continue;
++            NmRenderPipelineMrtExtPayload mrt{};
++            std::memcpy(&mrt, at + sizeof(p), sizeof(mrt));
++            for (const auto &m : mrt.mrts) if (m.blend_enable != 0u) return true;
++        }
++        return false;
++    };
++#endif
+     auto scan_pass_fb_fetch_mask = [&](uint32_t b_ci, uint32_t e_ci) -> uint32_t {
+         uint32_t mask = 0u;
+         for (uint32_t j = b_ci + 1u; j < e_ci; ++j) {
+@@ -3353,6 +3385,34 @@
+                                     early_draw_count >= 4u && early_draw_count <= 2048u &&
+                                     ((plan.total_tiles >= 3u) || (plan.total_tiles == 2u && early_draw_count >= 16u)) &&
+                                     plan_gmem_vsc_pipes(plan, a840_vsc_probe);
++                                // baldur: a picture that fits into tile memory whole is drawn there. Nothing is replayed,
++                                // so it costs one store (and one load where something is kept), and every layer after the
++                                // first is written to the chip's own memory. Measured on the tablet (726 kinds of passes from
++                                // 256 to 1024 a side, tools/tilespots; time in a tile against main memory, middle of a group):
++                                //   a depth buffer that is not loaded     0.38 to 0.98, at every size
++                                //   colours of up to 4 bytes, not loaded  0.78 to 0.90 from 512 x 512 on, 1.10 at 256 x 256
++                                //   wider colours, not loaded             0.77 to 0.87 with blending, up to 1.5 without
++                                //   loaded without depth                  no difference: left to the rules below
++                                // As every rule here it takes only a pass that sets no viewport or scissor; the others stay in
++                                // tile memory anyway.
++                                bool a840_one_tile = false;
++                                if (limits.chip_id == NM_ADRENO840_CHIP_ID && a840_one_tile_enabled() &&
++                                    !has_scissor_cmd && plan.total_tiles == 1u && early_draw_count >= 1u) {
++                                    const uint64_t pixels = static_cast<uint64_t>(rp.render_width) * rp.render_height;
++                                    if (rp.has_depth_stencil) {
++                                        const auto &ds = rp.depth_stencil;
++                                        a840_one_tile = pixels >= kA840OneTileDepthPixels && ds.load_action != NM_LOAD_ACTION_LOAD &&
++                                            (!(ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) ||
++                                             ((ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & 0x3u) != NM_LOAD_ACTION_LOAD);
++                                    } else if (!any_load && pixels >= kA840OneTilePixels) {
++                                        bool wide = false;
++                                        for (uint32_t k = 0; k < rp.color_count; ++k) {
++                                            if (rp.colors[k].pixel_format != NM_FMT_NONE &&
++                                                pixel_format_bpp(rp.colors[k].pixel_format) > 4u) wide = true;
++                                        }
++                                        a840_one_tile = !wide || scan_pass_blends(ci, gmem_end_ci);
++                                    }
++                                }
+                                 // FPSPROG-2 / DESKFPS#2: a compositor pass the GMEM stage will
+                                 // bin (a840_vsc_gmem_candidate above) keeps GMEM instead of the
+                                 // compositor sysmem take, unless NM_A840_COMPOSITOR_VSC=0. An
+@@ -3360,7 +3420,9 @@
+                                 // sysmem-first branches below (both keep a candidate in GMEM:
+                                 // small is draws<5 at <=512x512, a 1-tile shape in practice on
+                                 // the A840 binning plan, and sysmem-first leaves candidates).
+-                                if (a840_compositor_pass &&
++                                if (a840_one_tile) {
++                                    batch_a840_one_tile += 1ULL;
++                                } else if (a840_compositor_pass &&
+                                     !(a840_compositor_vsc_enabled() && a840_vsc_gmem_candidate)) {
+                                     batch_a840_compositor_sysmem += 1ULL;
+                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
+@@ -8552,6 +8614,9 @@
+             g_pm4_msaa_gmem_emitted.fetch_add(batch_msaa_gmem_emitted, std::memory_order_relaxed);
+         }
+ #if NM_PM4_GEN8
++        if (batch_a840_one_tile > 0ULL) {
++            g_pm4_a840_one_tile.fetch_add(batch_a840_one_tile, std::memory_order_relaxed);
++        }
+         if (batch_a840_small_sysmem > 0ULL) {
+             g_pm4_a840_small_sysmem.fetch_add(batch_a840_small_sysmem, std::memory_order_relaxed);
+         }
+@@ -9222,6 +9287,7 @@
+     nm::pm4::g_pm4_msaa_gmem_emitted.store(0ULL, std::memory_order_relaxed);
+ #if NM_PM4_GEN8
+     nm::pm4::g_pm4_a840_small_sysmem.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_a840_one_tile.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_fast_sync_barriers.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_compositor_sysmem.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_ubwc_passes.store(0ULL, std::memory_order_relaxed);
+@@ -9244,6 +9310,10 @@
+ }
+ 
+ #if NM_PM4_GEN8
++uint64_t nm_pm4_a8xx_get_a840_one_tile(void) {
++    return nm::pm4::g_pm4_a840_one_tile.load(std::memory_order_relaxed);
++}
++
+ uint64_t nm_pm4_a8xx_get_a840_small_sysmem(void) {
+     return nm::pm4::g_pm4_a840_small_sysmem.load(std::memory_order_relaxed);
+ }
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -58,6 +58,8 @@
+ void nm_pm4_a8xx_get_fb_guard_stats(NmPm4FbGuardStats *out_stats);
+ void nm_pm4_a8xx_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
+ uint64_t nm_pm4_a8xx_get_msaa_gmem_emitted(void);
++/* baldur: passes that fit into tile memory whole and were kept there by the one-tile rule (NM_A840_ONE_TILE=0: none). */
++uint64_t nm_pm4_a8xx_get_a840_one_tile(void);
+ /* Passes the Adreno 840 small-pass rule sent to sysmem (they are also counted in sysmem_emitted). */
+ uint64_t nm_pm4_a8xx_get_a840_small_sysmem(void);
+ /* LATEFRAME: GMEM passes the few-draw demote sent to sysmem at the GMEM stage
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -343,6 +343,8 @@
+     bool stencil_clear_only = false;          // D24S8 with depth_load: the stencil in the same plane is cleared
+     bool any_views = false;                   // the colour target (and the resolve target) may be read in any format
+     bool resolve = false;                     // several samples that end in a UBWC target at kResolveVa
++    bool wide = false;                        // the colour target is RGBA16Float (8 bytes a pixel)
++    bool opaque = false;                      // no draw blends
+ };
+ constexpr uint64_t kResolveVa = 0x0000000116000000ULL;
+ 
+@@ -361,15 +363,18 @@
+         p.pl.blend_enable = 0;
+         p.mrt.mrts[0].blend_enable = 0;
+     }
++    if (k.opaque) p.pl.blend_enable = 0, p.mrt.mrts[0].blend_enable = 0;
++    const uint16_t color_fmt = k.wide ? NM_FMT_RGBA16_FLOAT : NM_FMT_BGRA8_UNORM;
++    if (k.wide) p.pl.mrt0_format = color_fmt, p.mrt.mrts[0].pixel_format = color_fmt;
+     if (k.fb_fetch) p.pl.fs_flags |= (1u << 8); // fb-fetch mask: pipeline reads attachment 0
+     if (k.samples > 1u) p.pl.sample_count = k.samples;
+     const uint32_t tw = k.tw ? k.tw : k.w, th = k.th ? k.th : k.h;
+-    uint32_t stride = tw * 4u;
++    uint32_t stride = tw * (k.wide ? 8u : 4u);
+     uint64_t color_bytes = static_cast<uint64_t>(stride) * th;
+     uint64_t layer_bytes = color_bytes;
+     if (k.ubwc) {
+         NmA740Ubwc4Layout u{};
+-        CHECK(nm_a740_compute_ubwc4_layout(tw, th, NM_FMT_BGRA8_UNORM, k.samples, 1, 1, &u) == NM_EMIT_OK, "UBWC layout");
++        CHECK(nm_a740_compute_ubwc4_layout(tw, th, color_fmt, k.samples, 1, 1, &u) == NM_EMIT_OK, "UBWC layout");
+         stride = u.pixel_pitch;
+         color_bytes = u.total_bo_bytes;
+         layer_bytes = u.pixel_layer_size;
+@@ -379,7 +384,7 @@
+         layer_bytes = color_bytes;
+     }
+     std::vector<NmResourceDescriptor> ress = {
+-        make_res(1, NM_RES_TEXTURE_2D, kColorVa, color_bytes, NM_FMT_BGRA8_UNORM, tw, th, stride),
++        make_res(1, NM_RES_TEXTURE_2D, kColorVa, color_bytes, color_fmt, tw, th, stride),
+     };
+     if (k.ubwc) {
+         ress[0].layout = NM_LAYOUT_UBWC_4;
+@@ -424,7 +429,7 @@
+     rp.colors[0].height = th;
+     rp.colors[0].stride_bytes = stride;
+     rp.colors[0].array_pitch_bytes = layer_bytes;
+-    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
++    rp.colors[0].pixel_format = color_fmt;
+     rp.colors[0].layout = k.ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
+     rp.colors[0].load_action = k.load;
+     rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+@@ -870,12 +875,12 @@
+         {"A840 512x512 4 draws load", kA840, true, {NM_RENDER_MODE_GMEM, 512, 512, 4, NM_LOAD_ACTION_LOAD}, true},
+         {"A840 512x512 5 draws load", kA840, true, {NM_RENDER_MODE_GMEM, 512, 512, 5, NM_LOAD_ACTION_LOAD}, false},
+         {"A840 528x512 1 draw load", kA840, true, {NM_RENDER_MODE_GMEM, 528, 512, 1, NM_LOAD_ACTION_LOAD}, false},
+-        {"A840 1024x768 1 draw clear", kA840, true, {NM_RENDER_MODE_GMEM, 1024, 768, 1, NM_LOAD_ACTION_CLEAR}, false},
++        {"A840 1024x768 1 draw load", kA840, true, {NM_RENDER_MODE_GMEM, 1024, 768, 1, NM_LOAD_ACTION_LOAD}, false},
+         {"A830 256x256 1 draw load", kA830, true, {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD}, false},
+         {"A740 256x256 1 draw load", kA740, false, {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD}, false},
+         {"A840 UBWC 3392x2400 9 draws", kA840, true, {NM_RENDER_MODE_GMEM, 3392, 2400, 9, NM_LOAD_ACTION_LOAD, true},
+          false, true, false},
+-        {"A840 UBWC 1024x768 1 clear", kA840, true, {NM_RENDER_MODE_GMEM, 1024, 768, 1, NM_LOAD_ACTION_CLEAR, true},
++        {"A840 UBWC 1024x768 1 load", kA840, true, {NM_RENDER_MODE_GMEM, 1024, 768, 1, NM_LOAD_ACTION_LOAD, true},
+          false, true, false},
+         {"A840 UBWC 256x256 1 draw", kA840, true, {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD, true},
+          false, true, true},
+@@ -3364,6 +3369,59 @@
+     }
+ }
+ 
++// baldur: the one-tile rule. A pass that fits into tile memory whole stays there if its depth is not loaded, or, without depth,
++// if nothing is loaded, it has at least 512 x 512 pixels and its colours are of up to 4 bytes or blended. Everything else goes
++// where the rules before it send it. With NM_A840_ONE_TILE=0 (onetile-off) it takes nothing.
++void test_one_tile(bool on) {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    constexpr uint32_t G = NM_RENDER_MODE_GMEM, L = NM_LOAD_ACTION_LOAD, C = NM_LOAD_ACTION_CLEAR, D = NM_LOAD_ACTION_DONT_CARE;
++    struct Case { const char *name; Pass pass; bool tile; };
++    const auto wide = [](Pass p, bool blends) { p.wide = true; p.opaque = !blends; return p; };
++    const auto stencil = [](Pass p, bool cleared) { p.depth_fmt = NM_FMT_DEPTH24_STENCIL8; p.stencil_clear_only = cleared; return p; };
++    const Case cases[] = {
++        {"1024 cleared, 1 draw", {G, 1024, 1024, 1, C, true}, true},
++        {"1024 not cared for, 1 draw", {G, 1024, 1024, 1, D, true}, true},
++        {"1024 linear, cleared, 40 draws", {G, 1024, 1024, 40, C}, true},
++        {"512 cleared, 1 draw", {G, 512, 512, 1, C, true}, true},
++        {"511 x 512 cleared, 40 draws", {G, 511, 512, 40, C, true}, false},
++        {"256 cleared, 40 draws", {G, 256, 256, 40, C, true}, false},
++        {"1024 loaded, 40 draws", {G, 1024, 1024, 40, L, true}, false},
++        {"1024 cleared, no draw", {G, 1024, 1024, 0, C, true}, false},
++        {"256 cleared, depth", {G, 256, 256, 1, C, true, true}, true},
++        {"255 x 256 cleared, depth", {G, 255, 256, 40, C, true, true}, false},
++        {"1024 cleared, depth", {G, 1024, 1024, 40, C, true, true}, true},
++        {"1024 loaded, depth cleared", {G, 1024, 1024, 40, L, true, true}, true},
++        {"1024 cleared, depth loaded", {G, 1024, 1024, 40, C, true, true, true}, false},
++        {"1024 cleared, depth and stencil", stencil({G, 1024, 1024, 40, C, true, true}, false), true},
++        {"1024 cleared, depth loaded, stencil not", stencil({G, 1024, 1024, 40, C, true, true, true}, true), false},
++        {"1024 half floats, blended", wide({G, 1024, 1024, 8, C, true}, true), true},
++        {"1024 half floats, not blended", wide({G, 1024, 1024, 8, C, true}, false), false},
++        {"3392 x 2400 cleared: many tiles", {G, 3392, 2400, 3, C, true}, false},
++    };
++    for (const auto &k : cases) {
++        nm_pm4_a8xx_reset_pass_emit_stats();
++        const std::vector<uint8_t> batch = make_batch(k.pass, false);
++        NmPm4EmitConfig cfg = live_cfg(kA840);
++        cfg.vsc_bo_va = kVscVa;
++        cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
++        NmPm4SegmentedResult r{};
++        const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r);
++        CHECK(st == NM_EMIT_OK && r.words && r.word_count > 0u, "%s: emit rc=%d [%s]", k.name, static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
++        if (st != NM_EMIT_OK) continue;
++        nm_pm4_a8xx_result_free(&r);
++        NmPm4PassEmitStats ps{};
++        nm_pm4_a8xx_get_pass_emit_stats(&ps);
++        const bool want = on && k.tile;
++        const uint64_t took = nm_pm4_a8xx_get_a840_one_tile();
++        CHECK(took == (want ? 1u : 0u) && (!want || (ps.gmem_emitted == 1u && ps.sysmem_emitted == 0u)) &&
++                  (want || k.pass.draws == 0u || ps.sysmem_emitted == 1u),
++              "%s (%s): one tile %llu, gmem %llu, sysmem %llu; want %s", k.name, on ? "onetile-on" : "onetile-off", static_cast<unsigned long long>(took),
++              static_cast<unsigned long long>(ps.gmem_emitted), static_cast<unsigned long long>(ps.sysmem_emitted), want ? "tile memory" : "main memory");
++        std::printf("%-42s %s one tile %llu, gmem %llu, sysmem %llu\n", k.name, on ? "on " : "off", static_cast<unsigned long long>(took),
++                    static_cast<unsigned long long>(ps.gmem_emitted), static_cast<unsigned long long>(ps.sysmem_emitted));
++    }
++}
++
+ // iceland NM-A: gen8 sysmem-first narrowing. With HW VSC on (no NM_A840_VSC in the environment) and a VSC BO in
+ // the live config, an unscissored A840 pass the GMEM stage will bin (>=3 tiles and >=4 draws) stays in GMEM and
+ // bins instead of going to sysmem by sysmem-first; few-draw, small and no-BO passes keep sysmem, and a
+@@ -3789,7 +3847,7 @@
+          {false, false, false}, false},
+         {"A840 linear 3392x2400 scissored", kA840, 0, {G, 3392, 2400, 9, L}, true, {false, false, true},
+          {false, true, false}, false},
+-        {"A840 depth 1024x768 6 draws", kA840, 0, {G, 1024, 768, 6, NM_LOAD_ACTION_CLEAR, false, true}, false,
++        {"A840 depth kept 1024x768 6 draws", kA840, 0, {G, 1024, 768, 6, NM_LOAD_ACTION_CLEAR, false, true, true}, false,
+          {false, true, true}, {false, false, false}, false},
+         {"A840 fetch pass unscissored", kA840, 1, {G, 0, 0, 0, L}, false, {false, false, false}, {false, false, false},
+          false},
+@@ -5688,7 +5746,7 @@
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+                                          "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+                                          "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
+-                                         "gmemlrz-off", "msaalrz", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "learn-on", "learn-off",
++                                         "gmemlrz-off", "msaalrz", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "onetile-on", "onetile-off", "learn-on", "learn-off",
+                                          "hazard-on", "hazard-off", "scoped-on", "scoped-off",
+                                          "cleanonly-on", "cleanonly-off", "fastsub-on", "fastsub-off",
+                                          "present-on", "present-off", "profext-on", "profext-off",
+@@ -5701,7 +5759,7 @@
+         std::fprintf(stderr,
+                      "usage: %s layout|ds-clear|on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t|dsmips [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|onetile-on|onetile-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t|dsmips [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -5943,6 +6001,13 @@
+         if (!g_fail) std::printf("PASS: the early depth table with several samples\n");
+         return g_fail ? 1 : 0;
+     }
++    // onetile-off: the caller sets NM_A840_ONE_TILE=0, read once per process.
++    const bool onetile_on = std::strcmp(argv[1], "onetile-on") == 0;
++    if (onetile_on || std::strcmp(argv[1], "onetile-off") == 0) {
++        test_one_tile(onetile_on);
++        std::printf("%s\n", g_fail ? "FAILED" : "one-tile rule: all good");
++        return g_fail ? 1 : 0;
++    }
+     // FPSPROG-2: compvsc-on/compvsc-off run only the UBWC compositor VSC-exception cases (the caller
+     // sets NM_A840_COMPOSITOR_VSC=0 for compvsc-off; read once per process). Default on gen8.
+     const bool compvsc_on = std::strcmp(argv[1], "compvsc-on") == 0;
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4234,6 +4234,7 @@
+ __attribute__((constructor)) static void nm_v2_fps2_bridges(void) {
+     if (!nm_v2_nmx_switch_on("NM_A840_COMPOSITOR_VSC", "nm-compositor-vsc=0"))
+         setenv("NM_A840_COMPOSITOR_VSC", "0", 0);
++    if (getenv("NM_A840_ONE_TILE") == nullptr && nm_v2_boot_word_present("nm-one-tile=0")) setenv("NM_A840_ONE_TILE", "0", 0);
+     if (getenv("NM_A840_AUTOTUNE_LEARN") == nullptr && nm_v2_boot_word_present("nm-autotune-learn=1"))
+         setenv("NM_A840_AUTOTUNE_LEARN", "1", 0);
+ }
+@@ -9186,13 +9187,13 @@
+             // this process> compvsc_on=<compositor VSC exception enabled (default on; off with
+             // NM_A840_COMPOSITOR_VSC=0 / nm-compositor-vsc=0)>. Appended fields keep the f22 rules'
+             // prefix regexes matching. lrz=<binned passes that filled the early depth table> lrz_stop=<of these, passes
+-            // with a draw after which it is not written any more>.
++            // with a draw after which it is not written any more> one_tile=<passes kept in tile memory because they fit whole>.
+             if (statsGen8) {
+                 const char *fdEnv = getenv("NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE");
+                 const char *lnEnv = getenv("NM_A840_AUTOTUNE_LEARN");
+                 const char *cvEnv = getenv("NM_A840_COMPOSITOR_VSC");
+                 os_log(nm_v2_os_log(),
+-                       "nmv2-vsc bin=%llu nonbin_gmem=%llu fewdraw=%llu fewdraw_on=%u learn=%llu learn_on=%u compvsc_on=%u lrz=%llu lrz_stop=%llu",
++                       "nmv2-vsc bin=%llu nonbin_gmem=%llu fewdraw=%llu fewdraw_on=%u learn=%llu learn_on=%u compvsc_on=%u lrz=%llu lrz_stop=%llu one_tile=%llu",
+                        (unsigned long long)nm_pm4_a8xx_get_hw_vsc_passes(),
+                        (unsigned long long)nm_pm4_a8xx_get_hw_vsc_nonvsc_gmem(),
+                        (unsigned long long)nm_pm4_a8xx_get_a840_fewdraw_sysmem(),
+@@ -9201,7 +9202,8 @@
+                        (lnEnv && lnEnv[0] == '1' && lnEnv[1] == '\0') ? 1u : 0u,
+                        (cvEnv && cvEnv[0] == '0') ? 0u : 1u,
+                        (unsigned long long)nm_pm4_a8xx_get_a840_gmem_lrz_passes(),
+-                       (unsigned long long)nm_pm4_a8xx_get_a840_gmem_lrz_stopped());
++                       (unsigned long long)nm_pm4_a8xx_get_a840_gmem_lrz_stopped(),
++                       (unsigned long long)nm_pm4_a8xx_get_a840_one_tile());
+             }
+             // Who submits the command buffers of this program (WindowServer has rules of its own), at the 64th and every
+             // 1024th submission:

@@ -24,8 +24,8 @@ SLOTS = {
 }
 
 
-def emit_event_slots(framework: Path, device: Path, lock: dict, header: Path) -> None:
-    path = find_kernelcache(framework, device, lock)
+def emit_event_slots(framework: Path, device: Path, macos: dict, header: Path) -> None:
+    path = find_kernelcache(framework, device, macos)
     sys.path.insert(0, str(framework / "kits/XnuPrelink"))
     import kc_image  # type: ignore
 

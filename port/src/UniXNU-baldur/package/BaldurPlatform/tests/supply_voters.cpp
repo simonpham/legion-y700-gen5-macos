@@ -42,6 +42,9 @@ int main()
     char little[8];
     { Text out(little, sizeof little); CHECK(record(words, out) && strlen(little) == 7); }
     CHECK(strlen(kWatchChip) < 96 && strlen(kWatchOff) < 96);
+    CHECK(!strcmp(leave("cx stays"), "{class: cx_mol, res: cx, val: mol}") && !strcmp(leave("cx goes"), "{class: cx_mol, res: cx, val: off}") && !leave("memory stays"));
+    CHECK(!strcmp(leave("aop stays"), "{class: aoss_slp, res: sleep, val: disable}") && !leave("cx") && !leave("") && !leave("everything stays"));
+    for (const Leave &l : kLeave) CHECK(strlen(l.text) < 96);            // the mailbox takes 96 bytes
     printf("supply_voters: %u checks, %u bad\n", checks, bad);
     return bad != 0;
 }

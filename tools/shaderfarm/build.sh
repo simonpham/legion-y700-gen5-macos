@@ -2,6 +2,7 @@
 # tools/shaderfarm/build.sh OUT [OBJS]: builds shaderfarm with the shader compiler of the last finished build in work/nm213 (tools/build-nm-bundle.sh).
 # OBJS: another build's objects, to compare an older compiler. Runs on this Mac.
 # PROGRAM=threads: builds threads.cpp instead, which compiles the same shaders on eight threads and compares the machine code.
+# PROGRAM=joined: joined.cpp, which joins a vertex and a fragment shader as the driver does for a pipeline.
 set -eu
 out=$1; here=$(cd "$(dirname "$0")" && pwd); L=$here/../../port; cd "${NM_WORK:-$L/work/nm213}"; objs=${2:-objs}
 SDK=$(xcrun --sdk macosx --show-sdk-path); B=build-mesa

@@ -1,0 +1,241 @@
+Subject: [PATCH] A driver of ours can stand in for one of Apple's that is left out
+
+A root written !bundle.id leaves a kext out of the collection, for kexts that only name it in a metaclass comparison. Some need more of it: a board's
+driver may bring a class under Apple's name (the system looks for the name, the hardware is another), and then Apple's kext has to go, because two
+classes of one name stop the kernel, but another kext still calls functions that were in it. Those that the native kernel has under the same name are
+bound to it now, like the old kernel's own. Everything else is left as it was: without such names the output is the same, byte for byte.
+
+=bundle.id instead of !bundle.id says that the native kernel stands in for all that the others name of it: the link fails where it does not, instead
+of leaving a pointer into nothing.
+
+kernel.json lists under left_out what the kexts that stay name of those that went, and whether the native kernel has it; so does the build's output.
+A function pointer with "nothing there" must never be called.
+---
+diff --git a/kits/XnuPrelink/fileset_emit.py b/kits/XnuPrelink/fileset_emit.py
+index bf1cdd7..63d9ebb 100755
+--- a/kits/XnuPrelink/fileset_emit.py
++++ b/kits/XnuPrelink/fileset_emit.py
+@@ -72,9 +72,13 @@ def dependency_closure(cache, roots):
+     _, metadata = prelink_info(cache)
+     entries = {e['CFBundleIdentifier']: e for e in metadata['_PrelinkInfoDictionary']}
+     # A root written !bundle.id leaves that dependency out, for a kext that only names it in a metaclass comparison: its
+-    # OSDynamicCast finds nothing, and rebase_collection takes it off the retained kexts' library lists.
+-    excluded = {root[1:] for root in roots if root.startswith('!')}
+-    closure, pending = set(), [root for root in roots if not root.startswith('!')]
++    # OSDynamicCast finds nothing, and rebase_collection takes it off the retained kexts' library lists. What a retained
++    # kext needs of it beyond that, the native kernel can bring under the same name: see names_left_out. =bundle.id says
++    # that it does, with all of it: a driver of ours stands in, and emit_images fails where one of the names is missing.
++    excluded = {root[1:] for root in roots if root[0] in '!='}
++    if lost := [root[1:] for root in roots if root[0] == '=' and root[1:] not in entries]:
++        raise ValueError(f'Nothing to stand in for: {lost}')
++    closure, pending = set(), [root for root in roots if root[0] not in '!=']
+     while pending:
+         identifier = pending.pop()
+         if identifier in closure or identifier in excluded:
+@@ -86,6 +90,39 @@ def dependency_closure(cache, roots):
+     return closure
+ 
+ 
++IN_NATIVE = 'the native kernel has it'
++
++
++def names_left_out(cache, roots):
++    """Address -> (bundle, names) of every symbol in the kexts that roots written !bundle.id or =bundle.id leave out."""
++    return {address: (root[1:], names) for root in roots if root[0] in '!=' and root[1:] in cache.entries
++            for address, names in Image(cache.data, cache.entries[root[1:]][1]).symbols().items()}
++
++
++def native_by_name(native, left_out):
++    """Address in a left out kext -> the native kernel's own symbol of that name: a driver of ours stands in for Apple's,
++    or a kext that stays wants a function of one that went. A name the native kernel has twice binds nothing."""
++    places = defaultdict(set)
++    for address, names in native.symbols().items():
++        for name in names:
++            places[name].add(address)
++    bound = {}
++    for address, (_, names) in left_out.items():
++        found = set().union(*(places[name] for name in names if len(places.get(name, ())) == 1))
++        if len(found) > 1:
++            raise ValueError(f'{names} are different native symbols')
++        bound.update({address: target for target in found})
++    return bound
++
++
++def check_stand_ins(roots, references):
++    """references: what each kext names of those that went, and whether the native kernel has it (kernel.json's left_out)."""
++    lost = sorted({name for names in references.values() for name, how in names.items()
++                   if how != IN_NATIVE and '=' + name.partition(':')[0] in roots})
++    if lost:
++        raise ValueError(f'The native kernel stands in for a kext but lacks {", ".join(lost)}')
++
++
+ def rebase_collection(cache, base, closure=None, early_security_init=None, roots=None):
+     """Move collection metadata to XNU's link address; chain targets stay relative.
+ 
+@@ -149,7 +186,7 @@ def rebase_collection(cache, base, closure=None, early_security_init=None, roots
+                 if isinstance(target, str) and target not in closure and target != 'com.apple.kernel' and not target.startswith('com.apple.kpi.'):
+                     del personalities[name]
+         for root in roots or ():
+-            if root.startswith('!') and root[1:] in (entry.get('OSBundleLibraries') or {}):
++            if root[0] in '!=' and root[1:] in (entry.get('OSBundleLibraries') or {}):
+                 del entry['OSBundleLibraries'][root[1:]]
+         entry.pop('_NativePrelinkEarlySecurityInit', None)
+         if entry['CFBundleIdentifier'] in (early_security_init or {}):
+@@ -252,6 +289,8 @@ class ChainReader:
+ 
+ 
+ class Emit:
++    left_out, by_name = {}, {}  # names_left_out and native_by_name of this collection
++
+     def __init__(self, cache, native, pairs, closure=None, page_size=None):
+         self.data = bytearray(cache.data)
+         self.cache, self.native, self.pairs = cache, native, pairs
+@@ -284,7 +323,8 @@ class Emit:
+         return 'com.apple.kernel'
+ 
+     def mapped(self, address):
+-        return inside(self.old_ranges, address)
++        """Whether the address is replaced by one of the native kernel's: the old kernel's own, or by name."""
++        return inside(self.old_ranges, address) or address in self.by_name
+ 
+     def rebind(self, target, site):
+         if not self.mapped(target):
+@@ -715,9 +755,14 @@ def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_securi
+     cache, collection_slide, dropped_personalities = rebase_collection(
+         cache, native.base, closure, early_security_init, set(roots))
+     pairs = {(address + collection_slide) & MASK64: target for address, target in pairs.items()}
++    left_out = names_left_out(cache, roots)
++    by_name = native_by_name(native, left_out)
++    pairs.update(by_name)
+     from fileset_segmented import SegmentedEmit
+     emit = SegmentedEmit(cache, native, pairs, closure, page_size=page_size)
+     emit.site_pairs = reviewed_sites(inputs, native, collection_slide)
++    emit.left_out, emit.by_name = left_out, by_name
++    emit.references_left_out = defaultdict(dict)
+     emit.stub, emit.stubbed = None, defaultdict(Counter)
+     emit.old_starts = set(emit.old.function_starts())
+     if stub_symbol:
+@@ -732,6 +777,7 @@ def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_securi
+     emit.seal_components()
+     emit.patch_entry_header()
+     emit.patch_headers()
++    check_stand_ins(roots, emit.references_left_out)
+     image = bytes(emit.data)
+     return image, {
+         'format': 'MH_FILESET', 'inputs': inputs,
+@@ -746,6 +792,7 @@ def emit_images(raw, native_data, payload, roots, stub_symbol=None, early_securi
+         'stubbed': {owner: {hex(target): count for target, count in sorted(targets.items())}
+                     for owner, targets in sorted(emit.stubbed.items())},
+         'stub_symbol': stub_symbol,
++        'left_out': {owner: dict(sorted(names.items())) for owner, names in sorted(emit.references_left_out.items())},
+         'personalities_dropped': dropped_personalities,
+         'early_security_init': {k: hex(v) for k, v in (early_security_init or {}).items()},
+         'page_size': emit.layout.page_size,
+@@ -784,6 +831,8 @@ def write_candidate(image, report, output, report_path, allow_missing=False):
+     total = sum(sum(targets.values()) for targets in report['missing'].values())
+     stubbed = sum(len(targets) for targets in report.get('stubbed', {}).values())
+     print(f'unresolved closure references: {total}; stubbed functions: {stubbed}; runtime qualification: pending')
++    for owner, names in report.get('left_out', {}).items():
++        print(f'{owner} names what was left out: ' + ', '.join(f'{name} ({how})' for name, how in names.items()))
+ 
+ 
+ def main():
+diff --git a/kits/XnuPrelink/fileset_segmented.py b/kits/XnuPrelink/fileset_segmented.py
+index e442765..69d51da 100644
+--- a/kits/XnuPrelink/fileset_segmented.py
++++ b/kits/XnuPrelink/fileset_segmented.py
+@@ -9,7 +9,7 @@ from fileset_emit import (Emit, ChainReader, decode, chain_word, PAGE, MASK64,
+                           LC_FILESET_ENTRY, LC_UNIXTHREAD, MH_DYLIB_IN_CACHE)
+ from fileset_layout import Layout, relocate_native, relocate_original_stubs, encode_uleb, align
+ from kc_image import Image, scan, signed
+-from fileset_emit import inline_data_ranges, inside
++from fileset_emit import inline_data_ranges, inside, IN_NATIVE
+ 
+ 
+ class SegmentedEmit(Emit):
+@@ -92,6 +92,11 @@ class SegmentedEmit(Emit):
+                         continue
+                     target_offset, auth, key, diversity, addrdiv, _ = decode(value)
+                     target = self.cache.base + target_offset
++                    if target in self.left_out:
++                        # Left alone, a pointer to a kext that is gone: good for a comparison, for nothing else.
++                        bundle, names = self.left_out[target]
++                        self.references_left_out[self.owner(site)][f'{bundle}:{names[0]}'] = \
++                            IN_NATIVE if target in self.by_name else 'nothing there'
+                     if self.mapped(target):
+                         rebound = self.rebind(target, site)
+                         if rebound is None:
+diff --git a/kits/XnuPrelink/test_fileset_emit.py b/kits/XnuPrelink/test_fileset_emit.py
+index 13362f0..a6b46ad 100644
+--- a/kits/XnuPrelink/test_fileset_emit.py
++++ b/kits/XnuPrelink/test_fileset_emit.py
+@@ -9,6 +9,7 @@ import unittest
+ 
+ from fileset_emit import (Emit, dependency_closure, prelink_info, rebase_collection,
+                           validate_map, write_candidate, chain_word, decode, MH_DYLIB_IN_CACHE,
++                          names_left_out, native_by_name, check_stand_ins, IN_NATIVE,
+                           inline_data_ranges, emit_images)
+ from kc_image import Image, signed
+ 
+@@ -186,6 +187,61 @@ class FilesetEmitTests(unittest.TestCase):
+         unfiltered_entries = {e['CFBundleIdentifier']: e for e in unfiltered_meta['_PrelinkInfoDictionary']}
+         self.assertIn('DropActuator', unfiltered_entries['codeless.topcase']['IOKitPersonalities'])
+ 
++    def test_what_was_left_out_is_found_in_the_native_kernel_by_its_name(self):
++        def with_symbols(raw, at, tables, symbols):
++            """The header at `at` gets one more command, a symbol table at `tables`."""
++            raw = bytearray(raw)
++            strings, entries = b'\0', b''
++            for address, name in symbols:
++                entries += struct.pack('<IBBHQ', len(strings), 0x0f, 1, 0, address)
++                strings += name.encode() + b'\0'
++            count, size = struct.unpack_from('<II', raw, at + 16)
++            raw[at + 32 + size:at + 56 + size] = struct.pack('<6I', 2, 24, tables, len(symbols), tables + len(entries), len(strings))
++            struct.pack_into('<II', raw, at + 16, count + 1, size + 24)
++            raw[tables:tables + len(entries) + len(strings)] = entries + strings
++            return bytes(raw)
++
++        plain = collection_fixture()
++        base = plain.base
++        cache = Image(with_symbols(plain.data, 0x2000, 0x2800, [
++            (base + 0x2100, '_wanted'), (base + 0x2200, '_gone'), (base + 0x2300, '_twice'),
++            (base + 0x2400, '_first'), (base + 0x2400, '_alias')]))
++        native_raw = struct.pack('<8I', 0xfeedfacf, 0x100000c, 2, 2, 1, 72, 0, 0) + struct.pack(
++            '<II16sQQQQIIII', 0x19, 72, b'__TEXT', 0xfffffff007004000, 0x4000, 0, 0x4000, 7, 5, 0, 0)
++        native_symbols = [(0xfffffff007005000, '_wanted'), (0xfffffff007005100, '_twice'), (0xfffffff007005200, '_twice'),
++                          (0xfffffff007005300, '_alias'), (0xfffffff007005400, '_of_ours')]
++        native = Image(with_symbols(native_raw + bytes(0x4000 - len(native_raw)), 0, 0x2000, native_symbols))
++        self.assertEqual(names_left_out(cache, ['a', 'b']), {})
++        self.assertEqual(names_left_out(cache, ['a', '!elsewhere']), {})
++        left_out = names_left_out(cache, ['a', '!b'])
++        self.assertEqual(left_out[base + 0x2100], ('b', ['_wanted']))
++        self.assertEqual(left_out[base + 0x2400], ('b', ['_first', '_alias']))
++        by_name = native_by_name(native, left_out)
++        self.assertEqual(by_name, {base + 0x2100: 0xfffffff007005000, base + 0x2400: 0xfffffff007005300})
++        two = Image(with_symbols(native_raw + bytes(0x4000 - len(native_raw)), 0, 0x2000,
++                                 native_symbols + [(0xfffffff007005500, '_first')]))
++        with self.assertRaisesRegex(ValueError, 'different native symbols'):
++            native_by_name(two, left_out)
++        # A kext that stays: its pointers and calls to those go to the native kernel, the others stay as they are.
++        emit = Emit(cache, native, dict(by_name), {'a'})
++        self.assertFalse(emit.mapped(base + 0x2100))
++        emit.by_name = by_name
++        self.assertTrue(emit.mapped(base + 0x2100) and emit.mapped(base + 0x2400) and emit.mapped(base + 0x3100))
++        self.assertFalse(emit.mapped(base + 0x2200) or emit.mapped(base + 0x2300) or emit.mapped(base + 0x2104))
++        self.assertEqual(emit.rebind(base + 0x2100, base + 0x1000), 0xfffffff007005000)
++        self.assertEqual(emit.rebind(base + 0x2200, base + 0x1000), base + 0x2200)
++        self.assertFalse(emit.missing)
++
++    def test_a_stand_in_has_to_bring_every_name(self):
++        self.assertEqual(dependency_closure(collection_fixture(), ['a', '=b']), dependency_closure(collection_fixture(), ['a', '!b']))
++        with self.assertRaisesRegex(ValueError, 'Nothing to stand in for'):
++            dependency_closure(collection_fixture(), ['a', '=c'])
++        references = {'a': {'b:_wanted': IN_NATIVE, 'c:_other': 'nothing there'}, 'd': {'b:_gone': 'nothing there'}}
++        check_stand_ins(['a', '!b', '!c'], references)
++        check_stand_ins(['a', '=b', '!c'], {'a': references['a']})
++        with self.assertRaisesRegex(ValueError, 'lacks b:_gone$'):
++            check_stand_ins(['a', '=b', '!c'], references)
++
+     def test_missing_dependency_is_not_silently_ignored(self):
+         with self.assertRaisesRegex(ValueError, 'Missing prelink dependency'):
+             dependency_closure(collection_fixture(), ['missing'])

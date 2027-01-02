@@ -28,7 +28,7 @@ This repo puts **macOS** on it.
 - 🍎 **Real macOS, not a virtual machine.** Apple's own system and apps, on a kernel built with [UniXNU](https://github.com/UniXNU/UniXNU). Metal runs on the Adreno 840.
 - 🤖 **Android stays.** Tap **Start macOS** in KernelSU and you're in. Restart, and Android is back.
 - 🔌 **No computer needed to start it.** macOS sits in the tablet's second boot slot. The bootloader stays locked.
-- 🔋 **Made to be carried.** Press power and it locks like a closed lid, at about 0.6 W.
+- 🔋 **Made to be carried.** Press power and it locks like a closed lid. A minute later it sleeps. A whole night took about 1 % of the battery.
 
 <p align="center">
   <img src="docs/images/about-this-mac.webp" alt="macOS on the tablet: About This Mac says Snapdragon 8 Elite Gen 5, and behind it this repo is open in Lumide, with a terminal that says macOS 27.3" width="820">
@@ -46,7 +46,7 @@ This repo puts **macOS** on it.
 
 ## 🚦 What works, what doesn't
 
-Last update: 1 January 2027.
+Last update: 2 January 2027.
 
 ✅ works, by hand or in a test on the tablet
 🟡 works with a catch, or not fully checked yet
@@ -140,8 +140,8 @@ Last update: 1 January 2027.
 | | Part | Good to know |
 |---|---|---|
 | ✅ | Charging, battery level, heat protection | |
-| ✅ | Power button like a closed lid | Locks at once and takes about 0.6 W. It was 3.7 W on the first day |
-| 🟡 | Real sleep | macOS sleeps by itself, 15 minutes at a time, and wakes up again. Takes 0.6 W, about 14 % of the battery in 8 hours. I want less than half of that. Off by default |
+| ✅ | Power button like a closed lid | Locks at once, then sleeps a minute later. With the screen dark it took 3.7 W on the first day |
+| ✅ | Real sleep | The whole chip sleeps, and a press of power wakes it. My first full night took about 1 % of the battery: asleep for 7 h 31 min of 7 h 33 min. At the cable I measure 0.16 W, and 0.09 W for Android. It stays awake while USB is in use or sound plays |
 | 🟡 | A night in a bag | Not tested yet |
 | 🟡 | Charge limit of 80 % | Not watched over a full charge |
 | 🟡 | Heat in use | Much cooler than on the first day. Screen on, nothing to do, lowest brightness: 2.2 W |

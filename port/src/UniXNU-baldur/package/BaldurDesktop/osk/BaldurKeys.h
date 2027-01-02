@@ -15,6 +15,7 @@ void baldurKeysToTop(void);                                 // until it is hidde
 void baldurKeysDigits(void);                                // shown for a code: it starts with the digits
 void baldurKeysHide(void);
 bool baldurKeysShown(void);
+void baldurKeysPicture(void);                               // types Shift, Command and 3: macOS takes a picture of the screen, as the user has set it up
 bool baldurKeysAt(CGPoint p);
 // Every report, also while hidden: a finger that is down already when the keyboard appears must not type.
 void baldurKeysTouches(const CGPoint at[OskSlots], const OskContact contact[OskSlots]);

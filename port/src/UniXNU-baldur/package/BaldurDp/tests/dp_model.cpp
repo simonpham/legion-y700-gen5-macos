@@ -93,6 +93,7 @@ struct Model {
         // the sensors on bank 40 (entries 90 and 91), the boot loader's stream 0x60 on bank 79 (entry 121)
         r[0x15000020] = 0xf800067a;
         r[0x15000024] = 0x60000051;
+        r[0x15000028] = 0x5211;                                 // 36 bits out, as every log of the tablet says
         r[0x15000800 + 4 * 2] = 0x80020800;
         r[0x15000c00 + 4 * 2] = 0x00000002;
         r[0x15001000 + 4 * 2] = 0x1f000;
@@ -309,13 +310,14 @@ struct Model {
             const bool inBank = at >= b && at < b + 0x1000;
             const bool global = at == 0x15001000 + 4 * 77 || at == 0x15001800 + 4 * 77 || at == 0x15000c00 + 4 * 2 || at == 0x15000068 || at == 0x15000070;
             if (!direct || !(inBank || global)) stopped("SMMU written", at);
-            if (at == b + 0x20) CHECK(r[b + 0x30] == Translation::kTcr && r[b + 0x10] == Translation::kTcr2 && r[0x15001800 + 4 * 77] == 1);   // controls before the table
+            if (at == b + 0x20) CHECK(r[b + 0x30] == Translation::kTcr && r[b + 0x10] == (1u | 7u << 15) && r[0x15001800 + 4 * 77] == 1);   // controls before the table
             if (at == 0x15000c00 + 4 * 2) {                      // the bank is complete and on before the route moves
                 CHECK(v == 77 && r[kOwnBank] == kControlRead && r[kOwnBank + 0x20] == 0x23456000 && r[kOwnBank + 0x30] == Translation::kTcr && r[kOwnBank + 0x38] == 0x44);
                 ++routeWrites;
             }
             if (at == 0x15000068) {CHECK(v == 0xffffffffu); ++globalInvalidations; return;}   // never zero: Qualcomm's hypervisor drops that store
             if (at == 0x15000070) {CHECK(v == 0xffffffffu); ++globalSyncs; return;}
+            if (at == b + 0x10 && (v & 7u) > (r[0x15000028] >> 4 & 15u)) v &= ~7u;    // a width this SMMU does not have is not kept (MiaM1ku, issue 80)
             if (at == b) {r[at] = v & ~0x1000u; return;}         // bit 12 is not kept on this SMMU (log 166)
             if (at == b + 0x58) {r[at] &= ~(v & ~kFormat); return;}   // write to clear, the FORMAT bit stays
             if (at == b + 0x610) {++tlbInvalidations, tlbAsid = v; return;}
@@ -1122,6 +1124,76 @@ static void asleep()
     printf("asleep and awake, pulled at %u moments\n", moments);
 }
 
+// The tablet restarts with a monitor on: whatever the engine is doing, the connector is soon as it was found, and stays so.
+static void restarts()
+{
+    const auto leaves = [](Machine &x, uint32_t within) {
+        const uint64_t from = x.m.us;
+        while (!x.e->leave() && x.m.us - from < 10000000) dp_pause(x.e->step() * 1000);
+        CHECK(x.e->leave() && x.m.us - from < within * 1000ull);
+        x.givenBack();
+        CHECK(!x.drawing && !x.resting && !x.e->used && !gController);
+        const uint64_t steps = x.m.steps;
+        const unsigned connects = x.connects;
+        x.report(3, true, true), x.run(3000), x.report(4, true), x.run(5000), x.pull(), x.run(1000);     // whatever the connector says now
+        CHECK(x.e->state == Engine::kLeft && x.connects == connects && x.m.steps - steps < 400);
+        x.givenBack();
+    };
+    const auto prepare = [](Machine &x) {
+        gNobody = false, gController = 0;
+        x.e->nobody = [] {return gNobody;};
+        x.e->controller = [](bool on) {gController += on ? 1 : -1;};
+    };
+    {   // a picture on the monitor: macOS's display is held, not taken away
+        Machine x;
+        prepare(x), x.report(3, true), x.run(8000);
+        CHECK(x.drawing && !x.e->left);
+        leaves(x, 200);
+        CHECK(x.holds == 1 && !x.disconnects);
+    }
+    {   // nothing was ever plugged in; the monitor sleeps; it has just been given up; an adapter without a monitor; only listening
+        Machine a;
+        prepare(a), a.run(1000), leaves(a, 150);
+        Machine b;
+        prepare(b), b.report(3, true), b.run(8000), gNobody = true, b.run(1000);
+        CHECK(b.e->state == Engine::kAsleep);
+        leaves(b, 200);
+        CHECK(!b.disconnects);
+        Machine c;
+        prepare(c), c.m.sink.never = true, c.report(3, true), c.run(60000);
+        CHECK(c.e->state == Engine::kGaveUp);
+        leaves(c, 200);
+        Machine d;
+        prepare(d), d.m.sink.dpcd[5] = 1, d.m.sink.dpcd[0x200] = 0, d.report(3, true), d.run(3000);
+        CHECK(d.e->state == Engine::kNoMonitor && d.e->used);
+        leaves(d, 200);
+        Machine e(1);
+        prepare(e), e.report(3, true), e.run(1000), leaves(e, 300);
+    }
+    unsigned moments = 0;
+    for (const bool waking : {false, true}) {                       // in the middle of bringing it up, and of waking it
+        uint64_t steps = 0;
+        for (uint64_t at = 0; !at || at < steps; at += at < 2000 ? 23 : steps / 150 + 1, ++moments) {
+            Machine x;
+            prepare(x), x.report(moments & 1 ? 3 : 4, true, false, moments >> 1 & 1);
+            if (waking) x.run(8000), gNobody = true, x.run(1000), gNobody = false;
+            x.m.steps = 0;
+            if (!at) {                                              // how long it takes
+                while (!x.drawing) dp_pause(x.e->step() * 1000);
+                steps = x.m.steps;
+                at = 1;
+                continue;
+            }
+            x.m.tick = [&] {if (x.m.steps >= at) (void)x.e->leave();};
+            while (!x.e->leaving) dp_pause(x.e->step() * 1000);
+            x.m.tick = nullptr;
+            leaves(x, 600);
+            CHECK(!x.disconnects);
+        }
+    }
+    printf("restarted at %u moments\n", moments);
+}
+
 static void pulledAnywhere()
 {
     uint64_t steps;
@@ -1446,7 +1518,7 @@ static void directTests()
         const uint64_t kBank = kOwnBank, cba2r = 0x15001800 + 4 * 77;
         const uint32_t asid = x.m.r[kBank + 0x24] >> 16;
         CHECK(x.m.r[kBank + 0x20] == 0x23456000 && (x.m.r[kBank + 0x24] & 0xffff) == 1 && asid != 0 && asid != 5 && asid != 9);   // not the USB's or the sensors' number
-        CHECK(x.m.r[kBank + 0x30] == Translation::kTcr && x.m.r[kBank + 0x10] == (2u | 7u << 15) && x.m.r[kBank + 0x38] == 0x44 && x.m.r[kBank + 0x3c] == 0);
+        CHECK(x.m.r[kBank + 0x30] == Translation::kTcr && x.m.r[kBank + 0x10] == (1u | 7u << 15) && x.m.r[kBank + 0x38] == 0x44 && x.m.r[kBank + 0x3c] == 0);
         CHECK(x.m.r[kBank] == kControlRead && x.m.r[cba2r] == 1 && x.m.r[kBank + 0x28] == 0 && x.m.r[kBank + 0x2c] == 0 && x.m.r[kBank + 0x58] == kFormat);
         CHECK(x.m.r[0x15001000 + 4 * 77] == 0x1f000 && x.m.r[0x15000c08] == 77 && x.m.routeWrites == 1);                 // the bank's attributes as bank 2's; the route moved
         CHECK(x.m.tlbInvalidations == 1 && x.m.tlbSyncs == 1 && x.m.tlbAsid == asid && x.m.globalInvalidations == 1 && x.m.globalSyncs == 1);
@@ -1570,6 +1642,7 @@ int main(int count, char **)
     badDays();
     pluggedAgain();
     asleep();
+    restarts();
     pulledAnywhere();
     soundTests();
     printf("all tests passed\n");

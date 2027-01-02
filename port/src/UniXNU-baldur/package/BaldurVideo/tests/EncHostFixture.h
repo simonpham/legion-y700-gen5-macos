@@ -113,7 +113,12 @@ public:
   uint64_t getLength() const { return len; }
   IOReturn prepare(IOOptionBits = 0) { return kIOReturnSuccess; }
   IOReturn complete(IOOptionBits = 0) { return kIOReturnSuccess; }
-  addr64_t getPhysicalSegment(IOByteCount, IOByteCount *, IOOptionBits) { return 0; }
+  addr64_t getPhysicalSegment(IOByteCount at, IOByteCount *run, IOOptionBits)
+  {
+    if (!addr || at >= len) return 0;
+    *run = len - at;
+    return addr64_t(uintptr_t(addr)) + at;
+  }
   IOMemoryMap *createMappingInTask(task_t, uint64_t, IOOptionBits, uint64_t off = 0, uint64_t mapLen = 0)
   {
     auto *m = new IOMemoryMap();

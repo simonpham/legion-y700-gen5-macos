@@ -790,6 +790,7 @@ bool bringUp(Endpoint &endpoint)
 {
     if (!pcieMap()) return false;
     pcieLook();
+    pcieAside();
     iceland_wcn_power_dump("before");
     if (!dmaInit()) return false;                               // before the chip gets power: a kernel without patch 0114 ends here
     if (!pciePowerUp() || !pcieLinkUp(endpoint)) return false;

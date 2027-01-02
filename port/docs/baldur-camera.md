@@ -1,14 +1,13 @@
 # baldur-camera: the front and rear camera of the Y700 Gen 5 under macOS
 
 **24 December, build 80, used by hand: Photo Booth shows the camera's picture.** It looks mirrored; the driver turns nothing (register 0x0101 is 0), and Photo
-Booth mirrors its preview on every Mac. A saved photo of some text will tell for certain.
+Booth mirrors its preview on every Mac. **Since then both cameras and photos work in daily use;** a film recorded in Photo Booth was not checked by hand yet.
 
 Status 2026-12-23: **both sensors work on the tablet.** Each answers with its right number, and their built-in colour bars arrive whole in memory: 88
-frames in 3 s from the front one, 84 from the rear one, none damaged. macOS accepted the camera extension. **No program has shown a real picture yet**,
-so colours, exposure, direction, focus and the green dot are not judged. Package `package/BaldurCamera`, archive `libBaldurCamera.a`, build `scripts/build-baldur-camera.py`.
+frames in 3 s from the front one, 84 from the rear one, none damaged. macOS accepted the camera extension. Package `package/BaldurCamera`, archive `libBaldurCamera.a`, build `scripts/build-baldur-camera.py`.
 Photo Booth closed at once when it was opened by hand (2026-12-23): Core Image compiles its older filters at run time and needs `CIKernelMetalLib.h`,
-which the Metal plug-in did not find for it, so the list of effects was empty. `patches/nm/0004-core-image-kernel-headers.patch` (from NativeMetal upstream)
-is meant to cure that; not tried again yet.
+which the Metal plug-in did not find for it, so the list of effects was empty. `patches/nm213/0004-core-image-kernel-headers.patch` (from NativeMetal upstream)
+cured that.
 `baldur-camera` is 0 unless a boot argument says otherwise. The flash is not supported.
 
 ## What it does

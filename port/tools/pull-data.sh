@@ -1,12 +1,12 @@
 #!/bin/bash
 # Rebuild the tablet's macOS Data volume on the Mac, read-only (Android must be running). usage: pull-data.sh OUTDIR  -> OUTDIR/data.raw
-# The volume is work/seed/data-seed.img plus the pages macOS wrote: a store at STORE in the pinned file (header, bitmap, pages in place).
+# The volume is the disk's data-seed.img (tools/macos-build.sh) plus the pages macOS wrote: a store at STORE in the pinned file (header, bitmap, pages in place).
 # It holds account data (kcpassword): keep OUTDIR private and delete it after use.
 set -eu
-L=$(cd "$(dirname "$0")/.." && pwd); O=$1; STORE=18252558336; P=/data/local/tmp; umask 077; mkdir -p "$O"
-rd() { adb shell -n "su -c '$P/pinfile readat $P/macos-root.img /dev/block/by-name/userdata $1 $2 >> $P/$3'"; }
+L=$(cd "$(dirname "$0")/.." && pwd); source $L/tools/macos-build.sh; O=$1; P=/data/local/tmp; at() { $L/venv/bin/python $L/tools/places.py $1; }; STORE=$(at store); PAGES=$(at pages); FILE=$(at file); FIRST=$((1+(PAGES+32767)/32768)); umask 077; mkdir -p "$O"
+rd() { adb shell -n "su -c '$P/pinfile readat $FILE /dev/block/by-name/userdata $1 $2 >> $P/$3'"; }
 adb shell -n "su -c 'rm -f $P/store.bin $P/pages.bin'"
-rd $STORE 1052672 store.bin >/dev/null
+rd $STORE $((FIRST*4096)) store.bin >/dev/null
 adb exec-out "su -c 'cat $P/store.bin'" > "$O/store.bin"
 python3 -I - "$O" <<'PY'
 import struct,sys
@@ -19,14 +19,14 @@ for i in range(pages+1):
 open(o+'/runs.txt','w').write(''.join(f'{s} {n}\n' for s,n in runs))
 print(b[:8],'runs',len(runs),'MiB',sum(n for _,n in runs)*4096>>20)
 PY
-{ echo "cd $P"; while read -r s n; do echo "./pinfile readat macos-root.img /dev/block/by-name/userdata $((STORE+(257+s)*4096)) $((n*4096)) >> pages.bin 2>/dev/null || exit 1"; done < "$O/runs.txt"; } > "$O/pull.sh"
+{ echo "cd $P"; while read -r s n; do echo "./pinfile readat $FILE /dev/block/by-name/userdata $((STORE+(FIRST+s)*4096)) $((n*4096)) >> pages.bin 2>/dev/null || exit 1"; done < "$O/runs.txt"; } > "$O/pull.sh"
 adb push "$O/pull.sh" $P/pull.sh >/dev/null
 adb shell -n "su -c 'sh $P/pull.sh'" >/dev/null
 adb exec-out "su -c 'cat $P/pages.bin'" > "$O/pages.bin"
 adb shell -n "su -c 'rm -f $P/store.bin $P/pages.bin $P/pull.sh'"
-python3 -I - "$O" "$L" <<'PY'
-import sys; o,l=sys.argv[1:]; sys.path.insert(0,l+'/src/UniXNU/drivers/DarwinBoot/Test'); import packed_ramdisk
-logical,ext=packed_ramdisk.regions(open(l+'/work/seed/data-seed.img','rb').read())
+python3 -I - "$O" "$L" "$L/$MACOS_DISK/data-seed.img" <<'PY'
+import sys; o,l,seed=sys.argv[1:]; sys.path.insert(0,l+'/src/UniXNU/drivers/DarwinBoot/Test'); import packed_ramdisk
+logical,ext=packed_ramdisk.regions(open(seed,'rb').read())
 with open(o+'/data.raw','wb') as h, open(o+'/pages.bin','rb') as p:
     h.truncate(logical)
     for off,d in ext: h.seek(off); h.write(d)

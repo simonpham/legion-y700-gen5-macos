@@ -9,14 +9,16 @@ from pathlib import Path
 LAB = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(LAB / 'src/UniXNU-sheng/scripts'))
 BLOCK, SHELVES, SHELF = 4096, 4, 1344                           # LogShelf.h
-BASE, REGION = 53385101312, 65536                               # the export region of the pinned file, as in tools/pull-lab.py
+sys.path.insert(0, str(LAB / 'tools'))
+PLACES = __import__('places').here()
+BASE, REGION = PLACES['export'], 65536                          # the export region of the pinned file
 FIRST = (REGION - SHELVES * SHELF) * BLOCK
 
 def region(offset, size, dump):
     if dump is not None:
         return dump[offset:offset + size]
     p = '/data/local/tmp'
-    data = subprocess.run(['adb', 'exec-out', f"su -c '{p}/pinfile readat {p}/macos-root.img /dev/block/by-name/userdata {BASE + offset} {size} 2>/dev/null'"],
+    data = subprocess.run(['adb', 'exec-out', f"su -c '{p}/pinfile readat {PLACES['file']} /dev/block/by-name/userdata {BASE + offset} {size} 2>/dev/null'"],
                           stdin=subprocess.DEVNULL, capture_output=True, check=True).stdout
     if len(data) != size:
         sys.exit(f'short read at {offset}: {len(data)} of {size} bytes: {data[:200]!r}')

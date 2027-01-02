@@ -10,7 +10,7 @@ Sources: this Mac's system (macOS 27.2) and the local 27.3 image, logs lab20 to 
 
 **The cause, and the change.** Apple's renderer hands every vertex shader a word of options. On an Apple GPU bit 10 is set and the GPU takes OpenGL's
 range from -1 to 1 as it is; for every other vendor the bit is missing and the compiler adds `z = dot(z, w, 0.5)` to the shader. Our viewport makes that change already.
-`patches/nm/0007-opengl-depth-once.patch` sets the bit. On the Mac, in the rig, none of the 64 vertex shaders of `gl-wide.c` has the addition any more. The renderer's own quads
+`patches/nm213/0007-opengl-depth-once.patch` sets the bit. On the Mac, in the rig, none of the 64 vertex shaders of `gl-wide.c` has the addition any more. The renderer's own quads
 for clears and copies bypass the viewport and stay as they are.
 
 ## Without the switch
@@ -18,37 +18,37 @@ for clears and copies bypass the viewport and stay as they are.
 OpenGL works, but the processors draw it (Apple Software Renderer). CGL asks each accelerator for `IOGLBundleName`; ours has none, so CGL never looks for a hardware renderer.
 In the logs Safari, Chess, Photos, Photo Booth, nsattributedstringagent and WallpaperLegacyExtension open Apple's software renderer.
 
-macOS has one hardware renderer, AppleMetalOpenGLRenderer. It draws through any Metal device. Our plug-in (NativeMetal v2, not metal2vulkan) already has what it needs, except for one wrong answer (nm/0005).
+macOS has one hardware renderer, AppleMetalOpenGLRenderer. It draws through any Metal device. Our plug-in (NativeMetal v2, not metal2vulkan) already has what it needs, except for one wrong answer (nm213/0005).
 So no wrapper like BaldurMetalGL: that one belongs to the older plug-in and would replace `MetalPluginName` for every program.
 
 ## The changes (all merged)
 
 | patch | where (`patch -p1`) | switch | default |
 |---|---|---|---|
-| nm/0005-opengl-mipmaps | goes to patches/nm/, needs a new bundle | `nm-gl-mipmaps=0` switches it off (first boot line; or `NATIVE_METAL_DISABLE_GL_MIPMAPS=1` for one program) | on |
-| nm/0007-opengl-depth-once | goes to patches/nm/, needs a new bundle | none | on |
+| nm213/0005-opengl-mipmaps | in patches/nm213/ | `nm-gl-mipmaps=0` switches it off (first boot line; or `NATIVE_METAL_DISABLE_GL_MIPMAPS=1` for one program) | on |
+| nm213/0007-opengl-depth-once | in patches/nm213/ | none | on |
 | 0001-opengl-through-metal | src/UniXNU-baldur | `baldur-gl=1` in `baldur-boot-args` | **on** since 30 December |
 | 0002-gl-test-in-the-image | src/UniXNU-baldur | none; adds a tool and one report, `opengl.txt` | - |
 
-Do not set `baldur-gl=1` with a bundle without nm/0005: `glGenerateMipmap` then ends the program. The other way round is harmless.
+Do not set `baldur-gl=1` with a bundle without nm213/0005: `glGenerateMipmap` then ends the program. The other way round is harmless.
 
 - **0001** sets `IOGLBundleName = AppleMetalOpenGLRenderer` on the accelerator. Off, the accelerator is the same as before.
-- **nm/0005**: our textures answered YES to `canGenerateMipmapLevels`. The renderer then takes a processor path that is only an `abort()` in macOS 27. Apple's driver always answers NO; now ours does too.
+- **nm213/0005**: our textures answered YES to `canGenerateMipmapLevels`. The renderer then takes a processor path that is only an `abort()` in macOS 27. Apple's driver always answers NO; now ours does too.
 
 ## What it can change for programs that do not use OpenGL
 
 - The key's name is in one library of the shared cache only, libGFXShared (OpenGL.framework). Metal, IOGPU and SkyLight do not have it.
 - **It is not only games**: the six programs above start OpenGL by themselves and get the new renderer too. That is why 0001 was off until it was tried.
 - WindowServer: SkyLight can start OpenGL at boot (`CGXInitializeGL`). On the tablet it seems not to: GLEngine is not among WindowServer's images in the samples of lab50 to lab53. Check this again after the first start with the switch.
-- nm/0005 acts in every process, but only on that one question. Metal.framework refers to it as well; I did not find out what for. It gets the answer Apple's driver gives.
+- nm213/0005 acts in every process, but only on that one question. Metal.framework refers to it as well; I did not find out what for. It gets the answer Apple's driver gives.
 
 ## How it was checked
 
 - `experiments/opengl-rig/rig.sh`: our plug-in as an Adreno 840 with its mock transport, under Apple's own OpenGL renderer on the Mac. Calls, shader compiles and A8XX packets are real, the picture is not.
-- 2.1, 3.2 and 4.1 contexts come up. `gl-wide.c` (41 features, all fine on the Mac's own GPU): 4 abort without nm/0005, none with it. No unknown selector, no refused packet stream.
+- 2.1, 3.2 and 4.1 contexts come up. `gl-wide.c` (41 features, all fine on the Mac's own GPU): 4 abort without nm213/0005, none with it. No unknown selector, no refused packet stream.
 - The packets of the draws have OpenGL's depth range (-1 to 1) and the picture the right way up.
 - The renderer's code is the same in 27.3 (26C5035r) and 27.2, instruction for instruction. Its shader libraries were built anew; those of 27.3 were not tried.
-- 0001 compiles with build-baldur-adreno840.py (placeholder firmware): 0 missing symbols, same imports as before, check-pac clean. 0002 builds with build-baldur-desktop-tools.py. nm/0005 compiles with the bundle's flags; the whole bundle was not built.
+- 0001 compiles with build-baldur-adreno840.py (placeholder firmware): 0 missing symbols, same imports as before, check-pac clean. 0002 builds with build-baldur-desktop-tools.py. nm213/0005 compiles with the bundle's flags; the whole bundle was not built.
 - `baldur-gl-test` on the Mac: right on its GPU and on the software renderer, reports a crash, a hang and wrong pictures, and ends after 19 s even if everything hangs.
 
 ### Windows (24 December)

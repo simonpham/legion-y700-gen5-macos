@@ -1,0 +1,433 @@
+How far a pixel is from its triangle's corners: [[barycentric_coord]]
+
+A fragment shader with this argument was refused, and the device said that it has no such thing. Blender, among others, asks for it.
+
+The chip gives the two weights that it spreads every varying with. They count from the corner where it started the triangle, which may be any of the three; it keeps
+the direction. Metal counts from the first vertex. So the pipeline compiles its vertex shader once more, with the number of each vertex in two varyings more
+(NM_AIR_FLAG_CORNER_NUMBERS): one flat, which is the first vertex's, and one that the fragment shader reads at each corner. The corner with the same number is Metal's
+first. Each number goes as two halves, which a float holds exactly. Both shaders find the two varyings by name; they take the last places that the shader leaves free.
+
+Mesa reads a varying at a corner as the interpolation with that corner's weights (patches/0019). That way, and the order of the corners, was found by yzddmr6
+(onepluspad-2pro-macos 52275b2); juniorWee tried it on this chip (c611a5a). Their perspective weights were multiplied by w once more, as an M4 seemed to need. An M1 Pro
+and the A840 don't: what the chip spreads for three vertices with (1,0,0), (0,1,0) and (0,0,1) is the same number, in all six kinds of reading.
+
+Nothing changes for any other shader. Off for programs that ask with the word nm-bary=0, or NATIVE_METAL_BARYCENTRIC=0 for one process.
+
+Tests: tools/barytest of the notes, 432 cases, 6.6 million places: 0 wrong on the A840 (lists, strips, indices, both directions, triangles cut by the eye, 1 and 4 samples)
+and on an M1 Pro; the shader farm's case "the corners of a triangle"; the device's answers in nmv2_objc_runtime_test.
+
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -227,6 +227,7 @@
+     SampleId,
+     SampleMask,
+     PointCoord,
++    BarycentricCoord,
+     ThreadPosInGrid,
+     ThreadPosInThreadgroup,
+     ThreadgroupPosInGrid,
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -52,6 +52,7 @@
+     bool capture_nir = false;
+     bool capture_disasm = false;
+     bool safe_constlen = false; // ir3_shader_key.safe_constlen (NM_AIR_FLAG_SAFE_CONSTLEN)
++    bool corner_numbers = false; // a vertex shader that also hands on its vertex's number (NM_AIR_FLAG_CORNER_NUMBERS)
+     bool binning_pass = false;  // VS: ir3_shader_get_variant(..., binning_pass=true) (NM_AIR_FLAG_BINNING_PASS)
+     bool keep_loops = false;        // no loop is unrolled
+     bool arrays_in_memory = false;  // local arrays of more than 64 bytes that are indexed at run time stay in memory instead of becoming branches
+@@ -107,6 +108,10 @@
+     return read_len_ident(base) ? base : std::string{};
+ }
+ 
++// The two varyings that carry each vertex's number to a fragment shader with [[barycentric_coord]]: flat, and to be read at the corners. No shader can name one so.
++inline constexpr char kFirstCornerTag[] = "user(nm.first_corner)";
++inline constexpr char kEachCornerTag[] = "user(nm.each_corner)";
++
+ struct LoweredReflectionMeta {
+     std::vector<NmAirBinding> bindings;
+     std::vector<NmAirIoSlot> inputs;
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -65,6 +65,7 @@
+     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+     NM_AIR_FLAG_SAFE_CONSTLEN    = 1u << 10, /* ir3 key.safe_constlen: cap the stage's const file at max_const_safe (Mesa ir3_trim_constlen) */
+     NM_AIR_FLAG_BINNING_PASS     = 1u << 11, /* VS only: return ir3's binning-pass variant (v->binning: position / psize / clip outputs only) */
++    NM_AIR_FLAG_CORNER_NUMBERS   = 1u << 12, /* VS only: also hand on the vertex's number, for a fragment shader that nm_air_needs_corner_numbers() names */
+ };
+ 
+ /* nm_air_link_trim_constlen() result bits: stages to recompile with NM_AIR_FLAG_SAFE_CONSTLEN. */
+@@ -704,6 +705,10 @@
+ uint32_t    nm_air_link_trim_constlen(const NmAirReflection *vs,
+                                       const NmAirReflection *fs);
+ 
++/* A fragment shader with [[barycentric_coord]] has to know which of its triangle's corners the chip started with. The vertex shader tells it the number of each
++ * vertex: recompile it with NM_AIR_FLAG_CORNER_NUMBERS when this is true. */
++int32_t     nm_air_needs_corner_numbers(const NmAirReflection *fs);
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -221,6 +221,8 @@
+             arg.kind = AirArgKind::SampleMask;
+         } else if (key == "air.point_coord") {
+             arg.kind = AirArgKind::PointCoord;
++        } else if (key == "air.barycentric_coord") {
++            arg.kind = AirArgKind::BarycentricCoord;
+         } else if (const AirArgKind own = own_number_kind(key.compare(0, 4, "air.") == 0 ? std::string_view(key).substr(4) : std::string_view()); own != AirArgKind::Unknown) {
+             arg.kind = own;
+         } else if (key == "air.render_target_array_index") {
+@@ -325,7 +327,7 @@
+     }
+     if (saw_air_sample) {
+         if (arg.kind == AirArgKind::FragmentInput || arg.kind == AirArgKind::Position ||
+-            arg.kind == AirArgKind::RenderTargetInput) {
++            arg.kind == AirArgKind::RenderTargetInput || arg.kind == AirArgKind::BarycentricCoord) {
+             arg.sample_interp = true;
+         } else {
+             arg.access |= 1u;
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -43,7 +43,7 @@
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+     NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN |
+-    NM_AIR_FLAG_BINNING_PASS;
++    NM_AIR_FLAG_BINNING_PASS | NM_AIR_FLAG_CORNER_NUMBERS;
+ 
+ std::atomic<uint64_t> g_tmp_seq{1};
+ 
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -1712,6 +1712,7 @@
+     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
+     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
+     lopts.safe_constlen = (req->flags & NM_AIR_FLAG_SAFE_CONSTLEN) != 0;
++    lopts.corner_numbers = (req->flags & NM_AIR_FLAG_CORNER_NUMBERS) != 0;
+     lopts.binning_pass = (req->flags & NM_AIR_FLAG_BINNING_PASS) != 0;
+     lopts.raster_sample_count = lopts.single_sample
+         ? 1u
+@@ -2475,6 +2476,12 @@
+     return trimmed;
+ }
+ 
++int32_t nm_air_needs_corner_numbers(const NmAirReflection *fs) {
++    for (uint32_t i = 0; fs && fs->inputs && i < fs->input_count; ++i)
++        if (fs->inputs[i].bary && fs->inputs[i].compmask && std::strcmp(fs->inputs[i].name, nm::air::kFirstCornerTag) == 0) return 1;
++    return 0;
++}
++
+ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
+                               const NmAirReflection *fs,
+                               NmAirVsFsLinkage *out_link) {
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -655,6 +655,7 @@
+     const LoweringOptions &opts_;
+     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
+     bool uses_buffer_va_table_ = false;
++    uint32_t corner_slots_[2] = {0, 0};   // the varyings that carry the vertices' numbers (reserve_corner_slots)
+ 
+     // UniXNU/NativeMetal PR #108: Apple GPUs always run 32-wide compute SIMD-groups, and MPS / CoreML
+     // kernels hardcode 32 lanes (e.g. one partial result per 32 threads in threadgroup memory). Adreno
+@@ -2731,7 +2732,56 @@
+             case AirArgKind::SampleMask:
+                 av.ssa = cast_sysval_to_type(
+                     opts_.single_sample ? nir_imm_int(&b_, 1) : nir_load_sample_mask_in(&b_), tid);
++                break;
++            case AirArgKind::BarycentricCoord: {
++                // The chip's own weights count from the corner where it started the triangle, which may be any of the three; it keeps their direction. Metal counts
++                // from the first vertex, and that is the one whose value a flat input has. So the vertex shader hands on each vertex's number twice: once flat, once
++                // to be read at each corner. The corner with the flat one's number is Metal's first.
++                uint32_t flat_base = 0, corner_base = 0;
++                if (!alloc_frag_input_base(flat_base) || !alloc_frag_input_base(corner_base)) return false;
++                struct _nir_load_input_indices flat{};
++                flat.base = static_cast<int>(flat_base);
++                flat.range = 1;
++                flat.dest_type = nir_type_float32;
++                flat.io_semantics.location = VARYING_SLOT_VAR0 + corner_slots_[0];
++                flat.io_semantics.num_slots = 1;
++                meta_.input_name_by_slot[flat.io_semantics.location] = kFirstCornerTag;
++                meta_.input_interp_by_slot[flat.io_semantics.location] = 1u;
++                nir_def *first = _nir_build_load_input(&b_, 2, 32, nir_imm_int(&b_, 0), flat);
++                struct _nir_load_input_vertex_indices at{};
++                at.base = static_cast<int>(corner_base);
++                at.dest_type = nir_type_float32;
++                at.io_semantics.location = VARYING_SLOT_VAR0 + corner_slots_[1];
++                at.io_semantics.num_slots = 1;
++                meta_.input_name_by_slot[at.io_semantics.location] = kEachCornerTag;
++                nir_def *off[3];   // how far each corner's number is from the first's: 0 for the right one, give or take a rounding
++                for (int corner = 0; corner < 3; ++corner) {
++                    nir_def *number = _nir_build_load_input_vertex(&b_, 2, 32, nir_imm_int(&b_, corner), nir_imm_int(&b_, 0), at);
++                    nir_def *d = nir_fabs(&b_, nir_fsub(&b_, number, first));
++                    off[corner] = nir_fadd(&b_, nir_channel(&b_, d, 0), nir_channel(&b_, d, 1));
++                }
++                const unsigned imode = arg.interp == AirInterpMode::NoPerspective ? INTERP_MODE_NOPERSPECTIVE : INTERP_MODE_SMOOTH;
++                nir_def *ij = nullptr;
++                if (arg.sample_interp) {
++                    struct _nir_load_barycentric_sample_indices bi{};
++                    bi.interp_mode = imode;
++                    ij = _nir_build_load_barycentric_sample(&b_, 32, bi);
++                } else if (arg.centroid_interp) {
++                    struct _nir_load_barycentric_centroid_indices bi{};
++                    bi.interp_mode = imode;
++                    ij = _nir_build_load_barycentric_centroid(&b_, 32, bi);
++                } else {
++                    struct _nir_load_barycentric_pixel_indices bi{};
++                    bi.interp_mode = imode;
++                    ij = _nir_build_load_barycentric_pixel(&b_, 32, bi);
++                }
++                nir_def *w1 = nir_channel(&b_, ij, 0), *w2 = nir_channel(&b_, ij, 1);
++                nir_def *w0 = nir_fsub(&b_, nir_fsub_imm(&b_, 1.0, w1), w2);
++                nir_def *from0 = nir_flt(&b_, off[0], nir_fmin(&b_, off[1], off[2])), *from1 = nir_flt(&b_, off[1], off[2]);
++                nir_def *b = nir_bcsel(&b_, from0, nir_vec3(&b_, w0, w1, w2), nir_bcsel(&b_, from1, nir_vec3(&b_, w1, w2, w0), nir_vec3(&b_, w2, w0, w1)));
++                av.ssa = cast_sysval_to_type(b, tid);
+                 break;
++            }
+             case AirArgKind::PointCoord: {
+                 uint32_t pbase = 0;
+                 if (!alloc_frag_input_base(pbase)) return false;
+@@ -3003,6 +3053,14 @@
+         return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                     "unsupported AIR entry argument metadata for arg " +
+                         std::to_string(arg.arg_index) + " (" + arg.arg_name + ")");
++    }
++
++    // Two of the 32 varyings for the vertices' numbers, the last ones that the shader itself leaves free. Both shaders find them by name (kFirstCornerTag).
++    bool reserve_corner_slots(std::unordered_set<uint32_t> &taken) {
++        uint32_t found = 0;
++        for (uint32_t slot = 32; slot-- > 0 && found < 2u;)
++            if (taken.insert(slot).second) corner_slots_[found++] = slot;
++        return found == 2u || fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "barycentric_coord needs two varyings more than the shader leaves free");
+     }
+ 
+     bool bind_entry_args(const AirFunction &fn, std::unordered_map<uint32_t, AirVal> &vals) {
+@@ -3026,6 +3084,11 @@
+                 explicit_frag_vars.insert(lv);
+             }
+         }
++        for (const auto &a : entry_.inputs) {
++            if (a.kind != AirArgKind::BarycentricCoord || a.unused) continue;
++            if (!reserve_corner_slots(explicit_frag_vars)) return false;
++            break;
++        }
+ 
+         for (const auto &raw_arg : entry_.inputs) {
+             if (raw_arg.arg_index >= fn.arg_value_ids.size()) continue;
+@@ -7586,6 +7649,8 @@
+             }
+         }
+         if (binning_pos_first) next_vout = 1u;
++        const bool corner_numbers = entry_.stage == AirStage::Vertex && opts_.corner_numbers;
++        if (corner_numbers && !reserve_corner_slots(explicit_vvars)) return false;
+         std::vector<nir_def *> clip_dists;
+         std::vector<nir_def *> psize_vals;
+         uint32_t psize_tid = 0;
+@@ -7750,6 +7815,25 @@
+             }
+         } else if (!outputs_list.empty()) {
+             if (!emit_one(outputs_list[0], ret_val)) return false;
++        }
++
++        if (corner_numbers) {
++            // As two halves: a float holds each of them exactly, and what is read at a corner has gone through the interpolation.
++            nir_def *v = nir_load_vertex_id(&b_);
++            nir_def *number = nir_u2f32(&b_, nir_vec2(&b_, nir_iand_imm(&b_, v, 0xFFFF), nir_ushr_imm(&b_, v, 16)));
++            for (unsigned i = 0; i < 2; ++i) {
++                struct _nir_store_output_indices idx{};
++                idx.base = static_cast<int>(next_vout++);
++                idx.range = 1;
++                idx.write_mask = 0x3u;
++                idx.src_type = nir_type_float32;
++                idx.io_semantics.location = VARYING_SLOT_VAR0 + corner_slots_[i];
++                idx.io_semantics.num_slots = 1;
++                meta_.output_name_by_slot[idx.io_semantics.location] = i == 0 ? kFirstCornerTag : kEachCornerTag;
++                meta_.output_compmask_by_slot[idx.io_semantics.location] = 0x3u;
++                _nir_build_store_output(&b_, number, nir_imm_int(&b_, 0), idx);
++                b_.shader->num_outputs = std::max(b_.shader->num_outputs, static_cast<unsigned>(idx.base + 1));
++            }
+         }
+ 
+         if (entry_.stage == AirStage::Vertex && !psize_vals.empty()) {
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -19765,7 +19765,7 @@
+             req.function_name = bundle.internNS(entrySym);
+         }
+         req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS |
+-                    (extraAirFlags & (NM_AIR_FLAG_SAFE_CONSTLEN | NM_AIR_FLAG_BINNING_PASS));
++                    (extraAirFlags & (NM_AIR_FLAG_SAFE_CONSTLEN | NM_AIR_FLAG_BINNING_PASS | NM_AIR_FLAG_CORNER_NUMBERS));
+         const BOOL singleSampleMode = nm_v2_single_sample_enabled(st ? st->_devInfo.chip_id : 0u);
+         if (singleSampleMode) {
+             req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+@@ -36304,8 +36304,8 @@
+ // iceland NMUP7 (0051): on gen8 (A830 / A840) every device answer upstream bd92010 changed keeps its f884d7e
+ // value; other chips keep upstream's. bd92010 answers YES / Tier 2 / more for: argument buffers (Tier 2, 2048
+ // samplers), shader barycentric coordinates, MTLGPUFamilyMetal3 (by default), extended XR10 and YUV formats,
+-// and a 5.5 GiB working set on >9 GiB devices. None is backed on the A840: air-to-nir has no lowering for the
+-// barycentric-coordinate fragment input; the Tier-2 argument-buffer path (NM_AIR_FLAG_TIER2_ARGBUF, tier-2
++// and a 5.5 GiB working set on >9 GiB devices. None was backed on the A840 then: for the barycentric-coordinate
++// fragment input see nm_v2_corner_weights; the Tier-2 argument-buffer path (NM_AIR_FLAG_TIER2_ARGBUF, tier-2
+ // texture / sampler heaps on bindless sets 2 and 3) was opt-in (NATIVE_METAL_TIER2_ARGBUF=1) and has not run on
+ // the A840, and argumentBuffersSupport also picks that compile flag; Metal 3 implies both and mesh shaders
+ // (supportsMeshShaders is NO); the XR10 formats have a size entry but no hardware format
+@@ -36322,6 +36322,15 @@
+     static const BOOL gen8 = []() -> BOOL {
+         const char *e = getenv("NATIVE_METAL_TIER2_ARGBUF");
+         return (e && (e[0] == '0' || e[0] == '1')) ? e[0] == '1' : !nm_v2_boot_word_present("nm-argbuf=0");
++    }();
++    return !nm_v2_device_is_gen8(device) || gen8;
++}
++// [[barycentric_coord]], on the A840 since tools/barytest passed there (432 cases, 6.6 million places). A shader that uses it is compiled whatever the answer here is. A program that
++// asks first hears "no" with the word nm-bary=0, or NATIVE_METAL_BARYCENTRIC=0 for one process.
++static inline BOOL nm_v2_corner_weights(id device) {
++    static const BOOL gen8 = []() -> BOOL {
++        const char *e = getenv("NATIVE_METAL_BARYCENTRIC");
++        return (e && (e[0] == '0' || e[0] == '1')) ? e[0] == '1' : !nm_v2_boot_word_present("nm-bary=0");
+     }();
+     return !nm_v2_device_is_gen8(device) || gen8;
+ }
+@@ -36640,8 +36649,8 @@
+     return nm_v2_argument_tables(self) ? MTLArgumentBuffersTier2 : MTLArgumentBuffersTier1;
+ }
+ - (BOOL)areRasterOrderGroupsSupported { return NO; }
+-- (BOOL)areBarycentricCoordsSupported { return nm_v2_device_is_gen8(self) ? NO : YES; }
+-- (BOOL)supportsShaderBarycentricCoordinates { return nm_v2_device_is_gen8(self) ? NO : YES; }
++- (BOOL)areBarycentricCoordsSupported { return nm_v2_corner_weights(self); }
++- (BOOL)supportsShaderBarycentricCoordinates { return nm_v2_corner_weights(self); }
+ - (BOOL)supportsPullModelInterpolation { return NO; }
+ - (BOOL)supportsDynamicLibraries { return NO; }
+ - (BOOL)supportsRenderDynamicLibraries { return NO; }
+@@ -41755,14 +41764,27 @@
+                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+                 return nil;
+             }
++        }
++    }
++    // The flags that this pipeline's VS was compiled with beyond the function's own: a binning VS is compiled with the same.
++    uint32_t vsFlags = 0u;
++    if (vsHasAirSource && fsFn->_hasAirCompiled && nm_air_needs_corner_numbers(&fsFn->_airCompiled.reflection)) {
++        NMV2Function *numberedVs = nm_v2_clone_function_for_compile(vsFn);
++        vsFlags |= NM_AIR_FLAG_CORNER_NUMBERS;
++        if (!nm_v2_compile_air_function_ex(st, numberedVs, nil, descriptor.vertexLinkedFunctions, NO, NO, nullptr,
++                                           error, 1u, nullptr, vsPreloaded, vsFlags)) {
++            nm_v2_diag_logf("newRenderPipelineState -> nil (vs with its vertices' numbers failed vs=%s err=%s)",
++                            vsFn->_name.UTF8String ?: "",
++                            (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
++            return nil;
+         }
++        vsFn = numberedVs;
+     }
+     // iceland 0014: VS and FS share one const file (Mesa max_const_pipeline = 512 vec4s), but each stage is
+     // compiled alone and ir3 lets UBO push + preamble fill up to 512 vec4s in either. CoreAnimation's
+     // one fragment shader alone reaches 508..512, so nm_air_link_vs_fs() returned -13 for every WindowServer
+     // pipeline. Turnip trims with ir3_trim_constlen() and rebuilds the trimmed stage with key.safe_constlen
+     // (tu_pipeline.cc / tu_shader.cc); do the same here, before the pipeline cache key is hashed.
+-    BOOL vsSafeConstlen = NO;  // W7 G28 3/3: a binning VS of a trimmed VS is compiled with the same key
+     if (vsFn->_hasAirCompiled && (fsFn->_hasAirCompiled || synthesizedEmptyDepthFs)) {
+         NmAirReflection noFsRefl{};
+         noFsRefl.stage = NM_AIR_STAGE_FRAGMENT;
+@@ -41772,15 +41794,15 @@
+         const uint32_t trim = nm_air_link_trim_constlen(&vsFn->_airCompiled.reflection, fsTrimRefl);
+         if ((trim & NM_AIR_TRIM_VS) != 0u && vsHasAirSource) {
+             NMV2Function *safeVs = nm_v2_clone_function_for_compile(vsFn);
++            vsFlags |= NM_AIR_FLAG_SAFE_CONSTLEN;
+             if (!nm_v2_compile_air_function_ex(st, safeVs, nil, descriptor.vertexLinkedFunctions, NO, NO, nullptr,
+-                                               error, 1u, nullptr, vsPreloaded, NM_AIR_FLAG_SAFE_CONSTLEN)) {
++                                               error, 1u, nullptr, vsPreloaded, vsFlags)) {
+                 nm_v2_diag_logf("newRenderPipelineState -> nil (vs safe-constlen compile failed vs=%s err=%s)",
+                                 vsFn->_name.UTF8String ?: "",
+                                 (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
+                 return nil;
+             }
+             vsFn = safeVs;
+-            vsSafeConstlen = YES;
+         }
+         if ((trim & NM_AIR_TRIM_FS) != 0u && !synthesizedEmptyDepthFs && fnHasAirSource(fsFn)) {
+             NMV2Function *safeFs = nm_v2_clone_function_for_compile(fsFn);
+@@ -42227,7 +42249,7 @@
+             vsBytes > 0u) {
+             NMV2Function *bv = nm_v2_clone_function_for_compile(vsFn);
+             NSError *bErr = nil;
+-            const uint32_t bFlags = NM_AIR_FLAG_BINNING_PASS | (vsSafeConstlen ? NM_AIR_FLAG_SAFE_CONSTLEN : 0u);
++            const uint32_t bFlags = NM_AIR_FLAG_BINNING_PASS | vsFlags;
+             if (bv && nm_v2_compile_air_function_ex(st, bv, nil, descriptor.vertexLinkedFunctions, NO, NO, nullptr,
+                                                     &bErr, 1u, nullptr, vsPreloaded, bFlags) &&
+                 bv->_hasAirCompiled && bv->_ir3Bytecode.length > 0u) {
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -448,8 +448,8 @@
+         }
+     }
+     // iceland NMUP7 (0051): upstream bd92010 (NativeMetal pull request 69) answers argument buffers Tier 2 and
+-    // shader barycentric coordinates YES; gen8 (the A840 mock) has no barycentric coordinates, and argument
+-    // buffers unless somebody took them back.
++    // shader barycentric coordinates YES; gen8 (the A840 mock) has both unless
++    // somebody took them back.
+     const bool gen8 = nmv2_mock_is_a840();
+     const char *argbufEnv = getenv("NATIVE_METAL_TIER2_ARGBUF");
+     const bool tables = !gen8 || !(argbufEnv && argbufEnv[0] == '0');
+@@ -458,8 +458,10 @@
+         "areBarycentricCoordsSupported", "supportsShaderBarycentricCoordinates",
+     };
+     for (const char *name : chipAnswered) {
+-        if (getBool(name) != (gen8 ? NO : YES)) {
+-            fprintf(stderr, "FAIL: -%s reports %s\n", name, gen8 ? "YES" : "NO");
++        const char *asked = getenv("NATIVE_METAL_BARYCENTRIC");
++        const bool corners = !gen8 || !(asked && asked[0] == '0');
++        if (getBool(name) != (corners ? YES : NO)) {
++            fprintf(stderr, "FAIL: -%s reports %s\n", name, corners ? "NO" : "YES");
+             ++failures;
+         }
+     }
+--- /dev/null
++++ b/patches/0019-ir3-read-an-input-at-a-corner.patch
+@@ -0,0 +1,46 @@
++From: Simon Pham <8846657+simonpham@users.noreply.github.com>
++Subject: [PATCH] ir3: read an input at a corner of the triangle
++
++load_input_vertex of a fragment shader was an unhandled intrinsic. bary.f takes
++its weights from registers, so the value at a corner is the interpolation with
++that corner's weights. The corners are in the rasterizer's order, which starts
++at any of the three vertices and keeps their direction.
++
++After yzddmr6 (onepluspad-2pro-macos, 52275b2).
++
++SPDX-License-Identifier: MIT
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++--- a/src/freedreno/ir3/ir3_compiler_nir.c
+++++ b/src/freedreno/ir3/ir3_compiler_nir.c
++@@ -3090,6 +3090,7 @@
++       emit_intrinsic_barycentric(ctx, intr, dst);
++       break;
++    case nir_intrinsic_load_interpolated_input:
+++   case nir_intrinsic_load_input_vertex:
++    case nir_intrinsic_load_input:
++       setup_input(ctx, intr);
++       break;
++@@ -5290,6 +5291,22 @@
++       coord =
++          ir3_create_collect(&ctx->build, ir3_get_src(ctx, &intr->src[0]), 2);
++ 
+++   /* bary.f takes its weights from registers, so the value at a corner is the
+++    * interpolation with that corner's weights: (0,0), (1,0) or (0,1). These
+++    * are the corners in the rasterizer's order, which starts at any of the
+++    * three.
+++    */
+++   if (intr->intrinsic == nir_intrinsic_load_input_vertex) {
+++      compile_assert(ctx, ctx->so->type == MESA_SHADER_FRAGMENT &&
+++                             nir_src_is_const(intr->src[0]));
+++      unsigned corner = nir_src_as_uint(intr->src[0]);
+++      struct ir3_instruction *ij[] = {
+++         create_immed(&ctx->build, fui(corner == 1 ? 1.0f : 0.0f)),
+++         create_immed(&ctx->build, fui(corner == 2 ? 1.0f : 0.0f)),
+++      };
+++      coord = ir3_create_collect(&ctx->build, ij, 2);
+++   }
+++
++    compile_assert(ctx, nir_src_is_const(intr->src[coord ? 1 : 0]));
++ 
++    unsigned frac = nir_intrinsic_component(intr);

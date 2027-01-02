@@ -7,7 +7,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 sanitize=${SANITIZE-address,undefined}
 clang++ -std=c++20 -O1 -g ${sanitize:+-fsanitize=$sanitize -fno-sanitize-recover=all} -Wall -Wextra -Wno-unused-function -Wno-missing-field-initializers \
-    -I "$here/../../BaldurBacklight" -o "$work/dp" "$here/dp_model.cpp"
+    -I "$here/../../BaldurBacklight" -I "$here/../../BaldurQcom" -o "$work/dp" "$here/dp_model.cpp"
 "$work/dp" "$@"
 clang++ -std=c++20 -O2 ${sanitize:+-fsanitize=$sanitize -fno-sanitize-recover=all} -Wall -Wextra -o "$work/fit" "$here/fit.cpp"
 "$work/fit" "$@"

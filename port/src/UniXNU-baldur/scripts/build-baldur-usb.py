@@ -19,6 +19,7 @@ from baldur_archive_util import (  # noqa: E402
     defer_constructor,
     load_compile_record,
     load_helper,
+    macos_build,
     pack_archive_and_invalidate,
     resolve_context,
 )
@@ -160,12 +161,12 @@ def driver_rules(data: bytes) -> str:
     return f"#pragma once\n#define BALDUR_USB_HID_RULES {len(rules)}u\nstatic const char baldur_usb_hid_rules_xml[] =\n{quoted};\n"
 
 
-def generate(framework: Path, device: Path, lock: dict, output: Path) -> None:
-    stamp = hashlib.sha256(lock["ipsw"]["kernelcache_sha256"].encode() + Path(__file__).read_bytes()).hexdigest()
+def generate(framework: Path, device: Path, macos: dict, output: Path) -> None:
+    stamp = hashlib.sha256(macos["kernelcache_sha256"].encode() + Path(__file__).read_bytes()).hexdigest()
     marker, headers = output / "generated.stamp", (output / "BaldurUsbAbi.h", output / "BaldurUsbHidRules.h")
     if marker.is_file() and marker.read_text() == stamp and all(header.is_file() for header in headers):
         return
-    data = find_kernelcache(framework, device, lock).read_bytes()
+    data = find_kernelcache(framework, device, macos).read_bytes()
     sys.path.insert(0, str(framework / "kits/XnuPrelink"))
     import kc_image
 
@@ -176,11 +177,12 @@ def generate(framework: Path, device: Path, lock: dict, output: Path) -> None:
 
 
 def main() -> None:
-    device, tree, framework, lock = resolve_context()
+    device, tree, framework = resolve_context()
+    macos = macos_build()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
     source, output = device / "package/BaldurUsb", tree / "build/baldur-usb"
     output.mkdir(parents=True, exist_ok=True)
-    generate(framework, device, lock, output)
+    generate(framework, device, macos, output)
 
     record = load_compile_record(tree, "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
     includes = [output, source, device / "package/BaldurQcom", tree / ".cache/xnu-work/osfmk", tree / ".cache/xnu-work/libkern"]

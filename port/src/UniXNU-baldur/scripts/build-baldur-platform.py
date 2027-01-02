@@ -35,6 +35,7 @@ SOURCES = (
     ("BaldurBell.cpp", False),
     ("BaldurStartCounter.cpp", False),
     ("BaldurPowerLab.cpp", False),
+    ("BaldurSecureLog.cpp", False),
     ("BaldurScreen.cpp", False),
     ("BaldurLid.cpp", False),
     ("BaldurSysCfg.cpp", True),
@@ -81,7 +82,7 @@ def compile_objects(device: Path, tree: Path, framework: Path, output: Path) -> 
 
 
 def main() -> None:
-    device, tree, framework, _ = resolve_context()
+    device, tree, framework = resolve_context()
     output = tree / "build/baldur-platform"
     objects = compile_objects(device, tree, framework, output)
     coalesce_weak_for_fixup_chains(tree, output, objects, "baldur-platform")

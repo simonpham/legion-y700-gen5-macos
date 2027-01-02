@@ -5,10 +5,12 @@ An image build links after about five minutes and only then says "undefined symb
 must be in one of the parts or in KERNEL, a kernel with its symbols that was built before (logs/symbols/kernel-buildNN). Without libraries it takes those of
 the kernel tree. Names that a part defines itself in several places are the linker's business, not this one's."""
 import pathlib, subprocess, sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import macos_build
 NOT_OURS = {'libNativeAES.a', 'libSoftwareAES.a'}      # their base class is Apple's; UniXNU's build-software-aes-bindings.py names it to the linker
 LINKER = {'___dso_handle'}         # the linker makes it
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-TREE = ROOT / 'src/UniXNU/out/baldur/macos-27.3-26C5035r/baldur_macos/tree/build'
+TREE = ROOT / macos_build.OUT / 'tree/build'
 
 def names(path, *flags):
     text = subprocess.run(['nm', *flags, str(path)], capture_output=True, text=True).stdout

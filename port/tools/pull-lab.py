@@ -5,7 +5,9 @@ import os, struct, subprocess, sys, zlib
 from pathlib import Path
 
 LAB = Path(__file__).resolve().parents[1]
-BASE, BLOCK, HEAD = 53385101312, 4096, 4 * 4096   # the 256 MiB below the log window of the pinned file
+sys.path.insert(0, str(LAB / 'tools'))
+PLACES = __import__('places').here()
+BASE, BLOCK, HEAD = PLACES['export'], 4096, 4 * 4096   # the 256 MiB below the log window of the pinned file
 SHOTS, REPORTS = 40, 160
 
 def region(offset, size, dump):
@@ -13,7 +15,7 @@ def region(offset, size, dump):
         return dump[offset:offset + size]
     p = '/data/local/tmp'
     size = -(-size // BLOCK) * BLOCK
-    data = subprocess.run(['adb', 'exec-out', f"su -c '{p}/pinfile readat {p}/macos-root.img /dev/block/by-name/userdata {BASE + offset} {size} 2>/dev/null'"],
+    data = subprocess.run(['adb', 'exec-out', f"su -c '{p}/pinfile readat {PLACES['file']} /dev/block/by-name/userdata {BASE + offset} {size} 2>/dev/null'"],
                           stdin=subprocess.DEVNULL, capture_output=True, check=True).stdout
     if len(data) != size:
         sys.exit(f'short read at {offset}: {len(data)} of {size} bytes: {data[:200]!r}')

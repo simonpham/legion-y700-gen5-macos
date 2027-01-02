@@ -19,6 +19,7 @@
 // baldur-cpu-chase=1 (sysctl debug.baldur_cpu_chase): higher clocks for as long as they make more pictures (PictureChase.h), unless the heat holds the clocks
 // down; 2 to 6: its steps 1 to 5 for as long as pictures come, for measuring, below the heat's limit as everything is, but they do not stand back.
 // debug.baldur_cpu_pictures says what it does.
+// baldur-cpu-background=1 (sysctl debug.baldur_cpu_background): work nobody waits for (Spotlight's index, backups, photo analysis) does not raise the clocks.
 // baldur-cpu-night=1 (sysctl debug.baldur_cpu_night): the two big cores rest while no display is lit (LoadPolicy.h, BigCores).
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -51,6 +52,7 @@ extern "C" unsigned native_legacy_refresh_hz(void) __attribute__((weak_import));
 extern "C" void baldur_memory_look(const uint32_t mhz[2], const uint32_t busy[2], bool lit, bool touched, bool moving, bool saving, bool boost, uint8_t floors,
                                    uint8_t chase);
 extern "C" volatile uint32_t iceland_pm_lpm;           // macOS's Low Power Mode (BaldurPlatform; else the GPU driver's stand-in, 0)
+extern "C" void baldur_background_times(uint64_t *times, unsigned int count, uint64_t *now) __attribute__((weak_import));     // kernel patch 0156
 extern "C" processor_t cpu_to_processor(int cpu);
 extern "C" bool baldur_dp_live(void);                    // package/BaldurDp: a picture on a monitor
 extern "C" processor_t thread_bind(processor_t processor);
@@ -190,6 +192,8 @@ struct sysctl_oid gChaseOid, gPicturesOid;
 struct { volatile uint32_t step, rate, tries, helped, left, back, work; } gChased;    // for debug.baldur_cpu_pictures: the worker's last word
 volatile uint32_t gNight;                               // baldur-cpu-night, debug.baldur_cpu_night: the big cores rest while it is dark
 struct sysctl_oid gNightOid;
+volatile uint32_t gBackground;                          // baldur-cpu-background, debug.baldur_cpu_background
+struct sysctl_oid gBackgroundOid, gBackgroundMsOid;
 
 int turn(struct sysctl_oid *oid, struct sysctl_req *request, volatile uint32_t &what, uint32_t highest)
 {
@@ -222,6 +226,21 @@ int picturesSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
 }
 int nightSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request) { return turn(oid, request, gNight, 1); }
 struct sysctl_oid gLoadOid;
+int backgroundSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *request) { return turn(oid, request, gBackground, 1); }
+int backgroundMsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *request)
+{
+    uint64_t times[8] = {}, now = 0;
+    if (!baldur_background_times) return ENOTSUP;
+    baldur_background_times(times, 8, &now);
+    char text[160];
+    int n = 0;
+    for (uint64_t &t : times) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(t, &ns);
+        if (n < int(sizeof text)) n += snprintf(text + n, sizeof text - size_t(n), "%s%llu", n ? " " : "", ns / 1000000);
+    }
+    return SYSCTL_OUT(request, text, size_t(n < int(sizeof text) ? n : int(sizeof text) - 1) + 1);
+}
 
 baldur_load::BigCores gBig;                              // the worker's own, as the next one
 bool gBigRest;                                           // the scheduler has been told to leave them alone
@@ -245,8 +264,9 @@ struct Load {
     unsigned long long movingUntil;                      // a first picture after a pause counts as moving until then
     bool known, moving, governed, fresh;                 // fresh: a finger within the last second
     uint32_t most[2], crowd;                             // per mille of the busiest core of each cluster in that look; of the six small ones on average
+    uint64_t patient[8], patientAt;                      // background work of each core and when it was read, in mach_absolute_time's units
     // since the last report: weighted with the time of each look; temperatures and powers: how many there are, and their sums
-    uint64_t span, levels[2], busy[2], top, powers, begun, warm[2], night;     // night: the big cores rested
+    uint64_t span, levels[2], busy[2], unhurried[2], top, powers, begun, warm[2], night;     // night: the big cores rested
     uint32_t moves, lines, boosted;                      // boosted: looks in which the boost set the floor
     uint32_t looks, fingers, pictured;                   // looks since the last report, and those with a finger / with pictures coming
     int64_t milliwatts;
@@ -260,16 +280,24 @@ struct Load {
         const uint64_t passed = t - at;
         const bool usable = known && passed > kSecond / 1000 && passed < kSecond;
         most[0] = most[1] = 0;
-        uint32_t small = 0, all = 0;
+        uint32_t small = 0, all = 0, waited[2] = {}, background[2] = {};
+        uint64_t patientNow[8] = {}, patientTime = 0;
         fresh = t - touched < kSecond;
         if (known && !usable && passed < kSecond) return false;
+        if (baldur_background_times) baldur_background_times(patientNow, 8, &patientTime);
+        const bool slow = __atomic_load_n(&gBackground, __ATOMIC_RELAXED) != 0;
         for (unsigned n = 0; n < 8; ++n) {
-            const uint32_t b = baldur_load::busyOf(idle[n], idleNow[n], passed);
+            const uint32_t b = baldur_load::busyOf(idle[n], idleNow[n], passed), q = baldur_load::shareOf(patient[n], patientNow[n], patientTime - patientAt);
+            const uint32_t w = baldur_load::waitedOf(b, q);
             if (b > most[n >= 6]) most[n >= 6] = b;
-            if (n < 6) small += b;
+            if (w > waited[n >= 6]) waited[n >= 6] = w;
+            if (q > background[n >= 6]) background[n >= 6] = q;
+            if (n < 6) small += slow ? w : b;                // the big cores do not come back in the dark for work that nobody waits for
             all += b;
             idle[n] = idleNow[n];
+            patient[n] = patientNow[n];
         }
+        patientAt = patientTime;
         crowd = small / 6;
         at = t;
         known = true;
@@ -307,8 +335,9 @@ struct Load {
         for (unsigned d = 0; d < 2; ++d) {
             levels[d] += passed * now[d];
             busy[d] += passed * most[d];
+            unhurried[d] += passed * background[d];
             want[d] = governor[d].next(baldur_load::kShape[d], now[d], {top_[d], allow[d], most[d], lit, fresh, moving, boost, floors,
-                                                                                    baldur_load::kChase[step].percent});
+                                                                                    baldur_load::kChase[step].percent, slow ? waited[d] : ~0u});
         }
         if (now[1] >= allow[1]) top += passed;
         return true;
@@ -331,17 +360,18 @@ struct Load {
     {
         if (!span) return;
         const uint32_t l0 = uint32_t(levels[0] * 10 / span), l1 = uint32_t(levels[1] * 10 / span);
-        IOLog("BALDUR Load: %llu s %s, idle level %u: levels %u.%u/%u and %u.%u/%u on average, cluster 1 at its limit %llu%% of the time, busiest core %llu and %llu per mille, "
+        IOLog("BALDUR Load: %llu s %s, idle level %u: levels %u.%u/%u and %u.%u/%u on average, cluster 1 at its limit %llu%% of the time, busiest core %llu and %llu per mille, background work %llu and %llu%s, "
               "now %d.%d and %d.%d C, on average %llu and %llu, the tablet takes %lld mW, %u changes, boost %u in %u looks, floors %u, a finger in %u%% of the looks, pictures in %u%%, big cores resting %llu%% of the time\n",
               span / 19200000, governed ? "by the work" : "at the limit",
               baldur_idle_level ? baldur_idle_level() : 0, l0 / 10, l0 % 10, top_[0], l1 / 10, l1 % 10, top_[1], top * 100 / span, busy[0] / span, busy[1] / span,
+              unhurried[0] / span, unhurried[1] / span, __atomic_load_n(&gBackground, __ATOMIC_RELAXED) ? " (slow)" : "",
               temperature[0] / 10, temperature[0] % 10, temperature[1] / 10, temperature[1] % 10, warm[0] / (begun ? begun : 1) / 10,
               warm[1] / (begun ? begun : 1) / 10, powers ? milliwatts / int64_t(powers) : 0, moves, __atomic_load_n(&gBoost, __ATOMIC_RELAXED), boosted,
               __atomic_load_n(&gFloors, __ATOMIC_RELAXED), looks ? fingers * 100 / looks : 0, looks ? pictured * 100 / looks : 0, night * 100 / span);
         ++lines;
         boosted = 0;
         looks = fingers = pictured = 0;
-        span = levels[0] = levels[1] = busy[0] = busy[1] = top = powers = warm[0] = warm[1] = begun = night = 0;
+        span = levels[0] = levels[1] = busy[0] = busy[1] = unhurried[0] = unhurried[1] = top = powers = warm[0] = warm[1] = begun = night = 0;
         milliwatts = 0;
         moves = 0;
     }
@@ -555,6 +585,11 @@ void baldur_cpufreq_start(void)
     (void)PE_parse_boot_argn("baldur-cpu-night", &night, sizeof(night));
     gNight = night ? 1 : 0;
     baldur_switch::publish(gNightOid, "baldur_cpu_night", nightSysctl, "BaldurCpuFreq: 1 the two big cores rest while no display is lit", baldur_switch::Who::Screen);
+    uint32_t background = 0;
+    (void)PE_parse_boot_argn("baldur-cpu-background", &background, sizeof(background));
+    gBackground = background ? 1 : 0;
+    baldur_switch::publish(gBackgroundOid, "baldur_cpu_background", backgroundSysctl, "BaldurCpuFreq: 1 work nobody waits for does not raise the clocks", baldur_switch::Who::Screen);
+    baldur_switch::publishText(gBackgroundMsOid, "baldur_cpu_background_ms", backgroundMsSysctl, "BaldurCpuFreq: milliseconds of background work on each core since the start");
     gLoad = load > 2 ? 2 : load;
     if (gLoadAb && gLoadAb < 10) gLoadAb = 10;
     baldur_switch::publish(gLoadOid, "baldur_cpu_load", loadSysctl, "BaldurCpuFreq: 0 the highest clock the temperature allows, 1 the same and count, 2 as much as the work needs",

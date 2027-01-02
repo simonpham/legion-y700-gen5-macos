@@ -62,7 +62,7 @@ def compile_objects(device: Path, tree: Path, framework: Path, output: Path) -> 
 
 
 def main() -> None:
-    device, tree, framework, _ = resolve_context()
+    device, tree, framework = resolve_context()
     output = tree / "build/baldur-clock"
     output.mkdir(parents=True, exist_ok=True)
     note = write_input(output)

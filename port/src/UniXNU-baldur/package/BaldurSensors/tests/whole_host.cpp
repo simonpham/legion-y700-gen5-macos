@@ -66,6 +66,8 @@ extern "C" bool baldur_screen_lit(void) {return lit;}
 static const bool portrait = getenv("PORTRAIT") != nullptr;        // PanelHold.cpp takes four directions instead of PanelTurn.cpp two
 extern "C" void baldur_panel_turn_request(uint32_t turn, bool fromSensor) {CHECK(fromSensor && !portrait); turnedTo = turn; ++turnCalls;}
 extern "C" bool baldur_panel_portrait(void) {return portrait;}
+static std::atomic<bool> follows{true};                             // no: the owner has locked the direction
+extern "C" bool baldur_panel_follows(void) {return follows;}
 extern "C" void baldur_panel_held(uint32_t held) {CHECK(portrait); turnedTo = held ? held : 360; ++turnCalls;}
 extern "C" void boot_log_flush_now(void) {}
 static std::atomic<bool> coverWanted{false};                        // BaldurScreen.cpp is tested by BaldurPlatform/tests/screen.cpp
@@ -511,6 +513,7 @@ int main(int argc, char **argv)
     coverWanted = cover;
     smmuRegisters[8] = 122;
     smmuRegisters[9] = 81 | 6u << 28;
+    smmuRegisters[10] = 0x5251;                                     // 48 bits: the addresses in this test are the host's own, not the tablet's 36
 
     baldur_sensors_start();
     baldur_sensors_service(2);                                      // before the link: nothing happens
@@ -608,6 +611,17 @@ int main(int argc, char **argv)
     const unsigned starts = dspStarts;
     CHECK(baldur_sensors_rest(false, 0) && soon(3000, [starts] {return dspStarts == starts + 1;}));
     CHECK(!cover || soon(3000, [] {return coverStarts == 3;}));
+    // The direction is locked: only the accelerometer stops. Unlocked, the direction is said again although the tablet lies as it did.
+    CHECK(soon(3000, [] {return turnedTo == 90u;}));
+    const unsigned stops = dspStops, turns = turnCalls, lights = lightStops;
+    follows = false;
+    CHECK(soon(3000, [stops] {return dspStops == stops + 1;}));
+    usleep(200000);
+    const unsigned locked = dspSamples;
+    usleep(1000000);
+    CHECK(dspSamples == locked && turnCalls == turns && lightStops == lights && lightOn == light);
+    follows = true;
+    CHECK(soon(3000, [starts] {return dspStarts == starts + 2;}) && soon(3000, [turns] {return turnCalls == turns + 1;}) && turnedTo == 90u);
     dspState = 3;                                                   // the DSP crashes
     CHECK(soon(3000, [] {return logged("no more sensors in this boot") && logged("files: ended, the DSP crashed");}));
     CHECK(baldur_sensors_pace(250) == 250 && !ours.broken && !dsp.releases);

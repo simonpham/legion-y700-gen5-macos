@@ -30,6 +30,7 @@ A hub, keyboards and a network adapter are recognised at the side connector; not
 | `baldur-usb=3` | host, and USB 3 on the bottom connector |
 | `baldur-usb-port=N` | USB 2 lines to 0: bottom, 1: side, 2: both in turn until a device answers. Default 1 at level 2, 0 at level 3 |
 | `baldur-usb-rails=0` | no supply votes |
+| `baldur-usb-rails=2` | the supplies that only the PHYs and the repeater live on (`L4F`, `L5B`) go off while the port rests: in a sleep, and in the dark with `baldur-usb-rest=1`. 15 mW in a sleep (183 to 168 at the cable, 1 January 2027). Default 1: they stay on |
 | `baldur-usb-role=1`, `=2` | 1: the port is a device of the computer at the cable instead of a host; 2: it finds out by itself which it should be (below); live `debug.baldur_usb_role`; default 0 |
 | `baldur-usb-rest=1` | the host goes off after a dark minute with nothing plugged in (`baldur-idle.md`); live `debug.baldur_usb_rest`; default 0 |
 

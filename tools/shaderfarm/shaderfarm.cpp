@@ -4,7 +4,7 @@
 // FARM_CONSTANTS="124=4 119=300000b": these constants by their number, in hex, as tools/callspy shows them.
 // FARM_ONLY=NAME: only the functions with NAME in their name. FARM_STAGE=v|f|c|o: only vertex, fragment, compute or other functions.
 // FARM_PART=2/6: the second of six parts of every library, to use several processors for a large one.
-// FARM_BINNING=1: the version of a vertex shader that only places the triangles (boot word nm-binvs-strip=1). FARM_SHOW=1: their machine code, too; FARM_NIR=1: Mesa's own code before its last steps.
+// FARM_BINNING=1: the version of a vertex shader that only places the triangles (boot word nm-binvs-strip=1). FARM_CORNERS=1: the one that hands on its vertices' numbers (joined.cpp). FARM_SHOW=1: their machine code, too; FARM_NIR=1: Mesa's own code before its last steps.
 // FARM_STATS=1: a line "STAT library function kind instructions bytes-of-memory-for-registers full-registers half-registers sum" for each, to compare two compilers (stats.py).
 // Ends with the time each kind took (one thread; compare two compilers on the same files).
 #include "air_to_nir/air_to_nir_cabi.h"
@@ -99,7 +99,19 @@ int main(int count, char **words)
                     // as the driver asks (compileFunction in NativeAdrenoMetalV2.mm): half numbers stay small, textures are bindless, argument buffers of tier 2
                     req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_TIER2_ARGBUF | (fs[i].stage == NM_AIR_STAGE_FRAGMENT ? NM_AIR_FLAG_FS_DESC_SET_1 : 0u);
                     if (kind == 'v' && getenv("FARM_BINNING")) req.flags |= NM_AIR_FLAG_BINNING_PASS;
+                    if (kind == 'v' && getenv("FARM_CORNERS")) req.flags |= NM_AIR_FLAG_CORNER_NUMBERS;
                     req.metallib_index = index;
+                    // a kernel's [[stage_in]]: each attribute four numbers of its kind, one after the other in buffer 30, an element for each thread in x
+                    std::vector<NmAirStageInput> inputs;
+                    NmAirInspectedReflection r = {};
+                    if (kind == 'c' && nm_air_metallib_inspect_reflection(lib.data(), lib.size(), fs[i].name, values.data(), uint32_t(values.size()), &r) == NM_AIR_OK)
+                        for (uint32_t k = 0; k < r.stage_input_count; ++k) {
+                            const uint32_t t = r.stage_inputs[k].data_type;      // MTLDataType: whole numbers from 29 on, each size first with its sign
+                            inputs.push_back({r.stage_inputs[k].index, 30, 16 * k, 16 * r.stage_input_count,
+                                              t < 29 ? NM_AIR_STAGE_INPUT_FLOAT : (t - 29) / 4 % 2 ? NM_AIR_STAGE_INPUT_UINT : NM_AIR_STAGE_INPUT_SINT, t < 29 ? 32u : 16u, 4, NM_AIR_STAGE_INPUT_X, 1, 0, 0});
+                        }
+                    nm_air_free_inspected_reflection(&r);
+                    req.stage_inputs = inputs.data(); req.stage_input_count = uint32_t(inputs.size());
                     if (show) req.flags |= NM_AIR_FLAG_CAPTURE_DISASM;
                     if (getenv("FARM_NIR")) req.flags |= NM_AIR_FLAG_CAPTURE_NIR;
                     NmAirCompiledShader out = {};

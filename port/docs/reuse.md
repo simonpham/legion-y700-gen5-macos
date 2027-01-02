@@ -29,6 +29,8 @@ All paths in the tables start at `src/UniXNU-baldur/package/`, unless they begin
   (`baldur-boot-args` in `board.toml`), because Apple's own is short.
 - C files need `-mkernel` on arm64e. Without it the first call from C++ panics; `tools/check-pac.py` finds such objects.
 - A kernel thread's stack has 16 KiB for the whole chain of calls. `tools/check-stack.py KERNEL` names every function of ours that takes more than 3000 bytes for itself.
+- The kernel is Apple's development kind: 17016 self-checks that a release kernel does not have. `validation_disables=0x800` on the kernel's
+  line turns each into an instruction that does nothing, at the start; `tools/check-static-keys.py KERNEL [VALUE]` tells which are off.
 
 **Levels.** Almost every driver has one main argument: `0` or absent does nothing at all, `1` looks at the hardware and changes nothing or next to
 nothing, `2` works. Exceptions stand in the table. Start at 1.
@@ -45,20 +47,20 @@ State on this tablet: **works**; **partly** (see README); **unproven** (runs, bu
 | `BaldurTouch` | Novatek NT36536 on GENI SPI with GPI DMA: firmware download, ten fingers, pen | `BaldurGopDisplay` (direction of the picture) | `baldur-touch`, `baldur-pen`, `baldur-touch-latch`; not in the start table | works; pen not tried by us | BSD-2-Clause-Patent; parts Apache-2.0 (`LICENSE.PianoTouch`) |
 | `BaldurWifi` | WCN7860 on PCIe with Linux's ath12k core; also the power sequence that Bluetooth uses | sources of Ath12kWifi (`tools/setup-sources.sh`), kernel patch 0114 | `baldur-wifi`: 1 look, 3 link, 4 firmware and a scan, **2 everything**; `baldur-awdl=1` AirDrop's interface | works, AirDrop too | mixed: BSD-2-Clause-Patent, ath12k BSD-3-Clause-Clear, mac80211, cfg80211, MHI and QRTR GPL-2.0. **A kernel with it is for private use** |
 | `BaldurBluetooth` | WCN7860 over a GENI UART (HCI H4); answers the vendor commands Apple's own bluetoothd sends to a Broadcom chip | `BaldurWifi` (power) | `baldur-bt` (3 goes on after a refused rail), `vmm-hide=bluetoothd,BlueTool` | works | BSD-2-Clause-Patent |
-| `BaldurAudio` | Audio DSP (loader through TrustZone, GLINK, GPR, AudioReach), two Awinic AW88461 on I2C, I2S; microphones on WCD9395 over SoundWire; sound to a monitor (not run yet) | none; the monitor: `BaldurDp` | `baldur-audio` (3: amplifiers held in reset), `baldur-adsp` stops early, `baldur-mic`, `baldur-dp-audio` | speakers work; microphones partly | BSD-2-Clause-Patent |
+| `BaldurAudio` | Audio DSP (loader through TrustZone, GLINK, GPR, AudioReach), two Awinic AW88461 on I2C, I2S; microphones on WCD9395 over SoundWire; sound to a monitor (not run yet) | none; the monitor: `BaldurDp` | `baldur-audio` (3: amplifiers held in reset), `baldur-adsp` stops early, `baldur-mic`, `baldur-dp-audio` | speakers work; microphones record, nobody has judged the sound | BSD-2-Clause-Patent |
 | `BaldurSensors` | Accelerometer, light sensor and the cover's magnet sensor behind the DSP's sensor domain (FastRPC file service, QRTR, SSC) | `BaldurAudio` (starts the DSP and owns its link), `BaldurGopDisplay` | `baldur-sensors`, `baldur-light` (3: own loop) | works | BSD-2-Clause-Patent |
 | `BaldurHaptics` | Two Awinic AW86937 on I2C | called by the on-screen keyboard | `baldur-haptics`, `baldur-haptics-test=1` | works | BSD-2-Clause-Patent |
 | `BaldurTorch` | Flash LED block of the PMH0101 over the SPMI arbiter version 8 | none; switched from `BaldurDesktop`'s menu | `baldur-torch`: 1 looks only, 2 switch | **unproven: not run yet** | BSD-2-Clause-Patent |
 | `BaldurBacklight` | Awinic AW99706 on two bit-banged pins; Apple's backlight service | none; tells `BaldurGopDisplay` and `BaldurPlatform` | `baldur-backlight` | works | BSD-2-Clause-Patent |
 | `BaldurClock` | PMK8850's counter over the SPMI arbiter version 8; Android's offset from the `persist` partition (ext4) | none | `baldur-clock` | works | BSD-2-Clause-Patent |
 | `BaldurPlatform` | Battery through the SOCCP (GLINK, battery manager), power and volume keys, restart by PSCI, SysCfg, thermal levels, charge limit, software ACM (`acm/`) | `BaldurTouch` (HID device) | `baldur-battery`, `-buttons`, `-poweroff`, `-syscfg`, `-thermal`, `-charge` | works; charge limit partly, ACM not tried | BSD-2-Clause-Patent |
-| `BaldurPower` | Processor clocks by SCMI, following the work (`BaldurPower/LoadPolicy.h`), temperature sensors; requests for the memory's clock (`BaldurMemory.cpp`) | none | `baldur-cpu` (percent), `baldur-cpu-load`: 0 always the highest, 1 count, 2 on; `baldur-mem` | works; memory clock not run yet | BSD-2-Clause-Patent |
-| `BaldurUsb` | DWC3 as host with Apple's own AppleUSBXHCI, M31 eUSB2 PHY, QMP USB 3 PHY | none | `baldur-usb`: 2 side connector (USB 2), 3 bottom connector (USB 3) | partly: hub, keyboards, network adapter recognised; 3 not tried | BSD-2-Clause-Patent |
-| `BaldurDp` | DisplayPort controller, combo PHY, FSA4480 switch, plug messages from the SOCCP; a second display for macOS | `BaldurPlatform` with `baldur-battery=2`, `BaldurGopDisplay` | `baldur-dp` | in work: macOS on a 4K monitor, seen on its left half; changed since, not tried again | BSD-2-Clause-Patent |
-| `BaldurVideo` | Iris video decoder VPU 4.0 through VideoToolbox: H.264, HEVC. VP9 and AV1 are in the code with test clips, not run here yet; encoder switched off | none | `baldur-video`, `baldur-video-step` | works | BSD-2-Clause-Patent, TrustZone client MIT, `VideoGeometry.h` **GPL-2.0-only** |
-| `BaldurCamera` | Sensor, CSIPHY, CSID, TFE, raw frames to memory; no image processor. Camera extension for macOS makes the picture on the CPU | shares power requests with `BaldurVideo` | `baldur-camera` | partly: whole frames, listed by macOS, no app has shown a picture | BSD-2-Clause-Patent; sensor tables GPL-2.0, taken from tb323fu-linux while building |
+| `BaldurPower` | Processor clocks by SCMI, following the work (`BaldurPower/LoadPolicy.h`), temperature sensors; requests for the memory's clock (`BaldurMemory.cpp`) | none | `baldur-cpu` (percent), `baldur-cpu-load`: 0 always the highest, 1 count, 2 on; `baldur-mem` | works, the memory's clock too | BSD-2-Clause-Patent |
+| `BaldurUsb` | DWC3 as host with Apple's own AppleUSBXHCI, M31 eUSB2 PHY, QMP USB 3 PHY | none | `baldur-usb`: 2 side connector (USB 2), 3 bottom connector (USB 3) | works with the USB 2 lines: hub, keyboards, network adapter; `baldur-usb-port=2` serves both connectors, `baldur-usb-role=2` makes the tablet a network device for a computer at the cable; 3 not tried | BSD-2-Clause-Patent |
+| `BaldurDp` | DisplayPort controller, combo PHY, FSA4480 switch, plug messages from the SOCCP; a second display for macOS | `BaldurPlatform` with `baldur-battery=2`, `BaldurGopDisplay` | `baldur-dp` | works: a 4K monitor at 60 Hz, also with the tablet dark; sound and more than 60 Hz not | BSD-2-Clause-Patent |
+| `BaldurVideo` | Iris video chip VPU 4.0 through VideoToolbox: reads H.264, HEVC, VP9 and AV1, writes H.264 and HEVC | none | `baldur-video`, `baldur-video-step`, `baldur-video-enc=1` | works | BSD-2-Clause-Patent, TrustZone client MIT, `VideoGeometry.h` **GPL-2.0-only** |
+| `BaldurCamera` | Sensor, CSIPHY, CSID, TFE, raw frames to memory; no image processor. Camera extension for macOS makes the picture on the CPU | shares power requests with `BaldurVideo` | `baldur-camera` | works: both cameras, photos; a film in Photo Booth not checked by hand | BSD-2-Clause-Patent; sensor tables GPL-2.0, taken from tb323fu-linux while building |
 | `BaldurSd` | sdhci-msm host controller with ADMA, 1.8 V and tuning | UniXNU's storage classes | `baldur-sd`: 1 read a little, 2 read only, 3 write | **unproven: no card tried yet** | BSD-2-Clause-Patent |
-| `BaldurIdle` | Processor retention by PSCI, GPU at rest with a dark panel | kernel patch 0115; `BaldurPlatform` | `baldur-cpuidle` 0 to 4, `baldur-gpuidle` | partly: runs, saving not measured; level 4 dangerous; the first sleep did not end | BSD-2-Clause-Patent |
+| `BaldurIdle` | Processor retention by PSCI, GPU at rest with a dark panel, the whole chip's sleep ([baldur-sleep.md](baldur-sleep.md)) | kernel patches 0115 and 0130; `BaldurPlatform`; for the sleep every driver that holds a supply | `baldur-cpuidle` 0 to 4, `baldur-gpuidle`, `baldur-sleep` and its stages | works; level 4 of the idle states is dangerous | BSD-2-Clause-Patent |
 | `BaldurMacos27Services` | Not hardware: what macOS expects and this board lacks (key store, AES, first Ethernet interface, a software GPU as fallback), and the start of everything else | UniXNU's components | `aks`, `baldur-soft-gpu` | works | BSD-2-Clause-Patent |
 | `BaldurSoftMetal` | Metal plug-in without a GPU, enough for WindowServer to start | none | | works | BSD-2-Clause-Patent |
 | `BaldurDesktop` | User space: menu bar program, on-screen keyboard, rotation, settings for a slow start | `BaldurGopDisplay`, `BaldurHaptics` | | works | BSD-2-Clause-Patent; `LICENSE.y700-gen3-macos` |
@@ -152,17 +154,21 @@ Amplifiers, supply rails and camera supplies can be damaged by wrong values. And
 
 ## Tied to one macOS build
 
-These hold addresses or offsets of **26C5035r** (macOS 27.3). For another build they have to be made again, or the build stops, or the driver switches
-itself off:
+The build is named in one place, `tools/macos-build.sh` (now **26C5035r**, macOS 27.3); `BALDUR_MACOS=macos-27.3.1-26C91` before a command takes another
+one. The drivers' build scripts get it from the system profile in UniXNU (`profiles/os/NAME/profile.toml`), never from a list of their own. What holds
+addresses or offsets of that build's kernel file:
 
-| File | What it describes |
+| What | How another build gets it |
 | --- | --- |
-| `scripts/legacy-display-26C5035r.json` | the display class our display replaces; also used by `BaldurDp` |
-| `scripts/net-ether-26C5035r.json` | the Ethernet class for `en0` and `awdl0` |
-| `scripts/baldur_hid_abi.py`, `scripts/baldur_event_abi.py` | read the HID classes out of the kernel file at build time |
-| `scripts/iosurface-26C5035r.json` | IOSurface, for the video and the graphics driver |
-| `BaldurDp/BaldurDpDisplay.cpp` | the place of one display function |
-| `src/UniXNU-baldur/board.toml`, `text_fixups` | two places in WindowServer's libraries |
+| `scripts/legacy-display-BUILD.json` (the display class ours replaces, also for `BaldurDp`), `net-ether-BUILD.json` (the Ethernet class of `en0` and `awdl0`), `iosurface-BUILD.json` (for video and graphics) | `src/UniXNU-baldur/tools/move-layout.py` carries them over by name, checks every table, size and quoted piece of code, and writes nothing when in doubt |
+| `scripts/baldur_places.py` (single functions of the display families), `baldur_hid_abi.py`, `baldur_event_abi.py` (the HID classes) | read from the kernel file at build time, by name |
+| `scripts/data/ioaccelerator-base-abi-BUILD.json`, `kits/XnuPrelink/fixtures/fileset-BUILD-symbols.json`, the profile itself | with UniXNU, or as our patch to it (`patches/unixnu/0013`) |
+| `board.toml`, `text_fixups` (four places in QuartzCore, in the shared cache of SystemOS) | `src/UniXNU-baldur/tools/move-fixups.py` finds them by the code around them; look at each once more |
+| the signed lists of the system volumes, the system image | made once for each build, [from-zero.md](from-zero.md), step 6 |
+
+`tests/apple_places.py` refuses a driver source with such an address in it: on the next build another function stands there, and nothing tells before it
+runs. To see first what changed between two kernel files, compare them function by function with the addresses taken out. For 27.3.1 (26C91) everything up
+to the joined kernel is done and builds; the signed lists and the system image are not, and it has not run on the tablet yet.
 
 ## Things that cost us days
 

@@ -4,7 +4,7 @@ macOS has no OpenGL driver of its own any more: AppleMetalOpenGLRenderer draws O
 transport as an Adreno 840, into a process of an ordinary Apple silicon Mac, so that Apple's renderer drives it. Every call, shader compile and packet is
 real; nothing is drawn, because there is no Adreno. That is enough to find missing methods, refused calls and crashes without a tablet.
 
-    bash tools/build-nm-bundle.sh                   # once: the plug-in's sources and Mesa's libraries, in work/nm
+    bash tools/build-nm-bundle.sh                   # once: the plug-in's sources and Mesa's libraries, in work/nm213
     bash experiments/opengl-rig/rig.sh build
     bash experiments/opengl-rig/rig.sh run /private/tmp/baldur-gl-rig/gl-wide      # 41 features of OpenGL 2.1 to 4.1
     bash experiments/opengl-rig/rig.sh run /private/tmp/baldur-gl-rig/gl-window    # two windows for four seconds
@@ -12,7 +12,7 @@ real; nothing is drawn, because there is no Adreno. That is enough to find missi
     bash experiments/opengl-rig/rig.sh run /private/tmp/baldur-gl-rig/gl-cost      # what a draw costs the processor
     bash experiments/opengl-rig/rig.sh check                                       # what the chip is told for every draw: corners, masks, depth, widths
 
-A driver in another folder: `NM_WORK=work/nm213`, as for `tools/build-nm-bundle.sh`.
+A driver in another folder: `NM_WORK=work/NAME`, as for `tools/build-nm-bundle.sh`.
 
 | file | what it is |
 | --- | --- |

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Host tests: python3 test_securetoken.py   (Mac only; no kernel, no device, changes nothing outside build/)
+"""Host tests: python3 test_securetoken.py [pure|client|old]   (Mac only; no kernel, no device, changes nothing outside build/)
 
 1. pure.cpp: NativeKeyStoreSecureToken.h against hashlib and against a second implementation of the blob format written here in Python.
 2. client.cpp: the patched NativeKeyStoreEvents.cpp and AppleKeyStoreHooks.cpp from open() to externalMethod(), switch off and on.
@@ -29,6 +29,22 @@ def compile(out, *sources, extra=()):
     subprocess.run(["c++", "-std=gnu++20", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fno-sanitize-recover=all", "-fsanitize=address,undefined",
                     *extra, "-I", str(aks), *map(str, sources), "-o", str(build / out)], check=True)
 
+
+# The three have nothing to do with each other: without a name all of them run at the same time.
+if len(sys.argv) < 2:
+    running = [subprocess.Popen([sys.executable, *(["-I"] if sys.flags.isolated else []), __file__, part]) for part in ("pure", "client", "old")]
+    if any([p.wait() for p in running]):
+        raise SystemExit(1)
+    raise SystemExit(print("ALL PASSED"))
+if sys.argv[1] == "client":
+    compile("client", here / "client.cpp", svc / "AppleKeyStoreHooks.cpp", extra=["-Wl,-U,_native_aks_app_password_enabled", "-isystem", str(here / "fake"), "-DXNU_TARGET_OS_OSX=1",
+                                                                                  "-Wno-builtin-macro-redefined"])
+    raise SystemExit(subprocess.run([str(build / "client")]).returncode)
+if sys.argv[1] == "old":                    # switch off, UniXNU's test: unchanged
+    old = build / "closed-boundary"
+    shutil.rmtree(old, ignore_errors=True)
+    shutil.copytree(aks, old, ignore=shutil.ignore_patterns(".git"))
+    raise SystemExit(subprocess.run([sys.executable, "-B", str(old / "test_closed_boundary.py")]).returncode)
 
 compile("pure", here / "pure.cpp")
 driver = subprocess.Popen([str(build / "pure")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -239,14 +255,3 @@ check(who == struct.pack("<iQB", -2, 0, 5) + bytes(16), "SCRD caller")
 driver.stdin.close()
 check(driver.wait() == 0, "driver exit")
 print(f"ok pure: {checks} checks")
-
-# ---- the user client ----
-compile("client", here / "client.cpp", svc / "AppleKeyStoreHooks.cpp", extra=["-isystem", str(here / "fake"), "-DXNU_TARGET_OS_OSX=1", "-Wno-builtin-macro-redefined"])
-subprocess.run([str(build / "client")], check=True)
-
-# ---- switch off, old test: unchanged ----
-old = build / "closed-boundary"
-shutil.rmtree(old, ignore_errors=True)
-shutil.copytree(aks, old, ignore=shutil.ignore_patterns(".git"))
-subprocess.run([sys.executable, "-B", str(old / "test_closed_boundary.py")], check=True)
-print("ALL PASSED")

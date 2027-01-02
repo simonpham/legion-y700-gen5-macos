@@ -19,11 +19,11 @@ TESTS = {'baldur-video-test': FRAMEWORKS, 'baldur-film-test': (*FRAMEWORKS, 'App
 
 
 def compile_test(name, output, tablet):
-    # The tablet's programs are arm64e with 4 KiB pages, as build-baldur-desktop-tools.py's; a Mac starts neither.
-    target, pages = ('arm64e-apple-macos14.0', ['-Wl,-segalign,0x1000']) if tablet else ('arm64-apple-macos14.0', [])
+    # The tablet's programs are arm64e, as build-baldur-desktop-tools.py's; a Mac does not start them.
+    target = 'arm64e-apple-macos14.0' if tablet else 'arm64-apple-macos14.0'
     sdk = subprocess.run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], check=True, capture_output=True, text=True).stdout.strip()
     subprocess.run(['xcrun', 'clang', '-target', target, '-isysroot', sdk, '-O2', '-Wall', '-Wextra', '-Werror', '-fobjc-arc', '-fblocks',
-                    *pages, str(HERE / f'{name}.m'), '-o', str(output),
+                    str(HERE / f'{name}.m'), '-o', str(output),
                     *(word for one in TESTS[name] for word in ('-framework', one))], check=True)
     output.chmod(0o755)
     if tablet:

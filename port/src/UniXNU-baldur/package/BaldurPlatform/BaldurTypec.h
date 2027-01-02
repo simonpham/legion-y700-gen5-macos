@@ -4,7 +4,7 @@
 // Message layout: Linux's ucsi_glink.c (facts only); the data structure, the commands and the order: the USB Type-C Connector System Software
 // Interface specification 1.2 and Linux's ucsi.c, as UniXNU-iceland's hakios_iceland_ucsi.h follows them. Three commands are used, none of which
 // changes a power role, a data role or a contract: SET_NOTIFICATION_ENABLE (command complete, error, connect and partner changes; once, first,
-// since a PPM may ignore everything else before it), GET_CONNECTOR_STATUS (both connectors, in a round: at the start, after a connector change
+// since a PPM may ignore everything else before it, and once more with nothing in it before the tablet goes down), GET_CONNECTOR_STATUS (both connectors, in a round: at the start, after a connector change
 // the CCI shows, after a notice that shows none as long as such rounds find something, and every 10 s in any case, since the firmware of
 // log 164 raised neither a notice nor a change for a plug; every 60 s while no display is lit) and ACK_CC_CI after each of them. The firmware's policy manager is never reset. On
 // with baldur-typec=1 only.
@@ -59,16 +59,17 @@ inline const char *connectorName(unsigned c) {return c == 0 ? "bottom" : c == 1 
 inline int usbPresent(const Report &r) {return !r.known ? -1 : r.present ? 1 : r.trusted ? 0 : -1;}
 
 struct Reader {
-    enum Phase : uint8_t {Off, Waiting, Clearing, Enabling, Surveying, Idle, Failed};
+    enum Phase : uint8_t {Off, Waiting, Clearing, Enabling, Surveying, Idle, Leaving, Failed};
     enum Stage : uint8_t {Free, Writing, Acking};           // of the command under way: written and awaiting its completion; its ACK written
     enum Flight : uint8_t {None, Read, Write};              // the message on the way
     enum Started : uint8_t {NoRound, ByStart, ByPoll, ByNotice, ByChange, ByRetry};     // what started a round
-    static constexpr uint64_t kStartDelay = 3000, kAnswerMs = 1500, kCompleteMs = 3000, kSendMs = 3000, kPoll = 150, kIdlePoll = 10000, kDarkPoll = 60000;
+    static constexpr uint64_t kStartDelay = 3000, kAnswerMs = 1500, kCompleteMs = 3000, kSendMs = 3000, kPoll = 150, kLeavingPoll = 10, kIdlePoll = 10000, kDarkPoll = 60000;
     static constexpr unsigned kGiveUp = 3, kErrorsMost = 3, kQuietMost = 2;
 
     void (*report)(void *context, const Report &r);
     void *context;
     bool enabled, up, gaveUp;                               // gaveUp: for the boot, whatever the channel does
+    bool leaving;                                           // the tablet goes down: leave()
     bool dark;                                              // no display is lit: a round wakes a processor some thirty times, so the poll comes seldom
     Phase phase;
     Stage stage;
@@ -118,6 +119,14 @@ struct Reader {
         phase = Waiting;
         failures = 0;
         startAt = ms + kStartDelay;             // the battery's own "tell me about changes" and the DisplayPort driver's go first
+    }
+
+    // The tablet restarts or goes off, and the firmware does not: it is told that nobody listens any more, as Linux's ucsi_glink tells it at a shutdown.
+    // Asked again until it is true: it was told, or never asked for notices. What is under way comes to its end first.
+    bool leave()
+    {
+        leaving = true;
+        return !enabled || !up || phase == Off || phase == Failed;
     }
 
     // ---- the firmware's messages
@@ -213,6 +222,11 @@ struct Reader {
             failed(false);
             return;
         }
+        if (leaving && stage == Free) {         // between two commands
+            if (phase == Waiting || phase == Clearing) phase = Off;     // nothing was asked for yet
+            else disable();
+            return;
+        }
         if (phase == Waiting) {
             if (ms < startAt) return;
             phase = Clearing;
@@ -242,7 +256,7 @@ struct Reader {
                 failed(false);
                 return;
             }
-            if (noticed || ms - polledAt >= kPoll) read();
+            if (noticed || ms - polledAt >= (leaving ? kLeavingPoll : kPoll)) read();
             return;
         }
         if (phase != Idle) return;
@@ -313,6 +327,14 @@ private:
     {
         phase = Enabling;
         const uint8_t control[8] = {kSetNotify, 0, uint8_t(kNotifyMask), uint8_t(kNotifyMask >> 8), 0, 0, 0, 0};
+        run(control);
+    }
+    void disable()
+    {
+        phase = Leaving;
+        clearing = false;
+        pending = rounding = NoRound;
+        const uint8_t control[8] = {kSetNotify};
         run(control);
     }
     static const char *startedName(uint8_t why)
@@ -429,7 +451,7 @@ private:
                 statusFailed(c, cci & kCciError ? "an error" : "not supported");
             } else {
                 typec_log("command %02x: %s (CCI %08x)", command[0], cci & kCciError ? "error" : "not supported", cci);
-                if (command[0] == kSetNotify) {
+                if (command[0] == kSetNotify && phase != Leaving) {
                     fatal = true;
                     typec_log("UCSI refuses to tell about changes: the connectors stay unknown");
                 }
@@ -447,7 +469,7 @@ private:
                 statusFailed(c, "too short");
             }
         } else if (command[0] == kSetNotify) {
-            typec_log("told about connect changes (CCI %08x)", cci);
+            typec_log("%s (CCI %08x)", phase == Leaving ? "no longer told about changes" : "told about connect changes", cci);
         }
         if (!(ack & kAckChange)) note(changed);             // a change this ACK does not cover is looked at next
         lastOk = ok;
@@ -480,6 +502,11 @@ private:
             giveUp();
             return;
         }
+        if (phase == Leaving) {
+            phase = Off;
+            return;
+        }
+        if (leaving) return;                                // step() goes on from here
         if (clearing) {
             clearing = false;
             enable();

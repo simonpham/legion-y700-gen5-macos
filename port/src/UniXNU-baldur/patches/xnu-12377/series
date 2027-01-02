@@ -48,8 +48,6 @@
 0121-persona-pidinfo-audit-token.patch
 0122-work-interval-releases-thread-group.patch
 0123-clofork-at-syscalls.patch
-# Electron and Chromium programs start (VS Code).
-0124-user-va-16k-alignment.patch
 0125-volfs-union-fallback.patch
 # The start of WindowServer waits for the display driver, else macOS sometimes draws on a virtual display (test 44).
 0126-baldur-windowserver-waits-for-display.patch
@@ -80,3 +78,24 @@
 # Calls between cores: the driver that lets them wait shares the cores' timer with the kernel.
 # The log of a panic: where each core's stacks lie.
 0144-baldur-stacks-at-panic.patch
+# Speed: the kernel's loads may pass stores whose address is not known yet (FEAT_SSBS2).
+0145-kernel-loads-pass-unknown-stores.patch
+# Programs: how many clusters there are, asked on a CPU without SME.
+0146-clusters-without-sme.patch
+# Memory for devices: many pages that stop being cached are cleaned, as one is; a part of an empty object is wired in one pass.
+0148-clean-many-pages-that-stop-being-cached.patch
+0149-wire-a-part-of-an-empty-object.patch
+# Safety: a program's wrong signature ends the program and not the system; XNU's own test switches only in DEBUG kernels; a page that no longer decodes is named.
+0150-check-signed-pointers-without-trapping.patch
+0151-test-switches-for-debug-kernels-only.patch
+0152-name-a-page-that-does-not-decode.patch
+# Programs have the 16 KiB pages of a Mac (Bun, Electron and Chromium programs start), in the maps of a kernel of 4 KiB pages.
+0153-programs-have-16k-pages.patch
+# The chip drops the translations of a range at once.
+0154-drop-ranges-of-translations.patch
+# What the kernel shares with programs has their larger pages for itself.
+0155-shared-buffers-have-program-pages.patch
+# How long each core works for nobody who waits: the clocks ask.
+0156-count-background-work.patch
+# A check that is switched off at the start is off for the instruction cache too.
+0157-clean-a-changed-instruction.patch

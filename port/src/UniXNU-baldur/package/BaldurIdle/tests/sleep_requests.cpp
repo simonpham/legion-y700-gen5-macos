@@ -118,7 +118,8 @@ int main()
         for (unsigned g = 0; g < kGoing; ++g)
             found[g].address = !std::strcmp(kMayGo[g].name, "MC0") ? 0x50000 : !std::strcmp(kMayGo[g].name, "SH0") ? 0x50004 : 0;
         Lists l;
-        compose(asked, qcom_rpmh_asked(asked, QCOM_RPMH_ASKED), found, baldur_lists::kLast, l);
+        baldur_steps::Steps steps;
+        compose(asked, qcom_rpmh_asked(asked, QCOM_RPMH_ASKED), found, baldur_lists::kLast, l, steps);
         unsigned both = 0;
         for (unsigned n = 0; n < l.count; ++n)
             both += (l.asleep[n].address == 0x50000 || l.asleep[n].address == 0x50004) && l.asleep[n].value == kCommit && l.waking[n].value == 0x61000400;

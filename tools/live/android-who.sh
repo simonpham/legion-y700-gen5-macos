@@ -25,8 +25,9 @@ for try in 1 2 3 4 5 6; do
     (cd /sys/power/suspend_stats && for f in success fail failed_* last_failed_*; do echo -n "$f $(cat $f | tr '\n' ' '); "; done); echo
     [ $(( $(date +%s) - wall )) -gt 10 ] && break; sleep 5
 done
+echo who > /sys/power/wake_lock       # or Android sleeps again before the port is back, and only the power key wakes it (1 January 2027)
 echo "=== awake at $(cut -d' ' -f1 /proc/uptime)"
 stats after; vx; [ -n "$V" ] && echo 0 > $V
 dmesg 2>&1 | tail -400 | grep -i "suspend\|resum\|cxpc\|vx\|blocked\|wake\|PM:\|abort\|busy" | tail -60
 echo 0 > $I/tracing_on; cp $I/trace $W/trace.txt; for e in rpmh crm; do [ -d $I/events/$e ] && echo 0 > $I/events/$e/enable; done; rmdir $I
-echo "$role" > $R; sleep 2; echo "$was" > $G/UDC; echo "=== back: $(cat $R), $(cat $G/UDC)"; sync; touch $W/over
+echo "$role" > $R; sleep 2; echo "$was" > $G/UDC; echo "=== back: $(cat $R), $(cat $G/UDC)"; sync; touch $W/over; echo who > /sys/power/wake_unlock

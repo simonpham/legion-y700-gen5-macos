@@ -30,8 +30,10 @@ Licence: BSD-2-Clause-Patent, see LICENSE. What it is made from (all of it BSD-2
   duplicate filter is byte 3 of 0xfdd0 04 39, byte 13 is its priority; with percyHu1997), eb2e890 (LE Connection Update Complete stays in the
   event mask; SilverCoastR), 5e638ed (a refused scan stop leaves the scan on; cyq1017) -> BtHciShim.h, all behind baldur-bt-fix=1.
   Ours: the event mask is also completed when only the enhanced connection events (bits 9 and 40) are asked for.
-  Not taken: 4e93768 (wide-band speech; needs their newer SCO part), 6ee1416 (restart after a controller crash), bf737b4 (a sleep must not break
-  a frame: this driver stops nothing for a sleep).
+  Not taken: 6ee1416 (restart after a controller crash), bf737b4 (a sleep must not break a frame: this driver stops nothing for a sleep).
+- the same, 58fbb28 (1.3.0, 1 January 2027), ErhaiBtHciShim.h -> BtVoice.h: voice links by the enhanced commands and wide-band speech (enhanceScoCmd, setWideBand;
+  with wuyi-levard), the radio that gives AirPods a link this one has (88ff123; cause and measurement by nadelacruz-00 and bu170). Behind baldur-bt-voice.
+  Ours: a part of its own; an answer is only renamed while one is owed.
 
 Facts only, no code: joonhoekim/tb323fu-linux 26d6c9172850 (Linux on this tablet: patch 0030, notes), Linux drivers/bluetooth/btqca.c and
 hci_qca.c, drivers/tty/serial/qcom_geni_serial.c, drivers/clk/qcom/gcc-kaanapali.c, drivers/pinctrl/qcom/pinctrl-kaanapali.c (GPL-2.0), this

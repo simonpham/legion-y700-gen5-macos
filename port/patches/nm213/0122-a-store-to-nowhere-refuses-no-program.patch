@@ -1,0 +1,68 @@
+A store to nowhere refuses no program
+
+A program may store through a pointer that is surely null in a branch that never runs. LLVM then writes the largest alignment it knows, 4 GiB, and the reader refused
+the whole program for it (INST_STORE alignment is not representable, since 0082). Nothing is ever stored there, so the most that NIR can say, 1 GiB, stands for it.
+All four places that read an alignment do it the same way now. An alignment beyond those 4 GiB is no alignment: still refused.
+
+Also from NativeMetal (fe03d63). tools/shaderfarm/test.sh, "stores to nowhere", fails without this patch.
+
+--- a/cpp/air-to-nir/src/bitcode_reader.cpp
++++ b/cpp/air-to-nir/src/bitcode_reader.cpp
+@@ -11,6 +11,13 @@
+ 
+ namespace {
+ 
++// The file keeps an alignment as its power of two plus one. A pointer that is surely null has LLVM's largest, 4 GiB, which
++// is more than NIR can say: nothing is ever stored there, so the most that it can say stands for it.
++constexpr uint64_t kLargestAlignment = 33u;
++uint32_t alignment_of(uint64_t encoded) {
++    return encoded == 0u ? 0u : 1u << std::min<uint64_t>(encoded - 1u, 30u);
++}
++
+ // Standard LLVM Bitstream / Bitcode block & record IDs.
+ enum BlockId : uint32_t {
+     BLK_BLOCKINFO = 0,
+@@ -1403,7 +1410,7 @@
+                         inst.kind = InstKind::Alloca;
+                         inst.type_id = ptr_tid;
+                         inst.aux_type_id = alloc_tid;
+-                        inst.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
++                        inst.alignment = alignment_of(align_enc);
+                         inst.operands = {size_val};
+                         return emit_inst(std::move(inst), true, false);
+                     }
+@@ -1425,7 +1432,7 @@
+                         AirInst inst;
+                         inst.kind = InstKind::Load;
+                         inst.type_id = res_tid;
+-                        inst.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
++                        inst.alignment = alignment_of(align_enc);
+                         inst.is_volatile = is_vol;
+                         inst.operands = {ptr};
+                         return emit_inst(std::move(inst), true, false);
+@@ -1449,14 +1456,14 @@
+                             e = "INST_STORE missing value"; return false;
+                         }
+                         const uint64_t align_enc = idx < rec.vals.size() ? rec.vals[idx++] : 0;
+-                        if (align_enc > std::numeric_limits<uint32_t>::digits) {
++                        if (align_enc > kLargestAlignment) {
+                             e = "INST_STORE alignment is not representable"; return false;
+                         }
+                         const bool is_vol = idx < rec.vals.size() ? (rec.vals[idx++] != 0) : false;
+                         AirInst inst;
+                         inst.kind = InstKind::Store;
+                         inst.type_id = 0;
+-                        inst.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
++                        inst.alignment = alignment_of(align_enc);
+                         inst.is_volatile = is_vol;
+                         inst.operands = {ptr, val};
+                         return emit_inst(std::move(inst), false, false);
+@@ -1923,7 +1930,7 @@
+                         gv.addr_space = addr_space;
+                         gv.is_const = is_const;
+                         gv.init_val_id = init_id;
+-                        gv.alignment = align_enc ? (1u << (align_enc - 1u)) : 0;
++                        gv.alignment = alignment_of(align_enc);
+                         if (sec_idx > 0 && sec_idx <= mod_.sections.size()) {
+                             gv.section = mod_.sections[sec_idx - 1];
+                         }

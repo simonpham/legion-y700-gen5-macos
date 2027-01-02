@@ -24,6 +24,11 @@ struct Model {
     uint64_t now = 0, idleSince = 0;
     unsigned exits = 0, enters = 0, linkCommands = 0;
     uint32_t held = 0x11111111;
+    // The chip: its power mode, what it is told, and how it answers.
+    bool asleep = false, background = true, chipMute = false, muteAfter = false;
+    uint32_t refuses = 0, attention = 0, full = 0, late = 0;                            // sense bytes for SLEEP; how many times it says that it restarted, or that it is full
+    unsigned sleeps_ = 0, wakes = 0;
+    uint8_t type = 0, body[6] = {};
 
     Model()
     {
@@ -44,13 +49,18 @@ struct Model {
     {
         check(clocked(0x77018) && clocked(0x77028) && clocked(0x770f0) && domains());
         timer();
-        if (at == 0x58 && hc[at] && stuckDoorbell != ~0u && !stuckDoorbell--) hc[at] = 0;
+        if (at == 0x58 && hc[at] && !type && stuckDoorbell != ~0u && !stuckDoorbell--) hc[at] = 0;
         return hc[at];
     }
     void wr(uint32_t at, uint32_t value)
     {
         check(clocked(0x77018) && clocked(0x77028) && clocked(0x770f0) && domains());
-        check(at != 0x58 && at != 0x78);    // it never rings
+        check(at != 0x78);
+        if (at == 0x58) {                   // only for the chip, one packet at a time, and the link's timer or the exit has it awake
+            check(value == 1u << 30 && !hc[0x58] && type && (lane != 1 || hc[0x18]));
+            lane = 2, hc[0x58] = value, late = 3;
+            return;
+        }
         if (at == 0x20) { hc[at] &= ~value; return; }
         if (at == 0x18 && value && timerStuck) return;
         hc[at] = value;
@@ -88,6 +98,33 @@ struct Model {
         if (symbol && !(value & 1) && lane == 1) { cc[at] = value; return; }                // its source is gone: it does not come to its end
         cc[at] = (value & 1) && at != deadClock ? value | (value & 2 ? 1u << 31 : 0) : value | 1u << 31;
     }
+    uint32_t packet(uint8_t what, const uint8_t *bytes)
+    {
+        check(!hc[0x58] && !type);
+        type = what, memcpy(body, bytes, what == ufs_rest::kScsi ? 6 : 2);
+        return 1u << 30;
+    }
+    int answer(uint8_t what, uint32_t *value)
+    {
+        check(what == type && type);
+        if (chipMute || (late && late--)) return ufs_rest::kNotYet;
+        const bool query = type == ufs_rest::kQuery;
+        type = 0, hc[0x58] = 0, idleSince = now;
+        if (query) {
+            check(!asleep && body[1] == 4 && body[0] >= 5 && body[0] <= 7);
+            if (body[0] == 5) *value = background; else background = body[0] == 6;
+            return 0;
+        }
+        check(body[0] == 0x1b && !body[1] && !body[2] && !body[3] && !body[5] && (body[4] == 0x10 || body[4] == 0x20));
+        *value = 0;
+        if (attention) { --attention, *value = 0x62900; return 2; }
+        if (full) { --full; return 0x28; }
+        if (body[4] == 0x10) { check(asleep), asleep = false, ++wakes; return 0; }
+        check(!asleep && !background);      // as Linux: never with work of its own under way
+        if (refuses) { *value = refuses; return 2; }
+        asleep = true, ++sleeps_, chipMute = muteAfter;
+        return 0;
+    }
     bool reference() { return crystal; }
     void reference(bool on)                 // the PHY sleeps while it goes and comes: Hibern8, and no clock of the storage runs
     {
@@ -107,8 +144,8 @@ struct Model {
 
 static void whole(ufs_rest::Depth depth, bool timed)
 {
-    const bool domains = depth >= ufs_rest::kDomains;
-    running = depth == ufs_rest::kReference ? "with the reference clock" : domains ? timed ? "with the domains, by its timer" : "with the domains" : timed ? "clocks, by its timer" : "clocks";
+    const bool domains = depth >= ufs_rest::kDomains, chip = depth == ufs_rest::kChip;
+    running = chip ? timed ? "with the chip, its link by its timer" : "with the chip" : depth == ufs_rest::kReference ? "with the reference clock" : domains ? timed ? "with the domains, by its timer" : "with the domains" : timed ? "clocks, by its timer" : "clocks";
     Model m;
     if (timed) m.lane = 1;
     const auto before = m.hc;
@@ -116,15 +153,18 @@ static void whole(ufs_rest::Depth depth, bool timed)
     ufs_rest::Kept k;
     check(!ufs_rest::down(m, k, depth));
     check(m.crystal == (depth < ufs_rest::kReference));
-    check(k.resting && k.timed == timed && k.told == !timed && m.enters == !timed);
+    const bool slept = timed && !chip;      // a command for the chip has woken the link
+    check(k.resting && k.timed == slept && k.told == !slept && m.enters == !slept);
+    check(m.asleep == chip && k.chip == chip && !k.refused && m.background == !chip);
     check(m.allOff() && m.allStand() && m.lane == 1);
     check((m.cc[0x77004] & 1) == domains && (m.cc[0x9e000] & 1) == domains);
     m.sleeps();
     check(!ufs_rest::up(m, k));
     check(m.crystal && !k.resting && m.allOn() && m.domains() && m.lane == 2 && m.exits == 1);
+    check(!m.asleep && m.background && m.wakes == chip && m.sleeps_ == chip);
     for (const uint32_t at : {0x18, 0x24, 0x34, 0x50, 0x54, 0x58, 0x60, 0x70, 0x78, 0x80}) check(m.hc[at] == before.at(at));
     if (!domains) check(m.cc == clocks);
-    check(m.now < 1000);                    // a sleep's end does not wait for it
+    check(m.now < (chip ? 2000u : 1000u));  // a sleep's end does not wait for it
     // And once more, with what the first time left.
     check(!ufs_rest::down(m, k, depth) && !ufs_rest::up(m, k) && m.crystal && m.lane == 2 && m.hc[0x18] == before.at(0x18));
 }
@@ -158,7 +198,7 @@ static void stays(const char *what, void (*wrong)(Model &), const char *why, uin
 
 int main()
 {
-    for (const auto depth : {ufs_rest::kLinkAndClocks, ufs_rest::kDomains, ufs_rest::kReference}) for (const bool timed : {false, true}) whole(depth, timed);
+    for (const auto depth : {ufs_rest::kLinkAndClocks, ufs_rest::kDomains, ufs_rest::kReference, ufs_rest::kChip}) for (const bool timed : {false, true}) whole(depth, timed);
     running = "a command under way ends first";
     {
         Model m;
@@ -205,6 +245,52 @@ int main()
     stays("the list is gone", [](Model &m) { m.forgets = true; }, "forgotten a register", 0x50);
     stays("the SMMU is empty", [](Model &m) { m.smmuForgets = true; }, "forgotten a stream", 3);
     stays("Hibern8 is not left", [](Model &m) { m.exitFails = true; }, "does not leave", 9);
+    running = "a chip that would not sleep: the rest goes on without it, and it works in the background as before";
+    {
+        Model m;
+        m.refuses = 0x52400;
+        ufs_rest::Kept k;
+        check(!ufs_rest::down(m, k, ufs_rest::kChip) && k.resting && !k.chip && k.refused == 0x52400 && m.background && !m.crystal);
+        check(!ufs_rest::up(m, k) && !m.wakes && m.allOn());
+    }
+    running = "a chip that restarted says so first, and a full one is asked again";
+    {
+        Model m;
+        m.attention = 1, m.full = 1;
+        ufs_rest::Kept k;
+        check(!ufs_rest::down(m, k, ufs_rest::kChip) && k.chip && m.asleep && !k.refused);
+        m.attention = 2;
+        check(!ufs_rest::up(m, k) && !m.asleep && m.background);
+    }
+    running = "a chip that may not work in the background is not told to afterwards";
+    {
+        Model m;
+        m.background = false;
+        ufs_rest::Kept k;
+        check(!ufs_rest::down(m, k, ufs_rest::kChip) && m.asleep && !ufs_rest::up(m, k) && !m.asleep && !m.background);
+    }
+    running = "the link does not go: the chip is awake again before anybody goes on";
+    {
+        Model m;
+        m.enterFails = true;
+        ufs_rest::Kept k;
+        check(ufs_rest::down(m, k, ufs_rest::kChip) && !k.resting && m.sleeps_ == 1 && !m.asleep && m.background && m.allOn());
+    }
+    running = "a chip that says nothing: nobody is told that it works";
+    for (const bool after : {false, true}) {
+        Model m;
+        m.chipMute = !after, m.muteAfter = after;
+        ufs_rest::Kept k;
+        const char *said = ufs_rest::down(m, k, ufs_rest::kChip);
+        if (!after) { check(said && k.resting && m.allOn()); continue; }
+        check(!said && k.chip && (said = ufs_rest::up(m, k)) && strstr(said, "does not wake up") && k.resting);
+    }
+    running = "a crash while the chip sleeps: it is awake for the record";
+    {
+        Model m;
+        ufs_rest::Kept k;
+        check(!ufs_rest::down(m, k, ufs_rest::kChip) && ufs_rest::forCrash(m, k) && !m.asleep && m.allOn());
+    }
     running = "a crash while it rests: it comes back for the record, and a crash while it works finds it as it is";
     {
         Model m;

@@ -403,6 +403,7 @@ static void layout(Model &m)
 {
     m.word[0x20 / 4] = 122;                                                     // as the tablet says: 122 entries, 81 banks
     m.word[0x24 / 4] = 81 | 6u << 28;
+    m.word[0x28 / 4] = 0x5211;                                                  // 36 bits out
     m.word[(0x800 + 4 * 120) / 4] = 0x80000040;
     m.word[(0xc00 + 4 * 120) / 4] = 78;
     m.word[((128 + 78) * 0x1000) / 4] = 0x1027;
@@ -428,6 +429,7 @@ static void smmu()
     CHECK(entries == 2 && bank > 9 && bank < 78);
     const uint32_t at = (128 + bank) * 0x1000 / 4;
     CHECK(m.word[at] == 0x1027 && m.word[at + 0x20 / 4] == 0xe7134000 && (m.word[at + 0x24 / 4] & 0xffff) == 8 && m.word[at + 0x24 / 4] >> 16);
+    CHECK(m.word[at + 0x10 / 4] == (1u | 7u << 15));                            // the width it has, no more
     CHECK(m.word[((128 + 78) * 0x1000) / 4] == 0x1027);
     const unsigned writes = m.writes;
     CHECK(!c.on(kGroup, 0x8e7134000ull) && m.writes == writes);                 // once is enough
@@ -437,6 +439,11 @@ static void smmu()
     m.word[at + 0x58 / 4] = 2;
     m.word[at + 0x60 / 4] = 0x1234000;
     CHECK(c.fault(&address, &status) && address == 0x1234000 && status == 2);
+
+    Model far;                                                                  // a table it cannot reach: nothing is written
+    layout(far);
+    Context<Model, void (*)(const char *, ...)> f(far, quiet);
+    CHECK(f.on(kGroup, 0x1000000000ull) == -5 && !far.writes);
 
     Model taken;                                                                // the stream goes somewhere already
     layout(taken);

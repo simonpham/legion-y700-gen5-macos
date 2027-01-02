@@ -118,6 +118,7 @@ struct UartState {
   unsigned drained = 0;
   // A sleep in which the engine may lose its clocks and its supply (uartRest, uartBack).
   bool resting = false;
+  unsigned sleptMs = 0;                                         // how long the chip took to say that it sleeps, before the line was held
   uint32_t kept[6] = {};
   unsigned forgotten = 0;                                       // of them: not as they were when the clocks were back
 };
@@ -173,6 +174,11 @@ struct Port {
   // In-band sleep. pendingWakeAck: the chip said 0xfd and waits for 0xfc; chipSleeping: it said 0xfe since; wakeAcked: it answered ours.
   bool pendingWakeAck = false, chipSleeping = false, wakeAcked = false;
   unsigned ibs = 0, ibsAcks = 0, wakeTimeouts = 0;
+  // The host's half of it, from the moment the controller is up with its sleep on (SetupOptions::sleep). hostAsleep: we said 0xfe, so the chip may sleep as
+  // soon as it has nothing to say either, and is woken before the next packet.
+  bool sleeps = false, hostAsleep = false;
+  uint64_t lastTxUs = 0;
+  unsigned chipSleeps = 0, hostSleeps = 0, hostWakes = 0, wakesAgain = 0;
   H4Decoder dec;
   static constexpr unsigned kQueue = 8;
   uint8_t ev[kQueue][3 + 255] = {};
@@ -226,6 +232,7 @@ inline void portSleepByte(Port &p, uint8_t b)
     p.pendingWakeAck = true;
   } else if (b == kIbsSleepInd) {
     p.chipSleeping = true;
+    ++p.chipSleeps;
   } else {
     p.chipSleeping = false;
     p.wakeAcked = true;
@@ -456,16 +463,52 @@ inline int portWake(Port &p, unsigned timeoutMs)
   return 1;
 }
 
-// A packet, whole: first an answer the chip waits for, then a wake-up when it said that it sleeps (not again once it has ignored three).
+// Before the next packet of a host that had said 0xfe: the chip is asked until it answers, every 100 ms as Linux does, because the byte that wakes its receiver may
+// be lost there. A chip that is silent for so long is gone: what would be sent to it now is lost as well.
+constexpr unsigned kWakeEachMs = 100, kWakeTries = 10;
+inline int portHostAwake(Port &p)
+{
+  if (!p.hostAsleep) return kBtOk;
+  for (unsigned i = 0; i < kWakeTries; ++i) {
+    if (i) ++p.wakesAgain;
+    const int rc = portWake(p, kWakeEachMs);
+    if (!rc) {
+      p.hostAsleep = false;
+      ++p.hostWakes;
+      return kBtOk;
+    }
+    if (rc != 1 && rc != kBtTx) return rc;
+  }
+  return kBtTx;
+}
+
+// The host has nothing to say for now.
+inline int portHostAsleep(Port &p)
+{
+  if (!p.sleeps || p.hostAsleep) return kBtOk;
+  const uint8_t sleep = kIbsSleepInd;
+  int rc = portServiceIbs(p);
+  if (!rc) rc = portTransmit(p, &sleep, 1, 100);
+  if (rc) return rc;
+  p.hostAsleep = true;
+  ++p.hostSleeps;
+  return kBtOk;
+}
+
+// A packet, whole: first an answer the chip waits for, then a wake-up. Without the host's half that is when the chip said that it sleeps (not again once it has
+// ignored three).
 inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
 {
   int rc = portServiceIbs(p);
-  if (!rc && p.chipSleeping && p.flow && p.wakeTimeouts < 3) {
+  if (!rc && p.sleeps) {
+    rc = portHostAwake(p);
+  } else if (!rc && p.chipSleeping && p.flow && p.wakeTimeouts < 3) {
     rc = portWake(p, 50);
     if (rc > 0) rc = kBtOk;
   }
   if (!rc) rc = portTransmit(p, b, n, timeoutMs);
   if (rc) return rc;
+  p.lastTxUs = p.hw->nowUs(p.hw->ctx);
   (void)portPoll(p);
   return portServiceIbs(p);
 }
@@ -740,6 +783,8 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
   p.txBytes = p.rxBytes = 0;
   p.txTimeouts = p.cancels = p.aborts = p.flushedWords = p.droppedPackets = p.rxErrors = p.rxBreaks = 0;
   p.ibs = p.ibsAcks = p.wakeTimeouts = 0;
+  p.sleeps = p.hostAsleep = false;
+  p.chipSleeps = p.hostSleeps = p.hostWakes = p.wakesAgain = 0;
   portForget(p);
   auto failed = [&](int step, int error) {
     safeOff(b, hw);
@@ -848,6 +893,7 @@ constexpr uint32_t kKeptOffsets[] = {kSerSClkCfg, kRxPack0, kRxRfrWatermark, kUa
 static_assert(sizeof kKeptOffsets / sizeof kKeptOffsets[0] == sizeof(UartState::kept) / sizeof(uint32_t), "a place for every kept word");
 constexpr uint32_t kPinOutHigh = 1u << 1;   // the TLMM word at +4
 constexpr unsigned kTailQuietUs = 1000, kTailMostUs = 50000;   // 1 ms is over 300 bytes at 3.2 Mbit/s, 11 at 115200
+constexpr unsigned kFallAsleepMs = 250;
 
 // nullptr: at rest, the votes withdrawn; else why not, and the line works on.
 inline const char *uartRest(Bringup &b, const Hw &hw)
@@ -874,6 +920,16 @@ inline const char *uartRest(Bringup &b, const Hw &hw)
     return why;
   };
   if (portServiceIbs(p)) return "the controller does not take the answer it waits for";
+  // A chip that wants to say 0xfe and is told to wait stays awake for as long as the line is held. So it is heard first. One that has too much to say for that is
+  // held all the same.
+  if (p.sleeps && !portHostAsleep(p)) {
+    const uint64_t since = hw.nowUs(hw.ctx);
+    while (!p.chipSleeping && hw.nowUs(hw.ctx) - since < kFallAsleepMs * 1000ull) {
+      if (!portPoll(p)) pause(hw, since);
+      if (portServiceIbs(p)) return "the controller does not take the answer it waits for";
+    }
+    u.sleptMs = unsigned((hw.nowUs(hw.ctx) - since) / 1000);
+  }
   seWr(p, kUartManualRfr, kRfrManual | kRfrNotReady, "RFR held not ready");
   hw.write(hw.ctx, kWinTlmm, rts.gpio * kTlmmStride + 4, kPinOutHigh, "RTS pin: high as a plain output");
   hw.write(hw.ctx, kWinTlmm, rts.gpio * kTlmmStride,
@@ -949,6 +1005,8 @@ inline int bringUp(Bringup &b, const Hw &hw, const Options &o, const FwIo &fw, u
   if (!rc) rc = uartUp(b, hw, o);
   if (!rc) rc = controllerUp(b, hw, o, fw, nvm, nvmCap);
   b.up = !rc;
+  // At the first speed this ROM stops answering after such a sleep (joonhoekim's kernel for this tablet). As in Linux the host begins asleep.
+  if (b.up) b.port.sleeps = b.port.hostAsleep = o.setup.sleep && b.port.baud > kInitBaud;
   return rc;
 }
 

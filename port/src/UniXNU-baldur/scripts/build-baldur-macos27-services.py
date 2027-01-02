@@ -18,15 +18,18 @@ from baldur_archive_util import (
     build_compile_cmd,
     coalesce_weak_for_fixup_chains,
     defer_constructor,
+    layout,
     load_compile_record,
     load_helper,
+    macos_build,
     pack_archive_and_invalidate,
     resolve_context,
 )
 
 
 def main() -> None:
-    device, tree, framework, _ = resolve_context()
+    device, tree, framework = resolve_context()
+    macos = macos_build()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
     record = load_compile_record(tree, "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
     c_record = load_compile_record(tree, "bsd/DEVELOPMENT/bsd_init.o.json")
@@ -121,8 +124,8 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         orig_aes.replace(anchor_methods, hw_overrides, 1).replace(macro_aes, aes_binding, 1)
     )
 
-    # Generate BaldurEthernetSlots.h from 26C5035r IONetworkingFamily ABI fixture.
-    eth_abi = json.loads((device / "scripts/net-ether-26C5035r.json").read_text())
+    # Generate BaldurEthernetSlots.h from the layout of this macOS build's IONetworkingFamily.
+    eth_abi = layout("net-ether", macos)
     eth_slots = eth_abi["slots"]
     eth_bindings = eth_abi["bindings"]
     eth_divs = ", ".join(f"{int(d, 16):#06x}" for _, d in eth_slots)
@@ -143,6 +146,7 @@ extern "C" IOService *native_aes_allocate(void) { return OSTypeAlloc(NativeAES);
         (aks_dir / "NativeKeyStoreEvents.cpp", []),
         (gen_aes, ["-DNATIVE_AES_DARWIN26=1"]),
         (svc_dir / "AppleKeyStoreHooks.cpp", []),
+        (svc_dir / "AppPassword.cpp", []),
         (svc_dir / "BaldurEthernet.cpp", []),
         (svc_dir / "NativeSoftGpu.cpp", []),
         (svc_dir / "Macos27Services.cpp", []),

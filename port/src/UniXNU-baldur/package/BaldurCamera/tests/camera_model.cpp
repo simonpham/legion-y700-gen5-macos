@@ -160,6 +160,7 @@ struct Model {
         r[kSmmuPa + 0x20] = 32;                                     // entries
         r[kSmmuPa + 0x24] = 1u << 31 | 5u << 28 | 24;               // 64 KiB pages, 64 global pages: more than the window. See ld()
         r[kSmmuPa + 0x24] = 3u << 28 | 24;                          // 4 KiB pages, 16 global ones, 24 banks
+        r[kSmmuPa + 0x28] = 0x5211;                                 // 36 bits out, as the tablet's log says
         r[kSmmuPa + 0x800] = 0x80000800, r[kSmmuPa + 0xc00] = 0x00000001;
         memory.assign(kFrameBytes, 0);
         tables.assign(kTableBytes / 8, 0);
@@ -470,6 +471,7 @@ struct Model {
             const uint32_t reg = uint32_t(at - kSmmuPa);
             if (smmuRefuses && reg >= 0x800 && reg < 0x880) r[at] = found[at];
             if (reg >= 0x1000 * 16 && (reg & 0xfff) == 0x58) r[at] = 0;                 // fault status: cleared by writing
+            if (reg >= 0x1000 * 16 && (reg & 0xfff) == 0x10) CHECK(v == (1u | 7u << 15));   // the width this SMMU has
         }
         if (at == kCsidPa + 0x10c && v == 5) r[kCsidPa + 0x180] |= resetDead ? 0 : 1;
         if (at == kCsidPa + 0x110 && (v & 1))                       // the command takes back what all of these say, whenever it was written there

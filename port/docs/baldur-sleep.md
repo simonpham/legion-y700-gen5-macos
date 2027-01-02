@@ -1,6 +1,84 @@
-# baldur-sleep: a system sleep that switches nothing off
+# baldur-sleep: the whole chip asleep
 
-Status 2026-12-29. **macOS itself sleeps and wakes on this tablet** (level 3, the chip in its deepest state, 130 s at a time, image `sleep18`): its own log says "Entering Sleep
+Status 2 January 2027. **In everyday use since 1 January.** A minute after the power button or a closed cover all eight cores stand still and the chip, its main supply
+and the memory sleep, for half an hour at a time. A press of the button ends it. Picture, touch, sound and Wi-Fi come back.
+
+| screen dark | power |
+|---|---|
+| macOS awake (28 December 2026: 3.7 W) | 0.77 W |
+| asleep, with the main supply still on (31 December) | about 0.6 W |
+| the whole chip asleep (1 January) | 185 ±3 mW |
+| that, and five supplies around the storage and the USB port off | 157 ±2 mW |
+| Android on the same tablet | 91 mW |
+
+The last three were measured at the cable with the battery full and the charger stopped (`tools/cablewatts`); while it charges the cable says nothing.
+
+## How a sleep goes
+
+1. **Who may sleep** (`SleepDaily.h`): the tablet is closed by its button or a cover for `baldur-sleep-dark` seconds, no sound plays, no monitor is on, nothing uses USB.
+   Then macOS is asked to sleep, as by a closed lid on a Mac. Its programs and drivers are told before, and again when it wakes.
+2. **The parts that can think for themselves go first,** while macOS still runs: the Wi-Fi radio off, Bluetooth's chip and the sensors at rest, the sound processor's graphs
+   closed and its clocks given back, the USB host down, the display's settings saved and its power domain off.
+3. **All cores stop.** The last one switches the graphics block's domain off, puts the storage's chip, link and clocks to rest, takes back the clock votes of whoever rests, hands the power
+   controller a list of what may go (`SleepLists.h`), and asks the firmware for the chip's deepest state (PSCI `0x0200c354`).
+4. **What wakes it:** the power button, the charger and an alarm, all three over the power chips' clock line at the wake controller (`WakeLine.h`). A core's own timer
+   does not reach a chip in this state.
+5. **Back:** the same core brings the storage back and compares its registers before anybody may run. A difference stops the machine: a controller that has lost its
+   list would write anywhere. Wi-Fi loads its firmware anew and macOS joins by itself.
+
+The first four sleeps after every start are short ones that the board takes alone, without a word to macOS. They prove that the alarm rings, and only then the chip may go
+all the way down. `debug.baldur_sleeps` counts both kinds ("macOS's own").
+
+## The three things that kept it awake
+
+Everybody who tries this on the SM8850 will meet them:
+
+1. **The Wi-Fi link's way into the memory never stood still.** The link's core asks for it as long as the PHY's pipe clock and aux clock run together, and keeps asking after
+   they stop. With that the system network cannot stop, and the chip hangs on its way down. Stop the PHY's clocks first, then reset the core (`LinkOff.h`).
+2. **The display's supply (`mmcx`) hangs on the main one.** It can only go if the display saves all its settings first (`PanelDomain.h`).
+3. **The controller beside the PCIe links (the vendor calls it CESTA) never says that it sleeps.** Android puts it aside with two registers before its PCIe driver even
+   starts: 1 to `0x1d08040` and 1 to `0x1d08048`. Without them the main supply goes off and the chip itself does not.
+
+How each was found is in "It gets stuck on the way down", below.
+
+## Boot words
+
+The values of everyday use stand in `board.toml`.
+
+| word | everyday | what it does |
+|---|---|---|
+| `baldur-sleep=<0 to 3>` | 3 | 0 or absent: nothing. 1: the board alone, macOS is not told. 2, 3: macOS's own sleep, and macOS may begin one itself, too; its cores wait in WFI or in retention. Live: `debug.baldur_sleep_level` |
+| `baldur-sleep-dark=<s>` | 60 | a closed tablet sleeps after so long (0: never). Live: `debug.baldur_sleep_after` |
+| `baldur-sleep-max=<s>` | 1800 | the longest single sleep; the next one begins two seconds later. 0: only the button ends it; never more than 45 s when the sound processor's sensors do not come to rest or a cover's magnet is watched. A time that macOS asks for ends it earlier. Live: `debug.baldur_sleep_most` |
+| `baldur-sleep-deep=1` | 1 | the chip's deepest state. Needs `baldur-cpuidle` |
+| `baldur-sleep-line=1` | 1 | the button, the charger and the alarm wake over the wake controller |
+| `baldur-sleep-lists=<0 to 5>` | 5 | what the power controller takes away meanwhile, up to the main supply (4) and the storage's clock (5) |
+| `baldur-sleep-votes=<1 to 15>` | 15 | whose clock votes the last core takes back: 1 the serial blocks', 2 the radio's link's, 4 the graphics block's, 8 the boot program's |
+| `baldur-sleep-storage=<1 to 4>` | 4 | the storage's link asleep (1), its power domains (2), its PHY's clock (3), its chip (4) |
+| `baldur-sleep-watchdog=1` | 1 | the hypervisor's watchdog is off in the deepest state; otherwise an alarm serves it every 8 s |
+| `baldur-wifi-sleep=2` | 2 | the radio is off in a sleep (baldur-wifi.md) |
+| `baldur-bt-sleep=3` | 3 | Bluetooth's chip sleeps (baldur-bluetooth.md) |
+| `baldur-audio-rest=1` | 1 | the sound processor lets go of the main supply (baldur-audio.md) |
+| `baldur-panelsleep=7` | 7 | the display saves its settings (baldur-idle.md) |
+| `baldur-llcc=4`, `baldur-llcc-island=1` | both | the system cache as in Linux, with the sound processor's slice (baldur-memory-clock.md) |
+| `baldur-usb-rails=2` | 2 | the USB port's supplies go off when nothing is plugged in (baldur-usb.md) |
+| `baldur-sleep-test=<s>`, `-count=<n>`, `-gap=<s>`, `-weigh=1` | | for tests: sleeps by itself, first after s seconds, n times (1), so far apart (60), and weighs it on the battery |
+| `baldur-sleep-lab=1` | | for tests: `debug.baldur_sleep_try` changes the list for one sleep |
+
+Each stage needs the ones before it. If one is missing, the sleep goes only as deep as is safe, and the log says why.
+
+**To look at it:** `sysctl -n debug.baldur_sleeps` says how many, how long and how they ended; `debug.baldur_depth` what slept (`aosd` the chip, `cxsd` the main supply, `ddr`
+the memory). How long a closed tablet waits, or never:
+Y700.app, "Sleep After Closing", which keeps the choice. Until the next start only: `sysctl -w debug.baldur_sleep_after=0`. A tablet that is only left lying does not
+sleep unless the same app is told so ("Screen Off When Idle", "30 min Later Sleep"; baldur-platform.md).
+
+**Not known yet:** what Bluetooth's sleep saves, whether a Bluetooth mouse or keyboard comes back by itself, and where the last 66 mW to Android's 91 are.
+
+Everything below is the way there, in the order in which it was written. What it says of "now" was true on its day.
+
+## How it began: a sleep that switches nothing off
+
+29 December 2026. **macOS itself sleeps and wakes on this tablet** (level 3, the chip in its deepest state, 130 s at a time, image `sleep18`): its own log says "Entering Sleep
 state" and "Wake", Wi-Fi answers within two seconds of the wake, the audio DSP lives. Before that the board alone slept 43 of 43 times, and 8 of 8 with sleeps of up to 93 s.
 Off without `baldur-sleep`. The real power key has not ended a sleep yet: it was always the time limit.
 
@@ -20,18 +98,7 @@ wake-up, clock and watchdog without the risky half (drivers going down, USB, loc
 What it does not do: CX, memory, display controller and the DSPs stay powered. How much this saves against a dark idle tablet is not known; it may be little.
 Gain comes later, when drivers give up their votes. The log compares the chip's own sleep counters before and after.
 
-## Boot arguments
-
-| argument | effect |
-|---|---|
-| `baldur-sleep=0` or absent | nothing |
-| `=1` | rehearsal, only with `-test` or `-dark`. First time WFI, from the second time retention |
-| `=2` | macOS may sleep, cores in WFI |
-| `=3` | the same, cores in retention |
-| `baldur-sleep-max=<s>` | wakes by itself. Default 30 with `-test`, else 120. 0: only by the key; never more than 60 s when the key cannot be read, nor more than 45 s when the sensors of the audio DSP do not come to rest before it or a cover's magnet is watched. Live: `debug.baldur_sleep_most` |
-| `debug.baldur_sleep_level` | goes down from `baldur-sleep` and up again while macOS runs; at 3 the daily use proves its alarm clock with four short sleeps of level 1 first |
-| `baldur-sleep-test=<s>`, `-count=<n>`, `-gap=<s>` | sleeps by itself, first after s seconds, n times (1), so far apart (60) |
-| `baldur-sleep-dark=<s>` | daily use: a tablet closed by its key or a cover sleeps after so long; docs/baldur-idle.md (0: never) |
+## What the first version had
 
 Level 2 or 3 falls back to 1 while `baldur-usb` is 2 or 3 and `BaldurUsb` is one that does not take its host down.
 
@@ -87,7 +154,7 @@ In the log, in this order (`BALDUR Sleep:`):
 | 6 | done 29 December: level 1, 90 s | the sensor DSP survives longer than a minute, with its sensors at rest |
 | 7 | `baldur-sleep-dark=300` for a night, battery level before and after, against a night without | is it worth it |
 
-## The chip's deepest state (`baldur-sleep-deep=1`, not run yet)
+## The chip's deepest state (`baldur-sleep-deep=1`)
 
 A step towards a sleep in which the chip's main supply (CX) goes off and the memory refreshes itself. PSCI is told once, at the start, that the system
 coordinates (`SET_SUSPEND_MODE` 1). In a sleep every core asks for retention (`0x4`), the last of the two big ones for its cluster (`0x01000054`), and the
@@ -240,6 +307,7 @@ because nobody else could have asked. Afterwards the memory's driver sends its o
 | 2 | the sound block's bus (`LP0`) |
 | 3 | the display's, video's and cameras' way to the memory (`MM0`) and the way to everybody's settings (`CN0`) too: the boot program's requests, given back as it left them |
 | 4 (runs since 30 December, `deep9`: back with network, sound, graphics and storage) | the memory itself and the way there (`MC0 SH0 SN0`), the serial engines' way (`QUP1`), and `xo.lvl`: nothing of ours holds the main supply. Only while the storage and the graphics block rest, the radio is off, Bluetooth's serial line rests and the system cache keeps its slice 12; else the sleep stays at 3 and the log says why |
+| 5 (in use since 1 January 2027) | the storage's 38.4 MHz clock (`C8A`), its PHY's supply on our side (`L4G`) and that PHY's reference (`L3I`), only while the storage's chip sleeps (`baldur-sleep-storage=4`) |
 
 **The memory rests too.** Until 30 December it kept the clock of the last moment awake for the whole sleep, up to 2092 MHz. Now its driver takes its own request back
 first (`baldur_memory_rest`), and the log says at what clock the memory ran when the cores went.
@@ -255,10 +323,11 @@ Read on 29 and 30 December 2026 in yzddmr6/onepluspad-2pro-macos (SM8750), where
 | the system cache's slice 12 (ISLAND1) reserved, before the audio DSP starts | without it the chip resets | `BaldurLlcc.h` has the way, not yet this slice |
 | the charger's processor (SOCCP) parked (here it sleeps by itself: 48 times in the first minute, by its own count, 30 December) | the boot program leaves it running without a bus request of its own. With all buses at 0 it, and the tablet, did not come back. Until it is parked, `SN3 SN0 SH1 SH0 MC0 ACV` keep a small request asleep | The device tree names bits 9 and 10 of the smp2p word for "sleep" and "wake up", but Android on this tablet sends neither (31 December: only attached, no `wake-ack` line taken), nor do we. Here it sleeps by itself 99 % of the time and comes back every two seconds or so for some 20 ms, by its own count. Stage 4 waits up to 100 ms until it sleeps; if it does not, the sleep stays at stage 3 |
 | the storage at rest | its controller, its link and its address unit lose what they know with the main supply | `baldur-sleep-storage=1`: the last core sends the link into Hibern8 and stops the nine clocks; `=2`: the two power domains go too, with their registers kept. On the way back everything is compared before the first command; if a register is lost, the machine stops instead of writing. Stage 4 asks for `=2`: only then the memories inside keep their words. A link that does not answer before anybody has moved it gets its timer back, and the sleep goes on without this rest. **Runs since 30 December (`deep8`):** six sleeps with `=1`, down in 4 to 8 ms, up in 3 to 8; with `=2` both domains gone, down in 9.5 ms, up in 8; 11 of 12 places compared alike, one could not be read |
-| the graphics block at rest | its clock controller, its address unit and its clock hang on the main supply; without its settings the block would read and write memory untranslated | its controller goes into the slumber of `baldur-gpupower=4` before the cores stop; the last core notes the address unit, switches the block's domain off (since 31 December, `deep16`) and brings both back before anybody can draw (`GpuKept.h`). If that fails, the machine stops. The order is yzddmr6's. Written on 30 December, not run; a review found that the way back would have stopped the machine every time (one step was not told that the clock controller had been read), and the test now runs the real steps (`ig_back_on`). **First runs, 30 December (`deep8`): the tablet was reset in the moment the cores stopped, three times of three.** The registers were all right: read one by one while the controller was stopped they all answered, and a sleep with the controller stopped by the dark panel came back. It was the instruction, see "Plain loads only" below. With plain ones (`deep9`) it rests and comes back, nothing lost |
+| the graphics block at rest | its clock controller, its address unit and its clock hang on the main supply; without its settings the block would read and write memory untranslated | its controller goes into the slumber of `baldur-gpupower=4` before the cores stop; the last core notes the address unit, switches the block's domain off (since 31 December, `deep16`) and brings both back before anybody can draw (`GpuKept.h`). If that fails, the machine stops. The order is yzddmr6's. Written on 30 December, in use since 1 January 2027; a review found that the way back would have stopped the machine every time (one step was not told that the clock controller had been read), and the test now runs the real steps (`ig_back_on`). **First runs, 30 December (`deep8`): the tablet was reset in the moment the cores stopped, three times of three.** The registers were all right: read one by one while the controller was stopped they all answered, and a sleep with the controller stopped by the dark panel came back. It was the instruction, see "Plain loads only" below. With plain ones (`deep9`) it rests and comes back, nothing lost |
+| Bluetooth's chip at rest (`baldur-bt-sleep=3`) | it never sleeps: our first bring-up switched that off, and it goes on listening for devices | its sleep is on as in Linux, and before a sleep its scans and advertising stop and come back after it; in use since 1 January 2027 |
 | Bluetooth's serial line at rest | the engine loses its clock, and a byte the chip sends then is gone: the stream has lost its place and Bluetooth is dead until the next start | `uartRest` / `uartBack` (`BtBringup.h`), asked for by a thread before and after (`baldur_bluetooth_rest`): the chip is told to wait by a plain output that needs no engine, what it had begun is taken in, the clock votes go. Afterwards the engine gets all its settings again, whether it lost them or not; the log says how many. The controller stays on with its connections. If the line cannot rest the sleep stays at stage 3. On this Mac: 877 such sleeps under a talking client, the engine empty after each, no byte lost. Ran on the tablet on 30 December, in a sleep of its own |
 | touch, amplifiers, motor, backlight | their engines hang on the same supply | idle in a sleep. Linux writes their settings once at the start, so they should keep them; the lab compares (`SleepKept.h`). The clock votes, on which their engines run, are compared after every sleep of stage 4 and given again if they are gone, before another core runs |
-| `mmcx.lvl` stays | the display controller forgets everything without it: a black panel after the first sleep | nothing to do |
+| `mmcx.lvl` | the display controller forgets everything without it: a black panel after the first sleep | goes only once the display has saved its settings (depth 7) |
 | `xo.lvl` 0 asleep, 3 in the waking list | else the clock has no request of ours after the first sleep | |
 | the boot program's own requests 0 asleep, its value again in the waking list | the controller keeps them for ever: here `SN0 MM0 CN0 CN1 CE0 IP0 QUP0 QUP1 QUP4 CO0 QPC0 ACV` | `requests` in the log names them |
 | The radio at rest (`baldur-wifi-sleep=1`) | told that the tablet sleeps, still joined, its link's protocol in M3 | the firmware refuses while it is joined (30 December); off |
@@ -274,7 +343,7 @@ down itself every second, in a sleep too, and the log gets it after each sleep: 
 
 **The answer (31 December, `deep10`): the sound processor.** In a sleep with `cx.lvl` at 0 everybody let go of the main supply, the cores and the secure side among them; `AUDIO` asked
 for it in every single look. It sleeps, but it keeps a request for us: our sound driver asks it once, at the start, for the two hardware blocks of its codec and for the amplifiers'
-bit clock, and opens the graphs. Android does that for each sound and takes it back. `baldur-audio-rest=1` (`debug.baldur_audio_rest`, off until it is proven) closes the graphs and
+bit clock, and opens the graphs. Android does that for each sound and takes it back. `baldur-audio-rest=1` (`debug.baldur_audio_rest`, in use since 1 January 2027) closes the graphs and
 gives all three back while macOS sleeps, and asks again when it wakes (10 ms). The microphones' registers answer only while those clocks run, and reading them without stops the
 machine. So their thread has to say first that it is off, with the number of this very rest; if it does not, the clocks stay.
 
@@ -438,6 +507,166 @@ restarted itself warm and did not get on from there. Whether that happened in th
 (block 0x008, 0x52 = 1), for its crash dumps; no crash dump device ever showed up on USB. **Our kernel cannot change that kind:** the
 arbiter's table names us as the block's owner, but the first access to its write channel (0x0c900000, channel 0) ends in an external abort and macOS crashes (31 December, log 173; nothing
 had been written). So the hard restart instead of the warm one, which would bring the tablet back without the buttons, is left to the secure side.
+
+### It gets stuck on the way down (1 January 2027)
+Three measurements of that day, none of which needs the tablet to be awake:
+
+- **The draw, once a second, from the computer at the other end of the cable** (Macs with Apple silicon have a meter for each USB-C port, keys `AP1P`, `AP2P` … of the power controller). A sleep
+  that wakes up draws 241 to 253 mW. The real one that does not (12:20, the fifteenth) draws 236 to 268, no less. Android's deepest sleep on the same cable, its port without a role: **91 mW.**
+  In a curve with one value a second nothing of the main supply's end is to be seen in any of our sleeps.
+- **50 s after falling asleep the chip restarts itself** (`PS_HOLD`, warm) and hangs in its start at 640 mW until the buttons cut the supplies. The same buttons held while macOS was awake leave no
+  warm restart in the power chip's log, so it is not theirs.
+- The alarm after 8 s had woken nobody, although the wake-up controller and its clock live outside of everything that goes off.
+
+So most likely the always-on processor gets stuck while it takes the supply down, and a watchdog ends that. Its program lies unencrypted in `aop_a` (RISC-V, 32 bits) and tells two useful things:
+
+- **It keeps a log of its own** at 0x0c370000, which this tablet's access table lets us read: 59 entries of 16 bytes (the low word of the time at 19.2 MHz, eight letters, a value), behind them
+  its counters. On a tablet in use it is idle from 1.6 s after the start on, so every later line counts.
+- **Two steps can be left out** by a line to its mailbox (`baldur-powerlab=1`, `sleep cx stays|goes`, `sleep aop stays|goes`): the main supply goes no lower than its lowest working level, or the
+  always-on processor does not sleep itself. There is a third command for the memory (`ddr_mol`), but it sets a flag that nothing reads.
+
+**Neither of these two steps is where it gets stuck** (13:20, `deep28`, both left out): the sixteenth sleep that does not wake up, the same 264 mW and the same restart after 50 s. All sleeps
+side by side differ in two words only: with one unit of `SN2` and `SN3` the tablet wakes up, with both at 0 it does not. They are the last that keep the system network's clock on. So it is this
+network's stop that never ends, and who still wants something from it is the question.
+
+**The Wi-Fi link's way into the memory never stood** (`gcc_ddrss_pcie_sf_qtb_clk`, 0x1007c: `08100000` in our sleeps, `88100000` in Android). Tried by hand on a tablet awake, one vote at a time:
+
+- while the PHY's pipe clock and its aux clock run together, the link's core asks for that way; each of them alone does not do it;
+- the request stays when they stop, in whatever order, and the way runs on with nobody's vote;
+- only a reset of the core (`GCC_PCIE_0_BCR`) ends it, and only when those two clocks are off. With them on, it is back at once.
+
+So the way down (`LinkOff.h`) lets the PHY's clocks go first, as Linux does, then resets the core, then gives back the rest. The log says "its memory side stands" or "STILL WORKS".
+
+**With it the tablet wakes up** (`deep30`, 1 January, 14:25 to 14:33): the first sleeps with `SN2` and `SN3` at 0 that came back, each after its 15 s, with the same words that had failed sixteen
+times: once with both steps left out, twice with only the always-on processor kept from sleeping, then twice with nothing left out. Wi-Fi was there again each time. The memory slept in every one
+(`ddr` 0 -> 18, 16 s in each sleep).
+
+**The main supply's and the chip's own counters stayed at 0** (`cxsd`, `aosd`), and the cable says 226 to 233 mW where Android's deepest sleep draws 91. The always-on processor's record of who asks
+(`watch cx`, `watch chip`) says: nobody asks for the main supply while the tablet sleeps, but six hold the whole chip in every look, asleep and awake: TZ, L3, HYP, AOP, PCIE-CESTA, DDR-AUX.
+
+**It was the display's supply.** That record knows the chip's processors only. Supplies that hang on the main one ask for it too, and `who cx` lists those as `inside0` to `inside13`, in the order
+of the database's supplies. Number 8, `mmcx`, stood at 4 in every answer. It had been left on since 31 December, because the panel stayed black after it. Since then the display saves all
+of its settings and takes its own power domain down (`PanelDomain.h`, depth 7), and with that it comes back:
+
+| 1 January 2027, `deep30` | on the cable | main supply off (`cxsd`) | memory asleep (`ddr`) |
+|---|---|---|---|
+| 14:30, all as Android but `mmcx` and `mxc` | 229 mW | never | 16 s |
+| 14:40, `mmcx.lvl` and `mxc.lvl` at 0 too | 193 mW | **16.4 s of 16** | 16 s |
+| 14:42, the same, two minutes | 169 to 193 mW | **120.4 s of 120** | 120 s |
+| 14:49, the same, five minutes | 167 to 223 mW, mostly 181 to 189 | yes | yes |
+| 15:01, up to ten minutes, **ended by the power button after 31 s** | 186 mW | yes | yes |
+
+"Panel: awake, depth 0, 0 steps failed" after the first two, and no lost packet on Wi-Fi after any. After the last one the owner looked: the picture is back and touch works.
+
+So all of this is the last stage now (`baldur-sleep-lists=4`, the table `kMayGo` in `SleepLists.h`), without the lab's words: what a core lives on goes by the controller's lists, the rest by the
+last core. Two more things have to be true first: the display has saved its settings, and the wake line is armed.
+
+**What is left is the chip itself** (`aosd` 0; Android's deepest sleep is at 91 mW). Of the six above, four have no bit in the register that decides and the always-on processor leaves itself
+out. The one that counts is PCIE-CESTA: the small controller beside the PCIe links never says that it sleeps. Android loads a program into it and tells it when the link is off
+(`msm_pcie_cesta_load_sm_seq`, `msm_pcie_disable_cesta`); nothing of ours has ever spoken to it.
+
+There is a short way too, and Android takes it first of all, before its PCIe driver even knows a link (`pcie_init` in `pci-msm.c`): "override" the controller's two power registers. Its comment says
+why: "If the override is not done then CX Power Collapse won't happen." The addresses are in Android's own boot line, `pcie_sm_regs=0x1D07000,0x1040,0x1048,0x3000,0x1`: base, `PWR_CTRL`, its mask,
+the distance to the next link, one link. So for this tablet: 1 to `0x1d08040` and 1 to `0x1d08048`. Linux for this chip and the other macOS ports do not do it.
+
+**With both at 1 the whole chip sleeps** (1 January 2027; both were 0 as macOS found them, Wi-Fi works as before):
+
+| | asleep | whole chip (`aosd`) | main supply (`cxsd`) | on the cable |
+|---|---|---|---|---|
+| 15:17, ten sleeps without them, the last four in the last stage | 86 s | 0 | 86 s | 178 to 210 mW |
+| 15:23, three sleeps with them | 97 s | **94 s** | 97 s | 176 to 182 mW |
+| 15:46, unplugged, macOS's own sleeps, ended by the power button | 2827 s | **2815 s** | 2815 s | |
+
+The Wi-Fi driver sets them at its start now (`managerAside` in `LinkOff.h`). After the last one picture, touch and Wi-Fi were back; sound played after the 13 before it.
+
+**What the battery gives is not known yet.** In those 48 minutes its counter went down by 4 mAh, where the cable's value would be 33: it probably does not count in this sleep. All three counters of the chip
+are where Android's are, but on the same cable Android takes 91 mW. So what is left lies around the chip: the regulators that Android switches off or puts into their saving mode, and the USB port.
+
+`baldur-sleep-watchdog=1` (live `debug.baldur_sleep_watchdog`) switches the hypervisor's watchdog off while the chip is down, as Linux does on this tablet; otherwise it stays armed and every look
+serves it. Good sleeps on 1 January with it (`deep27`): off and armed again each time.
+
+### What is on outside the processor (measured 1 January 2027, 18:46 to 19:04)
+
+With the whole chip asleep this tablet takes 183 to 188 mW under macOS and 91 under Android. What is left lies outside the processor. Android turns off or down
+eleven requests more than we do, and by its own list of users (`regulator_summary`, `clk_summary`, 31 December) they belong to three parts:
+
+| part | request | what it is for | Android asleep | macOS asleep |
+|---|---|---|---|---|
+| storage | `L17B` | the flash memory (VCC, 2.5 V), nobody else | off | on |
+| | `L4D` | the storage's own controller and the link (VCCQ), nobody else | low-power mode | full |
+| | `S7F` | feeds `L4D`, and the radio | mode 3 | full |
+| | `L4G` | the link's PHY on our side, nobody else | off | on |
+| | `L3I` | that PHY's reference, also the cameras' and the USB 2 PHY's | off | on |
+| | `C8A` | the 38.4 MHz clock for both ends of the link, nobody else | off | on |
+| USB port | `L5B` | the repeater between the chip and the sockets (3.1 V), nobody else | off | on, and the repeater out of reset |
+| | `L4F` | both USB PHYs, also DisplayPort's | off | on |
+| | `L15B` | the repeater (1.8 V) and others | low-power mode | full |
+| card reader | `L8B`, `L9B` | the card and its lines | off | on |
+
+(`L1D` and `L3D`, for the PHYs of storage, USB and PCIe together, go to low-power mode by Android's sleeping list; they serve all three.)
+
+Each can be tried for one row of sleeps with a word of the lab (`L5B_E0+4=0:1`), because the last core takes it back after the storage has gone to rest and gives it again,
+answered, before the storage comes back. The repeater may forget settings that the boot program gave it: USB has to be looked at afterwards.
+
+**What each of them takes**, two sleeps of 40 s each, battery full, charger stopped, measured at the cable (`tools/cablewatts`, image `deep32`):
+
+| off asleep | mW | |
+|---|---|---|
+| nothing more | 185 ±3 | |
+| the storage's chip asleep (`baldur-sleep-storage=4`) | 183 ±2 | within the spread: the chip rests well by itself once its link does |
+| that, and the USB port's `L5B L4F` | 168 ±2 | **17 less.** USB works afterwards. `baldur-usb-rails=2`: its own driver switches them off |
+| that, and the card reader's `L8B L9B` | 188 ±3 | nothing |
+| that, and the storage's `C8A L4G L3I` | 177 ±3 | **8 less.** `baldur-sleep-lists=5` |
+| all seven | 158 ±1 | **27 less** |
+| all seven, and five supplies in their low-power modes (`L4D` `L15B` `L1D` `L3D` at 4, `S7F` at 3) | 158 ±1 | nothing |
+| that, and only the five that count: `L5B L4F C8A L4G L3I` | 157 ±2 | **28 less.** What `baldur-usb-rails=2` and `baldur-sleep-lists=5` do together |
+
+The card reader and the low-power modes are left as they are: they save nothing. Some 66 mW to Android's 91 remain. Where they may be, from
+Android's own records, in the order to be measured: Bluetooth's chip, which we never let sleep and which goes on listening (`baldur-bt-sleep=3`, baldur-bluetooth.md);
+its 76.8 MHz clock `C1A_E0`, which our driver holds and Android does not; the radio chip's supplies, which we hold at full strength (`S1J S2J` at 892 mV, `S7F S8F` in
+their strongest mode), while Android hands them to the radio's own power controller and withdraws its word (400 and 500 mV are all it still asks for); `L17B`.
+
+### The storage's own chip (`baldur-sleep-storage=4`)
+
+**It runs:** 21 sleeps on 1 January 2027, the chip said yes each time and was back each time, a file of 200 MB written and read afterwards.
+
+The reason is ours: the driver sent only the link to rest. The chip at its other end was never told anything and stayed in its active state. Linux and Android send it
+START STOP UNIT with the power condition SLEEP first, and ACTIVE when they are back (`ufshcd.c`, `__ufshcd_wl_suspend`). Before it they take back its permission to
+work in the background.
+
+`=4` does the same. Asleep the chip answers only that one command, so a thread cannot send it: somebody would still want a block. The last core does it, all others
+stopped, with the packet in the slot that is kept for a crash, because a stopped thread may have half a command in any other. It writes its cache before it says yes.
+
+| what can happen | then |
+|---|---|
+| it says no | the log has its reason, the sleep goes on as with `=3` |
+| it restarted in between, or its queue is full | it is asked up to four times |
+| the link does not go to sleep afterwards | the chip is woken again before anybody runs |
+| it does not answer within 5 s | the machine stops: a command of ours would still be out |
+| a crash while it sleeps | it is woken for the crash record |
+
+Tests: `ufs_rest` (a chip that refuses, restarts, says nothing) and `ufs_recover` (the driver's own packets, at the end of every run, 362 of 600). Each of these
+changes makes them fail: not waking it, not waking it when the link stays, leaving its background work on, going on without an answer, asking once.
+
+**Not before that works:** its supply off as well (`L17B_E0+4=0:1` as a word of the lab). Cutting it while the chip is awake is a power cut. First the lab has to read
+whether our side asks for that supply at all, and for which voltage: a request that nobody can give back must not be taken away. Linux has
+the supply on again before the reference clock and the link, waits after switching it off (every chip needs that), and for some makers 2 ms before.
+
+### What a night costs besides the sleep itself
+
+From the log of the 48 minutes without a cable (182, 1 January 2027):
+
+| what | how often | cost | now |
+|---|---|---|---|
+| the alarm that serves the hypervisor's watchdog | every 8 s, 213 times in 30 minutes, the whole chip up for some 34 ms each | not measured alone | that watchdog is off in the chip's deepest state, so the alarm comes once in ten minutes there, and at the limit (`IdlePolicy.h`, `alarmIn`). Before that state, and in every lighter one, 8 s as before |
+| the limit, `baldur-sleep-max=1800` | every 30 minutes | macOS is awake for 103 s: 30 s are the kernel's minimum after any wake, 60 s the shortest setting of the display's timer. At 0.7 W that is a fifth of what the half hour asleep takes | that was a sleep which macOS began by itself. In the everyday one it is asked again after two seconds, and agrees: 434 of 446 s asleep in six sleeps (1 January) |
+
+With a longer limit it matters that macOS can say when it wants to be awake. It hands over a date for that (`kIOPMSettingAutoWakeCalendarKey`: alarms, `pmset schedule
+wake`), and nobody listened. Now a sleep ends two seconds before it (`WakeDate.h`). Its wishes for its own upkeep come under other keys and are not served: a closed
+tablet stays asleep for them, as in yzddmr6's port.
+
+**Left for later:** a wake by the limit is a full one, as if somebody had pressed the key (`0130-baldur-s2idle.patch`). On a Mac it would be a dark one, over after 30 s. But in
+a dark one drivers hear other messages than in a full one, and ours have never had to live with that.
 
 ### Plain loads only (`BaldurQcom/PlainIo.h`)
 

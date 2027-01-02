@@ -136,12 +136,32 @@ inline TestSleep nextSleep(uint32_t n, const TestWishes &wanted, uint32_t proofs
     return {n > 0, deep, wanted.line && n > 1, deep && wanted.lists && granted};
 }
 
+// A sleep that macOS begins by itself goes the same way: two in retention, one in the deepest state, one in which the controller shows that it sends its lists, and only then the real one. Until
+// then it is a proof as well and kept as short: at 30 minutes each, the first two hours of a night after every start were no deep sleep. A tablet that cannot prove it does not go on trying: after
+// kMostProving it sleeps as long as it may, in what it has.
+constexpr uint32_t kMostProving = 8;
+inline bool stillProving(const TestWishes &wanted, uint32_t proofs, bool granted, bool listsSent, uint32_t tries)
+{
+    return wanted.deep && wanted.line && tries < kMostProving && (proofs < kProofs || !granted || (wanted.lists && !listsSent));
+}
+
 // How long the system may sleep before it wakes by itself, in seconds; 0: for ever. A key that cannot be read must not leave it asleep: then a
 // minute at most, and at once when the key stopped answering on the way.
 inline uint32_t atMost(uint32_t asked, uint32_t most) { return most && (!asked || asked > most) ? most : asked; }
 inline uint32_t sleepLimit(uint32_t asked, bool key, uint32_t unread, uint32_t tooManyUnread)
 {
     return atMost(asked, !key ? 60 : unread > tooManyUnread ? 1 : 0);
+}
+
+// The alarm of the power chips' clock, in seconds from now. WATCHED: the hypervisor's watchdog runs, and somebody has to serve it before it barks after 30 s. In the
+// chip's deepest state it is off, and then every alarm only brings the whole chip up, for about 34 ms each: 213 times in the half hour of 1 January 2027. So one in
+// ten minutes is left, should the last one get lost, and the one at the LIMIT. SLEPT: seconds so far.
+constexpr uint32_t kWatchedAlarm = 8, kFreeAlarm = 600;
+constexpr uint32_t kReserve = 2;                 // the core's own timer comes so much later, and only if the alarm did not
+inline uint32_t alarmIn(uint32_t limit, uint64_t slept, bool watched)
+{
+    const uint32_t every = watched ? kWatchedAlarm : kFreeAlarm;
+    return !limit || limit > slept + every ? every : limit > slept ? uint32_t(limit - slept) : 1;
 }
 
 // The same, known before it begins. PROVING: a sleep whose only purpose is that the alarm clock rings, on the way to the deepest state: two of its

@@ -16,8 +16,11 @@ static const struct TrySwitch kTrySwitches[] = {
     {"baldur_dp_direct", 0, 1, "Monitor: Show Pictures Without Copying Them (cooler)", "外接显示器：不复制画面直接显示（更凉）"},
     {"baldur_dp_rest", 0, 1, "Monitor: Sleep When Nobody Is There", "外接显示器：无人时休眠"},
     {"baldur_lid", 0, 2, "Power Button Closes the Lid", "电源键如同合盖"},
-    {"baldur_sleep_after", 0, 60, "Sleep a Minute After Closing (power button or cover)", "合上一分钟后睡眠（电源键或保护盖）"},
     {"baldur_cover", 0, 1, "Magnetic Cover Turns the Screen Off", "磁吸保护盖：合上熄屏，打开亮屏"},
+    {"baldur_key_picture", 0, 1, "Power and Volume Down Together Take a Screenshot", "电源键和音量减键同时按下截屏"},
+    {"baldur_bt_voice", 0, 3, "Microphone of Bluetooth Headsets (turn Bluetooth off and on)", "蓝牙耳机麦克风（需重新打开蓝牙）"},
+    {"baldur_mirror", 0, 1, "Screen Mirroring (stays on until the next restart)", "屏幕镜像（开启后到下次重启前有效）"},
+    {"baldur_app_password", 0, 1, "Programs Accept Your Password (Passwords, Safari)", "App 内可用密码验证（“密码”、Safari）"},
     {"baldur_touch_charger", 0, 1, "Tell the Touch Screen About the Charger", "触摸屏：告知正在充电"},
     {"baldur_charge_heat", 0, 2, "Charge Slower When Warm", "电池温热时放慢充电"},
 };

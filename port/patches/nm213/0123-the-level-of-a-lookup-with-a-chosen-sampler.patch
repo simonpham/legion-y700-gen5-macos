@@ -1,0 +1,20 @@
+The level of a lookup with a chosen sampler
+
+calculate_clamped_lod and calculate_unclamped_lod with a sampler that is chosen while the shader runs took one of the two samplers whatever the choice. They go the way
+of the samples and gathers now: one lookup for each sampler.
+
+Also from NativeMetal (553f4c9). tools/shaderfarm/test.sh, "levels", fails without this patch.
+
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -5183,7 +5183,9 @@
+         const bool uses_sampler_arg = starts_with(name, "air.sample_texture_") ||
+                                       starts_with(name, "air.sample_depth_") ||
+                                       starts_with(name, "air.sample_compare_") ||
+-                                      starts_with(name, "air.gather_");
++                                      starts_with(name, "air.gather_") ||
++                                      starts_with(name, "air.calculate_clamped_lod_") ||
++                                      starts_with(name, "air.calculate_unclamped_lod_");
+         if (uses_sampler_arg) {
+             if (!dispatch_selected_arg(1u, handled_sel)) return false;
+             if (handled_sel) return true;

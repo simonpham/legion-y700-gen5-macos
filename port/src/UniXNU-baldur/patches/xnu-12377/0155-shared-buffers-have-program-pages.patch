@@ -1,0 +1,68 @@
+Subject: [PATCH] baldur: a buffer shared with programs has their pages for itself
+
+With 0153 a program's page is four of the kernel's. A wired buffer that the kernel shares with programs (kIOMemoryKernelUserShared: queues,
+rings, state pages) lay on pages of the kernel's size, and the map shown to a program was widened to its own page: it saw up to three pages
+of the kernel around the buffer, whoever they belong to. On a Mac both pages are 16 KiB and the buffer has them for itself. Here as well
+now: such a buffer begins at a program's page and takes whole ones. Its owner sees the size it asked for. Nothing changes where both pages
+have one size, nor for pageable buffers, whose object already ends on a program's page.
+
+diff --git a/iokit/Kernel/IOBufferMemoryDescriptor.cpp b/iokit/Kernel/IOBufferMemoryDescriptor.cpp
+index c73edd3..d793fdc 100644
+--- a/iokit/Kernel/IOBufferMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOBufferMemoryDescriptor.cpp
+@@ -79,6 +79,11 @@ enum{
+ 	 * existence (or non-existence) of a kernel mapping.
+ 	 */
+ 	kInternalFlagAsIfUnmapped  = 0x00000040,
++	/*
++	 * A wired buffer that programs will map: it has whole pages of theirs for itself,
++	 * which are larger than the kernel's, or they would see what lies around it.
++	 */
++	kInternalFlagProgramPages  = 0x00000080,
+ };
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+@@ -270,6 +275,24 @@ IOBufferMemoryDescriptor::initWithPhysicalMask(
+ 
+ 	_alignment = alignment;
+ 
++	/*
++	 * Not for one that only has to lie low in memory: asking for a place on a larger
++	 * page would make it contiguous as well.
++	 */
++	if ((PAGE_MAX_SIZE > page_size) && (options & kIOMemorySharingTypeMask) &&
++	    !(options & kIOMemoryPageable) && !(kInternalFlagGuardPages & _internalFlags) &&
++	    (!highestMask || (options & (kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous)))) {
++		_internalFlags |= kInternalFlagProgramPages;
++		if (os_add_overflow(capacity, (mach_vm_size_t) PAGE_MAX_MASK, &capacity)) {
++			return false;
++		}
++		capacity &= ~((mach_vm_size_t) PAGE_MAX_MASK);
++		if (alignment < PAGE_MAX_SIZE) {
++			// Where it lies; _alignment stays what the owner asked for.
++			alignment = PAGE_MAX_SIZE;
++		}
++	}
++
+ 	if ((capacity + alignment) < _capacity) {
+ 		return false;
+ 	}
+@@ -331,7 +354,7 @@ IOBufferMemoryDescriptor::initWithPhysicalMask(
+ 		}
+ 
+ 		mappedOrShared = (mapped || (0 != (kIOMemorySharingTypeMask & options)));
+-		if (contig || highestMask || (alignment > page_size)) {
++		if (contig || highestMask || (_alignment > page_size)) {
+ 			if (_internalFlags & kInternalFlagGuardPages) {
+ 				printf("IOBMD: Unsupported use of guard pages with physical mask or contiguous memory.\n");
+ 				return false;
+@@ -722,6 +745,9 @@ IOBufferMemoryDescriptor::free()
+ 			size = rsize;
+ 		}
+ 	}
++	if (kInternalFlagProgramPages & internalFlags) {
++		size = round_page_mask_64(size, PAGE_MAX_MASK);
++	}
+ 
+ 	if (reserved) {
+ 		map = reserved->map;

@@ -50,6 +50,17 @@ int main(void) {
     is("never dark: never asleep", s.dark || s.asked, false);
     s = (struct Run){0}, run(&s, 0, 660, 5, false, false, false);
     is("a display that does not sleep is asked every ten seconds, not twice a second", s.asked, 5);
+
+    struct IdleClose c = {0};
+    int closes = 0;
+    double first = 0;
+    for (double t = 0; t < 2400; t += 0.5) if (idle_closes(&c, 1000 + t, t >= 300, t, 5, true) && !closes++) first = t;
+    is("closes half an hour after it went dark", (long)first, 300 + 1800);
+    is("and looks every half minute", closes, 10);
+    is("a touch: not", idle_closes(&c, 4000, false, 0.2, 5, true), false);
+    is("and the time begins anew", idle_closes(&c, 4001, true, 301, 5, true), false);
+    is("nobody wants it: never", idle_closes(&c, 9000, true, 9000, 5, false), false);
+    is("a lit tablet: never", idle_closes(&c, 9000, false, 9000, 5, true), false);
     puts(bad ? "FAILED" : "idle rest: all passed");
     return bad != 0;
 }

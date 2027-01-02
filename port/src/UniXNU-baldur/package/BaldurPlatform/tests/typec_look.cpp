@@ -644,6 +644,44 @@ int main()
         for (unsigned i = 12; i < 12 + 8; ++i) CHECK(m[i] == 0);
         for (unsigned i = 12 + 16; i < 64; ++i) CHECK(m[i] == 0);
     }
+    {   // The tablet goes down, at whatever moment: what is under way ends, the firmware is told that nobody listens, it is acknowledged, and nothing follows.
+        unsigned asked = 0, never = 0, longest = 0;
+        for (uint64_t at = 0; at < 16000; at += at > 2800 && at < 4000 ? 10 : 130) {
+            Run r;
+            r.fw.strict = true;
+            r.fw.at[0].present = true;
+            if (at % 20) r.fw.setCci(CCI_DONE);                 // the boot loader's last command
+            r.fw.outstanding = at % 20;
+            r.run(at);
+            if (at > 5000) r.plug(1, true);
+            const uint64_t from = r.now;
+            while (!r.reader.leave() && r.now - from < 1000) r.run(5, 5);
+            CHECK(r.reader.leave() && r.now - from < 290);      // BaldurBattery.cpp waits 300 ms
+            if (longest < r.now - from) longest = unsigned(r.now - from);
+            CHECK(!r.fw.notifyMask && !r.fw.pendingCommand && !r.fw.resets && !r.fw.others);
+            CHECK(r.fw.violations == 0);
+            CHECK(!r.fw.outstanding || !r.fw.enables);          // the boot loader's own: left as found when nothing was asked for
+            ++(r.fw.enables ? asked : never);
+            CHECK(!r.fw.enables || (r.control(r.fw.controls.size() - 2, 0x05, 0, 0) && r.control(r.fw.controls.size() - 1, 0x04, 0x02)));
+            const unsigned sends = r.sends;
+            r.plug(0, false), r.plug(1, true), r.run(70000);
+            CHECK(r.sends == sends && r.reader.leave());
+        }
+        CHECK(asked > 50 && never > 10);
+        std::printf("leaving: %u times told, %u times never asked, %u ms at most\n", asked, never, longest);
+        Run mute;                                               // no answer any more: the caller's time limits it
+        mute.start();
+        mute.fw.silent = true;
+        CHECK(!mute.reader.leave());
+        mute.run(300);
+        CHECK(!mute.reader.leave());
+        mute.reader.state(false, mute.now);
+        CHECK(mute.reader.leave());                             // the channel has gone
+        Run off;
+        off.reader.enabled = false;
+        off.reader.state(true, off.now);
+        CHECK(off.reader.leave());
+    }
     std::printf("all passed\n");
     return 0;
 }

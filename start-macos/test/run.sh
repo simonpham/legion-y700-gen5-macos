@@ -9,7 +9,7 @@ new() {  # a healthy tablet; state in $W/s
   echo 1 > "$W/t/s/active"; echo 1 > "$W/t/s/good"; echo 0 > "$W/t/s/merge"; echo _b > "$W/t/s/slot"; echo 0 > "$W/t/s/uid"; echo no > "$W/t/s/once"
   : > "$W/t/s/refuse"; mkdir "$W/t/dev"; disks sdd12 sdd54; for p in vbmeta_system pvmfw; do echo $p | tee "$W/t/blk/${p}_a" > "$W/t/blk/${p}_b"; done
   head -c 4096 /dev/zero > "$W/t/blk/misc"
-  shasum -a 256 "$W/t/blk/boot_a" > "$W/t/rec/boot_a.sha256"; printf '0 100 200 0x1\n200 900 50 0x1\n' > "$W/t/rec/extents.txt"; cp "$W/t/rec/extents.txt" "$W/t/s/extents"
+  shasum -a 256 "$W/t/blk/boot_a" > "$W/t/rec/boot_a.sha256"; printf '0 100 200 0x1\n200 900 50 0x1\n' > "$W/t/rec/extents.txt"; cp "$W/t/rec/extents.txt" "$W/t/s/extents"; echo /data/local/tmp/macos.img > "$W/t/rec/file"
   cat > "$W/t/bin/service" <<'S'
 #!/bin/bash
 s=$T/s; a="$3 ${4:-} ${5:-}"
@@ -29,7 +29,7 @@ grep -qx b $s/sysrq && ! grep -q reset $s/refuse && { grep -q '^/.* rw,' $s/moun
 exit 0
 S
   printf '#!/bin/bash\necho yes > $T/s/rebooted\n' | tee "$W/t/bin/svc" > "$W/t/bin/reboot"
-  printf '#!/bin/bash\ncat $T/s/extents; echo total 250\n' > "$W/t/mod/pinfile"
+  printf '#!/bin/bash\n[ "$1 $2" = "extents /data/local/tmp/macos.img" ] && cat $T/s/extents; echo total 250\n' > "$W/t/mod/pinfile"
   cat > "$W/t/mod/slot-a-once" <<'S'
 #!/bin/bash
 a=$(readlink $T/blk/boot_a); case ${1##*/} in "$(basename $a | tr -d 0-9)") ;; *) echo "boot_b (-1) or boot_a (-1) not found!"; exit 1 ;; esac
@@ -38,7 +38,7 @@ S
   chmod +x "$W/t/bin/"* "$W/t/mod/"*
 }
 try() {  # NAME EXPECTED(clean|writable: reset with /data like that | ordinary: Android's own restart | stop) [active slot expected]
-  out=$(T="$W/t" REC="$W/t/rec" BLK="$W/t/blk" ROOT=x SYSRQ="$W/t/s/sysrq" MOUNTS="$W/t/s/mounts" PATH="$W/t/bin:$PATH" /bin/dash "$W/t/mod/start.sh" start 2>&1); rc=$?
+  out=$(T="$W/t" REC="$W/t/rec" BLK="$W/t/blk" SYSRQ="$W/t/s/sysrq" MOUNTS="$W/t/s/mounts" PATH="$W/t/bin:$PATH" /bin/dash "$W/t/mod/start.sh" start 2>&1); rc=$?
   re=no; [ -e "$W/t/s/rebooted" ] && re=ordinary; [ -e "$W/t/s/reset" ] && re=$re-$(cat "$W/t/s/reset"); re=${re#no-}; act=$(cat "$W/t/s/active"); once=$(cat "$W/t/s/once")
   [ $re = no ] || [ "$(head -n 1 "$W/t/s/sysrq")" = sync ] || re="$re, not written out first"
   if [ "$2" != stop ]; then ok=$([ "$re" = "$2" ] && [ $act = 0 ] && [ $once = yes ] && echo 1); else ok=$([ $rc != 0 ] && [ $re = no ] && [ $act = "${3:-1}" ] && echo 1); fi
@@ -72,6 +72,8 @@ new; rm "$W/t/rec/boot_a.sha256"; try "no image recorded" stop
 new; echo "0 100 250 0x1" > "$W/t/s/extents"; try "macOS file moved" stop
 new; : > "$W/t/s/extents"; try "macOS file gone" stop
 new; rm "$W/t/rec/extents.txt"; try "no position recorded" stop
+new; rm "$W/t/rec/file"; try "no macOS file recorded" stop
+new; echo /data/local/tmp/other.img > "$W/t/rec/file"; try "the record names another file" stop
 new; s refuse set-a; try "slot a refused" stop
 new; s refuse dry; try "one-try check refused" stop
 new; s refuse once; try "one try not written" stop

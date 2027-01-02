@@ -21,7 +21,7 @@ from baldur_archive_util import (  # noqa: E402
 
 
 def main() -> None:
-    device, tree, framework, _ = resolve_context()
+    device, tree, framework = resolve_context()
     target = load_helper("kernel_target", framework / "scripts/kernel_target.py")
     record = load_compile_record(tree, "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json")
     storage = tree / "build/sheng-source-storage"

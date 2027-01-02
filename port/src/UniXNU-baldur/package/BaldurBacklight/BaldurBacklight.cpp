@@ -15,6 +15,7 @@
 // The service follows the sheng board's AppleARMBacklight.cpp and UniXNU-iceland's IcelandBacklight.cpp; see UPSTREAM.
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
@@ -37,6 +38,7 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void baldur_backlight_meta_init(void) __asm__("__GLOBAL__sub_I_BaldurBacklight.cpp");
 extern "C" void baldur_backlight_start(void);
 extern "C" void baldur_screen_idle(bool dark);
+extern "C" bool baldur_screen_left(void);
 extern "C" void proc_selfname(char *name, int bytes);
 extern "C" uint32_t baldur_panel_turn(void);            // package/BaldurGopDisplay/PanelTurn.cpp
 extern "C" void baldur_panel_turn_request(uint32_t turn, bool fromSensor);
@@ -47,7 +49,7 @@ extern "C" bool baldur_panel_white(bool d65);            // PanelScan.cpp
 extern "C" bool baldur_audio_effect(uint32_t which);     // BaldurAudio.cpp
 extern "C" int32_t baldur_platform_battery_temp_deci(void) __attribute__((weak_import));   // far below zero: not known
 extern "C" void baldur_backlight_lit(bool on);          // from package/BaldurPlatform/BaldurScreen.cpp
-extern "C" bool baldur_platform_press(uint32_t ms) __attribute__((weak_import));     // BaldurButtons.cpp, for tests
+extern "C" bool baldur_platform_press(uint32_t ms, bool withVolume) __attribute__((weak_import));    // BaldurButtons.cpp, for tests
 
 namespace {
 
@@ -274,6 +276,7 @@ IOReturn BaldurBacklight::setProperties(OSObject *properties)
         baldur_screen_idle(dark->isTrue());
         return kIOReturnSuccess;
     }
+    if (dictionary->getObject("BaldurLeft")) return baldur_screen_left() ? kIOReturnSuccess : kIOReturnAborted;
     if (baldur_panel_hold_told(dictionary)) return kIOReturnSuccess;
     if (OSBoolean *sensor = OSDynamicCast(OSBoolean, dictionary->getObject("BaldurTurnBySensor"))) {
         baldur_panel_turn_by_sensor(sensor->isTrue());
@@ -281,8 +284,9 @@ IOReturn BaldurBacklight::setProperties(OSObject *properties)
     }
     if (OSNumber *sound = OSDynamicCast(OSNumber, dictionary->getObject("BaldurSound"))) return baldur_audio_effect(sound->unsigned32BitValue()) ? kIOReturnSuccess : kIOReturnUnsupported;
     if (OSBoolean *white = OSDynamicCast(OSBoolean, dictionary->getObject("BaldurWhiteD65"))) return baldur_panel_white(white->isTrue()) ? kIOReturnSuccess : kIOReturnUnsupported;
-    if (OSNumber *press = OSDynamicCast(OSNumber, dictionary->getObject("BaldurPowerKey")))
-        return baldur_platform_press && baldur_platform_press(press->unsigned32BitValue()) ? kIOReturnSuccess : kIOReturnUnsupported;
+    OSNumber *power = OSDynamicCast(OSNumber, dictionary->getObject("BaldurPowerKey")), *picture = OSDynamicCast(OSNumber, dictionary->getObject("BaldurPictureKeys"));
+    if (power || picture)
+        return baldur_platform_press && baldur_platform_press((picture ? picture : power)->unsigned32BitValue(), picture) ? kIOReturnSuccess : kIOReturnUnsupported;
     if (OSNumber *turn = OSDynamicCast(OSNumber, dictionary->getObject("BaldurTurn"))) {
         baldur_panel_turn_request(turn->unsigned32BitValue(), false);
         setProperty("BaldurTurn", baldur_panel_turn(), 32);
@@ -563,6 +567,15 @@ void run(void *argument, wait_result_t result)
 }
 
 }  // namespace
+
+// For our programs, which listen at this service as at no other.
+extern "C" void baldur_backlight_tell(const char *what, uint32_t times)
+{
+    BaldurBacklight *service = static_cast<BaldurBacklight *>(__atomic_load_n(&gService, __ATOMIC_ACQUIRE));
+    if (!service) return;
+    service->setProperty(what, times, 32);
+    (void)service->messageClients(kIOMessageServicePropertyChange);
+}
 
 extern "C" void baldur_backlight_lit(bool on)
 {

@@ -1,30 +1,8 @@
 // SPDX-License-Identifier: MIT
 // BaldurGpuTurn.inc over the driver's own address spaces, imports, ring and submissions, with upstream's software SMMU and command processor
 // (driver_bench.h). Built and run by driver.sh.
-#include "driver_bench.h"
+#include "turn_bench.h"
 
-// ---- what NativeAdrenoPublish.cpp has around the turn ----
-enum {THREAD_UNINT=0,THREAD_TIMED_OUT=1,THREAD_AWAKENED=0,NSEC_PER_USEC=1000};
-enum : uint64_t {GpuClientVaStart=0x100000000};
-static bool gContended;
-static inline bool IOLockTryLock(IOLock *l) {if(gContended || l->held)return false;l->held=true;return true;}
-static void (*gWhileAsleep)();
-static bool g_lock_held();
-static int IOLockSleepDeadline(IOLock *l,void *,uint64_t,int)
-{CHECK(l->held);l->held=false;clock_us+=200;if(gWhileAsleep)gWhileAsleep();l->held=true;return THREAD_TIMED_OUT;}
-static void IOSleep(unsigned ms) {CHECK(!g_lock_held());clock_us+=ms*1000;}
-static void clock_interval_to_deadline(uint32_t n,uint32_t,uint64_t *out) {*out=n;}
-namespace {
-struct FenceWaiter {uint32_t fence;bool armed;FenceWaiter *next,*prev;};
-struct Published {
-    bool published=false;NativeAdrenoSubmit *submit=nullptr;NativeAdrenoRingClock clock{};IOLock *lock=nullptr;NativeAdrenoGpuContext *context=nullptr;
-    uint32_t output_bits=40;IOLock *wake_lock=nullptr;FenceWaiter *waiters=nullptr;bool interrupts=false,wake_by_interrupt=true,retire_in_flight=false;
-} g;
-bool waitRetireIdleLockedDeadline(uint64_t) {CHECK(g.lock->held);return !g.retire_in_flight;}
-void publishSharedStatus() {CHECK(g.lock->held);}
-}
-#include "BaldurGpuTurn.inc"
-static bool g_lock_held() {return g.lock && g.lock->held;}
 static baldur_packed::Picture rows(uint64_t offset,uint64_t stride) {baldur_packed::Picture p{};p.bytesPerPixel=4;p.pixels=offset;p.stride=uint32_t(stride);return p;}
 
 static NativeAdrenoGpuContext gContext;
@@ -35,9 +13,6 @@ static void bring()                                       // exposed() with an a
     bringPath(*p);
     g.submit=&p->submit;g.clock=ringclock;g.lock=IOLockAlloc();g.wake_lock=IOLockAlloc();g.context=&gContext;g.published=true;
 }
-constexpr uint64_t kPicture=23166976;                      // of an IOSurface: 3040 x 1904 x 4 in whole 16 KiB pages
-static IOMemoryDescriptor *surface(uint64_t bytes=kPicture)
-{auto *d=new IOMemoryDescriptor;d->bytes=bytes;d->physical_base=fixture.next_physical;fixture.next_physical+=2*bytes+0x10000;++fixture.imports_live;return d;}
 static int give(void *s,unsigned panel=0,uint32_t flags=0,uint64_t offset=0,uint64_t stride=12160)
 {static const uint64_t panels[3]={0xfc800000,0xba000000,0xbc000000};const auto laid=rows(offset,stride);return baldur_gputurn_submit(0,s,&laid,3040,1904,90,panels[panel],7616,flags);}
 static uint64_t *stamps() {return reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(gTurnJobs[0].commands.mapping())+TurnState::TimesAt)+gTurnJobs[0].slot*8;}

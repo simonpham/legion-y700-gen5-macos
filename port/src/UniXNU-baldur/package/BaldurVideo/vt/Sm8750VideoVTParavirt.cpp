@@ -2,7 +2,7 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
 // The user client Apple's VideoToolbox paravirtualization support opens (type 0). Selectors: 0 buffers,
-// 1/2 UUID register/deregister, 3 a message with up to 5 IOSurface IDs, 4 queue drained.
+// 1/2 UUID register/deregister, 3 a message with up to 5 IOSurface IDs, 4 ready for messages again.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -111,6 +111,25 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleVideoToolboxParavirtualizationDriver, IOService)
 
+// The framework takes a message out of the queue, stops when it cannot place it, such as a reply nobody waits for any more, and says that it is ready again
+// (selector 4). enqueue() notifies only into an empty queue, so what is left has to be announced; else it lies there until the next wait runs out.
+class BaldurVideoVTQueue : public IOSharedDataQueue {
+    OSDeclareDefaultStructors(BaldurVideoVTQueue)
+    const void *announced;   // the entry announceRest() told of last; none once more was sent
+public:
+    bool add(const uint8_t *bytes, uint32_t size) {
+        announced = nullptr;
+        return enqueue(const_cast<uint8_t *>(bytes), size);
+    }
+    // Once for each entry: a reader that could not take it, having no memory for it, would come back for it without end.
+    void announceRest() {
+        const void *next = peek();
+        if (next && next != announced) sendDataAvailableNotification();
+        announced = next;
+    }
+};
+OSDefineMetaClassAndStructors(BaldurVideoVTQueue, IOSharedDataQueue)
+
 class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     OSDeclareDefaultStructors(AppleVideoToolboxParavirtualizationUserClient)
     typedef IOUserClient super;
@@ -120,7 +139,7 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     IOLock *lock;
     IOBufferMemoryDescriptor *send;
     IOMemoryMap *sendMap;
-    IOSharedDataQueue *queue;
+    BaldurVideoVTQueue *queue;
     IOMemoryMap *queueMap;
     uint64_t capacity;
     IOLock *sendLock;     // the queue has one producer at a time: the guest's thread and the host's workers both send
@@ -200,7 +219,8 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     if (size > MaxSendBytes + page_size) { baldur_video_vtpv_buffer_fail = 5; return kIOReturnNoMemory; }
     if (!queue) {
         // The queue and its mapping, or neither: a queue kept without one was taken for complete by the next call, which used the missing mapping.
-        IOSharedDataQueue *made = IOSharedDataQueue::withCapacity(QueueBytes);
+        BaldurVideoVTQueue *made = OSTypeAlloc(BaldurVideoVTQueue);
+        if (made && !made->initWithCapacity(QueueBytes)) OSSafeReleaseNULL(made);
         if (!made) { baldur_video_vtpv_buffer_fail = 1; return kIOReturnNoMemory; }
         IOMemoryDescriptor *memory = made->getMemoryDescriptor();
         IOMemoryMap *map = memory ? memory->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
@@ -293,7 +313,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
     auto *self = static_cast<AppleVideoToolboxParavirtualizationUserClient *>(transport);
     captureMessage(bytes, size, 1);
     IOLockLock(self->sendLock);
-    const bool sent = self->queue && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
+    const bool sent = self->queue && self->queue->add(bytes, size);
     IOLockUnlock(self->sendLock);
     if (sent) baldur_video_vtpv_sent = baldur_video_vtpv_sent + 1;
     else { baldur_video_vtpv_dropped = baldur_video_vtpv_dropped + 1; baldur_video_log("vt: transport DROP size %u", size); }
@@ -338,6 +358,9 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
         if (!result) a->scalarOutputCount = 1;
         break;
     case 4:
+        IOLockLock(sendLock);
+        if (queue) queue->announceRest();
+        IOLockUnlock(sendLock);
         result = kIOReturnSuccess;
         break;
     }

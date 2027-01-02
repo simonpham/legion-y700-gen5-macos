@@ -8,6 +8,7 @@
 // begins in the middle, so that two drivers at the same moment do not want the same one. What was written is read back.
 #pragma once
 #include <stdint.h>
+#include "SmmuWidth.h"
 
 namespace baldur_sensors {
 
@@ -82,7 +83,7 @@ template <typename Registers, typename Log> class Context {
             log_("SMMU: context bank %u is not given to us (%08x)", bank, attribute(bank), 0u);
             return false;
         }
-        r_.put(at(bank, Tcr2), 2u | 7u << 15);                      // 40-bit physical addresses
+        r_.put(at(bank, Tcr2), baldur_smmu::tcr2(r_.get(baldur_smmu::kIdr2)));
         r_.put(at(bank, Ttbr0), uint32_t(tablePa));
         r_.put(at(bank, Ttbr0High), uint32_t(tablePa >> 32) | asid << 16);
         r_.put(at(bank, Ttbr1), 0);
@@ -150,6 +151,10 @@ public:
     {
         if (bank_ != kNone) return 0;
         if (const int rc = look(group)) return rc;
+        if (const uint32_t idr2 = r_.get(baldur_smmu::kIdr2); !baldur_smmu::reaches(idr2, tablePa)) {
+            log_("SMMU: a table at %08x%08x is out of its reach (%08x)", uint32_t(tablePa >> 32), uint32_t(tablePa), idr2);
+            return -5;
+        }
         const uint32_t usable = banks_ - 3;                         // 1 to banks - 3: never bank 0 nor the last two, which firmware uses
         uint32_t bank = kNone;
         for (uint32_t n = 0; n < usable && bank == kNone; ++n) {

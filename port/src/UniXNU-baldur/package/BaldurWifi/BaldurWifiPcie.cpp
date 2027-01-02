@@ -39,9 +39,10 @@ bool mapRegion(uint64_t physical, uint64_t bytes, Region &region, IOOptionBits c
 namespace {
 
 // ---- where things are ----
-constexpr uint64_t kGccVotes = 0x00152000ull, kGccPcie = 0x0016b000ull;     // gcc@100000 + 0x52000, + 0x6b000
+constexpr uint64_t kGccVotes = 0x00152000ull, kGccPcie = 0x0016b000ull, kGccWays = 0x00110000ull;      // gcc@100000 + 0x52000, + 0x6b000, + 0x10000
 constexpr uint64_t kTlmm = 0x0f100000ull;                                   // one page for each pin
 constexpr uint64_t kTcsrClocks = 0x01fd5000ull;
+constexpr uint64_t kManagerRegisters = 0x01d08000ull;                       // pcie@1c00000 "pcie_sm" + 0x1000
 constexpr uint64_t kParf = 0x01c00000ull, kPhy = 0x01c06000ull;             // pcie@1c00000 "parf", "phy"
 constexpr uint64_t kDbi = 0x400000000ull, kAtu = 0x410000000ull;            // "dm_core", "iatu"
 constexpr uint64_t kEndpointConfig = kDbi + 0x100000ull;                    // through outbound window 0
@@ -56,7 +57,7 @@ struct PinGroup {
 // More of them, those the way down needs too: LinkOff.h.
 using namespace baldur_link;
 // Offsets in GCC + 0x6b000.
-constexpr uint32_t kCoreReset = 0x0000, kPhyReset = 0x101c, kPhyComReset = 0x1020, kPhyCsrReset = 0x1028;
+constexpr uint32_t kPhyReset = 0x101c, kPhyComReset = 0x1020, kPhyCsrReset = 0x1028;
 constexpr uint32_t kSlaveClock = 0x020, kMasterClock = 0x030, kConfigClock = 0x040, kAuxClock = 0x044, kPhyAuxClock = 0x054, kPipeClock = 0x064;
 constexpr uint32_t kRateClock = 0x074, kRateCommand = 0x078, kRateConfig = 0x07c;
 
@@ -67,7 +68,7 @@ constexpr uint32_t kPhyStatus = 0x1414;
 constexpr uint32_t kMsiAddress = 0x820, kMsiAddressHigh = 0x824, kMsiEnable = 0x828, kMsiMask = 0x82c, kMsiStatus = 0x830;
 constexpr uint32_t kMsiInterrupt = 32 + 141;                                            // SPI 141 "msi0", level
 
-Region gVotes, gGcc, gTcsr, gPins[3], gParf, gPhy, gDbi, gAtu, gConfig, gBar;
+Region gVotes, gGcc, gTcsr, gPins[3], gParf, gPhy, gDbi, gAtu, gConfig, gBar, gWays, gManager;
 Endpoint gEndpoint;
 uint32_t gRootPcie, gEndpointPcie, gEndpointBarFlags, gRootCommand;
 bool gChipKept;                                                 // through a sleep, for a test: only its link is reset then
@@ -260,7 +261,8 @@ void logPins(const char *when)
 
 bool pcieMap()
 {
-    bool ok = mapRegion(kGccVotes, 0x1000, gVotes) && mapRegion(kGccPcie, 0x2000, gGcc) && mapRegion(kTcsrClocks, 0x1000, gTcsr);
+    bool ok = mapRegion(kGccVotes, 0x1000, gVotes) && mapRegion(kGccPcie, 0x2000, gGcc) && mapRegion(kTcsrClocks, 0x1000, gTcsr) &&
+              mapRegion(kGccWays, 0x1000, gWays) && mapRegion(kManagerRegisters, 0x1000, gManager);
     for (unsigned i = 0; ok && i < 3; ++i) ok = mapRegion(kTlmm + kPinGroups[i].first * 0x1000ull, kPinGroups[i].count * 0x1000ull, gPins[i]);
     if (!ok) WLOG("the clock and pin registers cannot be mapped");
     return ok;
@@ -743,7 +745,7 @@ namespace {
 struct Board {
     static const Region &region(Area area)
     {
-        const Region *const all[] = {&gVotes, &gGcc, &gTcsr, &gParf, &gPhy, &gDbi, &gAtu};
+        const Region *const all[] = {&gVotes, &gGcc, &gTcsr, &gParf, &gPhy, &gDbi, &gAtu, &gWays, &gManager};
         return *all[area];
     }
     uint32_t read(Area area, uint32_t at) const { return rd32(region(area).va, at); }
@@ -753,6 +755,13 @@ struct Board {
     void wait(uint32_t microseconds) const { microseconds < 1000 ? IODelay(microseconds) : IOSleep(microseconds / 1000); }
 };
 }  // namespace
+
+void pcieAside()
+{
+    Board board;
+    const uint32_t power = board.read(Manager, kManagerPower), mask = board.read(Manager, kManagerMask);
+    WLOG("the state manager beside the link: %x, mask %x as found; %s", power, mask, managerAside(board) ? "it does not count any more" : "it does NOT take that: the chip will not sleep as a whole");
+}
 
 // On the worker, when the core has stopped the firmware. The chip's reset may have taken the link down already. False: nothing was touched.
 bool pcieSleep(uint32_t keep)
@@ -779,9 +788,9 @@ bool pcieSleep(uint32_t keep)
     Board board;
     LinkOff<Board> down(board);
     (void)down.run(up, keep);
-    WLOG("PCIe 0 for a sleep: link %s, L2 %s (state %#x, %#x before, port %#x, %u ms), chip in %s, clocks %s%s%s%s%s", up ? "up" : "down", down.restedFirst ? "reached" : "NOT reached",
+    WLOG("PCIe 0 for a sleep: link %s, L2 %s (state %#x, %#x before, port %#x, %u ms), chip in %s, clocks %s, its memory side %s%s%s%s%s", up ? "up" : "down", down.restedFirst ? "reached" : "NOT reached",
          down.state, down.before, down.port, down.polls, keep & ChipInD0 ? "D0" : "D3hot",
-         down.votesGone ? "given back" : "STILL voted for",
+         down.votesGone ? "given back" : "STILL voted for", down.memoryRests ? "stands" : "STILL WORKS",
          keep & KeepPath ? ", way to the memory kept" : "", keep & KeepMemoryClocks ? ", its clocks kept" : "", keep & KeepChip ? ", chip left on" : "",
          keep & DomainsToo ? down.domainsGone ? ", power domains off" : ", power domains STILL on" : "");
     return true;

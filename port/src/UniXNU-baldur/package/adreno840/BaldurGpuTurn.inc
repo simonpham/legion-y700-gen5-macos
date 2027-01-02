@@ -35,6 +35,7 @@ struct TurnState {
     uint64_t again_us=0;
     uint64_t given_us=0,ended[Slots]={};     /* ended: the end each slot's stamp last told, to see whether a new one was written */
     uint32_t draw_us=0,all_us=0;
+    template<class Each> void pages(Each each) {each(plain);for(TurnPages &p:picture)each(p);for(TurnPages &p:panel)each(p);}
 };
 enum : unsigned {TurnPanel=0,TurnMonitor=1,TurnDisplays=2};
 constinit TurnState gTurnJobs[TurnDisplays];
@@ -52,8 +53,9 @@ constexpr uint64_t kTurnStep=UINT64_C(256)<<20,kTurnCommands=GpuClientVaStart,kT
 
 uint64_t turnNow() {return g.clock.now_us?g.clock.now_us(g.clock.cookie):0;}
 
-/* The physical pages of a descriptor that somebody else made, wired, as NativeAdrenoMemory::importTask takes them over. */
-IOReturn turnPages(IOMemoryDescriptor *memory,uint64_t bytes,bool read_only,NativeAdrenoPreparedImport *out)
+/* The physical pages of a descriptor that somebody else made, wired, as NativeAdrenoMemory::importTask takes them over. caches: the submission cleans
+ * them from the processors' before the GPU looks, as for a program's. Without, they are no matter of the submission's: see the shareability below. */
+IOReturn turnPages(IOMemoryDescriptor *memory,uint64_t bytes,bool read_only,bool caches,NativeAdrenoPreparedImport *out)
 {
     const uint64_t limit=UINT64_C(1)<<g.output_bits;
     memory->retain();
@@ -81,7 +83,7 @@ IOReturn turnPages(IOMemoryDescriptor *memory,uint64_t bytes,bool read_only,Nati
     *out=NativeAdrenoPreparedImport{};
     out->descriptor=memory;out->spans=spans;out->bytes=size_t(bytes);out->span_count=count;out->span_capacity=most;
     out->address=4096;out->task=kernel_task;out->bits=g.output_bits;out->read_only=read_only;
-    out->owner_uncached=true;     /* the processors' caches are no matter of the submission's: see the shareability below */
+    out->owner_uncached=!caches || NativeAdrenoPagesUncached(spans,count);
     out->attempted=true;out->status=kIOReturnSuccess;
     return kIOReturnSuccess;
 }
@@ -117,20 +119,19 @@ IOReturn turnUnmap(NativeAdrenoVm *vm,TurnPages *p)
     p->handle=0;p->key=nullptr;p->physical=0;p->bytes=0;
     return status;
 }
-bool turnSpent(const TurnState &t) {return t.space && t.space->vm() && t.space->vm()->unusable();}
+template<class State> bool turnSpent(const State &t) {return t.space && t.space->vm() && t.space->vm()->unusable();}
 /* Under g.lock: gives an address space back that hangs have made unusable, with all that is mapped in it. */
-IOReturn turnGiveBack(TurnState &t)
+template<class State> IOReturn turnGiveBack(State &t)
 {
     NativeAdrenoVm *const vm=t.space->vm();
-    IOReturn status=turnUnmap(vm,&t.plain);
-    for(TurnPages &p:t.picture)if(!status)status=turnUnmap(vm,&p);
-    for(TurnPages &p:t.panel)if(!status)status=turnUnmap(vm,&p);
+    IOReturn status=kIOReturnSuccess;
+    t.pages([&](TurnPages &p) {if(!status)status=turnUnmap(vm,&p);});
     if(!status && t.commands_handle && !(status=vm->unmap(t.commands_handle)))t.commands_handle=0;
     if(!status && !(status=g.context->destroyVm(t.space)))t.space=nullptr;
     return status;
 }
 /* Under g.lock: the address space and the memory for the commands, once. Busy: not yet. */
-IOReturn turnPrepare(TurnState &t)
+template<class State> IOReturn turnPrepare(State &t)
 {
     if(turnSpent(t)) {
         const IOReturn given=turnGiveBack(t);
@@ -140,7 +141,7 @@ IOReturn turnPrepare(TurnState &t)
     if(!g.context || g.submit->tableMode()!=2 || g.submit->preemption())return kIOReturnUnsupported;
     IOReturn status=t.space?kIOReturnSuccess:g.context->createVm(&t.space);
     if(!status && !t.space->vm())status=kIOReturnNotReady;
-    if(!status && !t.commands.backed())status=t.commands.allocate(TurnState::CommandBytes,g.output_bits,true,TurnState::CommandBytes);
+    if(!status && !t.commands.backed())status=t.commands.allocate(State::CommandBytes,g.output_bits,true,State::CommandBytes);
     t.commands_iova=kTurnCommands;
     if(!status)status=t.space->vm()->map(&t.commands,0,t.commands_iova,ArmSmmu4KRead|ArmSmmu4KWrite,0,2,&t.commands_handle);
     return status;
@@ -230,10 +231,10 @@ int turnGive(uint32_t display,void *surface,const baldur_packed::Picture &laid,u
     /* Wiring and looking up the pages takes a while, so it is done before the driver's lock is taken. */
     NativeAdrenoPreparedImport new_picture{},new_panel{};
     IOReturn status=kIOReturnSuccess;
-    if(!from && (status=turnPages(memory,picture_bytes,true,&new_picture)))return turnOff(t,"taking the picture's pages",status);
+    if(!from && (status=turnPages(memory,picture_bytes,true,false,&new_picture)))return turnOff(t,"taking the picture's pages",status);
     if(!to) {
         IOMemoryDescriptor *d=IOMemoryDescriptor::withPhysicalAddress(IOPhysicalAddress(panel),IOByteCount(panel_bytes),kIODirectionInOut);
-        status=d?turnPages(d,panel_bytes,false,&new_panel):kIOReturnNoMemory;
+        status=d?turnPages(d,panel_bytes,false,false,&new_panel):kIOReturnNoMemory;
         if(d)d->release();
         if(status) {turnDiscard(&new_picture);return turnOff(t,"taking the panel's pages",status);}
     }

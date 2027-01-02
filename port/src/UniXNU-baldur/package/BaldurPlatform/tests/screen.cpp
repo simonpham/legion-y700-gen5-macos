@@ -15,6 +15,7 @@ extern "C" {
 void sheng_display_standby_notify(bool off);
 void native_legacy_power_transition(bool on);
 void baldur_screen_idle(bool dark);
+bool baldur_screen_left(void);
 void baldur_screen_monitor(bool there);
 void baldur_screen_monitor_black(bool black);
 bool baldur_screen_nobody(void);
@@ -214,6 +215,22 @@ int main()
     {const unsigned heard = mac.keysSeen; baldur_screen_open("the power key"); for (int i = 0; i < 5; ++i) look(false); CHECK(shows() && !baldur_screen_closed() && mac.keysSeen == heard);}
     press(); mac.idle(); baldur_screen_open("the power key"); for (int i = 0; i < 5; ++i) look(false); CHECK(shows());
     mac.idle(); CHECK(!baldur_screen_closed()); press(); CHECK(shows());
+
+    // Nobody was there for long: it closes by itself, and then it is as closed as by the key. Not when somebody came back before.
+    baldur_screen_lid(2);
+    CHECK(!baldur_screen_left() && shows() && !baldur_screen_closed());
+    baldur_screen_idle(true); CHECK(!baldur_screen_closed() && !macLid.closed);
+    CHECK(baldur_screen_left() && baldur_screen_closed() && macLid.closed && !gLight && says("closed by itself, nobody was there"));
+    CHECK(baldur_screen_left() && !baldur_screen_touch() && !gLight);                       // asked again: nothing new; a touch in the bag: nothing
+    lidSettles(); sheng_display_standby_notify(false); CHECK(!gLight && macLid.closed); lidSettles();       // a message does not open it
+    {const unsigned heard = mac.keysSeen; press(); lidSettles(); CHECK(shows() && !baldur_screen_closed() && !macLid.closed && mac.keysSeen == heard + 1);}
+    baldur_screen_idle(true); CHECK(baldur_screen_left()); baldur_screen_idle(false); lidSettles(); CHECK(shows() && !baldur_screen_closed());     // a mouse
+    baldur_screen_idle(true); CHECK(!baldur_screen_touch()); CHECK(!baldur_screen_left()); for (int i = 0; i < 5; ++i) look(false); CHECK(shows());
+    baldur_screen_idle(true); CHECK(baldur_screen_left()); baldur_screen_open("the power key"); lidSettles(); CHECK(!baldur_screen_closed() && gLight);
+    for (int i = 0; i < 5; ++i) look(false);
+    CHECK(shows()); baldur_screen_lid(0); mac.idle(); CHECK(!baldur_screen_left()); mac.key(); CHECK(shows());                // macOS's own display sleep is none
+    testLater += 11000000000ull;                            // longer ago than the lid's own ten seconds
+    baldur_screen_idle(true); CHECK(baldur_screen_left()); mac.idle(); mac.key(); CHECK(shows() && !baldur_screen_closed());       // without the lid macOS's own light opens it, as after the key
 
     // The cover. Without its switch nobody asks for the sensor, and what it says counts for nothing.
     testLater += 11000000000ull;
